@@ -251,3 +251,72 @@ async def test_cua_mcp_missing_binary_and_session0_raise_bridge_unavailable(
         assert "windows-mcp" in exc_bin.value.message
     finally:
         mem.close()
+
+
+async def test_cua_mcp_stdio_session_and_convenience_methods(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """_StdioMcpSession, prefer_driver, click(), get_desktop_state(), and reap_idle() work."""
+    from contextlib import asynccontextmanager
+    from types import SimpleNamespace
+
+    import sushi.body.cua_mcp as cua_mod
+
+    @asynccontextmanager
+    async def _fake_stdio_client(_params: Any) -> Any:
+        yield ("read", "write")
+
+    class _FakeClientSession:
+        def __init__(self, _r: Any, _w: Any) -> None:
+            self.initialized = False
+
+        async def __aenter__(self) -> _FakeClientSession:
+            return self
+
+        async def __aexit__(self, *_a: Any) -> None:
+            return None
+
+        async def initialize(self) -> None:
+            self.initialized = True
+
+        async def call_tool(self, name: str, _args: dict[str, Any]) -> Any:
+            if name == "err_tool":
+                return SimpleNamespace(isError=True, content=[SimpleNamespace(text="bad")])
+            return SimpleNamespace(isError=False, content=[SimpleNamespace(text="ok")])
+
+    monkeypatch.setattr(cua_mod, "stdio_client", _fake_stdio_client)
+    monkeypatch.setattr(cua_mod, "ClientSession", _FakeClientSession)
+
+    sess = cua_mod._StdioMcpSession("windows-mcp")
+    with pytest.raises(cua_mod.BridgeUnavailableError):
+        await sess.call_tool("click")
+    await sess.connect()
+    out = await sess.call_tool("get_desktop_state", {})
+    assert out["content"] == ["ok"]
+    with pytest.raises(RuntimeError, match="returned error"):
+        await sess.call_tool("err_tool", {})
+    await sess.close()
+
+    mem = _make_memory(tmp_path)
+    try:
+        gate = SafetyGate(mem)
+        cfg = SushiConfig(data_dir=tmp_path / "data", config_dir=tmp_path / "config")
+        bridge = cua_mod.CuaMcpBridge(
+            config=cfg,
+            safety_gate=gate,
+            which_fn=lambda name: f"C:\\mock\\{name}.exe",
+            enum_windows_fn=lambda: [(1, "Notepad")],
+            session_factory=lambda driver, _cmd: asyncio.sleep(0, result=_FakeMcpSession(driver)),
+            amber_countdown_s=0.0,
+        )
+        res_state = await bridge.get_desktop_state()
+        assert res_state.ok is True
+        res_click = await bridge.click(label="Save Draft", x=10, y=20)
+        assert res_click.ok is True
+        res_pref = await bridge.execute(
+            cua_mod.UiaAction(tool_name="click", args={"x": 5, "y": 5}, prefer_driver="cua-driver")
+        )
+        assert res_pref.output["driver"] == "cua-driver"
+        assert await cua_mod.reap_idle(bridge, force=True) == 2
+    finally:
+        mem.close()

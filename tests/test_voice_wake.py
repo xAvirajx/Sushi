@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import sys
 import wave
 from datetime import UTC, datetime
 from pathlib import Path
@@ -328,5 +329,214 @@ async def test_wispr_groq_fallback_and_banned_model_rejection(tmp_path: Path) ->
         )
         with pytest.raises(BannedModelError):
             await transcribe_groq_wav(wav_bytes, cfg_banned, http_client_factory=_groq_transport)
+    finally:
+        mem.close()
+
+
+async def test_voice_wake_edge_cases_handy_win32_sendinput_and_ort(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Covers ORT thread config, microphone stream error, double_tap hotkey, handy, and errors."""
+    import ctypes
+    from types import SimpleNamespace
+
+    import sushi.voice.clap_vad as clap_mod
+    import sushi.voice.wispr_bridge as wispr_mod
+
+    # 1. SileroVadGate missing ONNX file -> AudioDeviceUnavailableError
+    with pytest.raises(clap_mod.AudioDeviceUnavailableError, match="Silero VAD ONNX"):
+        clap_mod.SileroVadGate(model_path=tmp_path / "missing.onnx")
+
+    # 2. _create_ort_session sets intra_op_num_threads=1 and inter_op_num_threads=1
+    dummy_model = tmp_path / "silero_vad.onnx"
+    dummy_model.write_bytes(b"onnx")
+    captured_opts: list[Any] = []
+
+    def _fake_ort_sess(_path: str, *, sess_options: Any, providers: list[str]) -> Any:
+        captured_opts.append(
+            (sess_options.intra_op_num_threads, sess_options.inter_op_num_threads, providers)
+        )
+        return object()
+
+    monkeypatch.setattr(clap_mod.ort, "InferenceSession", _fake_ort_sess)
+    clap_mod._create_ort_session(dummy_model)
+    assert captured_opts == [(1, 1, ["CPUExecutionProvider"])]
+
+    # 3. iter_microphone_blocks wraps PortAudio/OSError cleanly
+    class _FailingStream:
+        def __init__(self, **_kw: Any) -> None:
+            raise OSError("No audio device")
+
+    monkeypatch.setattr(clap_mod.sd, "InputStream", _FailingStream)
+    with pytest.raises(clap_mod.AudioDeviceUnavailableError, match="Microphone stream failed"):
+        list(clap_mod.iter_microphone_blocks(max_seconds=0.1))
+
+    # 4. send_hotkey double_tap + invalid token + Win32 SendInput path
+    taps: list[tuple[int, bool]] = []
+    wispr_mod.send_hotkey(
+        "double_tap:ctrl+win+a", key_event_fn=lambda vk, up: taps.append((vk, up))
+    )
+    assert len(taps) == 12  # 2 repeats * (2 mod down + 1 key down + 1 key up + 2 mod up)
+
+    with pytest.raises(wispr_mod.VoiceBackendError, match="Unsupported hotkey"):
+        wispr_mod.send_hotkey("ctrl+unknown_key_xyz", key_event_fn=lambda _v, _u: None)
+    with pytest.raises(wispr_mod.VoiceBackendError, match="Empty hotkey"):
+        wispr_mod.send_hotkey("   ", key_event_fn=lambda _v, _u: None)
+
+    monkeypatch.setattr(wispr_mod, "_IS_WIN", True)
+    monkeypatch.setattr(
+        ctypes,
+        "windll",
+        SimpleNamespace(user32=SimpleNamespace(SendInput=lambda _n, _arr, _sz: 1)),
+        raising=False,
+    )
+    wispr_mod._default_win32_key_event(0x20, False)
+
+    monkeypatch.setattr(
+        wispr_mod.psutil,
+        "process_iter",
+        lambda **_kw: [SimpleNamespace(info={"name": "WisprFlow.exe"})],
+    )
+    assert wispr_mod._default_is_wispr_running() is True
+    monkeypatch.setattr(
+        wispr_mod.psutil,
+        "process_iter",
+        lambda **_kw: [SimpleNamespace(info={"name": "notepad.exe"})],
+    )
+    assert wispr_mod._default_is_wispr_running() is False
+
+    # 5. Groq error handling + Handy backend + empty dictation rejection
+    mem = _make_memory(tmp_path)
+    try:
+        gate = SafetyGate(mem)
+        fp = FastPathRouter(safety_gate=gate)
+        cfg_nokey = SushiConfig(data_dir=tmp_path / "data", config_dir=tmp_path / "config")
+        with pytest.raises(wispr_mod.VoiceBackendError, match="GROQ_API_KEY"):
+            await wispr_mod.transcribe_groq_wav(b"wav", cfg_nokey)
+        cfg_key = SushiConfig(
+            data_dir=tmp_path / "data",
+            config_dir=tmp_path / "config",
+            groq_api_key="gsk-test",
+        )
+        with pytest.raises(wispr_mod.VoiceBackendError, match="empty WAV"):
+            await wispr_mod.transcribe_groq_wav(b"", cfg_key)
+        with pytest.raises(wispr_mod.VoiceBackendError, match="HTTP 500"):
+            await wispr_mod.transcribe_groq_wav(
+                b"wav",
+                cfg_key,
+                http_client_factory=lambda: httpx.AsyncClient(
+                    transport=httpx.MockTransport(
+                        lambda _r: httpx.Response(500, text="server error")
+                    )
+                ),
+            )
+        with pytest.raises(wispr_mod.VoiceBackendError, match="Invalid Groq"):
+            await wispr_mod.transcribe_groq_wav(
+                b"wav",
+                cfg_key,
+                http_client_factory=lambda: httpx.AsyncClient(
+                    transport=httpx.MockTransport(
+                        lambda _r: httpx.Response(200, content=b"not-json")
+                    )
+                ),
+            )
+
+        cfg_handy = SushiConfig(
+            data_dir=tmp_path / "data",
+            config_dir=tmp_path / "config",
+            voice_backend="handy",
+        )
+        bridge_no_handy = wispr_mod.WisprBridge(config=cfg_handy, fast_path=fp, handy_path="")
+        with pytest.raises(wispr_mod.VoiceBackendError, match="SUSHI_HANDY_PATH"):
+            await bridge_no_handy.capture_and_route()
+
+        monkeypatch.setattr(
+            wispr_mod.subprocess,
+            "run",
+            lambda *_a, **_kw: SimpleNamespace(returncode=2, stdout="", stderr="mic err"),
+        )
+        bridge_handy_err = wispr_mod.WisprBridge(
+            config=cfg_handy, fast_path=fp, handy_path="handy.exe"
+        )
+        with pytest.raises(wispr_mod.VoiceBackendError, match="code 2"):
+            await bridge_handy_err.capture_and_route()
+
+        monkeypatch.setattr(
+            wispr_mod.subprocess,
+            "run",
+            lambda *_a, **_kw: SimpleNamespace(returncode=0, stdout="today's date", stderr=""),
+        )
+        bridge_handy = wispr_mod.WisprBridge(config=cfg_handy, fast_path=fp, handy_path="handy.exe")
+        res_handy = await bridge_handy.capture_and_route()
+        assert res_handy.backend == "handy"
+        assert res_handy.fast_path is not None and res_handy.fast_path.matched is True
+
+        with pytest.raises(wispr_mod.VoiceBackendError, match="empty"):
+            await bridge_handy.handle_dictated_text("   ")
+
+        # 6. _EphemeralTkCapturePill lifecycle with mocked tkinter + SendInput failure guard
+        tk_calls: list[str] = []
+
+        class _FakeWidget:
+            def title(self, *_a: Any) -> None:
+                return None
+
+            def attributes(self, *_a: Any) -> None:
+                return None
+
+            def geometry(self, *_a: Any) -> None:
+                return None
+
+            def update_idletasks(self) -> None:
+                return None
+
+            def deiconify(self) -> None:
+                tk_calls.append("deiconify")
+
+            def lift(self) -> None:
+                return None
+
+            def focus_force(self) -> None:
+                return None
+
+            def update(self) -> None:
+                return None
+
+            def destroy(self) -> None:
+                tk_calls.append("destroy")
+
+            def pack(self, **_kw: Any) -> None:
+                return None
+
+            def bind(self, _ev: str, cb: Any) -> None:
+                cb(None)
+
+            def focus_set(self) -> None:
+                tk_calls.append("entry_focus")
+
+        class _FakeVar:
+            def get(self) -> str:
+                return "time now"
+
+        fake_tk = SimpleNamespace(
+            Tk=lambda: _FakeWidget(),
+            Entry=lambda *_a, **_kw: _FakeWidget(),
+            StringVar=lambda: _FakeVar(),
+        )
+        monkeypatch.setitem(sys.modules, "tkinter", fake_tk)
+        pill = wispr_mod._default_pill_factory()
+        pill.focus()
+        assert pill.await_text(0.1) == "time now"
+        pill.destroy()
+        assert tk_calls == ["deiconify", "entry_focus", "destroy"]
+
+        monkeypatch.setattr(
+            ctypes,
+            "windll",
+            SimpleNamespace(user32=SimpleNamespace(SendInput=lambda _n, _arr, _sz: 0)),
+            raising=False,
+        )
+        with pytest.raises(wispr_mod.VoiceBackendError, match="SendInput failed"):
+            wispr_mod._default_win32_key_event(0x20, False)
     finally:
         mem.close()

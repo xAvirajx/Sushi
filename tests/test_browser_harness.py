@@ -338,3 +338,56 @@ async def test_browser_harness_red_tier_blocks_submit_auth_and_downloads(tmp_pat
     finally:
         gate.close()
         mem.close()
+
+
+async def test_browser_harness_dom_text_version_fallback_and_reap(tmp_path: Path) -> None:
+    """Covers dom_text, /json/version ws fallback, idle reap early-return, and module reap_idle."""
+    from sushi.body.browser_harness import BrowserCdpUnreachableError, BrowserHarness, reap_idle
+
+    mem = _make_memory(tmp_path)
+    try:
+        gate = SafetyGate(mem)
+        cfg = SushiConfig(data_dir=tmp_path / "data", config_dir=tmp_path / "config")
+        ws = _FakeCdpWebSocket()
+        now_box = [100.0]
+
+        def _version_only_transport() -> httpx.AsyncClient:
+            def _handler(request: httpx.Request) -> httpx.Response:
+                if request.url.path == "/json/list":
+                    return httpx.Response(200, json=[])
+                return httpx.Response(
+                    200,
+                    json={"webSocketDebuggerUrl": "ws://127.0.0.1:9222/devtools/browser/v1"},
+                )
+
+            return httpx.AsyncClient(transport=httpx.MockTransport(_handler))
+
+        harness = BrowserHarness(
+            config=cfg,
+            safety_gate=gate,
+            http_client_factory=_version_only_transport,
+            ws_factory=lambda _url: asyncio.sleep(0, result=ws),
+            clock=lambda: now_box[0],
+            amber_countdown_s=0.0,
+        )
+        assert await reap_idle(harness) is False
+        dom_res = await harness.dom_text()
+        assert dom_res.ok is True
+        now_box[0] = 110.0
+        assert await reap_idle(harness) is False
+        assert await reap_idle(harness, force=True) is True
+
+        harness_missing_bin = BrowserHarness(
+            config=cfg,
+            safety_gate=gate,
+            allow_bounded_headless=True,
+            rss_fn=lambda _pid: 100.0,
+            which_fn=lambda _name: None,
+            http_client_factory=lambda: httpx.AsyncClient(
+                transport=_mock_cdp_transport(reachable=False)
+            ),
+        )
+        with pytest.raises(BrowserCdpUnreachableError, match="No browser executable"):
+            await harness_missing_bin.list_tabs()
+    finally:
+        mem.close()
