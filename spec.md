@@ -19,7 +19,7 @@ Project Sushi is a forever-free, open-source portable personal AI agent combinin
 
 ---
 
-## Phase 1A — All-Local Core + Installable Sushi PWA (`IN PROGRESS — SPEC LOCKED`)
+## Phase 1A — All-Local Core + Installable Sushi PWA (`COMPLETE`)
 
 ### Functional Requirements
 1. **Typed Configuration, Mode Loader & CLI (`src/sushi/core/config.py`, `src/sushi/__init__.py`):**
@@ -56,19 +56,27 @@ Project Sushi is a forever-free, open-source portable personal AI agent combinin
 
 ---
 
-## Phase 1B — Forever-Free 24/7 Cloudflare Worker Relay (`SUSHI_MODE=hybrid`)
+## Phase 1B — Forever-Free 24/7 Cloudflare Hybrid Relay (`IN PROGRESS — SPEC LOCKED`)
 
 ### Functional Requirements
-1. **Cloudflare Worker (`workers/whatsapp-relay/`):**
-   - Handles Meta WhatsApp Cloud API webhook verification & incoming messages 24/7 (free 100k req/day tier).
-   - Verifies `X-Hub-Signature-256` at the edge.
-   - When the Windows laptop is **online** (heartbeat/tunnel reachable): forwards signed payload to local Sushi webhook.
-   - When the Windows laptop is **asleep/offline**: responds immediately via free Gemini/Groq REST APIs for chat/Q&A and queues desktop-only tasks in Worker KV/Durable storage until laptop reconnects (explicitly notifying user if Red approval is pending).
-2. **Sync Client (`src/sushi/core/relay_client.py`):**
-   - Polls/drains queued desktop actions on wake with idempotency keys and HMAC replay protection.
+1. **Cloudflare Worker Hybrid Relay (`relay/`, TypeScript, ₹0 Free Tier):**
+   - Serves as the single permanent PWA HTTPS origin (`https://sushi-relay.<subaccount>.workers.dev`) per [ADR 005](docs/adr/005-cloudflare-hybrid-relay.md), superseding the empty `workers/whatsapp-relay/` placeholder.
+   - **Free-Tier Storage (D1 Only):** Uses Cloudflare D1 Free (`100k` writes/day, `5M` reads/day) for `offline_queue` and `edge_rate_limits`; paid Workers features (Workers Paid, paid Durable Objects, Queues, R2, Hyperdrive) and KV queueing (`1k` writes/day cap) are banned.
+   - **Live Proxy Mode (Laptop Awake):** Probes/proxies HTTP, `/api/*`, and WebSocket `/ws` traffic to the laptop's persistent Tailscale Funnel origin (`https://<TAILSCALE_HOSTNAME>`), injecting Origin Auth Headers (`X-Sushi-Origin-Timestamp` + `X-Sushi-Origin-Signature` HMAC-SHA256 using `SUSHI_RELAY_SECRET`).
+   - **Sleep Fallback Mode (Laptop Unreachable):** Serves static PWA shell, authenticates `SUSHI_APP_SECRET` (`5` fail → `5m` edge IP lockout), transcribes `POST /api/voice` directly via Groq `whisper-large-v3` (never storing raw audio in D1), responds to chat/Q&A via `gemini-3.8-flash` / Groq `openai/gpt-oss-120b` (HTTP/SSE), and enqueues text/action tasks into D1 `offline_queue` (`max 100` pending items, `24h` TTL, unique `idempotency_key`).
+   - **Zero Secrets in `wrangler.toml`:** `SUSHI_APP_SECRET`, `SUSHI_RELAY_SECRET`, `GEMINI_API_KEY`, and `GROQ_API_KEY` are provisioned strictly via `wrangler secret put`.
+2. **Local FastAPI Hybrid Additions (`src/sushi/relay/`):**
+   - **Origin Verification Middleware (`src/sushi/relay/middleware.py`):** Active **only** when `SUSHI_MODE=hybrid`; verifies `X-Sushi-Origin-Timestamp` (`±60s` replay window) and `X-Sushi-Origin-Signature` on Funnel-forwarded requests before reaching app handlers (allowing unauthenticated `/api/health` liveness heartbeat).
+   - **Wake-Drain Client & Loop (`src/sushi/relay/client.py`, `src/sushi/relay/wake_drain.py`):** Active **only** when `SUSHI_MODE=hybrid` and `SUSHI_RELAY_URL` + `SUSHI_RELAY_SECRET` are configured. On startup and every `30s`, fetches pending D1 items (`GET /api/relay/queue`), executes/persists them in strict `id ASC` order, and acknowledges (`POST /api/relay/ack`) **only after** local SQLite commit succeeds.
+   - **Zero Regression in `local` Mode:** When `SUSHI_MODE=local`, `src/sushi/relay/` middleware and background tasks are not registered and add `0 MB` RAM overhead.
+3. **PWA Offline/Sleep & Queued Indicators (`src/sushi/server/static/`):**
+   - Zero-build HTML/CSS/JS displays an explicit `"Laptop Sleeping (Queued)"` status banner and per-message queued badge when responses come from the Worker sleep fallback or are queued in D1, preserving WebSocket `/ws` when awake and HTTP/SSE fallback when asleep.
+4. **Configuration (`src/sushi/core/config.py`, `.env.example`):**
+   - Adds optional `SUSHI_RELAY_URL`, `SUSHI_RELAY_SECRET`, and `TAILSCALE_HOSTNAME` (required only when `SUSHI_MODE=hybrid`; optional/unused when `SUSHI_MODE=local`).
 
 ### Acceptance Gate
-- Worker test suite passes locally (`wrangler` / unit tests); simulated sleep→queue→wake drain verified end-to-end without duplicate execution.
+- Worker Vitest suite in `relay/` passes locally (D1 queue FIFO/cap/TTL, HMAC signing, edge rate limiter, WS/SSE proxy, Groq STT & Gemini/Groq sleep fallback mocks).
+- `uv run pytest` passes with zero regression in `SUSHI_MODE=local`, origin-HMAC anti-replay tests, and end-to-end simulated sleep → queue → wake-drain tests without duplicate execution (`ruff` + `mypy --strict` clean, RSS `<= 384 MB`).
 
 ---
 

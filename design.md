@@ -9,9 +9,10 @@ flowchart TD
     User["User (Mobile PWA / Voice / Desktop HUD)"] --> Mode{"SUSHI_MODE"}
     Mode -- "local (default)" --> Tunnel["Tailscale Serve / cloudflared HTTPS Tunnel"]
     Tunnel --> WinBody["Windows 11 Session 1: FastAPI PWA (127.0.0.1:8090) + Core (<=384 MB)"]
-    Mode -- "hybrid (24/7 free)" --> Worker["Cloudflare Worker (workers/whatsapp-relay)"]
-    Worker -- "Laptop Online" --> Tunnel
-    Worker -- "Laptop Asleep" --> FreeLLM["Free Gemini/Groq Reply + Action Queue"]
+    Mode -- "hybrid (24/7 free)" --> Worker["Cloudflare Worker (relay/) + D1 Queue"]
+    Worker -- "Laptop Online (HMAC Origin)" --> Funnel["Tailscale Funnel (*.ts.net)"]
+    Funnel --> WinBody
+    Worker -- "Laptop Asleep" --> FreeLLM["Free Gemini/Groq + Whisper STT + D1 Queue"]
     Mode -- "split (BYO Linux)" --> LinuxHost["Always-Free Linux systemd (deploy/byo-linux)"]
     LinuxHost -- "Tailscale / Tunnel" --> WinBody
 ```
@@ -143,3 +144,92 @@ Handshake validates the HMAC session cookie (or first-frame `{"type": "auth", "s
 ### Tunnel & Verification Scripts (`scripts/`)
 - **`scripts/start_tunnel.py`:** Supports `--provider auto|tailscale|cloudflared` and `--port 8090`. In `auto` mode, checks running Tailscale first (`tailscale serve`) for a stable `*.ts.net` origin, falling back to `cloudflared tunnel --url http://127.0.0.1:8090` Quick Tunnel, and renders an ASCII/Unicode terminal QR code + HTTPS URL.
 - **`scripts/verify_phase1a.py`:** Default offline gate requires `pytest` (`>= 85%` coverage on `sushi.core`, `sushi.server`, `sushi.channels`), `ruff check`, `mypy --strict`, banned-model rejection check, `127.0.0.1:8090` auth/WS/Red-card/memory round-trip, and live `psutil` RSS `<= 384 MB` (`> 500 MB` hard FAIL). `--live` flag additionally exercises live Gemini/Groq/`ntfy` endpoints.
+
+---
+
+## 8. Phase 1B Cloudflare Hybrid Relay Contracts (`SUSHI_MODE=hybrid`)
+
+### `relay/` TypeScript Cloudflare Worker Structure (Free Tier Only)
+Supersedes the empty Phase 0 `workers/whatsapp-relay/` placeholder per [ADR 005](docs/adr/005-cloudflare-hybrid-relay.md). Zero secrets are stored in `wrangler.toml` (`SUSHI_APP_SECRET`, `SUSHI_RELAY_SECRET`, `GEMINI_API_KEY`, `GROQ_API_KEY` are provisioned via `wrangler secret put`).
+
+```text
+relay/
+├── package.json         # wrangler, vitest, typescript (dev-only)
+├── tsconfig.json
+├── vitest.config.ts
+├── wrangler.toml        # D1 binding (SUSHI_DB) + non-secret TAILSCALE_ORIGIN var
+├── schema.sql           # D1 offline_queue + edge_rate_limits tables
+├── src/
+│   ├── index.ts         # Fetch + WebSocket upgrade router
+│   ├── auth.ts          # SUSHI_APP_SECRET cookie/HMAC check, edge IP rate limiter, Origin Auth signing
+│   ├── proxy.ts         # Laptop liveness probe + HTTP/WS/SSE proxy to Tailscale Funnel
+│   ├── queue.ts         # D1 offline_queue (max 100 pending, 24h TTL, FIFO id ASC, idempotency)
+│   └── llm.ts           # Sleep fallback: Gemini 3.8 Flash / Groq + Groq Whisper STT
+└── tests/
+    └── relay.test.ts    # Vitest unit/integration tests with D1/fetch mocks
+```
+
+### Worker D1 Schema (`relay/schema.sql`)
+```sql
+CREATE TABLE IF NOT EXISTS offline_queue (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    idempotency_key TEXT NOT NULL UNIQUE,
+    session_id TEXT NOT NULL DEFAULT 'default',
+    kind TEXT NOT NULL CHECK (kind IN ('chat', 'voice_transcript', 'approval_decision', 'action')),
+    payload_json TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'acked')),
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_offline_queue_status_id ON offline_queue(status, id);
+CREATE INDEX IF NOT EXISTS idx_offline_queue_expires ON offline_queue(expires_at);
+
+CREATE TABLE IF NOT EXISTS edge_rate_limits (
+    ip TEXT PRIMARY KEY,
+    failures INTEGER NOT NULL DEFAULT 0,
+    locked_until INTEGER NOT NULL DEFAULT 0,
+    updated_at INTEGER NOT NULL
+);
+```
+
+### Worker Endpoints & Request/Response Contracts
+- **`POST /api/auth/login` / `POST /api/auth/logout`:**
+  - Enforces edge per-IP lockout (`5` failures → `5m` lockout, `HTTP 429` with `Retry-After`) in D1 `edge_rate_limits`.
+  - Validates `SUSHI_APP_SECRET` in constant time and issues the same `HttpOnly; SameSite=Lax; Secure` 7-day HMAC-SHA256 cookie used by local FastAPI.
+- **`GET /api/health`:**
+  - Worker probes laptop Funnel `GET https://<TAILSCALE_HOSTNAME>/api/health` (`1.5s` timeout) and returns `{"status": "ok", "relay": true, "laptop_online": true|false, "queued_count": <int>}`.
+- **`GET /ws` (WebSocket Proxy vs. Sleep Mode):**
+  - Validates session cookie (or first-frame auth).
+  - When laptop Funnel is reachable: upgrades and relays bidirectional WebSocket frames (`user_message`, `assistant_chunk`, `assistant_done`, `approval_request`, `approval_response`, `approval_resolved`, `ping`/`pong`) with Origin Auth Headers on the upstream upgrade request.
+  - When laptop is unreachable: closes cleanly or emits `{"type": "relay_status", "laptop_online": false, "message": "Laptop Sleeping (Queued)"}` so the PWA switches seamlessly to HTTP/SSE sleep mode.
+- **`POST /api/chat` (HTTP / SSE Sleep Fallback & Proxy):**
+  - Request: `{"session_id": "default", "text": "...", "profile": "fast"|"reasoning", "idempotency_key": "<uuid>"}`.
+  - Laptop online: proxies to laptop with Origin Auth Headers.
+  - Laptop asleep: streams `text/event-stream` SSE (`event: chunk`, `event: queued`, `event: done`) using `gemini-3.8-flash` / Groq `openai/gpt-oss-120b` (strictly adhering to the Banned Model Registry) and inserts actionable/user turns into `offline_queue` (`max 100` pending; returns `HTTP 429 {"error": "queue_full"}` if full).
+- **`POST /api/voice`:**
+  - Auth checked **before** reading multipart body (`<= 10 MB`).
+  - Laptop online: proxies multipart stream to laptop with Origin Auth Headers.
+  - Laptop asleep: forwards audio directly to Groq `whisper-large-v3` (zero audio persisted in D1), enqueues the resulting `voice_transcript` JSON in `offline_queue`, and returns `{"text": "...", "queued": true, "laptop_online": false}`.
+- **Wake-Drain Endpoints (Authenticated strictly by `SUSHI_RELAY_SECRET` Origin Auth Headers):**
+  - `GET /api/relay/queue?limit=50`: Prunes expired rows (`expires_at <= now`), returns `{"items": [{"id", "idempotency_key", "session_id", "kind", "payload", "created_at", "expires_at"}]}` ordered by `id ASC`.
+  - `POST /api/relay/ack`: Request `{"ids": [1, 2, ...]}` → marks/deletes acknowledged items and returns `{"acked": <count>}`.
+
+### Origin Auth Header Signing (`SUSHI_RELAY_SECRET`)
+Every Worker → Laptop Funnel request and Laptop → Worker `/api/relay/*` request carries:
+- `X-Sushi-Origin-Timestamp`: Unix epoch seconds (string)
+- `X-Sushi-Origin-Signature`: hex `HMAC-SHA256(SUSHI_RELAY_SECRET, "${timestamp}.${METHOD}.${pathname_and_query}.${sha256_hex(body)}")`
+
+Verification rejects missing headers, `|now - timestamp| > 60` seconds, or constant-time signature mismatch with `HTTP 401`.
+
+### Local FastAPI Hybrid Additions (`src/sushi/relay/`)
+Instantiated **only** when `SUSHI_MODE=hybrid` (zero overhead in `SUSHI_MODE=local`):
+- **`src/sushi/relay/middleware.py`:** `OriginAuthMiddleware` verifying `X-Sushi-Origin-Timestamp` and `X-Sushi-Origin-Signature` on all non-`/api/health` requests when `SUSHI_MODE=hybrid` (fail-closed if `SUSHI_RELAY_SECRET` is empty in hybrid mode).
+- **`src/sushi/relay/client.py`:** Async `httpx` client signing outbound `GET /api/relay/queue` and `POST /api/relay/ack` requests against `SUSHI_RELAY_URL`.
+- **`src/sushi/relay/wake_drain.py`:** Background asyncio task running on FastAPI startup and every `30s` (`SUSHI_RELAY_DRAIN_INTERVAL_S=30`), processing queued items in strict `id ASC` order into `MemoryStore` (with `idempotency_key` deduplication in SQLite `audit_log`/`messages`) and sending `POST /api/relay/ack` only after local commit.
+- **`GET /api/health` Heartbeat:** Extends Phase 1A `/api/health` with `"laptop_online": true` (and optional `"hybrid_relay": true` when `SUSHI_MODE=hybrid`) without leaking secrets.
+
+### PWA Offline/Sleep & Queued-Message Indicators (`src/sushi/server/static/`)
+- Zero-build HTML/CSS/JS (`index.html`, `app.js`, `styles.css`) adds:
+  - Status pill state `"Laptop Sleeping (Queued)"` and banner when `/api/health` or `/ws` reports `laptop_online: false`.
+  - Automatic HTTP/SSE fallback via `POST /api/chat` when `/ws` cannot reach the laptop, rendering a subtle `Queued for laptop wake` badge on queued turns.
+  - Zero changes to `sw.js` caching exclusions (`/api/*` and `/ws` remain never cached).
