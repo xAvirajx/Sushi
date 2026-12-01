@@ -133,10 +133,12 @@ async def test_cua_mcp_safety_gate_amber_abort_and_red_fail_closed(tmp_path: Pat
     mem = _make_memory(tmp_path)
     try:
         cards: list[dict[str, Any]] = []
+        card_event = asyncio.Event()
         toasts: list[tuple[str, SafetyTier]] = []
 
         async def _on_card(payload: dict[str, Any]) -> None:
             cards.append(payload)
+            card_event.set()
 
         gate = SafetyGate(
             mem,
@@ -192,7 +194,7 @@ async def test_cua_mcp_safety_gate_amber_abort_and_red_fail_closed(tmp_path: Pat
                 ttl_seconds=1.0,
             )
         )
-        await asyncio.sleep(0.03)
+        await asyncio.wait_for(card_event.wait(), timeout=2.0)
         assert len(cards) == 1
         mem.resolve_approval(cards[0]["request_id"], decision="approve")
         res_red = await task_red
@@ -318,5 +320,104 @@ async def test_cua_mcp_stdio_session_and_convenience_methods(
         )
         assert res_pref.output["driver"] == "cua-driver"
         assert await cua_mod.reap_idle(bridge, force=True) == 2
+    finally:
+        mem.close()
+
+
+async def test_cua_mcp_cross_task_reap_uses_same_owner_task_and_evicts_broken(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """_StdioMcpSession closes in the same owner task when reaped cross-task; errors evict."""
+    from contextlib import asynccontextmanager
+    from types import SimpleNamespace
+
+    import sushi.body.cua_mcp as cua_mod
+
+    task_affinity_checks: list[tuple[Any, Any]] = []
+    closed_count = 0
+
+    @asynccontextmanager
+    async def _task_affine_stdio(_params: Any) -> Any:
+        enter_task = asyncio.current_task()
+        try:
+            yield ("read", "write")
+        finally:
+            nonlocal closed_count
+            exit_task = asyncio.current_task()
+            task_affinity_checks.append((enter_task, exit_task))
+            if enter_task is not exit_task:
+                raise RuntimeError(
+                    "Attempted to exit cancel scope in a different task than it was entered in"
+                )
+            closed_count += 1
+
+    class _TaskAffineClientSession:
+        def __init__(self, _r: Any, _w: Any) -> None:
+            self._enter_task: Any = None
+
+        async def __aenter__(self) -> _TaskAffineClientSession:
+            self._enter_task = asyncio.current_task()
+            return self
+
+        async def __aexit__(self, *_a: Any) -> None:
+            if asyncio.current_task() is not self._enter_task:
+                raise RuntimeError("Cross-task ClientSession exit")
+
+        async def initialize(self) -> None:
+            return None
+
+        async def call_tool(self, name: str, _args: dict[str, Any]) -> Any:
+            return SimpleNamespace(isError=False, content=[SimpleNamespace(text=name)])
+
+    monkeypatch.setattr(cua_mod, "stdio_client", _task_affine_stdio)
+    monkeypatch.setattr(cua_mod, "ClientSession", _TaskAffineClientSession)
+
+    mem = _make_memory(tmp_path)
+    try:
+        gate = SafetyGate(mem)
+        cfg = SushiConfig(data_dir=tmp_path / "data", config_dir=tmp_path / "config")
+        bridge = cua_mod.CuaMcpBridge(
+            config=cfg,
+            safety_gate=gate,
+            which_fn=lambda name: f"C:\\mock\\{name}.exe",
+            enum_windows_fn=lambda: [(1, "Notepad")],
+            amber_countdown_s=0.0,
+        )
+        # Connect inside Task A
+        res = await asyncio.create_task(bridge.get_desktop_state())
+        assert res.ok is True
+        assert bridge.active_drivers == ("windows-mcp",)
+
+        # Reap inside Task B -> MUST NOT raise cross-task CancelScope RuntimeError
+        reaped = await asyncio.create_task(bridge.reap_idle(force=True))
+        assert reaped == 1
+        assert closed_count == 1
+        assert task_affinity_checks[0][0] is task_affinity_checks[0][1]
+
+        # Broken transport session on primary driver is evicted + closed before falling back
+        class _BrokenTransportSession(_FakeMcpSession):
+            async def call_tool(
+                self, name: str, arguments: dict[str, Any] | None = None
+            ) -> dict[str, Any]:
+                raise BrokenPipeError("stdio pipe closed")
+
+        broken_sess = _BrokenTransportSession("windows-mcp")
+        fallback_sess = _FakeMcpSession("cua-driver")
+
+        async def _factory(driver: str, _cmd: str) -> _FakeMcpSession:
+            return broken_sess if driver == "windows-mcp" else fallback_sess
+
+        bridge2 = cua_mod.CuaMcpBridge(
+            config=cfg,
+            safety_gate=gate,
+            which_fn=lambda name: f"C:\\mock\\{name}.exe",
+            enum_windows_fn=lambda: [(1, "Notepad")],
+            session_factory=_factory,
+            amber_countdown_s=0.0,
+        )
+        out = await bridge2.click(x=10, y=20, label="Canvas")
+        assert out.output["driver"] == "cua-driver"
+        assert broken_sess.closed is True
+        assert bridge2.active_drivers == ("cua-driver",)
     finally:
         mem.close()

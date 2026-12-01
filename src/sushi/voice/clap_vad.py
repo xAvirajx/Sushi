@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import logging
+import time
 import wave
 from collections import deque
 from collections.abc import Iterable, Iterator
@@ -77,6 +78,13 @@ def _to_float32(block: np.ndarray) -> np.ndarray:
     if np.issubdtype(arr.dtype, np.integer):
         return arr.astype(np.float32) / 32768.0
     return arr.astype(np.float32)
+
+
+def _to_int16(block: np.ndarray) -> np.ndarray:
+    arr = np.asarray(block).reshape(-1)
+    if np.issubdtype(arr.dtype, np.floating):
+        return cast(np.ndarray, (np.clip(arr, -1.0, 1.0) * 32767.0).astype(np.int16))
+    return arr.astype(np.int16)
 
 
 class DoubleClapDetector:
@@ -266,6 +274,7 @@ class SileroVadGate:
             1, round((end_silence_ms / 1000.0) * sample_rate / BLOCK_SAMPLES)
         )
         self._max_speech_blocks = max(1, round(max_speech_s * sample_rate / BLOCK_SAMPLES))
+        self._max_speech_samples = max(1, round(max_speech_s * sample_rate))
         self._session = session or _create_ort_session(Path(model_path))
         self._state = np.zeros((2, 1, 128), dtype=np.float32)
         self._context = np.zeros((1, CONTEXT_SAMPLES), dtype=np.float32)
@@ -304,27 +313,30 @@ class SileroVadGate:
         speech_started = False
         silence_blocks = 0
         captured: list[np.ndarray] = []
+        captured_samples = 0
         pre_roll: deque[np.ndarray] = deque(maxlen=2)
 
         for raw_chunk in chunks:
-            arr_i16 = np.asarray(raw_chunk, dtype=np.int16).reshape(-1)
+            arr_i16 = _to_int16(raw_chunk)
             prob = self.step_prob(arr_i16)
             if not speech_started:
                 pre_roll.append(arr_i16)
                 if prob >= self._threshold:
                     speech_started = True
                     captured.extend(pre_roll)
+                    captured_samples = sum(int(c.size) for c in captured)
                     silence_blocks = 0
                 continue
 
             captured.append(arr_i16)
+            captured_samples += int(arr_i16.size)
             if prob >= self._threshold:
                 silence_blocks = 0
             else:
                 silence_blocks += 1
 
             if (
-                len(captured) >= self._max_speech_blocks
+                captured_samples >= self._max_speech_samples
                 or silence_blocks >= self._end_silence_blocks
             ):
                 break
@@ -338,21 +350,48 @@ def iter_microphone_blocks(
     *,
     sample_rate: int = SAMPLE_RATE,
     block_samples: int = BLOCK_SAMPLES,
-    max_seconds: float = 30.0,
+    max_seconds: float | None = 30.0,
+    max_reconnects: int = 3,
+    reconnect_delay_s: float = 0.5,
 ) -> Iterator[np.ndarray]:
-    """Yield mono `int16` audio blocks from the default microphone via `sounddevice`."""
-    max_blocks = max(1, round(max_seconds * sample_rate / block_samples))
-    try:
-        with sd.InputStream(
-            samplerate=sample_rate,
-            channels=1,
-            dtype="int16",
-            blocksize=block_samples,
-        ) as stream:
-            for _ in range(max_blocks):
-                frames, overflowed = stream.read(block_samples)
-                if overflowed:
-                    logger.debug("clap_vad.input_overflow")
-                yield np.asarray(frames, dtype=np.int16).reshape(-1).copy()
-    except Exception as exc:
-        raise AudioDeviceUnavailableError(f"Microphone stream failed: {exc}") from exc
+    """Yield mono `int16` audio blocks from default mic with bounded disconnect recovery."""
+    max_blocks = (
+        max(1, round(max_seconds * sample_rate / block_samples))
+        if max_seconds is not None
+        else None
+    )
+    emitted = 0
+    reconnects = 0
+    while max_blocks is None or emitted < max_blocks:
+        try:
+            with sd.InputStream(
+                samplerate=sample_rate,
+                channels=1,
+                dtype="int16",
+                blocksize=block_samples,
+            ) as stream:
+                reconnects = 0
+                while max_blocks is None or emitted < max_blocks:
+                    frames, overflowed = stream.read(block_samples)
+                    if overflowed:
+                        logger.debug("clap_vad.input_overflow")
+                    emitted += 1
+                    yield np.asarray(frames, dtype=np.int16).reshape(-1).copy()
+        except Exception as exc:
+            reconnects += 1
+            if reconnects > max_reconnects:
+                raise AudioDeviceUnavailableError(f"Microphone stream failed: {exc}") from exc
+            logger.warning(
+                "clap_vad.mic_reconnect attempt=%d/%d err=%s",
+                reconnects,
+                max_reconnects,
+                exc,
+            )
+            if hasattr(sd, "_terminate") and hasattr(sd, "_initialize"):
+                try:
+                    sd._terminate()
+                    sd._initialize()
+                except Exception as reinit_exc:
+                    logger.debug("clap_vad.sd_reinit_note err=%s", reinit_exc)
+            if reconnect_delay_s > 0:
+                time.sleep(reconnect_delay_s)

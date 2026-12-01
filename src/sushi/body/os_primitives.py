@@ -125,11 +125,10 @@ def create_workspace_item(
                 raise OSPrimitiveError(
                     "PATH_IS_DIR", f"Cannot create file '{segment}'; path is a directory."
                 )
-            if target.stat().st_size > 0 or not content:
-                raise OSPrimitiveError(
-                    "FILE_ALREADY_EXISTS",
-                    f"File '{segment}' already exists; refusing to overwrite.",
-                )
+            raise OSPrimitiveError(
+                "FILE_ALREADY_EXISTS",
+                f"File '{segment}' already exists; refusing to overwrite.",
+            )
         with target.open("x", encoding="utf-8") as handle:
             if content:
                 handle.write(content)
@@ -143,6 +142,45 @@ def create_workspace_item(
         ) from exc
 
     return f"Created file '{segment}' in workspace."
+
+
+def resolve_safe_executable(
+    exe_name: str,
+    *,
+    which_fn: Callable[[str], str | None] | None = None,
+) -> str | None:
+    """Resolve an executable on PATH while preventing Windows CWD binary hijacking."""
+    if which_fn is not None:
+        return which_fn(exe_name)
+
+    try:
+        cwd = Path.cwd().resolve()
+    except OSError:
+        cwd = None
+
+    raw_path = os.environ.get("PATH", "")
+    for entry in raw_path.split(os.pathsep):
+        cleaned = entry.strip()
+        if not cleaned or cleaned == ".":
+            continue
+        dir_path = Path(cleaned)
+        if not dir_path.is_absolute():
+            continue
+        try:
+            resolved_dir = dir_path.resolve()
+        except OSError:
+            continue
+        if cwd is not None and resolved_dir == cwd:
+            continue
+        hit = shutil.which(str(resolved_dir / exe_name))
+        if hit:
+            try:
+                if cwd is not None and Path(hit).resolve().parent == cwd:
+                    continue
+            except OSError:
+                continue
+            return hit
+    return None
 
 
 def launch_allowlisted_app(
@@ -160,8 +198,12 @@ def launch_allowlisted_app(
             f"Application '{app_alias}' is not in allowlist.",
         )
 
-    resolver = which_fn or shutil.which
-    resolved = resolver(exe_name) or exe_name
+    resolved = resolve_safe_executable(exe_name, which_fn=which_fn)
+    if not resolved:
+        raise OSPrimitiveError(
+            "EXECUTABLE_NOT_FOUND",
+            f"Executable '{exe_name}' not found on safe system PATH.",
+        )
     spawner = popen_fn or subprocess.Popen
     try:
         spawner(
@@ -309,7 +351,18 @@ def _default_pycaw_endpoint() -> tuple[Any, Callable[[], None]]:
 
     co_init: Callable[[], Any] = comtypes.CoInitialize
     co_uninit: Callable[[], Any] = comtypes.CoUninitialize
-    co_init()
+    need_uninit = True
+    try:
+        co_init()
+    except OSError as exc:
+        # RPC_E_CHANGED_MODE (-2147417850): COM already initialized on this thread as MTA
+        if getattr(exc, "hresult", None) != -2147417850:
+            raise
+        need_uninit = False
+
+    def _noop() -> None:
+        return None
+
     try:
         device = AudioUtilities.GetSpeakers()
         endpoint = getattr(device, "EndpointVolume", None)
@@ -323,9 +376,10 @@ def _default_pycaw_endpoint() -> tuple[Any, Callable[[], None]]:
             raise OSPrimitiveError(
                 "AUDIO_ENDPOINT_UNAVAILABLE", "No pycaw IAudioEndpointVolume interface found."
             )
-        return endpoint, co_uninit
+        return endpoint, (co_uninit if need_uninit else _noop)
     except Exception:
-        co_uninit()
+        if need_uninit:
+            co_uninit()
         raise
 
 
@@ -333,6 +387,7 @@ def _run_with_endpoint(
     fn: Callable[[Any], Any],
     endpoint_factory: Callable[[], Any] | None,
 ) -> Any:
+    endpoint: Any = None
     cleanup: Callable[[], None] | None = None
     try:
         if endpoint_factory is not None:
@@ -346,6 +401,8 @@ def _run_with_endpoint(
         logger.warning("os_primitives.audio_error err=%s", exc)
         raise OSPrimitiveError("AUDIO_ERROR", f"Master audio operation failed: {exc}") from exc
     finally:
+        # Release COM pointer references BEFORE calling CoUninitialize()
+        endpoint = None
         if cleanup is not None:
             cleanup()
 

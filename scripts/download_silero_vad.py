@@ -8,14 +8,19 @@ from pathlib import Path
 
 import httpx
 
+SILERO_VAD_TAG = "v5.1.2"
 SILERO_VAD_ONNX_URL = (
-    "https://github.com/snakers4/silero-vad/raw/master/src/silero_vad/data/silero_vad.onnx"
+    f"https://github.com/snakers4/silero-vad/raw/{SILERO_VAD_TAG}/src/silero_vad/data/silero_vad.onnx"
 )
 DEFAULT_MODEL_PATH = Path("data/models/silero_vad.onnx")
 
 
-def download_silero_vad(dest: Path = DEFAULT_MODEL_PATH) -> Path:
-    """Download `silero_vad.onnx` into gitignored `data/models/` and log its SHA-256."""
+def download_silero_vad(
+    dest: Path = DEFAULT_MODEL_PATH,
+    *,
+    expected_sha256: str | None = None,
+) -> Path:
+    """Download `silero_vad.onnx` into gitignored `data/models/` and verify SHA-256."""
     dest.parent.mkdir(parents=True, exist_ok=True)
     with httpx.Client(follow_redirects=True, timeout=60.0) as client:
         resp = client.get(SILERO_VAD_ONNX_URL)
@@ -23,8 +28,14 @@ def download_silero_vad(dest: Path = DEFAULT_MODEL_PATH) -> Path:
         data = resp.content
     if len(data) < 100_000:
         raise RuntimeError(f"Downloaded Silero VAD payload unexpectedly small ({len(data)} bytes).")
-    dest.write_bytes(data)
     digest = hashlib.sha256(data).hexdigest()
+    if expected_sha256 is not None and digest.lower() != expected_sha256.strip().lower():
+        if dest.exists():
+            dest.unlink()
+        raise RuntimeError(
+            f"Silero VAD SHA-256 mismatch: expected {expected_sha256}, got {digest}."
+        )
+    dest.write_bytes(data)
     print(f"[download_silero_vad] saved {dest} ({len(data)} bytes, sha256={digest})")
     return dest
 
@@ -35,18 +46,32 @@ def main() -> int:
     parser.add_argument(
         "--check", action="store_true", help="Verify existence without downloading."
     )
+    parser.add_argument(
+        "--expected-sha256",
+        default=None,
+        help="Optional expected hex SHA-256 digest to enforce after download or --check.",
+    )
     args = parser.parse_args()
 
     dest = Path(args.dest)
     if args.check:
         if dest.is_file() and dest.stat().st_size >= 100_000:
             digest = hashlib.sha256(dest.read_bytes()).hexdigest()
+            if (
+                args.expected_sha256
+                and digest.lower() != args.expected_sha256.strip().lower()
+            ):
+                print(
+                    f"[download_silero_vad] SHA256_MISMATCH {dest} "
+                    f"(expected={args.expected_sha256}, got={digest})"
+                )
+                return 1
             print(f"[download_silero_vad] OK {dest} (sha256={digest})")
             return 0
         print(f"[download_silero_vad] MISSING {dest}")
         return 1
 
-    download_silero_vad(dest)
+    download_silero_vad(dest, expected_sha256=args.expected_sha256)
     return 0
 
 

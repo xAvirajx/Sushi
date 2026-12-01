@@ -10,6 +10,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any
+from urllib.parse import urlparse
 
 from sushi.body.os_primitives import APP_ALLOWLIST
 from sushi.core.memory import ApprovalRecord, MemoryStore
@@ -80,18 +81,38 @@ _TIER2_RED = frozenset({"elevated_uac", "os_settings", "terminal_input"})
 _TIER3_GREEN = frozenset({"vision_inspect", "vision_read", "analyze_screenshot"})
 
 _SENSITIVE_PATH_RE = re.compile(
-    r"(?:^|[\\/])\.\.(?:[\\/]|$)|\.env\b|credential|secret|registry|task\s*scheduler",
+    r"(?:^|[\\/])\.\.(?:[\\/]|$)"
+    r"|^(?:[a-z]:[\\/]|\\\\|/|~[\\/])"
+    r"|\.env\b|\.envrc\b|\.ssh\b|id_rsa|id_ed25519|sushi\.db"
+    r"|soul\.md|user\.md|lessons\.md|appdata|system32|program\s*files"
+    r"|credentials?|secrets?|registry|task\s*scheduler",
+    re.IGNORECASE,
+)
+_TIER0_SENSITIVE_TARGET_RE = re.compile(
+    r"\b(?:powershell|pwsh|cmd|regedit|registry|task\s*scheduler|credential|secret|security)\b",
     re.IGNORECASE,
 )
 _BROWSER_RED_ARG_RE = re.compile(
-    r"\b(?:submit|checkout|pay|buy|send|post|delete|remove|password|2fa|otp|payment|card|cvv)\b",
+    r"\b(?:submit|resubmit|request\s+submit|checkout|pay|paypal|buy|send|send\s+beacon|"
+    r"post|delete|remove|password|passwords|passcode|2fa|otp|payment|payments|card|cvv)\b",
+    re.IGNORECASE,
+)
+_BROWSER_DANGEROUS_EXT_RE = re.compile(
+    r"\.(?:exe|msi|bat|cmd|ps1|vbs|scr)(?:$|[?#])",
     re.IGNORECASE,
 )
 _UIA_RED_ARG_RE = re.compile(
-    r"\b(?:send|submit|delete|remove|pay|buy|confirm|install|uninstall|"
-    r"uac|administrator|powershell|cmd|terminal|settings|security|registry)\b",
+    r"\b(?:send|submit|delete|remove|pay|paypal|buy|confirm|install|uninstall|"
+    r"uac|administrator|admin|powershell|pwsh|cmd|terminal|settings|security|"
+    r"registry|reg|regedit|schtasks|mshta|rundll32|wscript|cscript|certutil|"
+    r"bitsadmin|wsl|bash|python)\b",
     re.IGNORECASE,
 )
+_RED_HOTKEYS = frozenset(
+    {"win+r", "lwin+r", "rwin+r", "ctrl+shift+esc", "ctrl+alt+del", "ctrl+alt+delete", "alt+f4"}
+)
+_CAMEL_BOUNDARY_RE = re.compile(r"([a-z])([A-Z])|([A-Z]+)([A-Z][a-z])")
+_TOKEN_SEP_RE = re.compile(r"[_.\-/\\#\[\]=:'\"(),;!?]+")
 
 
 class SafetyTier(StrEnum):
@@ -173,6 +194,38 @@ def _arg_text(args: dict[str, Any], *keys: str) -> str:
     return " ".join(parts)
 
 
+def _all_arg_strings(obj: Any) -> list[str]:
+    if isinstance(obj, str):
+        return [obj]
+    if isinstance(obj, dict):
+        out: list[str] = []
+        for v in obj.values():
+            out.extend(_all_arg_strings(v))
+        return out
+    if isinstance(obj, (list, tuple)):
+        out = []
+        for item in obj:
+            out.extend(_all_arg_strings(item))
+        return out
+    return []
+
+
+def _normalize_tokens(text: str) -> str:
+    split_camel = _CAMEL_BOUNDARY_RE.sub(
+        lambda m: f"{m.group(1) or m.group(3)} {m.group(2) or m.group(4)}",
+        text,
+    )
+    return _TOKEN_SEP_RE.sub(" ", split_camel)
+
+
+def _normalize_hotkey(raw: str) -> str:
+    return "+".join(tok.strip().lower() for tok in raw.split("+") if tok.strip())
+
+
+def _matches_red_pattern(pattern: re.Pattern[str], text: str) -> bool:
+    return bool(pattern.search(text) or pattern.search(_normalize_tokens(text)))
+
+
 class SafetyGate:
     """Central Green / Yellow (Amber) / Red classifier and non-blocking async approval gate."""
 
@@ -198,8 +251,20 @@ class SafetyGate:
         return len(self._pending_events)
 
     def close(self) -> None:
-        """Detach the approval listener from `MemoryStore`."""
+        """Detach the approval listener and wake any pending Red waiters fail-closed."""
         self._unsubscribe()
+        for _request_id, (loop, event) in list(self._pending_events.items()):
+            try:
+                running = asyncio.get_running_loop()
+            except RuntimeError:
+                running = None
+            try:
+                if running is loop:
+                    event.set()
+                else:
+                    loop.call_soon_threadsafe(event.set)
+            except RuntimeError as exc:
+                logger.debug("safety_gate.close_wake_skipped err=%s", exc)
 
     def _handle_approval_event(self, record: ApprovalRecord) -> None:
         entry = self._pending_events.get(record.request_id)
@@ -229,15 +294,19 @@ class SafetyGate:
                 app = str(args.get("app") or args.get("app_alias") or "").strip().lower()
                 return SafetyTier.YELLOW if app in APP_ALLOWLIST else SafetyTier.RED
             if tool in _TIER0_GREEN:
-                path_text = _arg_text(args, "path", "filepath", "name", "folder")
-                if path_text and _SENSITIVE_PATH_RE.search(path_text):
+                all_strings = _all_arg_strings(args)
+                if any(_SENSITIVE_PATH_RE.search(s) for s in all_strings):
                     return SafetyTier.RED
                 return SafetyTier.GREEN
             if tool in _TIER0_YELLOW:
                 if bool(args.get("overwrite")):
                     return SafetyTier.RED
-                path_text = _arg_text(args, "path", "filepath", "name", "folder", "target")
-                if path_text and _SENSITIVE_PATH_RE.search(path_text):
+                all_strings = _all_arg_strings(args)
+                if any(
+                    _SENSITIVE_PATH_RE.search(s)
+                    or _matches_red_pattern(_TIER0_SENSITIVE_TARGET_RE, s)
+                    for s in all_strings
+                ):
                     return SafetyTier.RED
                 return SafetyTier.YELLOW
             return SafetyTier.RED
@@ -250,10 +319,20 @@ class SafetyGate:
             if tool in _TIER1_GREEN:
                 return SafetyTier.GREEN
             if tool in _TIER1_YELLOW:
+                if tool == "goto_url":
+                    raw_url = str(args.get("url") or "").strip()
+                    if raw_url:
+                        parsed_url = urlparse(raw_url)
+                        if parsed_url.scheme.lower() not in {"http", "https"}:
+                            return SafetyTier.RED
+                        if _BROWSER_DANGEROUS_EXT_RE.search(raw_url) or _SENSITIVE_PATH_RE.search(
+                            raw_url
+                        ):
+                            return SafetyTier.RED
                 arg_blob = _arg_text(
                     args, "label", "selector", "field_type", "input_type", "action", "url"
                 )
-                if _BROWSER_RED_ARG_RE.search(arg_blob):
+                if _matches_red_pattern(_BROWSER_RED_ARG_RE, arg_blob):
                     return SafetyTier.RED
                 return SafetyTier.YELLOW
             return SafetyTier.RED
@@ -264,10 +343,13 @@ class SafetyGate:
             if tool in _TIER2_GREEN:
                 return SafetyTier.GREEN
             if tool in _TIER2_YELLOW:
+                hotkey_norm = _normalize_hotkey(str(args.get("keys") or ""))
+                if tool == "hotkey" and hotkey_norm in _RED_HOTKEYS:
+                    return SafetyTier.RED
                 arg_blob = _arg_text(
                     args, "label", "target", "control_name", "window_title", "keys", "text"
                 )
-                if _UIA_RED_ARG_RE.search(arg_blob):
+                if _matches_red_pattern(_UIA_RED_ARG_RE, arg_blob):
                     return SafetyTier.RED
                 return SafetyTier.YELLOW
             return SafetyTier.RED
@@ -379,8 +461,12 @@ class SafetyGate:
                 "details": record.details,
                 "expires_at": record.expires_at,
             }
-            await self._emit(self._on_approval_request, card_payload)
-            await self._emit(self._on_toast, f"Approval required: {summary}", SafetyTier.RED)
+            try:
+                await self._emit(self._on_approval_request, card_payload)
+                await self._emit(self._on_toast, f"Approval required: {summary}", SafetyTier.RED)
+            except Exception:
+                self._memory.expire_approval(record.request_id)
+                raise
 
             try:
                 await asyncio.wait_for(wait_event.wait(), timeout=ttl_seconds)

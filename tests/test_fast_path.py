@@ -72,12 +72,14 @@ async def test_fast_path_green_intents_and_timers(tmp_path: Path) -> None:
         assert res_div0.matched is True
         assert "zero" in res_div0.reply.lower()
 
-        fired: list[str] = []
         res_timer = await router.handle("set a timer for 0.05 seconds")
         assert res_timer.matched is True
         assert res_timer.intent == "timer_set"
         assert router.timers.active_count == 1
-        await asyncio.sleep(0.08)
+        for _ in range(40):
+            if router.timers.active_count == 0:
+                break
+            await asyncio.sleep(0.01)
         assert router.timers.active_count == 0
 
         res_timer2 = await router.handle("set timer for 5 minutes")
@@ -87,7 +89,30 @@ async def test_fast_path_green_intents_and_timers(tmp_path: Path) -> None:
         assert res_cancel.matched is True
         assert res_cancel.intent == "timer_cancel"
         assert router.timers.active_count == 0
-        assert fired == []
+    finally:
+        mem.close()
+
+
+async def test_fast_path_timer_bounds_and_cancel_all(tmp_path: Path) -> None:
+    """TimerManager rejects huge/non-finite durations and cancels all active timers on shutdown."""
+    import pytest
+
+    from sushi.body.fast_path import FastPathError, FastPathRouter
+
+    mem = _make_memory(tmp_path)
+    try:
+        gate = SafetyGate(mem)
+        router = FastPathRouter(safety_gate=gate)
+
+        with pytest.raises(FastPathError):
+            await router.handle("set timer for 999999999999 minutes")
+
+        await router.handle("set timer for 10 seconds")
+        await router.handle("set timer for 20 seconds")
+        assert router.timers.active_count == 2
+        cancelled = router.timers.cancel_all()
+        assert cancelled == 2
+        assert router.timers.active_count == 0
     finally:
         mem.close()
 

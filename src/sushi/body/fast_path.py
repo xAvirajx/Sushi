@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import re
 import time
 from collections.abc import Awaitable, Callable
@@ -136,6 +137,9 @@ class OSHandlers:
 class TimerManager:
     """In-process asyncio timer tracker with zero polling overhead."""
 
+    MAX_TIMER_SECONDS = 86_400.0
+    MAX_ACTIVE_TIMERS = 64
+
     def __init__(self) -> None:
         self._timers: dict[str, tuple[str, asyncio.Task[None]]] = {}
         self._seq = 0
@@ -153,8 +157,14 @@ class TimerManager:
         on_fire: Callable[[str], Awaitable[None] | None] | None = None,
     ) -> str:
         """Schedule an asyncio timer task and return its timer ID."""
-        if seconds <= 0:
-            raise FastPathError("Timer duration must be positive.")
+        if not math.isfinite(seconds) or seconds <= 0 or seconds > self.MAX_TIMER_SECONDS:
+            raise FastPathError(
+                f"Timer duration must be between 0 and {int(self.MAX_TIMER_SECONDS)} seconds."
+            )
+        if len(self._timers) >= self.MAX_ACTIVE_TIMERS:
+            raise FastPathError(
+                f"Maximum active timer limit ({self.MAX_ACTIVE_TIMERS}) reached."
+            )
         self._seq += 1
         timer_id = f"timer-{self._seq}"
 
@@ -162,9 +172,12 @@ class TimerManager:
             try:
                 await asyncio.sleep(seconds)
                 if on_fire is not None:
-                    res = on_fire(label)
-                    if res is not None:
-                        await res
+                    try:
+                        res = on_fire(label)
+                        if res is not None:
+                            await res
+                    except Exception:
+                        logger.exception("fast_path.timer_callback_failed timer_id=%s", timer_id)
             finally:
                 self._timers.pop(timer_id, None)
 
@@ -182,6 +195,10 @@ class TimerManager:
                 self._timers.pop(timer_id, None)
                 cancelled += 1
         return cancelled
+
+    def cancel_all(self) -> int:
+        """Cancel all active timers cleanly (used during server shutdown)."""
+        return self.cancel_timer("")
 
 
 def normalize_fast_path_text(raw_text: str) -> str:
@@ -375,13 +392,17 @@ class FastPathRouter:
             unit = timer_match.group(2).lower()
             label = (timer_match.group(3) or "timer").strip()
             seconds = amount * 60.0 if unit.startswith("m") else amount
-            if seconds <= 0:
+            if not math.isfinite(seconds) or seconds <= 0:
                 return self._result(
                     matched=True,
                     intent="timer_set",
                     tier=SafetyTier.GREEN,
                     reply="Timer duration must be greater than zero.",
                     start_ns=start_ns,
+                )
+            if seconds > TimerManager.MAX_TIMER_SECONDS:
+                raise FastPathError(
+                    f"Timer duration exceeds {int(TimerManager.MAX_TIMER_SECONDS)}s limit."
                 )
 
             def _set_timer() -> dict[str, Any]:

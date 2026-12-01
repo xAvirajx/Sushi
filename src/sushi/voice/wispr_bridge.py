@@ -26,7 +26,9 @@ GROQ_STT_URL = "https://api.groq.com/openai/v1/audio/transcriptions"
 _IS_WIN = sys.platform == "win32"
 
 _INPUT_KEYBOARD = 1
+_KEYEVENTF_EXTENDEDKEY = 0x0001
 _KEYEVENTF_KEYUP = 0x0002
+_EXTENDED_VKS = frozenset({0x5B, 0x5C})
 
 _MODIFIER_VKS: dict[str, int] = {
     "ctrl": 0x11,
@@ -90,6 +92,17 @@ def _resolve_vk(token: str) -> int:
     raise VoiceBackendError(f"Unsupported hotkey token '{token}'.")
 
 
+class _MOUSEINPUT(ctypes.Structure):
+    _fields_ = [
+        ("dx", wintypes.LONG),
+        ("dy", wintypes.LONG),
+        ("mouseData", wintypes.DWORD),
+        ("dwFlags", wintypes.DWORD),
+        ("time", wintypes.DWORD),
+        ("dwExtraInfo", ctypes.c_size_t),
+    ]
+
+
 class _KEYBDINPUT(ctypes.Structure):
     _fields_ = [
         ("wVk", wintypes.WORD),
@@ -100,8 +113,20 @@ class _KEYBDINPUT(ctypes.Structure):
     ]
 
 
+class _HARDWAREINPUT(ctypes.Structure):
+    _fields_ = [
+        ("uMsg", wintypes.DWORD),
+        ("wParamL", wintypes.WORD),
+        ("wParamH", wintypes.WORD),
+    ]
+
+
 class _INPUT_UNION(ctypes.Union):
-    _fields_ = [("ki", _KEYBDINPUT)]
+    _fields_ = [
+        ("mi", _MOUSEINPUT),
+        ("ki", _KEYBDINPUT),
+        ("hi", _HARDWAREINPUT),
+    ]
 
 
 class _INPUT(ctypes.Structure):
@@ -112,6 +137,8 @@ def _default_win32_key_event(vk: int, key_up: bool) -> None:
     if not _IS_WIN:
         raise VoiceBackendError("Win32 SendInput hotkey synthesis is only supported on Windows.")
     flags = _KEYEVENTF_KEYUP if key_up else 0
+    if vk in _EXTENDED_VKS:
+        flags |= _KEYEVENTF_EXTENDEDKEY
     inp = _INPUT(
         type=_INPUT_KEYBOARD,
         union=_INPUT_UNION(ki=_KEYBDINPUT(wVk=vk, wScan=0, dwFlags=flags, time=0, dwExtraInfo=0)),
@@ -126,7 +153,7 @@ def send_hotkey(
     *,
     key_event_fn: Callable[[int, bool], None] | None = None,
 ) -> None:
-    """Synthesize a desktop hotkey with guaranteed modifier key-release in `finally:`."""
+    """Synthesize a desktop hotkey with guaranteed modifier & regular key-release in `finally:`."""
     emitter = key_event_fn or _default_win32_key_event
     raw = hotkey.strip().lower()
     double_tap = False
@@ -143,16 +170,26 @@ def send_hotkey(
     regulars = [vk for tok, vk in zip(tokens, vks, strict=True) if tok not in _MODIFIER_VKS]
 
     repeats = 2 if double_tap else 1
-    for _ in range(repeats):
+    for rep_idx in range(repeats):
         pressed_mods: list[int] = []
+        pressed_regulars: list[int] = []
         try:
             for mod_vk in modifiers:
                 emitter(mod_vk, False)
                 pressed_mods.append(mod_vk)
             for key_vk in regulars:
                 emitter(key_vk, False)
+                pressed_regulars.append(key_vk)
                 emitter(key_vk, True)
+                pressed_regulars.pop()
         finally:
+            for key_vk in reversed(pressed_regulars):
+                try:
+                    emitter(key_vk, True)
+                except Exception as exc:
+                    logger.error(
+                        "wispr_bridge.key_release_failed vk=0x%02X err=%s", key_vk, exc
+                    )
             for mod_vk in reversed(pressed_mods):
                 try:
                     emitter(mod_vk, True)
@@ -160,6 +197,8 @@ def send_hotkey(
                     logger.error(
                         "wispr_bridge.modifier_release_failed vk=0x%02X err=%s", mod_vk, exc
                     )
+        if rep_idx + 1 < repeats:
+            time.sleep(0.05)
 
 
 def _default_is_wispr_running() -> bool:
@@ -206,8 +245,17 @@ class _EphemeralTkCapturePill:
 
     def await_text(self, timeout_s: float) -> str:
         deadline = time.monotonic() + timeout_s
+        last_val = ""
+        last_change: float | None = None
         while not self._submitted and time.monotonic() < deadline:
             self._root.update()
+            cur = self._var.get().strip()
+            now = time.monotonic()
+            if cur and cur != last_val:
+                last_val = cur
+                last_change = now
+            elif cur and last_change is not None and (now - last_change) >= 0.6:
+                break
             time.sleep(0.02)
         return self._var.get().strip()
 
@@ -275,6 +323,7 @@ class WisprBridge:
         http_client_factory: Callable[[], httpx.AsyncClient] | None = None,
         handy_path: str = "",
         pill_timeout_s: float = 15.0,
+        focus_settle_s: float = 0.05,
     ) -> None:
         self._config = config
         self._fast_path = fast_path
@@ -283,13 +332,16 @@ class WisprBridge:
         self._pill_factory = pill_factory or _default_pill_factory
         self._hotkey_fn = hotkey_fn or (lambda hk: send_hotkey(hk))
         self._http_client_factory = http_client_factory
-        self._handy_path = handy_path
+        self._handy_path = handy_path or config.handy_path
         self._pill_timeout_s = pill_timeout_s
+        self._focus_settle_s = focus_settle_s
 
     def _capture_via_wispr(self) -> str:
         pill = self._pill_factory()
         try:
             pill.focus()
+            if self._focus_settle_s > 0:
+                time.sleep(self._focus_settle_s)
             self._hotkey_fn(self._config.wispr_hotkey)
             return pill.await_text(self._pill_timeout_s)
         finally:
@@ -371,14 +423,20 @@ class WisprBridge:
         if mode == "handy":
             if not self._handy_path:
                 raise VoiceBackendError("VOICE_BACKEND=handy requires SUSHI_HANDY_PATH to be set.")
-            proc = await asyncio.to_thread(
-                subprocess.run,
-                [self._handy_path],
-                shell=False,
-                capture_output=True,
-                text=True,
-                check=False,
-            )
+            try:
+                proc = await asyncio.to_thread(
+                    subprocess.run,
+                    [self._handy_path],
+                    shell=False,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    timeout=30.0,
+                )
+            except subprocess.TimeoutExpired as exc:
+                raise VoiceBackendError("Handy binary timed out after 30s.") from exc
+            except (OSError, subprocess.SubprocessError) as exc:
+                raise VoiceBackendError(f"Failed to execute Handy binary: {exc}") from exc
             if proc.returncode != 0:
                 raise VoiceBackendError(
                     f"Handy exited with code {proc.returncode}: {proc.stderr.strip()}"

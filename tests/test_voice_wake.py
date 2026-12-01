@@ -540,3 +540,117 @@ async def test_voice_wake_edge_cases_handy_win32_sendinput_and_ort(
             wispr_mod._default_win32_key_event(0x20, False)
     finally:
         mem.close()
+
+
+async def test_win64_sendinput_struct_size_handy_config_vad_float32_and_mic_reconnect(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify Win64 INPUT==40B, key release, handy config, float32 VAD, and mic retry."""
+    import ctypes
+    import subprocess
+    from types import SimpleNamespace
+
+    import sushi.voice.clap_vad as clap_mod
+    import sushi.voice.wispr_bridge as wispr_mod
+    from sushi.core.config import load_config
+
+    # 1. Win64 INPUT struct MUST be 40 bytes (28 on 32-bit)
+    expected_sz = 40 if ctypes.sizeof(ctypes.c_void_p) == 8 else 28
+    assert ctypes.sizeof(wispr_mod._INPUT) == expected_sz
+
+    # Extended flag set on VK_LWIN (0x5B) and regular key released even if key_up fails
+    captured_flags: list[tuple[int, int]] = []
+
+    def _rec_sendinput(_n: int, arr: Any, _sz: int) -> int:
+        inp = arr._obj
+        captured_flags.append((int(inp.union.ki.wVk), int(inp.union.ki.dwFlags)))
+        return 1
+
+    monkeypatch.setattr(wispr_mod, "_IS_WIN", True)
+    monkeypatch.setattr(
+        ctypes,
+        "windll",
+        SimpleNamespace(user32=SimpleNamespace(SendInput=_rec_sendinput)),
+        raising=False,
+    )
+    wispr_mod._default_win32_key_event(0x5B, False)
+    assert captured_flags == [(0x5B, wispr_mod._KEYEVENTF_EXTENDEDKEY)]
+
+    rel_events: list[tuple[int, bool]] = []
+
+    def _fail_regular_up(vk: int, key_up: bool) -> None:
+        rel_events.append((vk, key_up))
+        if vk == 0x20 and key_up:
+            raise RuntimeError("Injected space key-up failure")
+
+    with pytest.raises(RuntimeError, match="space key-up failure"):
+        wispr_mod.send_hotkey("ctrl+win+space", key_event_fn=_fail_regular_up)
+    assert (0x20, True) in rel_events
+    assert (0x5B, True) in rel_events
+    assert (0x11, True) in rel_events
+
+    # 2. SUSHI_HANDY_PATH parsed into config + subprocess timeout handled as VoiceBackendError
+    cfg = load_config(
+        env_file=tmp_path / "missing.env",
+        environ={"VOICE_BACKEND": "handy", "SUSHI_HANDY_PATH": "C:\\Tools\\handy.exe"},
+    )
+    assert cfg.handy_path == "C:\\Tools\\handy.exe"
+
+    mem = _make_memory(tmp_path)
+    try:
+        fp = FastPathRouter(safety_gate=SafetyGate(mem))
+        bridge = wispr_mod.WisprBridge(config=cfg, fast_path=fp)
+        assert bridge._handy_path == "C:\\Tools\\handy.exe"
+
+        def _timeout_run(*_a: Any, **_kw: Any) -> Any:
+            raise subprocess.TimeoutExpired(cmd="handy.exe", timeout=30)
+
+        monkeypatch.setattr(wispr_mod.subprocess, "run", _timeout_run)
+        with pytest.raises(wispr_mod.VoiceBackendError, match="timed out"):
+            await bridge.capture_and_route()
+    finally:
+        mem.close()
+
+    # 3. SileroVadGate.capture_speech preserves float32 amplitude (no truncation to 0)
+    class _FloatVadSession:
+        def run(self, _names: Any, feed: dict[str, Any]) -> list[np.ndarray]:
+            chunk = feed["input"][:, 64:]
+            prob = 0.9 if float(np.max(np.abs(chunk))) > 0.1 else 0.01
+            return [np.array([[prob]], dtype=np.float32), feed["state"]]
+
+    vad = clap_mod.SileroVadGate(session=_FloatVadSession())
+    t = np.arange(clap_mod.BLOCK_SAMPLES, dtype=np.float32) / SAMPLE_RATE
+    f32_speech = (0.5 * np.sin(2.0 * np.pi * 220.0 * t)).astype(np.float32)
+    f32_sil = np.zeros(clap_mod.BLOCK_SAMPLES, dtype=np.float32)
+    wav_bytes = vad.capture_speech([f32_sil, f32_speech, f32_speech] + [f32_sil] * 25)
+    assert wav_bytes is not None
+    with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
+        pcm = np.frombuffer(wf.readframes(wf.getnframes()), dtype=np.int16)
+    assert int(np.max(np.abs(pcm))) > 5000
+
+    # 4. iter_microphone_blocks recovers after transient PortAudio disconnect
+    attempts = 0
+
+    class _FlakyStream:
+        def __init__(self, **_kw: Any) -> None:
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise OSError("Device disconnected")
+
+        def __enter__(self) -> _FlakyStream:
+            return self
+
+        def __exit__(self, *_a: Any) -> None:
+            return None
+
+        def read(self, n: int) -> tuple[np.ndarray, bool]:
+            return np.zeros((n, 1), dtype=np.int16), False
+
+    monkeypatch.setattr(clap_mod.sd, "InputStream", _FlakyStream)
+    blocks = list(
+        clap_mod.iter_microphone_blocks(
+            max_seconds=0.05, max_reconnects=2, reconnect_delay_s=0.0
+        )
+    )
+    assert attempts == 2 and len(blocks) >= 1

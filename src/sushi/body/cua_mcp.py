@@ -3,17 +3,20 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
-import shutil
 import time
 from collections.abc import Awaitable, Callable
-from contextlib import AsyncExitStack
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
 from mcp import ClientSession, StdioServerParameters, stdio_client
 
-from sushi.body.os_primitives import OSPrimitiveError, list_windows
+from sushi.body.os_primitives import (
+    OSPrimitiveError,
+    list_windows,
+    resolve_safe_executable,
+)
 from sushi.body.safety import (
     DEFAULT_DESKTOP_APPROVAL_TTL_S,
     ExecutionRequest,
@@ -49,23 +52,51 @@ class McpSessionProtocol(Protocol):
 
 
 class _StdioMcpSession:
-    """Managed `mcp.ClientSession` over `stdio_client` with deterministic teardown."""
+    """Managed `mcp.ClientSession` over `stdio_client` inside a dedicated owner task."""
 
-    def __init__(self, command: str, args: list[str] | None = None) -> None:
+    def __init__(
+        self,
+        command: str,
+        args: list[str] | None = None,
+        *,
+        connect_timeout_s: float = 15.0,
+        call_timeout_s: float = 30.0,
+    ) -> None:
         self._params = StdioServerParameters(command=command, args=args or [])
-        self._stack = AsyncExitStack()
+        self._connect_timeout_s = connect_timeout_s
+        self._call_timeout_s = call_timeout_s
         self._session: ClientSession | None = None
+        self._runner_task: asyncio.Task[None] | None = None
+        self._ready_event: asyncio.Event | None = None
+        self._close_event: asyncio.Event | None = None
+        self._start_error: BaseException | None = None
+
+    async def _run_owner(self) -> None:
+        assert self._ready_event is not None and self._close_event is not None
+        try:
+            async with (
+                stdio_client(self._params) as (read_stream, write_stream),
+                ClientSession(read_stream, write_stream) as session,
+            ):
+                await session.initialize()
+                self._session = session
+                self._ready_event.set()
+                await self._close_event.wait()
+        except BaseException as exc:
+            self._start_error = exc
+            self._ready_event.set()
+        finally:
+            self._session = None
 
     async def connect(self) -> None:
+        if self._runner_task is not None and not self._runner_task.done():
+            return
+        self._start_error = None
+        self._ready_event = asyncio.Event()
+        self._close_event = asyncio.Event()
+        self._runner_task = asyncio.create_task(self._run_owner())
         try:
-            read_stream, write_stream = await self._stack.enter_async_context(
-                stdio_client(self._params)
-            )
-            session = await self._stack.enter_async_context(
-                ClientSession(read_stream, write_stream)
-            )
-            await session.initialize()
-            self._session = session
+            await asyncio.wait_for(self._ready_event.wait(), timeout=self._connect_timeout_s)
         except Exception as exc:
             await self.close()
             raise BridgeUnavailableError(
@@ -73,13 +104,24 @@ class _StdioMcpSession:
                 details={"command": self._params.command},
             ) from exc
 
+        if self._start_error is not None or self._session is None:
+            err = self._start_error or RuntimeError("MCP owner task exited during initialization")
+            await self.close()
+            raise BridgeUnavailableError(
+                f"Failed to initialize MCP stdio bridge '{self._params.command}': {err}",
+                details={"command": self._params.command},
+            ) from err
+
     async def call_tool(self, name: str, arguments: dict[str, Any] | None = None) -> Any:
         if self._session is None:
             raise BridgeUnavailableError(
                 "MCP session is not connected.",
                 details={"command": self._params.command, "tool": name},
             )
-        result = await self._session.call_tool(name, arguments or {})
+        result = await asyncio.wait_for(
+            self._session.call_tool(name, arguments or {}),
+            timeout=self._call_timeout_s,
+        )
         if getattr(result, "isError", False):
             raise RuntimeError(f"MCP tool '{name}' returned error: {result.content}")
         content = [
@@ -88,7 +130,23 @@ class _StdioMcpSession:
         return {"driver": self._params.command, "tool": name, "content": content}
 
     async def close(self) -> None:
-        await self._stack.aclose()
+        if self._close_event is not None:
+            self._close_event.set()
+        task = self._runner_task
+        self._runner_task = None
+        if task is not None and not task.done():
+            try:
+                await asyncio.wait_for(task, timeout=5.0)
+            except TimeoutError:
+                task.cancel()
+                with contextlib.suppress(BaseException):
+                    await task
+            except Exception as exc:
+                logger.warning(
+                    "cua_mcp.owner_task_close_failed cmd=%s err=%s",
+                    self._params.command,
+                    exc,
+                )
         self._session = None
 
 
@@ -134,7 +192,7 @@ class CuaMcpBridge:
     ) -> None:
         self._config = config
         self._safety_gate = safety_gate
-        self._which = which_fn or shutil.which
+        self._which = which_fn
         self._enum_windows = enum_windows_fn
         self._session_factory = session_factory or _default_session_factory
         self._clock = clock or time.monotonic
@@ -173,7 +231,7 @@ class CuaMcpBridge:
             existing.last_used_at = self._clock()
             return existing
 
-        command = self._which(driver)
+        command = resolve_safe_executable(driver, which_fn=self._which)
         if not command:
             raise BridgeUnavailableError(
                 f"Required Tier 2 executable '{driver}' not found on PATH.",
@@ -191,6 +249,15 @@ class CuaMcpBridge:
         logger.info("cua_mcp.spawned driver=%s command=%s", driver, command)
         return active
 
+    async def _evict_bridge(self, driver: str) -> None:
+        broken = self._bridges.pop(driver, None)
+        if broken is None:
+            return
+        try:
+            await broken.session.close()
+        except Exception as exc:
+            logger.warning("cua_mcp.evict_close_failed driver=%s err=%s", driver, exc)
+
     async def _dispatch_to_driver(self, action: UiaAction) -> Any:
         self._assert_interactive_session()
         errors: dict[str, str] = {}
@@ -201,8 +268,15 @@ class CuaMcpBridge:
                     result = await bridge.session.call_tool(action.tool_name, action.args)
                     bridge.last_used_at = self._clock()
                     return result
-                except BridgeUnavailableError as exc:
-                    errors[driver] = exc.message
+                except (
+                    BridgeUnavailableError,
+                    TimeoutError,
+                    OSError,
+                    EOFError,
+                    ConnectionError,
+                ) as exc:
+                    await self._evict_bridge(driver)
+                    errors[driver] = str(exc)
                 except Exception as exc:
                     logger.warning(
                         "cua_mcp.driver_call_failed driver=%s tool=%s err=%s",
@@ -210,6 +284,8 @@ class CuaMcpBridge:
                         action.tool_name,
                         exc,
                     )
+                    if type(exc).__name__ in {"BrokenResourceError", "ClosedResourceError"}:
+                        await self._evict_bridge(driver)
                     errors[driver] = str(exc)
 
         raise BridgeUnavailableError(

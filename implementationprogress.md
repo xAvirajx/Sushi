@@ -1,7 +1,7 @@
 # Project Sushi (`sushi`) — Implementation Progress
 
-**Current Active Phase:** Phase 2 — Local Windows Body, Wake/Wispr & 4-Tier GUI Pyramid (Gate 4 Complete → Ready for **Gate 5 ACR**)
-**Next Action (`NEXT`):** `Phase 2 Gate 5 — Cross-Model ACR Review & Live Session 1 Verification`
+**Current Active Phase:** Phase 2 — Local Windows Body, Wake/Wispr & 4-Tier GUI Pyramid (Gate 5 ACR Hardening Complete → Ready for **Gate 6 Live Session 1 & Closure**)
+**Next Action (`NEXT`):** `Phase 2 Gate 6 — Optional Live Windows Session 1 Smoke (`--live`) & Transition to Phase 3`
 
 ---
 
@@ -46,6 +46,7 @@
 - [x] Gate 3 — Two-part vertical-slice `plan.md` & `tasks.md` (`speckit-analyze` + `gstack-plan-eng-review` passed; Part A Slices 1–3, Part B Slices 4–7)
 - [x] Gate 4 Part A (Slices 1–3) — `safety.py` + `os_primitives.py`, `<50 ms` `fast_path.py` (`0.548 ms` p99), `500 MB` `watchdog.py` (`104 passed`, `ruff` + `mypy --strict` clean)
 - [x] Gate 4 Part B (Slices 4–7) — `cua_mcp.py`, `browser_harness.py`, `clap_vad.py` + `wispr_bridge.py`, `scripts/download_silero_vad.py`, `scripts/verify_phase2.py`, `scripts/install_session1_task.ps1` (`120 passed`, `85.51%` coverage, `0.312 ms` p99, `118.55 MB` integrated live RSS `<= 384 MB`)
+- [x] Gate 5 (ACR) — Hardened `safety.py` (camelCase/snake_case, `goto_url` URI scheme allowlist, `win+r`/LOLBin Red gates, waiter wake on `close()`/`_emit` failure), `wispr_bridge.py` (`40B` Win64 `_INPUT`, extended VK flags, `SUSHI_HANDY_PATH` + timeout), `cua_mcp.py` (owner-task `_StdioMcpSession` lifecycle + transport eviction), `browser_harness.py` (CDP timeout + dead WS recovery + loopback check), `os_primitives.py` (safe `PATH` lookup + COM release before `CoUninitialize`), `watchdog.py` (lazy `sushi.body` `< 25 MiB` + orphan child cleanup + `env_file` forwarding), `clap_vad.py` (`float32` VAD + mic reconnect), and `app.py` (expired Red broadcast + timer shutdown cleanup) (`130 passed`)
 
 ---
 

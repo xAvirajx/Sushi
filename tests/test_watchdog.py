@@ -199,4 +199,117 @@ def test_cli_watchdog_subcommand_invokes_supervisor(
     monkeypatch.setattr(wd_mod, "run_watchdog_cli", _fake_runner)
     rc = cli_main(["watchdog", "--env-file", str(env_file), "--poll-interval", "2.5"])
     assert rc == 0
-    assert called == {"max_ram_mb": 500, "poll_interval_s": 2.5}
+    assert called["max_ram_mb"] == 500
+    assert called["poll_interval_s"] == 2.5
+
+
+async def test_watchdog_run_kills_orphan_on_cancel_passes_env_file_and_stays_under_25mb(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Watchdog kills live child tree on cancellation, forwards --env-file, and stays <25 MiB."""
+    import asyncio
+    import subprocess
+    import sys
+
+    from sushi.body.watchdog import WatchdogSupervisor
+
+    cfg = _make_config(tmp_path)
+    killed: list[int] = []
+    waited: list[int] = []
+
+    class _LiveProc:
+        pid = 7777
+
+        def poll(self) -> int | None:
+            return None
+
+        def wait(self, timeout: float | None = None) -> int:
+            waited.append(self.pid)
+            return 0
+
+    started = asyncio.Event()
+
+    async def _sleep_forever(_secs: float) -> None:
+        started.set()
+        await asyncio.sleep(10.0)
+
+    sup = WatchdogSupervisor(
+        cfg,
+        spawn_fn=lambda: _LiveProc(),
+        rss_fn=lambda _pid: 120.0,
+        kill_fn=lambda pid: killed.append(pid) or True,
+        sleep_fn=_sleep_forever,
+    )
+    task = asyncio.create_task(sup.run())
+    await asyncio.wait_for(started.wait(), timeout=1.0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert killed == [7777]
+    assert waited == [7777]
+
+    # Verify load_config preserves env_file for WatchdogSupervisor._default_spawn
+    env_file = tmp_path / "custom.env"
+    env_file.write_text("SUSHI_MODE=local\n", encoding="utf-8")
+    from sushi.core.config import load_config
+
+    loaded_cfg = load_config(env_file=str(env_file))
+    assert loaded_cfg.env_file == str(env_file)
+    sup_env = WatchdogSupervisor(loaded_cfg)
+    assert sup_env._env_file == str(env_file)
+
+    # Verify lazy sushi.body package keeps outer watchdog under 25 MiB and skips safety/router
+    probe = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import os, psutil, sys, sushi.body.watchdog; "
+            "assert 'sushi.body.safety' not in sys.modules; "
+            "assert 'httpx' not in sys.modules; "
+            "rss = psutil.Process(os.getpid()).memory_info().rss / 1048576; "
+            "print(f'{rss:.2f}'); assert rss < 25.0",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert probe.returncode == 0, probe.stdout + probe.stderr
+
+    # Verify run_watchdog_cli, main(), and default _send_alert AlertDeliveryError handling
+    async def _raise_alert(*_a: Any, **_kw: Any) -> None:
+        raise AlertDeliveryError(status_code=502, reason="bad gateway")
+
+    import sushi.channels.urgent_alerts as ua_mod
+
+    monkeypatch.setattr(ua_mod, "send_urgent_alert", _raise_alert)
+    sup_alert = WatchdogSupervisor(cfg)
+    await sup_alert._send_alert("Test", "Msg")
+
+
+def test_watchdog_cli_main_and_keyboard_interrupt(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """watchdog.main() returns 1 on CIRCUIT_OPEN and run_watchdog_cli returns 0 on Ctrl+C."""
+    import sushi.body.watchdog as wd_mod
+    from sushi.body.watchdog import WatchdogState
+
+    env_file = tmp_path / "custom.env"
+    env_file.write_text("SUSHI_MODE=local\n", encoding="utf-8")
+
+    class _FakeSup:
+        def __init__(self, *_a: Any, **_kw: Any) -> None:
+            pass
+
+        async def run(self) -> WatchdogState:
+            return WatchdogState.CIRCUIT_OPEN
+
+    monkeypatch.setattr(wd_mod, "WatchdogSupervisor", _FakeSup)
+    assert wd_mod.main(["--env-file", str(env_file), "--poll-interval", "1.0"]) == 1
+
+    class _InterruptSup(_FakeSup):
+        async def run(self) -> WatchdogState:
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr(wd_mod, "WatchdogSupervisor", _InterruptSup)
+    assert wd_mod.run_watchdog_cli(_make_config(tmp_path), poll_interval_s=1.0) == 0

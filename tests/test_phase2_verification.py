@@ -79,4 +79,41 @@ def test_verify_phase2_offline_checks_pass() -> None:
 
     rss_mb = mod._check_integrated_live_rss_mb()
     assert 0.0 < rss_mb <= 384.0
-    assert pytest.approx(rss_mb) == rss_mb
+
+
+def test_download_silero_vad_enforces_expected_sha256(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """download_silero_vad rejects hash mismatches and deletes invalid payload."""
+    import hashlib
+
+    import httpx
+
+    import scripts.download_silero_vad as dl_mod
+
+    good_bytes = b"valid-onnx-model-" * 10_000
+    good_sha = hashlib.sha256(good_bytes).hexdigest()
+
+    class _FakeClient:
+        def __init__(self, **_kw: object) -> None:
+            pass
+
+        def __enter__(self) -> _FakeClient:
+            return self
+
+        def __exit__(self, *_a: object) -> None:
+            return None
+
+        def get(self, _url: str) -> httpx.Response:
+            return httpx.Response(200, content=good_bytes, request=httpx.Request("GET", _url))
+
+    monkeypatch.setattr(dl_mod.httpx, "Client", _FakeClient)
+
+    dest_bad = tmp_path / "bad.onnx"
+    with pytest.raises(RuntimeError, match="SHA-256 mismatch"):
+        dl_mod.download_silero_vad(dest_bad, expected_sha256="0" * 64)
+    assert not dest_bad.exists()
+
+    dest_ok = tmp_path / "ok.onnx"
+    dl_mod.download_silero_vad(dest_ok, expected_sha256=good_sha)
+    assert dest_ok.is_file()

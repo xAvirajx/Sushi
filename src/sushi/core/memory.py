@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 import shutil
 import sqlite3
@@ -16,6 +17,8 @@ from pathlib import Path
 from typing import Any
 
 from sushi.core.router import ChatMessage
+
+logger = logging.getLogger(__name__)
 
 MAX_TIER1_TURNS = 20
 MAX_TIER1_CHARS = 6000
@@ -439,7 +442,12 @@ class MemoryStore:
         with self._lock:
             listeners = list(self._approval_listeners)
         for listener in listeners:
-            listener(record)
+            try:
+                listener(record)
+            except Exception:
+                logger.exception(
+                    "memory.approval_listener_failed request_id=%s", record.request_id
+                )
 
     def create_pending_approval(
         self,
@@ -555,12 +563,43 @@ class MemoryStore:
                 active.append(rec)
         return active
 
+    def _expire_approval_unlocked(self, request_id: str, now_dt: datetime) -> ApprovalRecord:
+        self._conn.execute(
+            """
+            UPDATE pending_approvals
+            SET status = 'expired', resolved_at = ?
+            WHERE request_id = ?
+            """,
+            (_format_iso(now_dt), request_id),
+        )
+        self._log_audit_unlocked("approval_expired", "system", {"request_id": request_id})
+        self._conn.commit()
+        updated = self._conn.execute(
+            "SELECT * FROM pending_approvals WHERE request_id = ?",
+            (request_id,),
+        ).fetchone()
+        assert updated is not None
+        return self._row_to_approval(updated)
+
+    def count_approvals(self, *, status: str | None = None) -> int:
+        """Return count of approval rows, optionally filtered by status."""
+        with self._lock:
+            if status is None:
+                row = self._conn.execute("SELECT COUNT(*) FROM pending_approvals").fetchone()
+            else:
+                row = self._conn.execute(
+                    "SELECT COUNT(*) FROM pending_approvals WHERE status = ?",
+                    (status,),
+                ).fetchone()
+            return int(row[0]) if row is not None else 0
+
     def resolve_approval(self, request_id: str, *, decision: str) -> ApprovalRecord:
         """Approve or deny a pending card idempotently, applying Tier-3 writes on approve."""
         normalized = decision.strip().lower()
         if normalized not in {"approve", "deny"}:
             raise ApprovalError(f"Invalid approval decision '{decision}'.")
 
+        expired_rec: ApprovalRecord | None = None
         with self._lock:
             row = self._conn.execute(
                 "SELECT * FROM pending_approvals WHERE request_id = ?",
@@ -575,63 +614,48 @@ class MemoryStore:
 
             now_dt = self._now()
             if _parse_iso(existing.expires_at) <= now_dt:
+                expired_rec = self._expire_approval_unlocked(request_id, now_dt)
+            else:
+                new_status = "approved" if normalized == "approve" else "denied"
+                resolved_iso = _format_iso(now_dt)
+
+                if new_status == "approved" and existing.action == "tier3_markdown_write":
+                    target_file = str(existing.details.get("target_file", ""))
+                    new_content = str(existing.details.get("new_content", ""))
+                    target_path = self._resolve_tier3_path(target_file)
+                    target_path.parent.mkdir(parents=True, exist_ok=True)
+                    target_path.write_text(new_content, encoding="utf-8")
+
                 self._conn.execute(
                     """
                     UPDATE pending_approvals
-                    SET status = 'expired', resolved_at = ?
+                    SET status = ?, resolved_at = ?
                     WHERE request_id = ?
                     """,
-                    (_format_iso(now_dt), request_id),
+                    (new_status, resolved_iso, request_id),
                 )
                 self._log_audit_unlocked(
-                    "approval_expired", "system", {"request_id": request_id}
+                    "approval_resolved",
+                    "user",
+                    {"request_id": request_id, "decision": normalized, "status": new_status},
                 )
                 self._conn.commit()
-                expired_row = self._conn.execute(
+
+                updated = self._conn.execute(
                     "SELECT * FROM pending_approvals WHERE request_id = ?",
                     (request_id,),
                 ).fetchone()
-                if expired_row is not None:
-                    self._notify_approval_listeners(self._row_to_approval(expired_row))
-                raise ApprovalError(f"Approval request '{request_id}' has expired.")
-
-            new_status = "approved" if normalized == "approve" else "denied"
-            resolved_iso = _format_iso(now_dt)
-
-            if new_status == "approved" and existing.action == "tier3_markdown_write":
-                target_file = str(existing.details.get("target_file", ""))
-                new_content = str(existing.details.get("new_content", ""))
-                target_path = self._resolve_tier3_path(target_file)
-                target_path.parent.mkdir(parents=True, exist_ok=True)
-                target_path.write_text(new_content, encoding="utf-8")
-
-            self._conn.execute(
-                """
-                UPDATE pending_approvals
-                SET status = ?, resolved_at = ?
-                WHERE request_id = ?
-                """,
-                (new_status, resolved_iso, request_id),
-            )
-            self._log_audit_unlocked(
-                "approval_resolved",
-                "user",
-                {"request_id": request_id, "decision": normalized, "status": new_status},
-            )
-            self._conn.commit()
-
-            updated = self._conn.execute(
-                "SELECT * FROM pending_approvals WHERE request_id = ?",
-                (request_id,),
-            ).fetchone()
-            assert updated is not None
-            resolved_rec = self._row_to_approval(updated)
+                assert updated is not None
+                resolved_rec = self._row_to_approval(updated)
+        if expired_rec is not None:
+            self._notify_approval_listeners(expired_rec)
+            raise ApprovalError(f"Approval request '{request_id}' has expired.")
         self._notify_approval_listeners(resolved_rec)
         return resolved_rec
 
     def expire_approval(self, request_id: str) -> ApprovalRecord:
         """Mark a pending approval row `expired` fail-closed so `/ws` never replays it."""
-        now_iso = _format_iso(self._now())
+        now_dt = self._now()
         with self._lock:
             row = self._conn.execute(
                 "SELECT * FROM pending_approvals WHERE request_id = ?",
@@ -642,25 +666,7 @@ class MemoryStore:
             existing = self._row_to_approval(row)
             if existing.status != "pending":
                 return existing
-
-            self._conn.execute(
-                """
-                UPDATE pending_approvals
-                SET status = 'expired', resolved_at = ?
-                WHERE request_id = ?
-                """,
-                (now_iso, request_id),
-            )
-            self._log_audit_unlocked(
-                "approval_expired", "system", {"request_id": request_id}
-            )
-            self._conn.commit()
-            updated = self._conn.execute(
-                "SELECT * FROM pending_approvals WHERE request_id = ?",
-                (request_id,),
-            ).fetchone()
-            assert updated is not None
-            expired_rec = self._row_to_approval(updated)
+            expired_rec = self._expire_approval_unlocked(request_id, now_dt)
         self._notify_approval_listeners(expired_rec)
         return expired_rec
 

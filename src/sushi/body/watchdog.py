@@ -6,7 +6,6 @@ import argparse
 import asyncio
 import collections
 import gc
-import inspect
 import logging
 import subprocess
 import sys
@@ -14,12 +13,12 @@ import time
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import psutil
 
-from sushi.channels.urgent_alerts import AlertDeliveryError, send_urgent_alert
-from sushi.core.config import SushiConfig, load_config
+if TYPE_CHECKING:
+    from sushi.core.config import SushiConfig
 
 logger = logging.getLogger(__name__)
 
@@ -142,9 +141,11 @@ class WatchdogSupervisor:
         max_restarts: int = DEFAULT_MAX_RESTARTS,
         restart_window_s: float = DEFAULT_RESTART_WINDOW_S,
         backoff_schedule: tuple[float, ...] = DEFAULT_BACKOFF_SCHEDULE,
+        env_file: str | None = None,
     ) -> None:
         self._config = config
-        self._spawn_fn = spawn_fn or _default_spawn
+        self._env_file = env_file if env_file is not None else config.env_file
+        self._spawn_fn = spawn_fn or (lambda: _default_spawn(env_file=self._env_file))
         self._rss_fn = rss_fn or process_tree_rss_mb
         self._kill_fn = kill_fn or kill_proc_tree
         self._soft_reap_fn = soft_reap_fn
@@ -169,11 +170,19 @@ class WatchdogSupervisor:
             self._restart_timestamps.popleft()
 
     async def _send_alert(self, title: str, message: str) -> None:
-        try:
-            if self._alert_fn is not None:
+        if self._alert_fn is not None:
+            try:
                 await self._alert_fn(title, message)
-            else:
-                await send_urgent_alert(self._config, title=title, message=message)
+            except Exception as exc:
+                if type(exc).__name__ == "AlertDeliveryError":
+                    logger.error("watchdog.alert_delivery_failed title=%s err=%s", title, exc)
+                    return
+                raise
+            return
+        from sushi.channels.urgent_alerts import AlertDeliveryError, send_urgent_alert
+
+        try:
+            await send_urgent_alert(self._config, title=title, message=message)
         except AlertDeliveryError as exc:
             logger.error("watchdog.alert_delivery_failed title=%s err=%s", title, exc)
 
@@ -185,7 +194,7 @@ class WatchdogSupervisor:
         )
         if self._soft_reap_fn is not None:
             res = self._soft_reap_fn()
-            if inspect.isawaitable(res):
+            if isinstance(res, Awaitable):
                 await res
         gc.collect()
 
@@ -286,48 +295,74 @@ class WatchdogSupervisor:
             action_taken="none",
         )
 
+    def _reap_proc_handle(self, proc: Any) -> None:
+        if proc is None or not hasattr(proc, "wait"):
+            return
+        try:
+            proc.wait(timeout=2.0)
+        except (subprocess.TimeoutExpired, OSError) as exc:
+            logger.debug("watchdog.proc_reap_note err=%s", exc)
+
     async def run(self, *, max_cycles: int | None = None) -> WatchdogState:
         """Run the outer supervisor loop until `CIRCUIT_OPEN` or `max_cycles`."""
-        proc = self._spawn_fn()
+        proc: Any = self._spawn_fn()
+        proc_alive = True
         cycles = 0
-        while max_cycles is None or cycles < max_cycles:
-            cycles += 1
-            exit_code = proc.poll()
-            if exit_code is not None:
-                logger.warning("watchdog.child_exited code=%s", exit_code)
-                next_state, backoff_s = await self._register_restart_or_open_circuit(
-                    f"child exited with code {exit_code}"
-                )
-                if next_state == WatchdogState.CIRCUIT_OPEN:
+        try:
+            while max_cycles is None or cycles < max_cycles:
+                cycles += 1
+                exit_code = proc.poll()
+                if exit_code is not None:
+                    proc_alive = False
+                    self._reap_proc_handle(proc)
+                    logger.warning("watchdog.child_exited code=%s", exit_code)
+                    next_state, backoff_s = await self._register_restart_or_open_circuit(
+                        f"child exited with code {exit_code}"
+                    )
+                    if next_state == WatchdogState.CIRCUIT_OPEN:
+                        return WatchdogState.CIRCUIT_OPEN
+                    assert backoff_s is not None
+                    await self._sleep_fn(backoff_s)
+                    self.state = WatchdogState.RESTARTING
+                    self._consecutive_hard = 0
+                    proc = self._spawn_fn()
+                    proc_alive = True
+                    continue
+
+                snapshot = await self.poll_once(int(proc.pid))
+                if snapshot.state in {WatchdogState.CIRCUIT_OPEN, WatchdogState.HARD_KILL_BACKOFF}:
+                    proc_alive = False
+                    self._reap_proc_handle(proc)
+                if snapshot.state == WatchdogState.CIRCUIT_OPEN:
                     return WatchdogState.CIRCUIT_OPEN
-                assert backoff_s is not None
-                await self._sleep_fn(backoff_s)
-                self.state = WatchdogState.RESTARTING
-                self._consecutive_hard = 0
-                proc = self._spawn_fn()
-                continue
+                if snapshot.state == WatchdogState.HARD_KILL_BACKOFF:
+                    assert snapshot.backoff_seconds is not None
+                    await self._sleep_fn(snapshot.backoff_seconds)
+                    self.state = WatchdogState.RESTARTING
+                    self._consecutive_hard = 0
+                    proc = self._spawn_fn()
+                    proc_alive = True
+                    continue
 
-            snapshot = await self.poll_once(int(proc.pid))
-            if snapshot.state == WatchdogState.CIRCUIT_OPEN:
-                return WatchdogState.CIRCUIT_OPEN
-            if snapshot.state == WatchdogState.HARD_KILL_BACKOFF:
-                assert snapshot.backoff_seconds is not None
-                await self._sleep_fn(snapshot.backoff_seconds)
-                self.state = WatchdogState.RESTARTING
-                self._consecutive_hard = 0
-                proc = self._spawn_fn()
-                continue
+                await self._sleep_fn(self._poll_interval_s)
 
-            await self._sleep_fn(self._poll_interval_s)
-
-        return self.state
+            return self.state
+        finally:
+            if proc is not None and proc_alive and proc.poll() is None:
+                self._kill_fn(int(proc.pid))
+                self._reap_proc_handle(proc)
 
 
 def run_watchdog_cli(
-    config: SushiConfig, *, poll_interval_s: float = DEFAULT_POLL_INTERVAL_S
+    config: SushiConfig,
+    *,
+    poll_interval_s: float = DEFAULT_POLL_INTERVAL_S,
+    env_file: str | None = None,
 ) -> int:
     """Execute `WatchdogSupervisor` synchronously for CLI entrypoints."""
-    supervisor = WatchdogSupervisor(config, poll_interval_s=poll_interval_s)
+    supervisor = WatchdogSupervisor(
+        config, poll_interval_s=poll_interval_s, env_file=env_file
+    )
     try:
         final_state = asyncio.run(supervisor.run())
     except KeyboardInterrupt:
@@ -349,8 +384,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Polling interval in seconds (default: 5.0).",
     )
     args = parser.parse_args(list(argv) if argv is not None else None)
+    from sushi.core.config import load_config
+
     cfg = load_config(env_file=args.env_file)
-    return run_watchdog_cli(cfg, poll_interval_s=args.poll_interval)
+    return run_watchdog_cli(
+        cfg, poll_interval_s=args.poll_interval, env_file=args.env_file
+    )
 
 
 if __name__ == "__main__":

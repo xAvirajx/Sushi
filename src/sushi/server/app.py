@@ -184,9 +184,13 @@ def create_app(
         for sock in stale:
             active_sockets.discard(sock)
 
+    async def _broadcast_approval_resolved(record: ApprovalRecord) -> None:
+        await _broadcast(_resolved_to_event(record, record.status))
+
     active_safety_gate = safety_gate or SafetyGate(
         memory_store,
         on_approval_request=_broadcast,
+        on_approval_resolved=_broadcast_approval_resolved,
     )
     fast_path_router = fast_path or FastPathRouter(safety_gate=active_safety_gate)
 
@@ -220,6 +224,7 @@ def create_app(
                 await llm_router.aclose()
             if owns_stt:
                 await voice_http.aclose()
+            fast_path_router.timers.cancel_all()
             if owns_safety_gate:
                 active_safety_gate.close()
             if owns_memory:
@@ -234,6 +239,8 @@ def create_app(
         openapi_url=None,
     )
     app.state.wake_drain_worker = wake_drain_worker
+    app.state.safety_gate = active_safety_gate
+    app.state.fast_path = fast_path_router
     if config.mode == SushiMode.HYBRID:
         app.add_middleware(
             OriginAuthMiddleware,

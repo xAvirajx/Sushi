@@ -5,13 +5,11 @@ from __future__ import annotations
 import argparse
 import asyncio
 import importlib.util
-import io
 import socket
 import subprocess
 import sys
 import tempfile
 import time
-import wave
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -41,6 +39,7 @@ from sushi.voice.clap_vad import (  # noqa: E402
     SAMPLE_RATE,
     DoubleClapDetector,
     SileroVadGate,
+    pcm_to_wav_bytes,
 )
 from sushi.voice.wispr_bridge import WisprBridge  # noqa: E402
 
@@ -169,9 +168,7 @@ def _check_red_tier_fail_closed() -> None:
                     raise RuntimeError(
                         f"SafetyGate leaked pending events: {gate.pending_event_count}"
                     )
-                expired_count = mem._conn.execute(
-                    "SELECT COUNT(*) FROM pending_approvals WHERE status = 'expired'"
-                ).fetchone()[0]
+                expired_count = mem.count_approvals(status="expired")
                 if expired_count != 2:
                     raise RuntimeError(f"Expected 2 expired approvals, got {expired_count}")
             finally:
@@ -233,16 +230,6 @@ def _check_watchdog_caps_and_circuit() -> None:
     print("[verify_phase2] Watchdog 384 MB soft reap & 500 MB x2 hard-kill + ntfy PASSED.")
 
 
-def _pcm_to_wav(samples: np.ndarray) -> bytes:
-    buf = io.BytesIO()
-    with wave.open(buf, "wb") as wf:
-        wf.setnchannels(1)
-        wf.setsampwidth(2)
-        wf.setframerate(SAMPLE_RATE)
-        wf.writeframes(samples.astype(np.int16).tobytes())
-    return buf.getvalue()
-
-
 def _check_voice_wake_pipeline() -> None:
     def _clap(peak: float = 0.8) -> np.ndarray:
         n = int(SAMPLE_RATE * 0.03)
@@ -256,13 +243,13 @@ def _check_voice_wake_pipeline() -> None:
 
     detector = DoubleClapDetector()
     pos = np.concatenate([_sil(160), _clap(), _sil(300), _clap(), _sil(200)])
-    if len(detector.process_wav_bytes(_pcm_to_wav(pos))) != 1:
+    if len(detector.process_wav_bytes(pcm_to_wav_bytes(pos))) != 1:
         raise RuntimeError("DoubleClapDetector failed on positive synthetic WAV.")
 
     noise = np.concatenate(
         [_sil(160), _clap(), _sil(80), _clap(), _sil(80), _clap(), _sil(200)]
     )
-    if DoubleClapDetector().process_wav_bytes(_pcm_to_wav(noise)) != []:
+    if DoubleClapDetector().process_wav_bytes(pcm_to_wav_bytes(noise)) != []:
         raise RuntimeError("DoubleClapDetector failed to reject keyboard chatter.")
 
     class _FakeOrt:
@@ -351,7 +338,8 @@ def _check_integrated_live_rss_mb() -> float:
             "import sushi.body.browser_harness\n"
             "import sushi.voice.clap_vad\n"
             "import sushi.voice.wispr_bridge\n"
-            f"cfg = SushiConfig(data_dir=r'{data_dir}', config_dir=r'{config_dir}', "
+            f"cfg = SushiConfig(data_dir={repr(str(data_dir))}, "
+            f"config_dir={repr(str(config_dir))}, "
             "app_secret='verify-phase2')\n"
             "app = create_app(cfg)\n"
             f"uvicorn.run(app, host='127.0.0.1', port={port}, log_level='warning')\n"

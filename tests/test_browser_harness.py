@@ -294,9 +294,12 @@ async def test_browser_harness_red_tier_blocks_submit_auth_and_downloads(tmp_pat
     mem = _make_memory(tmp_path)
     try:
         cards: list[dict[str, Any]] = []
+        card_ready = asyncio.Event()
 
         async def _on_card(payload: dict[str, Any]) -> None:
             cards.append(payload)
+            if len(cards) >= 2:
+                card_ready.set()
 
         gate = SafetyGate(mem, on_approval_request=_on_card)
         cfg = SushiConfig(data_dir=tmp_path / "data", config_dir=tmp_path / "config")
@@ -324,7 +327,7 @@ async def test_browser_harness_red_tier_blocks_submit_auth_and_downloads(tmp_pat
         task = asyncio.create_task(
             harness.submit_form("form#checkout", ttl_seconds=1.0)
         )
-        await asyncio.sleep(0.03)
+        await asyncio.wait_for(card_ready.wait(), timeout=2.0)
         assert len(cards) == 2
         mem.resolve_approval(cards[1]["request_id"], decision="approve")
         res = await task
@@ -389,5 +392,93 @@ async def test_browser_harness_dom_text_version_fallback_and_reap(tmp_path: Path
         )
         with pytest.raises(BrowserCdpUnreachableError, match="No browser executable"):
             await harness_missing_bin.list_tabs()
+    finally:
+        mem.close()
+
+
+async def test_browser_harness_dead_ws_recovery_timeout_and_loopback_validation(
+    tmp_path: Path,
+) -> None:
+    """Dead/timed-out CDP sockets clear self._ws for recovery; non-loopback CDP is rejected."""
+    from sushi.body.browser_harness import BrowserCdpUnreachableError, BrowserHarness
+    from sushi.core.config import ConfigError
+
+    with pytest.raises(ConfigError, match="loopback"):
+        SushiConfig(
+            data_dir=tmp_path / "data",
+            config_dir=tmp_path / "config",
+            browser_cdp_url="http://evil.example:9222",
+        ).validate()
+
+    mem = _make_memory(tmp_path)
+    try:
+        gate = SafetyGate(mem)
+        cfg = SushiConfig(data_dir=tmp_path / "data", config_dir=tmp_path / "config")
+
+        class _HangingOrBrokenWs:
+            def __init__(self, *, hang: bool) -> None:
+                self.hang = hang
+                self.closed = False
+
+            async def send(self, _payload: str) -> None:
+                return None
+
+            async def recv(self) -> str:
+                if self.hang:
+                    await asyncio.sleep(5.0)
+                return json.dumps(
+                    {"id": 1, "result": {"result": {"value": {"title": "OK", "url": "https://x"}}}}
+                )
+
+            async def close(self) -> None:
+                self.closed = True
+
+        sockets: list[Any] = [_HangingOrBrokenWs(hang=True), _FakeCdpWebSocket()]
+        ws_iter = iter(sockets)
+
+        harness = BrowserHarness(
+            config=cfg,
+            safety_gate=gate,
+            http_client_factory=lambda: httpx.AsyncClient(
+                transport=_mock_cdp_transport(reachable=True)
+            ),
+            ws_factory=lambda _url: asyncio.sleep(0, result=next(ws_iter)),
+            cdp_timeout_s=0.05,
+            amber_countdown_s=0.0,
+        )
+
+        # First call times out -> clears dead self._ws and closes it
+        with pytest.raises(TimeoutError):
+            await harness.page_info()
+        assert sockets[0].closed is True
+
+        # Second call reconnects cleanly to fresh socket
+        res = await harness.page_info()
+        assert res.ok is True and res.output["title"] == "Example"
+
+        # Bounded headless exits fast if spawned process terminates immediately
+        class _DeadProc:
+            pid = 99991
+
+            def poll(self) -> int:
+                return 1
+
+        killed: list[int] = []
+        harness_dead = BrowserHarness(
+            config=cfg,
+            safety_gate=gate,
+            allow_bounded_headless=True,
+            rss_fn=lambda _p: 100.0,
+            kill_fn=lambda pid: killed.append(pid) or True,
+            which_fn=lambda name: "C:\\mock\\msedge.exe" if name == "msedge" else None,
+            popen_fn=lambda *_a, **_kw: _DeadProc(),
+            http_client_factory=lambda: httpx.AsyncClient(
+                transport=_mock_cdp_transport(reachable=False)
+            ),
+            amber_countdown_s=0.0,
+        )
+        with pytest.raises(BrowserCdpUnreachableError, match="exited early"):
+            await harness_dead.list_tabs()
+        assert killed == [99991]
     finally:
         mem.close()

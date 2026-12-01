@@ -6,7 +6,6 @@ import asyncio
 import json
 import logging
 import os
-import shutil
 import subprocess
 import tempfile
 import time
@@ -18,6 +17,7 @@ from urllib.parse import urlparse
 import httpx
 import websockets
 
+from sushi.body.os_primitives import resolve_safe_executable
 from sushi.body.safety import (
     DEFAULT_DESKTOP_APPROVAL_TTL_S,
     ExecutionRequest,
@@ -84,6 +84,7 @@ class BrowserHarness:
         popen_fn: Callable[..., Any] | None = None,
         clock: Callable[[], float] | None = None,
         amber_countdown_s: float = DEFAULT_AMBER_COUNTDOWN_S,
+        cdp_timeout_s: float = 15.0,
     ) -> None:
         self._config = config
         self._safety_gate = safety_gate
@@ -93,11 +94,12 @@ class BrowserHarness:
         self._ws_factory = ws_factory or _default_ws_factory
         self._rss_fn = rss_fn or process_tree_rss_mb
         self._kill_fn = kill_fn or kill_proc_tree
-        self._which = which_fn or shutil.which
+        self._which = which_fn
         self._popen = popen_fn or subprocess.Popen
         self._clock = clock or time.monotonic
         self._idle_ttl_s = float(config.bridge_idle_ttl_s)
         self._amber_countdown_s = amber_countdown_s
+        self._cdp_timeout_s = cdp_timeout_s
 
         self._ws: CdpWebSocketProtocol | None = None
         self._spawned_pid: int | None = None
@@ -132,7 +134,7 @@ class BrowserHarness:
 
     def _find_browser_binary(self) -> str:
         for name in _BROWSER_EXECUTABLES:
-            resolved = self._which(name)
+            resolved = resolve_safe_executable(name, which_fn=self._which)
             if resolved:
                 return resolved
         raise BrowserCdpUnreachableError(
@@ -173,6 +175,11 @@ class BrowserHarness:
             self._spawned_pid = int(proc.pid)
             deadline = self._clock() + 10.0
             while True:
+                if hasattr(proc, "poll") and proc.poll() is not None:
+                    raise BrowserCdpUnreachableError(
+                        self._cdp_url,
+                        f"Bounded headless process exited early (code={proc.poll()}).",
+                    )
                 try:
                     await self._probe_json("/json/version")
                     return
@@ -204,23 +211,47 @@ class BrowserHarness:
         self._last_used_at = self._clock()
         return self._ws
 
+    async def _reset_dead_ws(self, ws: CdpWebSocketProtocol) -> None:
+        if self._ws is ws:
+            self._ws = None
+        try:
+            await ws.close()
+        except Exception as exc:
+            logger.warning("browser_harness.ws_reset_close_failed err=%s", exc)
+
     async def _cdp_call(self, method: str, params: dict[str, Any] | None = None) -> Any:
         async with self._lock:
             ws = await self._ensure_ws()
             self._msg_id += 1
             msg_id = self._msg_id
-            await ws.send(json.dumps({"id": msg_id, "method": method, "params": params or {}}))
-            while True:
-                raw = await ws.recv()
-                text = raw.decode("utf-8") if isinstance(raw, bytes) else str(raw)
-                payload = json.loads(text)
-                if payload.get("id") != msg_id:
-                    continue
-                self._last_used_at = self._clock()
-                if "error" in payload:
-                    err = payload["error"]
-                    raise RuntimeError(f"CDP {method} failed: {err}")
-                return payload.get("result", {})
+            deadline = self._clock() + self._cdp_timeout_s
+            try:
+                await asyncio.wait_for(
+                    ws.send(json.dumps({"id": msg_id, "method": method, "params": params or {}})),
+                    timeout=self._cdp_timeout_s,
+                )
+                while True:
+                    remaining = deadline - self._clock()
+                    if remaining <= 0:
+                        raise TimeoutError(f"CDP {method} timed out after {self._cdp_timeout_s}s.")
+                    raw = await asyncio.wait_for(ws.recv(), timeout=remaining)
+                    text = raw.decode("utf-8") if isinstance(raw, bytes) else str(raw)
+                    payload = json.loads(text)
+                    if payload.get("id") != msg_id:
+                        continue
+                    self._last_used_at = self._clock()
+                    if "error" in payload:
+                        err = payload["error"]
+                        raise RuntimeError(f"CDP {method} failed: {err}")
+                    return payload.get("result", {})
+            except RuntimeError as exc:
+                if str(exc).startswith(f"CDP {method} failed:"):
+                    raise
+                await self._reset_dead_ws(ws)
+                raise
+            except Exception:
+                await self._reset_dead_ws(ws)
+                raise
 
     @asynccontextmanager
     async def bounded_session(self) -> AsyncIterator[BrowserHarness]:

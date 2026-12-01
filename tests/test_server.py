@@ -481,3 +481,58 @@ def test_create_app_rejects_banned_stt_model(tmp_path: Path) -> None:
     )
     with pytest.raises(BannedModelError):
         create_app(cfg)
+
+
+def test_server_broadcasts_expired_red_card_and_cancels_timers_on_shutdown(
+    tmp_path: Path,
+) -> None:
+    """Expired desktop Red cards broadcast approval_resolved; lifespan cancels active timers."""
+    import contextlib
+    import functools
+
+    from sushi.body.safety import ApprovalTimeoutError, ExecutionRequest
+
+    cfg_dir = tmp_path / "config"
+    data_dir = tmp_path / "data"
+    cfg_dir.mkdir(exist_ok=True)
+    (cfg_dir / "SOUL.md").write_text("You are Sushi.", encoding="utf-8")
+    (cfg_dir / "USER.md.template").write_text("Name: Tester", encoding="utf-8")
+
+    cfg = SushiConfig(
+        app_secret="super-secret-pin-123",
+        data_dir=data_dir,
+        config_dir=cfg_dir,
+    )
+    memory = MemoryStore(data_dir=data_dir, config_dir=cfg_dir)
+    app = create_app(cfg, memory=memory)
+
+    try:
+        with TestClient(app) as client, client.websocket_connect("/ws") as ws:
+            ws.send_json({"type": "auth", "secret": "super-secret-pin-123"})
+            ws.send_json(
+                {"type": "user_message", "session_id": "t1", "text": "set timer for 30 seconds"}
+            )
+            _ = ws.receive_json()  # assistant_chunk
+            _ = ws.receive_json()  # assistant_done
+            assert app.state.fast_path.timers.active_count == 1
+
+            portal = client.portal
+            assert portal is not None
+            with contextlib.suppress(ApprovalTimeoutError):
+                portal.call(
+                    functools.partial(
+                        app.state.safety_gate.gate_and_execute,
+                        ExecutionRequest("delete_file", 0, {"path": "z.txt"}),
+                        lambda: "never",
+                        ttl_seconds=0.02,
+                    )
+                )
+
+            req_ev = ws.receive_json()
+            res_ev = ws.receive_json()
+            assert req_ev["type"] == "approval_request"
+            assert res_ev["type"] == "approval_resolved"
+            assert res_ev["status"] == "expired"
+        assert app.state.fast_path.timers.active_count == 0
+    finally:
+        memory.close()

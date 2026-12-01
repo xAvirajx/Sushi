@@ -149,6 +149,7 @@ class SushiConfig:
     # Storage paths
     data_dir: Path = Path("data")
     config_dir: Path = Path("config")
+    env_file: str | None = None
 
     # Hybrid Cloudflare Relay (`SUSHI_MODE=hybrid` only)
     relay_url: str = ""
@@ -164,6 +165,7 @@ class SushiConfig:
     # Phase 2 Local Windows Body & Voice Wake
     voice_backend: str = "wispr"
     wispr_hotkey: str = "ctrl+win+space"
+    handy_path: str = ""
     browser_cdp_url: str = "http://127.0.0.1:9222"
     bridge_idle_ttl_s: int = 60
 
@@ -227,6 +229,17 @@ class SushiConfig:
             )
         if self.bridge_idle_ttl_s < 1:
             raise ConfigError("SUSHI_BRIDGE_IDLE_TTL_S must be >= 1.")
+        parsed_cdp = urlparse(self.browser_cdp_url)
+        cdp_host = (parsed_cdp.hostname or "").lower()
+        if parsed_cdp.scheme not in {"http", "https"} or cdp_host not in {
+            "127.0.0.1",
+            "localhost",
+            "::1",
+        }:
+            raise ConfigError(
+                "BROWSER_CDP_URL must be a loopback http(s) endpoint "
+                "(127.0.0.1, localhost, or ::1)."
+            )
 
         for model_value in (
             self.primary_model,
@@ -312,6 +325,7 @@ def load_config(
         ntfy_topic=get("NTFY_TOPIC", ""),
         data_dir=Path(get("SUSHI_DATA_DIR", "data")),
         config_dir=Path(get("SUSHI_CONFIG_DIR", "config")),
+        env_file=str(env_file) if env_file is not None else None,
         relay_url=get("SUSHI_RELAY_URL", "").rstrip("/"),
         relay_secret=get("SUSHI_RELAY_SECRET", ""),
         tailscale_hostname=get("TAILSCALE_HOSTNAME", "").rstrip("/"),
@@ -333,6 +347,7 @@ def load_config(
         ),
         voice_backend=get_alias("SUSHI_VOICE_BACKEND", "VOICE_BACKEND", "wispr").lower(),
         wispr_hotkey=get_alias("SUSHI_WISPR_HOTKEY", "WISPR_HOTKEY", "ctrl+win+space"),
+        handy_path=get("SUSHI_HANDY_PATH", ""),
         browser_cdp_url=get_alias(
             "SUSHI_BROWSER_CDP_URL", "BROWSER_CDP_URL", "http://127.0.0.1:9222"
         ).rstrip("/"),
