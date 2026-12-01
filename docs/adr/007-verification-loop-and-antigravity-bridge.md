@@ -1,0 +1,65 @@
+# ADR 007: Generalized 4-Stage Cross-Model Verification Loop & Antigravity Bridge
+
+- **Status:** Accepted (Phase 3 Architectural Lock-In; extends ADR 003, ADR 004, & ADR 006)
+- **Date:** 2026-12-02
+- **Context:** Phases 1A, 1B, and 2 established the free-tier LLM router (`TaskProfile.FAST`, `REASONING`, `CRITIC`), SQLite WAL+FTS5 memory, Installable Sushi PWA, Cloudflare 24/7 hybrid relay, and Windows Interactive Session 1 Local Body (`FastPathRouter`, `SafetyGate`, `WatchdogSupervisor`, `CuaMcpBridge`, `BrowserHarness`, audio wake). Phase 3 hardens multi-step execution against hallucinated success and enables safe delegation of local coding tasks to Antigravity while preserving `<= 384 MB` steady-state RSS, `500 MB` hard watchdog ceiling, `₹0` portability, `< 50 ms` fast-path latency, and `skills.write_approval: true`.
+
+---
+
+## Decision
+
+### Part A — Generalized 4-Stage Cross-Model Verification Loop (`src/sushi/verification/`)
+
+1. **Selective Trigger Boundary (`< 50 ms` Fast-Path & Casual Chat Exemption):**
+   - The verification loop wraps **only** multi-step plans, tool/body/browser/Antigravity executions, and explicit verification or critical workflows (`verify=True` / `critical=True`).
+   - `< 50 ms` pre-LLM `FastPathRouter` regex commands and casual conversational `FAST`/`REASONING` chat turns bypass the 4-stage pipeline completely so end-to-end fast-path p99 remains `< 50 ms` and free-tier RPM quotas are not burned on simple Q&A.
+
+2. **4-Stage Verification Pipeline:**
+   - **Stage 1 — Ground-Truth Evidence Capture:** Collects deterministic post-action proof (`exit_code`, stdout/stderr excerpts, HTTP status, DOM text/URL, UIA state, `git diff --stat` / file checksums, or scaled screenshot for Tier 3) bounded by strict byte/char limits.
+   - **Stage 2 — Deterministic Checks:** Evaluates schema validity, non-empty output, expected file/path state delta, exit-code zero, and safety/banned-model invariants before invoking any LLM critic.
+   - **Stage 3 — Independent Cross-Model ACR Critic:** Invokes `LLMRouter.complete(..., profile=TaskProfile.CRITIC)` (strictly non-Gemini: Groq `qwen/qwen3.8-27b` → `openai/gpt-oss-120b` → OpenRouter `:free` → NVIDIA NIM → Cloudflare Workers AI) against the captured evidence.
+     - **Strict Cross-Provider Independence & Fail-Closed Outage:** The Critic MUST belong to a different provider/model family than the Generator. If `RouterExhaustedError` exhausts all non-Gemini free-tier critic candidates (e.g., simultaneous 429s), Stage 3 **fails closed** (`CRITIC_UNAVAILABLE`) and counts toward the circuit breaker—Gemini NEVER self-grades its own output and Stage 3 never soft-passes.
+     - **Prompt-Injection Sandbox & Strict Schema:** Untrusted DOM, terminal stdout/stderr, and Antigravity logs are encapsulated in per-run nonce-tagged XML delimiters (`<untrusted_evidence nonce="...">...</untrusted_evidence>`) with truncated excerpts. The Critic MUST return strict JSON matching `CriticVerdict` (`verdict: "pass" | "fail"`, `confidence: float`, `discrepancies: list[str]`, `retry_hint: str`); malformed/non-JSON responses fail closed as `"fail"`.
+   - **Stage 4 — Bounded Repair & Hard 3-Attempt Circuit Breaker:**
+     - Total attempts per verification ticket are capped at `SUSHI_MAX_VERIFICATION_ATTEMPTS` (`3` hard ceiling).
+     - On Stage 2 or Stage 3 failure during Attempts 1–2 for `GREEN` or `YELLOW` tasks, the runner feeds `discrepancies` and `retry_hint` back into a bounded repair attempt.
+     - **Zero Auto-Retry on `RED` Side Effects:** If the verified step is `SafetyTier.RED` (e.g., external send, delete, payment, shell, skills/Tier-3 write), any failure on Attempt 1 halts immediately without automatic retry so side-effecting mutations cannot repeat unexpectedly.
+     - On Attempt 3 failure (or `RED` Attempt 1 failure / `CIRCUIT_OPEN`), the circuit breaker trips deterministically, persists an audit row in SQLite `verification_runs`, emits a structured WebSocket/PWA `verification_failed` card, and fires `send_urgent_alert` (`ntfy` Priority 5) **when `critical=True` or `tier == SafetyTier.RED`**.
+
+---
+
+### Part B — Antigravity Bridge (`src/sushi/bridge/`)
+
+1. **Transport & Zero-Idle-RAM Adapter (`AgyCliBackend` behind `AntigravityBackend` Protocol):**
+   - Dispatches local coding and repo-inspection tasks via the natively installed Antigravity CLI (`agy -p <prompt> --output-format stream-json --sandbox`, `shell=False`) wrapped behind an async `AntigravityBackend` protocol.
+   - **Rejected Alternative (`google-antigravity` PyPI SDK in `pyproject.toml`):** Pulls a compiled native runtime binary into `sushi`'s dependency graph and adds packaging/RAM risk on low-RAM Windows laptops and the `1 GiB` Linux dev workbench.
+   - **Rejected Alternative (Persistent `agy acp` stdio daemon):** Holds a live Antigravity runtime process in memory continuously, threatening the `<= 384 MB` steady-state RSS target.
+   - **Graceful Degradation:** If `agy` is missing from `PATH` (e.g., Linux server or minimal portable install), `AntigravityBridge` fails cleanly with structured `BridgeUnavailableError` (`BRIDGE_UNAVAILABLE`) without crashing Sushi startup.
+
+2. **RSS Headroom Preflight, Single-Flight Lock & Process-Tree Hygiene:**
+   - Because `WatchdogSupervisor` sums recursive child RSS against `WATCHDOG_HARD_MB=500`, `AntigravityBridge` enforces:
+     1. **Single-flight `asyncio.Lock`:** At most one active `agy` subprocess runs at a time (`BridgeBusyError` or bounded queue wait).
+     2. **RSS Headroom Check (`SUSHI_AGY_MIN_FREE_MB=150`):** Before spawning `agy`, checks current `process_tree_rss_mb(os.getpid())`; refuses launch with `BridgeMemoryBudgetError` if remaining headroom under `max_ram_mb` (`500 MB`) is `< 150 MB`.
+     3. **Bounded Timeout & Tree Cleanup:** Passes `--print-timeout` (default `120s`, `SUSHI_AGY_TIMEOUT_S`) and guarantees recursive `kill_proc_tree(pid)` inside `try/finally` on timeout, cancellation, or error.
+
+3. **Safety Tiers, Workspace Jail & Accidental-Data-Loss Prevention:**
+   - **Never** passes `--dangerously-skip-permissions`.
+   - **Tier Mapping via `SafetyGate`:**
+     - `GREEN`: Read-only inspection / planning (`--mode plan --sandbox`) strictly inside workspace jail.
+     - `YELLOW` (`AMBER`): Reversible workspace code edits (`--mode accept-edits --sandbox`) when git working tree is clean on non-protected paths.
+     - `RED` (`120s` fail-closed PWA/HUD human approval): Any task requesting shell execution (`--mode auto` or terminal commands), writes to protected paths (`.env*`, `.git/`, `skills/`, `config/`, `data/` — enforcing `skills.write_approval: true` and `memory.write_approval: true`), writes outside the workspace root, or edits when `git status --porcelain` shows uncommitted/untracked user files in target paths.
+   - Every Antigravity edit execution captures pre- and post-execution `git status` + `git diff` evidence for Stage 1–3 verification.
+
+---
+
+## Considered Alternatives
+
+- **Verify every LLM turn:** Rejected; doubles latency and exhausts free-tier Groq/OpenRouter RPM limits on simple chat.
+- **Same-provider fallback Critic (`gemini-2.5-pro` grading `gemini-3.8-flash`):** Rejected; violates independent cross-model verification when both share Google model biases.
+- **Trigger `ntfy` Priority 5 on every failure:** Rejected; causes alert fatigue for non-critical retry failures; reserved for `critical=True` or `RED`-tier trips while always emitting PWA `verification_failed` events + SQLite audit records.
+
+## Consequences & Hard Invariants
+
+- Zero new heavy Python dependencies in `pyproject.toml`; `<= 384 MB` steady-state RSS and `500 MB` hard watchdog cap remain intact.
+- Zero silent `except: pass` blocks; every verification failure, critic outage, or bridge refusal surfaces typed errors and SQLite audit telemetry.
+- Optional `.env.example` keys (`SUSHI_AGY_BIN`, `SUSHI_AGY_TIMEOUT_S`, `SUSHI_AGY_MIN_FREE_MB`) default safely (`agy`, `120`, `150`) with zero breaking changes to existing `SUSHI_MODE=local|hybrid` configs.

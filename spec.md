@@ -121,29 +121,46 @@ Project Sushi is a forever-free, open-source portable personal AI agent combinin
 
 ---
 
-## Phase 3 — Generalized 4-Stage Verification Loop & Antigravity Bridge
+## Phase 3 — Generalized 4-Stage Verification Loop & Antigravity Bridge (`IN PROGRESS — SPEC LOCKED`)
 
 ### Functional Requirements
-1. **4-Stage Verification Pipeline (`src/sushi/verification/`):**
-   - Stage 1: Ground-truth evidence capture (exit codes, DOM snapshot, UIA tree, file diff, screenshot if Tier 3).
-   - Stage 2: Deterministic checks (schema, path existence, hash/regex assertions).
-   - Stage 3: Independent Cross-Model ACR Critic (`qwen/qwen3.8-27b` or `openai/gpt-oss-120b` when primary is Gemini).
-   - Stage 4: Hard 3-attempt circuit breaker halting retries and escalating via WhatsApp/HUD + urgent alert if critical.
-2. **Antigravity Bridge:**
-   - Allows Sushi to dispatch or inspect local coding tasks cleanly while respecting `skills.write_approval: true`.
+1. **Selective Verification Trigger & `< 50 ms` Fast-Path Exemption:**
+   - The 4-stage pipeline (`src/sushi/verification/`) wraps multi-step plans, Tier 0–3 tool/browser/desktop actions, Antigravity Bridge dispatches, and explicit verification or critical workflows (`verify=True` / `critical=True`).
+   - `< 50 ms` pre-LLM `FastPathRouter` regex commands and casual conversational `FAST`/`REASONING` turns bypass verification completely so fast-path p99 remains `< 50 ms` and free-tier quotas are preserved.
+2. **Generalized 4-Stage Verification Pipeline (`src/sushi/verification/`):**
+   - **Stage 1 (Evidence Capture):** Collects bounded deterministic proof (`exit_code`, truncated stdout/stderr, HTTP status, DOM text/URL, UIA snapshot, `git status`/`git diff --stat`, SHA-256 checksums, or scaled screenshot for Tier 3).
+   - **Stage 2 (Deterministic Checks):** Validates expected exit code, non-empty output, JSON/Pydantic schema, workspace path existence/bounds, and banned-model/safety invariants before calling any Critic LLM.
+   - **Stage 3 (Independent Cross-Model ACR Critic):** Calls `LLMRouter.complete(..., profile=TaskProfile.CRITIC)` (strictly non-Gemini: Groq `qwen/qwen3.8-27b` → `openai/gpt-oss-120b` → OpenRouter `:free` → NVIDIA NIM → Cloudflare Workers AI) with evidence fenced inside per-run nonce-delimited `<untrusted_evidence nonce="...">` XML tags. Enforces strict JSON `CriticVerdict` (`verdict`, `confidence`, `discrepancies`, `retry_hint`). Malformed JSON or `RouterExhaustedError` **fails closed** (Gemini never self-grades; Stage 3 never soft-passes).
+   - **Stage 4 (Bounded Repair & Hard 3-Attempt Circuit Breaker):** Caps total attempts at `SUSHI_MAX_VERIFICATION_ATTEMPTS` (`3`). Allows bounded repair retries (Attempts 1–2) using critic feedback for `SafetyTier.GREEN` and `SafetyTier.YELLOW` tasks **only**; `SafetyTier.RED` side-effecting tasks **never auto-retry** (halt immediately on Attempt 1 failure). On circuit-breaker trip: persists audit record to SQLite `verification_runs` (leaving Tier-3 Markdown `memory.write_approval=true` untouched), emits WebSocket/PWA `verification_failed`, and triggers `send_urgent_alert` (`ntfy` Priority 5) **when `critical=True` or `tier == SafetyTier.RED`**.
+3. **Antigravity Bridge (`src/sushi/bridge/`):**
+   - **CLI Subprocess Adapter:** Dispatches headless tasks via `agy -p <prompt> --output-format stream-json --sandbox` (`shell=False`, zero new PyPI runtime binary in `pyproject.toml`, zero idle RSS overhead) behind an async `AntigravityBackend` protocol. Never passes `--dangerously-skip-permissions`. Missing `agy` binary raises structured `BridgeUnavailableError`.
+   - **RAM, Single-Flight & Process-Tree Guardrails:** Enforces an `asyncio.Lock` (single active `agy` child), pre-spawn RSS headroom check (`>= SUSHI_AGY_MIN_FREE_MB=150` free under `WATCHDOG_HARD_MB=500` via `process_tree_rss_mb()`), bounded `--print-timeout` (`SUSHI_AGY_TIMEOUT_S=120`), and recursive `kill_proc_tree()` cleanup in `try/finally` on timeout/cancellation.
+   - **SafetyGate Tiers & Accidental-Data-Loss Prevention:**
+     - `GREEN`: Read-only inspection / planning (`--mode plan --sandbox`) jailed to workspace root.
+     - `YELLOW`: Reversible workspace code edits (`--mode accept-edits --sandbox`) on clean git paths outside protected directories.
+     - `RED` (`120s` fail-closed approval): Shell execution (`--mode auto` / terminal), writes to protected paths (`.env*`, `.git/`, `skills/`, `config/`, `data/` — preserving `skills.write_approval=True` & `memory.write_approval=True`), writes outside workspace root, or edits when `git status --porcelain` shows dirty/untracked user files in target paths. Captures pre/post `git diff` evidence for Stage 1–3 verification.
 
-### Acceptance Gate
-- Circuit breaker trips deterministically on attempt 3 with structured failure report; cross-model critic rejects fabricated success in adversarial tests.
+### Non-Functional Requirements & Acceptance Gate
+- **RSS & Latency:** Steady-state Sushi RSS remains `<= 384 MB` (`< 500 MB` hard cap; zero `torch`, zero idle bridge RAM); `FastPathRouter` p99 remains `< 50 ms` with verification enabled.
+- **Test & Static Gates:** `uv run pytest` (`>= 85%` coverage across `src/sushi/verification/` and `src/sushi/bridge/`), `uv run ruff check .`, and `uv run mypy src` (`--strict`) pass offline with deterministic mocks and zero silent `except: pass`.
+- **Adversarial & Circuit-Breaker Proof:** Circuit breaker trips deterministically on Attempt 3 (`GREEN`/`YELLOW`) and Attempt 1 (`RED`); Cross-Model Critic rejects fabricated success, malformed Critic JSON, prompt-injected evidence strings, and `RouterExhaustedError` fail-closed; Antigravity Bridge rejects protected-path / dirty-tree edits without `RED` approval and cleans up timed-out child trees.
+
+### Explicit Phase 4 Exclusions (Out of Scope for Phase 3)
+- `deploy/byo-linux/` `systemd` units & Tailscale/Cloudflare `SUSHI_MODE=split` deployment guide.
+- Continuous 72-hour Windows 11 RAM/stability soak & chaos verification suite.
+- Post-Core Polish Backlog: PWA Red-tier approval card UI redesign and live HP EliteBook mic double-clap AGC tuning.
 
 ---
 
-## Phase 4 — Hardening, BYO Linux Split Bundle & 72h Soak Test
+## Phase 4 — Hardening, BYO Linux Split Bundle & 72h Soak Test (`PENDING`)
 
 ### Functional Requirements
 1. **BYO Linux Split Bundle (`deploy/byo-linux/`):**
    - Provider-agnostic `systemd` unit files + Tailscale/Cloudflare tunnel guide for `SUSHI_MODE=split` (Oracle Always Free, Raspberry Pi, spare Termux Android).
 2. **72-Hour Soak & Chaos Verification:**
    - Continuous 72-hour run on Windows 11 laptop simulating sleep/wake, webhook bursts, LLM provider 429s, and GUI tasks.
+3. **Post-Core Polish Backlog:**
+   - PWA Red-tier `[Approve]`/`[Deny]` card rendering & UI polish; real-hardware HP EliteBook mic double-clap calibration.
 
 ### Acceptance Gate
 - Zero unhandled exceptions or silent `except: pass`.

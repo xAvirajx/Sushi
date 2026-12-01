@@ -1,7 +1,7 @@
 # Project Sushi (`sushi`) — Implementation Progress
 
-**Current Active Phase:** Phase 2 — Local Windows Body, Wake/Wispr & 4-Tier GUI Pyramid (`[x]` Complete)
-**Next Action (`NEXT`):** `Phase 3 — Gate 0 (Context Boot & Recon) → Gate 3 (Plan & Eng Review): 4-Stage Cross-Model Verification Loop & Antigravity SDK Bridge`
+**Current Active Phase:** Phase 3 — Generalized 4-Stage Verification Loop & Antigravity Bridge (`[ ]` In Progress — Gates 0–3 Locked)
+**Next Action (`NEXT`):** `Phase 3 — Gate 4A (Chat 2, Slices 1–3): 4-Stage Cross-Model Verification Loop (models, evidence sandbox, Stage 2 checks, non-Gemini TaskProfile.CRITIC, 3-attempt circuit breaker, and selective server integration)`
 
 ---
 
@@ -59,10 +59,15 @@
 
 ---
 
-## Phase 3 — Generalized 4-Stage Verification Loop & Antigravity Bridge (`[ ]` Pending)
-- [ ] Ground-truth evidence collector + deterministic assertion engine (`src/sushi/verification/`)
-- [ ] Cross-Model ACR Critic (`qwen/qwen3.8-27b` / `openai/gpt-oss-120b`) + hard 3-attempt circuit breaker
-- [ ] Antigravity task bridge respecting `skills.write_approval: true`
+## Phase 3 — Generalized 4-Stage Verification Loop & Antigravity Bridge (`[ ]` In Progress)
+- [x] Gate 0 — Context Boot & Recon (baseline `138 passed`, `ruff`/`mypy --strict` clean, `agy.exe` CLI discovered on PATH)
+- [x] Gate 1 — Relentless Design Grill (Rounds 1–3 resolved 10 architectural forks across transport, selective verification, strict non-Gemini critic, `SafetyGate` tiers, RSS headroom, nonce evidence sandbox, git dirty-tree guard, and Phase 4 exclusions)
+- [x] Gate 2 — Locked `docs/adr/007-verification-loop-and-antigravity-bridge.md`, `spec.md`, `design.md`, `GLOSSARY.md`, `.env.example`
+- [x] Gate 3 — Vertical-slice `plan.md` & `tasks.md` (`speckit-analyze` + `gstack-plan-eng-review` passed; Gate 4A Slices 1–3, Gate 4B Slices 4–6)
+- [ ] Gate 4A (Chat 2: Slices 1–3) — `src/sushi/verification/` (`models.py`, `evidence.py`, `checks.py`, `critic.py`, `pipeline.py`), SQLite `verification_runs`, WS `verification_failed` & selective chat hook
+- [ ] Gate 4B (Chat 3: Slices 4–6) — `src/sushi/bridge/` (`models.py`, `safety_guard.py`, `antigravity.py`), `scripts/verify_phase3.py` & Graphify refresh
+- [ ] Gate 5 (ACR) & Gate 6 (Closure) — Adversarial audit, `< 50 ms` fast-path non-regression, `<= 384 MB` RSS verification, and atomic commit on `main`
+- [x] **NEXT:** `Phase 3 — Gate 4A (Chat 2, Slices 1–3): 4-Stage Cross-Model Verification Loop`
 
 ---
 

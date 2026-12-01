@@ -310,3 +310,89 @@ stateDiagram-v2
 - `BROWSER_CDP_URL=http://127.0.0.1:9222` (attach-only Chrome/Edge CDP endpoint)
 - `WISPR_HOTKEY=ctrl+win+space` (canonical Phase 2 alias for `SUSHI_WISPR_HOTKEY`)
 - `SUSHI_BRIDGE_IDLE_TTL_S=60` (idle reap TTL for lazy Tier 1/2 child bridges)
+
+---
+
+## 10. Phase 3 Verification Pipeline & Antigravity Bridge Contracts
+
+Per [ADR 007](docs/adr/007-verification-loop-and-antigravity-bridge.md), Phase 3 adds the generalized 4-stage cross-model verification loop and the `agy` CLI Antigravity bridge, strictly typed (`mypy --strict`, `ruff` clean), with **zero silent `except: pass`** blocks and **zero impact** on `< 50 ms` `FastPathRouter` latency.
+
+### Module Boundaries (`src/sushi/verification/` & `src/sushi/bridge/`)
+```text
+src/sushi/verification/
+├── __init__.py       # Public exports (VerificationPipeline, VerificationSpec, VerificationResult, ...)
+├── models.py         # Typed dataclasses/enums (VerificationSpec, EvidenceBundle, CriticVerdict, VerificationResult)
+├── evidence.py       # Stage 1: bounded evidence capture + nonce-delimited untrusted XML sandbox
+├── checks.py         # Stage 2: deterministic exit-code, schema, path-delta, and safety/ban checks
+├── critic.py         # Stage 3: strict non-Gemini TaskProfile.CRITIC caller + strict JSON CriticVerdict parser
+└── pipeline.py       # Stage 4: bounded repair (GREEN/YELLOW <= 3, RED = 1), SQLite audit, WS & ntfy escalation
+
+src/sushi/bridge/
+├── __init__.py       # Public exports (AntigravityBridge, AgyCliBackend, AntigravityBackend, ...)
+├── models.py         # DelegationMode, DelegationRequest, DelegationResult, BridgeEvent, structured errors
+├── safety_guard.py   # Workspace jail, protected-path denylist, git status dirty-tree & diff baseline checks
+└── antigravity.py    # AntigravityBackend Protocol, AgyCliBackend (agy -p stream-json, shell=False), RSS headroom & tree kill
+```
+
+### Typed Data Models & Error Contracts
+- **Verification Models (`src/sushi/verification/models.py`):**
+  - `VerificationStatus(StrEnum)`: `"passed" | "failed" | "circuit_open" | "critic_unavailable"`
+  - `VerificationSpec`: `task_id: str`, `session_id: str`, `goal: str`, `safety_tier: SafetyTier`, `critical: bool = False`, `max_attempts: int = 3` (clamped `1..3`), `expected_paths: tuple[Path, ...] = ()`, `required_exit_code: int | None = 0`, `output_schema: dict[str, Any] | None = None`, `generator_provider: str = "gemini"`
+  - `EvidenceBundle`: `attempt: int`, `exit_code: int | None`, `stdout_excerpt: str`, `stderr_excerpt: str`, `http_status: int | None`, `dom_excerpt: str`, `uia_excerpt: str`, `git_diff_stat: str`, `file_hashes: dict[str, str]`, `screenshot_ref: str | None`, `captured_at: str` (all excerpts deterministically truncated to bounded chars).
+  - `DeterministicCheckResult`: `ok: bool`, `failed_checks: tuple[str, ...]`, `details: dict[str, Any]`
+  - `CriticVerdict`: `verdict: Literal["pass", "fail"]`, `confidence: float` (`0.0..1.0`), `discrepancies: tuple[str, ...]`, `retry_hint: str`, `critic_provider: str`, `critic_model: str`
+  - `VerificationResult`: `ok: bool`, `status: VerificationStatus`, `attempts_used: int`, `evidence: EvidenceBundle`, `deterministic: DeterministicCheckResult`, `critic: CriticVerdict | None`, `escalated: bool`, `audit_id: int | None`
+- **Antigravity Bridge Models (`src/sushi/bridge/models.py`):**
+  - `DelegationMode(StrEnum)`: `"plan" | "accept_edits"` (maps to `--mode plan` | `--mode accept-edits`; `--mode auto` / `--dangerously-skip-permissions` never emitted autonomously)
+  - `DelegationRequest`: `prompt: str`, `workspace_root: Path`, `mode: DelegationMode = DelegationMode.PLAN`, `target_paths: tuple[Path, ...] = ()`, `timeout_s: float = 120.0`, `session_id: str = "default"`, `critical: bool = False`
+  - `DelegationResult`: `ok: bool`, `exit_code: int`, `mode: DelegationMode`, `safety_tier: SafetyTier`, `summary: str`, `events: tuple[dict[str, Any], ...]`, `pre_git_status: str`, `post_git_diff_stat: str`, `latency_ms: float`, `error_code: str | None = None`
+- **Structured Exceptions (Zero Silent Catches):**
+  - `VerificationCircuitOpenError` (`VERIFICATION_CIRCUIT_OPEN`)
+  - `CriticUnavailableError` (`CRITIC_UNAVAILABLE` — raised/recorded when `TaskProfile.CRITIC` hits `RouterExhaustedError` or violates cross-provider independence)
+  - `BridgeUnavailableError` (`BRIDGE_UNAVAILABLE` — `agy` binary missing or unexecutable)
+  - `BridgeBusyError` (`BRIDGE_BUSY` — single-flight lock contention timeout)
+  - `BridgeMemoryBudgetError` (`BRIDGE_MEMORY_BUDGET_EXCEEDED` — free headroom under `WATCHDOG_HARD_MB=500` `< SUSHI_AGY_MIN_FREE_MB`)
+  - `BridgeSafetyError` (`BRIDGE_SAFETY_VIOLATION` — workspace escape or denied `RED` approval)
+  - `BridgeTimeoutError` (`BRIDGE_TIMEOUT` — `--print-timeout` exceeded; triggers recursive `kill_proc_tree()`)
+
+### 4-Stage Pipeline & Antigravity Bridge Sequence
+```mermaid
+sequenceDiagram
+    participant Caller as Agent / Bridge Caller
+    participant SG as SafetyGate
+    participant VP as VerificationPipeline
+    participant CR as LLMRouter (CRITIC)
+    participant DB as MemoryStore + PWA/ntfy
+
+    Caller->>SG: classify & approve (RED=120s human gate)
+    loop Attempt 1..max (RED max=1, GREEN/YELLOW max=3)
+        Caller->>VP: execute step + capture EvidenceBundle (Stage 1)
+        VP->>VP: run DeterministicChecks (Stage 2)
+        alt Stage 2 fails
+            VP->>VP: record discrepancies & retry_hint
+        else Stage 2 passes
+            VP->>CR: complete(nonce-fenced evidence, TaskProfile.CRITIC) (Stage 3)
+            alt RouterExhaustedError or malformed JSON
+                VP-->>VP: fail closed (CRITIC_UNAVAILABLE / fail)
+            else CriticVerdict == pass
+                VP->>DB: insert verification_runs (status=passed)
+                VP-->>Caller: VerificationResult(ok=True)
+            end
+        end
+    end
+    Note over VP,DB: Stage 4 Circuit Breaker trips (Attempt 3 or RED Attempt 1)
+    VP->>DB: insert verification_runs + emit WS verification_failed
+    opt critical=True or safety_tier == RED
+        VP->>DB: send_urgent_alert (ntfy Priority 5)
+    end
+```
+
+### SQLite Audit Table, WebSocket Event & `.env.example` Additions
+- **`MemoryStore` (`src/sushi/core/memory.py`):** Adds `verification_runs` table (`id`, `task_id`, `session_id`, `safety_tier`, `attempts_used`, `status`, `critic_provider`, `critic_model`, `discrepancies_json`, `evidence_hash`, `created_at`) — written automatically without touching Tier-3 Markdown files (`memory.write_approval=True` preserved).
+- **WebSocket Envelope (`src/sushi/server/app.py`):** Adds Server → Client event:
+  - `{"type": "verification_failed", "task_id": "...", "session_id": "...", "status": "circuit_open"|"critic_unavailable", "attempts_used": 3, "safety_tier": "green"|"yellow"|"red", "discrepancies": [...], "escalated_ntfy": true|false}`
+- **Phase 3 Environment Variables (`.env.example`):**
+  - `SUSHI_MAX_VERIFICATION_ATTEMPTS=3` (already present; hard-capped `<= 3`)
+  - `SUSHI_AGY_BIN=agy` (Antigravity CLI executable name/path; resolved via safe `PATH` lookup)
+  - `SUSHI_AGY_TIMEOUT_S=120` (default per-task subprocess timeout)
+  - `SUSHI_AGY_MIN_FREE_MB=150` (minimum RSS headroom required under `WATCHDOG_HARD_MB=500` before spawning `agy`)

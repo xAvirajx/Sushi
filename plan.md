@@ -1,8 +1,8 @@
-# Phase 2 Implementation Plan — Local Windows Body, Wake/Wispr & 4-Tier GUI Pyramid
+# Phase 3 Implementation Plan — Generalized 4-Stage Cross-Model Verification Loop & Antigravity Bridge
 
-**Spec & Contract Sources:** [ADR 006](docs/adr/006-local-windows-body-and-voice.md) · [spec.md](spec.md) · [design.md](design.md) · [constitution.md](.specify/memory/constitution.md)
-**Baseline:** Phase 1B Complete (`88 passed`, `<= 67.43 MB` RSS, `SUSHI_MODE=local|hybrid` verified)
-**Execution Split:** **Part A (Chat 2: Slices 1–3)** and **Part B (Chat 3: Slices 4–7)**, strict Red-first TDD.
+**Spec & Contract Sources:** [ADR 007](docs/adr/007-verification-loop-and-antigravity-bridge.md) · [spec.md](spec.md) · [design.md](design.md) · [constitution.md](.specify/memory/constitution.md)
+**Baseline:** Phase 2 Complete (`138 passed`, `ruff` + `mypy --strict` clean, `0.312 ms` fast-path p99, `118.55 MB` live RSS `<= 384 MB`)
+**Execution Split:** **Gate 4A (Chat 2: Slices 1–3 — Verification Loop)** and **Gate 4B (Chat 3: Slices 4–6 — Antigravity Bridge & E2E Gate)**, strict Red-first TDD. Splitting prevents context bloat while keeping every slice independently testable and commit-ready.
 
 ---
 
@@ -10,58 +10,51 @@
 
 ```mermaid
 flowchart TD
-    Cfg["Phase 1 Core: config.py + memory.py + urgent_alerts.py + server/app.py"]
-    S1["Slice 1: body/safety.py + body/os_primitives.py"]
-    S2["Slice 2: body/fast_path.py (wired before LLM in _stream_chat_turn)"]
-    S3["Slice 3: body/watchdog.py (outer 384/500 MB tree supervisor + ntfy P5)"]
-    S4["Slice 4: body/cua_mcp.py (Windows-MCP + Cua Driver lazy adapter)"]
-    S5["Slice 5: body/browser_harness.py (attach-only CDP + bounded cleanup)"]
-    S6["Slice 6: voice/clap_vad.py + voice/wispr_bridge.py (DSP + ONNX VAD + Wispr/Groq)"]
-    S7["Slice 7: scripts/verify_phase2.py + scripts/install_session1_task.ps1"]
+    Core["Existing Core: config.py + router.py + memory.py + safety.py + watchdog.py + urgent_alerts.py + server/app.py"]
+    S1["Slice 1: config.py Phase 3 fields + memory.py verification_runs + verification/{models,evidence}.py"]
+    S2["Slice 2: verification/checks.py + verification/critic.py (strict non-Gemini TaskProfile.CRITIC)"]
+    S3["Slice 3: verification/pipeline.py + server/app.py verification_failed WS & selective hook"]
+    S4["Slice 4: bridge/models.py + bridge/safety_guard.py (workspace jail, protected paths, git dirty-tree)"]
+    S5["Slice 5: bridge/antigravity.py (AgyCliBackend shell=False, RSS preflight, kill_proc_tree) + integration"]
+    S6["Slice 6: scripts/verify_phase3.py + fast-path <50ms benchmark + Graphify refresh"]
 
-    Cfg --> S1
+    Core --> S1
     S1 --> S2
-    S1 --> S3
-    S1 --> S4
-    S1 --> S5
-    S2 --> S6
-    S3 --> S7
-    S4 --> S7
-    S5 --> S7
-    S6 --> S7
+    S2 --> S3
+    Core --> S4
+    S4 --> S5
+    S3 --> S5
+    S3 --> S6
+    S5 --> S6
 ```
 
 ---
 
-## `gstack-plan-eng-review` & `speckit-analyze` Findings (Baked Into Slices)
+## `speckit-analyze` & `gstack-plan-eng-review` Audit Findings (Baked Into Slices)
 
-1. **Package Layout Reconciliation (`src/sushi/body/` & `src/sushi/voice/`):**
-   - Reconciled `ADR-006`, `spec.md`, and `design.md` onto `src/sushi/body/` (`safety.py`, `os_primitives.py`, `fast_path.py`, `watchdog.py`, `cua_mcp.py`, `browser_harness.py`) and `src/sushi/voice/` (`clap_vad.py`, `wispr_bridge.py`), superseding the empty Phase 0 `src/sushi/local_body/` placeholder. Zero spec-vs-tasks drift.
-2. **Non-Blocking Async Red-Tier Gate (`SafetyGate` ↔ `MemoryStore` + PWA `/ws`):**
-   - `SafetyGate.gate_and_execute()` persists `pending_approvals` (`ttl_seconds=120`) in `MemoryStore`, broadcasts `approval_request` over `/ws` (plus optional Windows toast), and suspends via an in-memory `asyncio.Event` keyed by `request_id` (cleaned up in `finally:`) rather than busy-polling SQLite. Timeout marks the row `expired` and raises `ApprovalTimeoutError` (fail-closed `deny`).
-3. **Single Fast-Path Hook Ahead of LLM (`_stream_chat_turn()` & `wispr_bridge.py`):**
-   - `try_fast_path()` runs once before `llm_router.stream()` inside `_stream_chat_turn()` (`src/sushi/server/app.py`, serving both `/ws` and `POST /api/chat`) and inside `wispr_bridge.py` (`handle_dictated_text`). Mutating fast-path intents log synchronously to `audit_log` and trigger a non-blocking toast so p99 latency stays `< 50 ms`.
-4. **Outer-Process Watchdog Supervisor (Eliminates Self-OOM Hang):**
-   - `src/sushi/body/watchdog.py` runs as a tiny outer supervisor (`< 25 MiB` own RSS) monitoring the `sushi start` child tree every `5s`:
-     - `>= WATCHDOG_SOFT_MB` (`384 MB`): calls the idle-bridge reaper / soft-prune hook + logs `WARNING`.
-     - `>= WATCHDOG_HARD_MB` (`500 MB`) for `2` consecutive polls (`10s` hysteresis): `terminate()` → `2s` → `kill()` process tree, fires `send_urgent_alert()` (`ntfy` Priority 5), and restarts with `2s`/`4s`/`8s` backoff capped at `5` restarts in `10 min` (`CIRCUIT_OPEN` halt).
-5. **No-Leak Browser & Lazy Tier 2 Bridge Lifecycle (`0 MiB` Idle):**
-   - `browser_harness.py` defaults strictly to attach-only CDP (`BROWSER_CDP_URL=http://127.0.0.1:9222`, raising `BrowserCdpUnreachableError` if absent). Any explicit `allow_bounded_headless=True` call verifies `(current_rss + 220 MB) < WATCHDOG_HARD_MB` first and wraps execution in `try/finally` tree termination (`60s` idle reap).
-   - `cua_mcp.py` spawns `windows-mcp` / `cua-driver` lazily on first Tier 2 call and reaps after `SUSHI_BRIDGE_IDLE_TTL_S` (`60s`) idle.
-6. **Zero-PyTorch Audio Wake Stack (`~45 MiB` Total):**
-   - `clap_vad.py` uses `sounddevice` (`16 kHz` `int16`, `512`-sample frames) + `onnxruntime` (`intra_op_num_threads=1`, `inter_op_num_threads=1`, `silero_vad.onnx` `~1.8 MB`) + `numpy` — **zero `torch` or `torchaudio`**.
-   - Windows-only packages (`pycaw`, `comtypes`) carry `; sys_platform == 'win32'` markers in `pyproject.toml` so Linux `azure-eastasia` dev sync never breaks.
+1. **Zero Spec-vs-Tasks Drift:**
+   - All module paths (`src/sushi/verification/{__init__,models,evidence,checks,critic,pipeline}.py` and `src/sushi/bridge/{__init__,models,safety_guard,antigravity}.py`), SQLite `verification_runs` table, WS `verification_failed` event, env keys (`SUSHI_AGY_BIN`, `SUSHI_AGY_TIMEOUT_S`, `SUSHI_AGY_MIN_FREE_MB`), and Phase 4 exclusions align 1:1 across `ADR 007`, `spec.md`, `design.md`, `plan.md`, and `tasks.md`.
+2. **Cross-Provider Self-Grading Guard (Stage 3):**
+   - `critic.py` validates that the selected Critic `(provider, model)` never matches the Generator's `(provider, model)` (and enforces `TaskProfile.CRITIC` strictly non-Gemini + `validate_model_allowed()`). If `RouterExhaustedError` exhausts all non-Gemini free-tier candidates, Stage 3 fails closed (`VerificationStatus.CRITIC_UNAVAILABLE`) without Gemini self-grading.
+3. **Nonce-Hardened Prompt-Injection Sandbox (Stage 1 → Stage 3):**
+   - `evidence.py` generates a per-run `secrets.token_hex(8)` nonce, neutralizes any literal `</untrusted_evidence` tags inside captured stdout/stderr/DOM/UIA/diff strings, truncates excerpts to deterministic byte/char caps, and wraps them in `<untrusted_evidence nonce="...">...</untrusted_evidence>`. `critic.py` rejects non-JSON or schema-invalid outputs as `verdict="fail"`.
+4. **Cancellation-Safe Subprocess Tree Hygiene (Antigravity Bridge):**
+   - `AgyCliBackend` holds a single-flight `asyncio.Lock`, checks `process_tree_rss_mb(os.getpid())` against `max_ram_mb - agy_min_free_mb` (`>= 150 MB` headroom) before spawning `agy -p --output-format stream-json --sandbox` (`shell=False`), and cleans up the entire child process tree via `kill_proc_tree()` inside `try/finally` even on `asyncio.CancelledError` or timeout (`--print-timeout`).
+5. **`< 50 ms` Fast-Path Non-Regression & Red-Tier Zero-Retry:**
+   - `_stream_chat_turn()` runs `fast_path_router.handle()` first and **never** invokes `VerificationPipeline` on fast-path hits or casual chat turns.
+   - `VerificationPipeline` forces `max_attempts = 1` whenever `spec.safety_tier == SafetyTier.RED` so side-effecting actions never auto-retry on failure.
+6. **Cross-Platform Linux/Windows Testability:**
+   - All Phase 3 tests mock `AntigravityBackend` / `asyncio.subprocess` and `LLMRouter`, avoiding Windows-only runtime assumptions so the entire suite runs identically on `azure-eastasia` (Linux) and Windows Session 1.
 
 ---
 
 ## Vertical Slices & RAM Impact Summary
 
-| Chat | Slice | Scope & Modules | Minimal `uv add` Deps | RAM Impact (Steady / Peak) |
+| Chat | Slice | Scope & Modules | New Deps | RAM Impact (Steady / Peak) |
 | --- | --- | --- | --- | --- |
-| **Part A (Chat 2)** | **1** | `config.py` Phase 2 aliases + `src/sushi/body/safety.py` + `src/sushi/body/os_primitives.py` | `pycaw comtypes` (`win32` marker) | `+4 MiB` steady |
-| **Part A (Chat 2)** | **2** | `src/sushi/body/fast_path.py` + `_stream_chat_turn()` pre-LLM hook | *(none — stdlib `re`, `asyncio`, `ctypes`)* | `+1 MiB` steady (`<50 ms` p99) |
-| **Part A (Chat 2)** | **3** | `src/sushi/body/watchdog.py` + CLI `sushi watchdog` + `ntfy` Priority 5 alert | *(none — uses existing `psutil`)* | `<25 MiB` outer supervisor; enforces `384/500 MB` |
-| **Part B (Chat 3)** | **4** | `src/sushi/body/cua_mcp.py` (Windows-MCP + Cua Driver lazy adapter via `SafetyGate`) | `mcp` (client/stdio SDK) | `0 MiB` idle / `~90 MiB` active (`60s` reap) |
-| **Part B (Chat 3)** | **5** | `src/sushi/body/browser_harness.py` (attach-only CDP + bounded headless guard) | *(uses `httpx` + `websockets` already in `uvicorn[standard]`)* | `0 MiB` idle / `~10 MiB` attach (`~220 MiB` bounded opt-in) |
-| **Part B (Chat 3)** | **6** | `src/sushi/voice/clap_vad.py` + `src/sushi/voice/wispr_bridge.py` | `numpy onnxruntime sounddevice` | `~45 MiB` steady (`1` ORT thread, `0 MiB` pill idle) |
-| **Part B (Chat 3)** | **7** | `scripts/verify_phase2.py` + `scripts/install_session1_task.ps1` + Graphify refresh | *(none)* | Total steady-state verified `<= 384 MB` |
+| **Gate 4A (Chat 2)** | **1** | `config.py` Phase 3 fields + `memory.py` `verification_runs` + `verification/{models,evidence}.py` | *(none)* | `+1 MiB` steady |
+| **Gate 4A (Chat 2)** | **2** | `verification/checks.py` + `verification/critic.py` (`TaskProfile.CRITIC`, fail-closed) | *(none)* | `0 MiB` (reuses `LLMRouter` `httpx` client) |
+| **Gate 4A (Chat 2)** | **3** | `verification/pipeline.py` + `server/app.py` (`verification_failed` WS + selective hook) + `ntfy` P5 | *(none)* | `+1 MiB` steady |
+| **Gate 4B (Chat 3)** | **4** | `bridge/models.py` + `bridge/safety_guard.py` (jail, protected paths, git dirty-tree/diff) | *(none)* | `0 MiB` |
+| **Gate 4B (Chat 3)** | **5** | `bridge/antigravity.py` (`AgyCliBackend` `shell=False`, RSS guard, `kill_proc_tree`) + wiring | *(none)* | `0 MiB` idle; bounded `<= 500 MB` active |
+| **Gate 4B (Chat 3)** | **6** | `scripts/verify_phase3.py` (adversarial, `<50 ms` fast-path & RSS gates) + Graphify refresh | *(none)* | Total steady-state verified `<= 384 MB` |
