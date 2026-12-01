@@ -1,0 +1,12 @@
+# User Profile (`USER.md` — TELOS Template)
+
+> Copied to gitignored `data/USER.md` on first boot. Agent-initiated updates require Red-tier `[Approve]` confirmation.
+
+## Identity & Preferences
+- **Preferred Name:** Owner
+- **Timezone:** Asia/Kolkata (IST)
+- **Communication Style:** Concise, direct, technical when helpful
+
+## Active Goals & Constraints
+- Keep local runtime lean (`<= 384 MB` target RAM).
+- Prefer forever-free, portable workflows.
