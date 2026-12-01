@@ -1,0 +1,340 @@
+"""TDD tests for Slice 5: Lightweight CDP Browser Harness (`browser_harness.py`)."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+
+from sushi.body.safety import ApprovalTimeoutError, SafetyGate, SafetyTier
+from sushi.body.watchdog import WatchdogCapExceededError
+from sushi.core.config import SushiConfig
+from sushi.core.memory import MemoryStore
+
+
+def _make_memory(tmp_path: Path) -> MemoryStore:
+    cfg_dir = tmp_path / "config"
+    data_dir = tmp_path / "data"
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+    (cfg_dir / "SOUL.md").write_text("# SOUL\nTest", encoding="utf-8")
+    (cfg_dir / "USER.md.template").write_text("# USER\nOwner", encoding="utf-8")
+    return MemoryStore(
+        data_dir=data_dir,
+        config_dir=cfg_dir,
+        root_dir=tmp_path,
+        now_fn=lambda: datetime(2026, 12, 1, 12, 0, tzinfo=UTC),
+    )
+
+
+class _FakeCdpWebSocket:
+    """In-memory mock CDP WebSocket responding to JSON-RPC commands."""
+
+    def __init__(self, *, fail_method: str | None = None) -> None:
+        self.sent: list[dict[str, Any]] = []
+        self.closed = False
+        self._fail_method = fail_method
+
+    async def send(self, payload: str) -> None:
+        msg = json.loads(payload)
+        self.sent.append(msg)
+
+    async def recv(self) -> str:
+        last = self.sent[-1]
+        method = last["method"]
+        if self._fail_method and method == self._fail_method:
+            return json.dumps(
+                {"id": last["id"], "error": {"code": -32000, "message": f"boom:{method}"}}
+            )
+        if method == "Page.captureScreenshot":
+            result: dict[str, Any] = {"data": "iVBORw0KGgo="}
+        elif method == "Runtime.evaluate":
+            result = {"result": {"value": {"title": "Example", "url": "https://example.com"}}}
+        elif method == "Page.navigate":
+            result = {"frameId": "frame-1"}
+        else:
+            result = {"ok": True}
+        return json.dumps({"id": last["id"], "result": result})
+
+    async def close(self) -> None:
+        self.closed = True
+
+
+def _mock_cdp_transport(*, reachable: bool = True) -> httpx.MockTransport:
+    def _handler(request: httpx.Request) -> httpx.Response:
+        if not reachable:
+            raise httpx.ConnectError("Connection refused", request=request)
+        if request.url.path == "/json/version":
+            return httpx.Response(
+                200,
+                json={
+                    "Browser": "Chrome/132.0",
+                    "webSocketDebuggerUrl": "ws://127.0.0.1:9222/devtools/browser/abc",
+                },
+            )
+        if request.url.path == "/json/list":
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "id": "tab-1",
+                        "type": "page",
+                        "title": "Example",
+                        "url": "https://example.com",
+                        "webSocketDebuggerUrl": "ws://127.0.0.1:9222/devtools/page/tab-1",
+                    }
+                ],
+            )
+        return httpx.Response(404, json={"error": "not found"})
+
+    return httpx.MockTransport(_handler)
+
+
+async def test_browser_harness_attach_only_cdp_operations(tmp_path: Path) -> None:
+    """Attach-only mode uses existing CDP endpoint without launching any browser process."""
+    from sushi.body.browser_harness import BrowserHarness
+
+    mem = _make_memory(tmp_path)
+    try:
+        gate = SafetyGate(mem)
+        cfg = SushiConfig(
+            data_dir=tmp_path / "data",
+            config_dir=tmp_path / "config",
+            browser_cdp_url="http://127.0.0.1:9222",
+        )
+        ws = _FakeCdpWebSocket()
+        spawned_procs: list[int] = []
+
+        harness = BrowserHarness(
+            config=cfg,
+            safety_gate=gate,
+            http_client_factory=lambda: httpx.AsyncClient(
+                transport=_mock_cdp_transport(reachable=True)
+            ),
+            ws_factory=lambda _url: asyncio.sleep(0, result=ws),
+            popen_fn=lambda *_a, **_kw: spawned_procs.append(999),
+            amber_countdown_s=0.0,
+        )
+
+        tabs = await harness.list_tabs()
+        assert tabs.ok is True and tabs.safety_tier == SafetyTier.GREEN
+        assert tabs.output[0]["id"] == "tab-1"
+
+        info = await harness.page_info()
+        assert info.ok is True and info.output["title"] == "Example"
+
+        shot = await harness.browser_screenshot()
+        assert shot.ok is True and shot.output["data"] == "iVBORw0KGgo="
+
+        nav = await harness.goto_url("https://example.com/docs")
+        assert nav.ok is True and nav.safety_tier == SafetyTier.YELLOW
+
+        click = await harness.click_at_xy(120, 240, label="Docs Link")
+        assert click.ok is True and click.safety_tier == SafetyTier.YELLOW
+
+        typed = await harness.type_text("sushi", selector="input[name='q']")
+        assert typed.ok is True and typed.safety_tier == SafetyTier.YELLOW
+
+        assert spawned_procs == []
+        await harness.close()
+        assert ws.closed is True
+    finally:
+        mem.close()
+
+
+async def test_browser_harness_unreachable_cdp_fails_fast_without_spawning(
+    tmp_path: Path,
+) -> None:
+    """Default attach-only mode raises BrowserCdpUnreachableError and spawns 0 MB."""
+    from sushi.body.browser_harness import BrowserCdpUnreachableError, BrowserHarness
+
+    mem = _make_memory(tmp_path)
+    try:
+        gate = SafetyGate(mem)
+        cfg = SushiConfig(data_dir=tmp_path / "data", config_dir=tmp_path / "config")
+        spawn_called = False
+
+        def _fail_popen(*_a: Any, **_kw: Any) -> Any:
+            nonlocal spawn_called
+            spawn_called = True
+            raise AssertionError("Must not spawn browser in attach-only mode")
+
+        harness = BrowserHarness(
+            config=cfg,
+            safety_gate=gate,
+            http_client_factory=lambda: httpx.AsyncClient(
+                transport=_mock_cdp_transport(reachable=False)
+            ),
+            popen_fn=_fail_popen,
+            amber_countdown_s=0.0,
+        )
+
+        with pytest.raises(BrowserCdpUnreachableError) as exc_info:
+            await harness.list_tabs()
+        assert exc_info.value.error_code == "BROWSER_CDP_UNREACHABLE"
+        assert spawn_called is False
+    finally:
+        mem.close()
+
+
+async def test_browser_harness_bounded_headless_headroom_and_cleanup(tmp_path: Path) -> None:
+    """Bounded headless checks RSS headroom and always runs kill_proc_tree in try/finally."""
+    from sushi.body.browser_harness import BrowserHarness
+
+    mem = _make_memory(tmp_path)
+    try:
+        gate = SafetyGate(mem)
+        cfg = SushiConfig(
+            data_dir=tmp_path / "data",
+            config_dir=tmp_path / "config",
+            max_ram_mb=500,
+            bridge_idle_ttl_s=60,
+        )
+
+        # Insufficient RSS headroom (300 + 220 >= 500) rejects launch before Popen
+        harness_full = BrowserHarness(
+            config=cfg,
+            safety_gate=gate,
+            allow_bounded_headless=True,
+            rss_fn=lambda _pid: 300.0,
+            which_fn=lambda _name: "C:\\mock\\msedge.exe",
+            amber_countdown_s=0.0,
+        )
+        with pytest.raises(WatchdogCapExceededError):
+            await harness_full.page_info()
+
+        # Sufficient RSS headroom (120 + 220 < 500) spawns, then cleans up in finally on error
+        class _FakeProc:
+            pid = 43210
+
+        killed: list[int] = []
+        now_box = [1000.0]
+        probe_calls = 0
+
+        def _headless_transport() -> httpx.AsyncClient:
+            def _handler(request: httpx.Request) -> httpx.Response:
+                nonlocal probe_calls
+                probe_calls += 1
+                if probe_calls == 1:
+                    raise httpx.ConnectError("No existing CDP", request=request)
+                if request.url.path == "/json/list":
+                    return httpx.Response(
+                        200,
+                        json=[
+                            {
+                                "id": "t1",
+                                "type": "page",
+                                "url": "about:blank",
+                                "webSocketDebuggerUrl": "ws://127.0.0.1:9222/devtools/page/t1",
+                            }
+                        ],
+                    )
+                return httpx.Response(
+                    200,
+                    json={"webSocketDebuggerUrl": "ws://127.0.0.1:9222/devtools/browser/h1"},
+                )
+
+            return httpx.AsyncClient(transport=httpx.MockTransport(_handler))
+
+        failing_ws = _FakeCdpWebSocket(fail_method="Runtime.evaluate")
+        harness_ok = BrowserHarness(
+            config=cfg,
+            safety_gate=gate,
+            allow_bounded_headless=True,
+            rss_fn=lambda _pid: 120.0,
+            kill_fn=lambda pid: killed.append(pid) or True,
+            which_fn=lambda name: "C:\\mock\\msedge.exe" if name == "msedge" else None,
+            popen_fn=lambda *_a, **_kw: _FakeProc(),
+            http_client_factory=_headless_transport,
+            ws_factory=lambda _url: asyncio.sleep(0, result=failing_ws),
+            clock=lambda: now_box[0],
+            amber_countdown_s=0.0,
+        )
+
+        # Action raises CDP error inside bounded_session -> try/finally MUST still kill proc tree
+        with pytest.raises(RuntimeError, match="boom:Runtime.evaluate"):
+            async with harness_ok.bounded_session():
+                await harness_ok.page_info()
+        assert killed == [43210]
+        assert failing_ws.closed is True
+
+        # Also verify 60s idle reap terminates a live bounded headless child
+        probe_calls = 0
+        ok_ws = _FakeCdpWebSocket()
+        harness_idle = BrowserHarness(
+            config=cfg,
+            safety_gate=gate,
+            allow_bounded_headless=True,
+            rss_fn=lambda _pid: 120.0,
+            kill_fn=lambda pid: killed.append(pid) or True,
+            which_fn=lambda name: "C:\\mock\\msedge.exe" if name == "msedge" else None,
+            popen_fn=lambda *_a, **_kw: _FakeProc(),
+            http_client_factory=_headless_transport,
+            ws_factory=lambda _url: asyncio.sleep(0, result=ok_ws),
+            clock=lambda: now_box[0],
+            amber_countdown_s=0.0,
+        )
+        res = await harness_idle.page_info()
+        assert res.ok is True
+        now_box[0] = 1061.0
+        assert await harness_idle.reap_idle() is True
+        assert killed[-1] == 43210
+    finally:
+        mem.close()
+
+
+async def test_browser_harness_red_tier_blocks_submit_auth_and_downloads(tmp_path: Path) -> None:
+    """Sensitive browser actions (submit, password/auth, downloads, mutating js) fail closed."""
+    from sushi.body.browser_harness import BrowserHarness
+
+    mem = _make_memory(tmp_path)
+    try:
+        cards: list[dict[str, Any]] = []
+
+        async def _on_card(payload: dict[str, Any]) -> None:
+            cards.append(payload)
+
+        gate = SafetyGate(mem, on_approval_request=_on_card)
+        cfg = SushiConfig(data_dir=tmp_path / "data", config_dir=tmp_path / "config")
+        ws = _FakeCdpWebSocket()
+        harness = BrowserHarness(
+            config=cfg,
+            safety_gate=gate,
+            http_client_factory=lambda: httpx.AsyncClient(
+                transport=_mock_cdp_transport(reachable=True)
+            ),
+            ws_factory=lambda _url: asyncio.sleep(0, result=ws),
+            amber_countdown_s=0.0,
+        )
+
+        # Password field typing escalates to Red and fails closed on timeout
+        with pytest.raises(ApprovalTimeoutError):
+            await harness.type_text(
+                "hunter2",
+                selector="input[type='password']",
+                field_type="password",
+                ttl_seconds=0.03,
+            )
+
+        # Form submit & download exec escalate to Red; approve succeeds cleanly
+        task = asyncio.create_task(
+            harness.submit_form("form#checkout", ttl_seconds=1.0)
+        )
+        await asyncio.sleep(0.03)
+        assert len(cards) == 2
+        mem.resolve_approval(cards[1]["request_id"], decision="approve")
+        res = await task
+        assert res.ok is True
+        assert res.safety_tier == SafetyTier.RED
+
+        with pytest.raises(ApprovalTimeoutError):
+            await harness.download_file("https://example.com/setup.exe", ttl_seconds=0.03)
+
+        assert gate.pending_event_count == 0
+    finally:
+        gate.close()
+        mem.close()
