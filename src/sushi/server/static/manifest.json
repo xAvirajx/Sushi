@@ -1,0 +1,18 @@
+{
+  "name": "Sushi Agent",
+  "short_name": "Sushi",
+  "description": "Forever-free portable personal AI agent",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#0b0f17",
+  "theme_color": "#0b0f17",
+  "icons": [
+    {
+      "src": "/static/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

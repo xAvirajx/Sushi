@@ -1,0 +1,481 @@
+"""FastAPI + WebSocket backend for the Installable Sushi PWA (port 8090)."""
+
+from __future__ import annotations
+
+import json
+import logging
+import uuid
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Annotated, Any
+
+import httpx
+import psutil
+from fastapi import (
+    FastAPI,
+    File,
+    HTTPException,
+    Request,
+    Response,
+    UploadFile,
+    WebSocket,
+    WebSocketDisconnect,
+)
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+
+from sushi.core.config import BannedModelError, SushiConfig
+from sushi.core.memory import ApprovalError, ApprovalRecord, MemoryStore
+from sushi.core.router import LLMRouter, MidStreamError, RouterExhaustedError, TaskProfile
+from sushi.server.auth import (
+    SESSION_COOKIE_NAME,
+    SESSION_TTL_SECONDS,
+    IPRateLimiter,
+    extract_client_ip,
+    is_https_connection,
+    sign_session_token,
+    verify_app_secret,
+    verify_session_token,
+)
+
+logger = logging.getLogger(__name__)
+
+STATIC_DIR = Path(__file__).resolve().parent / "static"
+MAX_VOICE_BYTES = 10 * 1024 * 1024  # 10 MB hard upload cap
+GROQ_STT_URL = "https://api.groq.com/openai/v1/audio/transcriptions"
+
+
+class LoginPayload(BaseModel):
+    """JSON body for POST /api/auth/login."""
+
+    secret: str
+
+
+class ApprovalDecisionPayload(BaseModel):
+    """JSON body for POST /api/approvals/{request_id}."""
+
+    decision: str
+
+
+def _approval_to_event(record: ApprovalRecord) -> dict[str, Any]:
+    return {
+        "type": "approval_request",
+        "request_id": record.request_id,
+        "session_id": record.session_id,
+        "tier": record.tier,
+        "action": record.action,
+        "summary": record.summary,
+        "details": record.details,
+        "expires_at": record.expires_at,
+    }
+
+
+def _resolved_to_event(record: ApprovalRecord, decision: str) -> dict[str, Any]:
+    return {
+        "type": "approval_resolved",
+        "request_id": record.request_id,
+        "decision": decision,
+        "status": record.status,
+        "resolved_at": record.resolved_at,
+    }
+
+
+def create_app(
+    config: SushiConfig,
+    *,
+    memory: MemoryStore | None = None,
+    router: LLMRouter | None = None,
+    stt_client: httpx.AsyncClient | None = None,
+    clock: Callable[[], float] | None = None,
+) -> FastAPI:
+    """Build and configure the FastAPI application for the Sushi PWA."""
+    owns_memory = memory is None
+    owns_router = router is None
+    owns_stt = stt_client is None
+
+    memory_store = memory or MemoryStore(
+        data_dir=config.data_dir,
+        config_dir=config.config_dir,
+    )
+    llm_router = router or LLMRouter(config)
+    voice_http = stt_client or httpx.AsyncClient(timeout=30.0)
+    rate_limiter = IPRateLimiter(clock=clock)
+    active_sockets: set[WebSocket] = set()
+    process = psutil.Process()
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        try:
+            yield
+        finally:
+            if owns_router:
+                await llm_router.aclose()
+            if owns_stt:
+                await voice_http.aclose()
+            if owns_memory:
+                memory_store.close()
+
+    app = FastAPI(title="Sushi PWA", version="0.1.0", lifespan=lifespan)
+    app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+
+    def _require_cookie_auth(request: Request) -> None:
+        token = request.cookies.get(SESSION_COOKIE_NAME)
+        if not verify_session_token(token, config.app_secret):
+            raise HTTPException(status_code=401, detail="Authentication required.")
+
+    async def _broadcast(payload: dict[str, Any]) -> None:
+        stale: list[WebSocket] = []
+        for sock in list(active_sockets):
+            try:
+                await sock.send_json(payload)
+            except (WebSocketDisconnect, RuntimeError):
+                stale.append(sock)
+        for sock in stale:
+            active_sockets.discard(sock)
+
+    @app.get("/")
+    async def pwa_index() -> FileResponse:
+        return FileResponse(STATIC_DIR / "index.html", media_type="text/html")
+
+    @app.get("/manifest.json")
+    async def pwa_manifest() -> FileResponse:
+        return FileResponse(
+            STATIC_DIR / "manifest.json", media_type="application/manifest+json"
+        )
+
+    @app.get("/sw.js")
+    async def pwa_sw() -> FileResponse:
+        return FileResponse(
+            STATIC_DIR / "sw.js",
+            media_type="application/javascript",
+            headers={"Service-Worker-Allowed": "/"},
+        )
+
+    @app.get("/api/health")
+    async def health() -> JSONResponse:
+        rss_mb = round(process.memory_info().rss / (1024 * 1024), 2)
+        return JSONResponse(
+            {
+                "status": "ok",
+                "mode": config.mode.value,
+                "rss_mb": rss_mb,
+            }
+        )
+
+    @app.get("/api/auth/me")
+    async def auth_me(request: Request) -> JSONResponse:
+        _require_cookie_auth(request)
+        return JSONResponse({"authenticated": True})
+
+    @app.post("/api/auth/login")
+    async def auth_login(
+        payload: LoginPayload, request: Request, response: Response
+    ) -> JSONResponse:
+        if not config.app_secret:
+            raise HTTPException(
+                status_code=503,
+                detail="SUSHI_APP_SECRET is not configured on the server.",
+            )
+        ip = extract_client_ip(request)
+        locked, retry_after = rate_limiter.is_locked(ip)
+        if locked:
+            return JSONResponse(
+                status_code=429,
+                content={
+                    "detail": f"Too many failed attempts. Retry in {retry_after}s."
+                },
+                headers={"Retry-After": str(retry_after)},
+            )
+
+        if not verify_app_secret(payload.secret, config.app_secret):
+            now_locked, retry_after = rate_limiter.record_failure(ip)
+            if now_locked:
+                return JSONResponse(
+                    status_code=429,
+                    content={
+                        "detail": (
+                            f"Too many failed attempts. Locked for {retry_after}s."
+                        )
+                    },
+                    headers={"Retry-After": str(retry_after)},
+                )
+            raise HTTPException(status_code=401, detail="Invalid secret.")
+
+        rate_limiter.reset(ip)
+        token = sign_session_token(config.app_secret)
+        response.set_cookie(
+            key=SESSION_COOKIE_NAME,
+            value=token,
+            max_age=SESSION_TTL_SECONDS,
+            httponly=True,
+            samesite="lax",
+            secure=is_https_connection(request),
+            path="/",
+        )
+        return JSONResponse(
+            {"authenticated": True},
+            headers=dict(response.headers),
+        )
+
+    @app.post("/api/auth/logout")
+    async def auth_logout(response: Response) -> JSONResponse:
+        response.delete_cookie(key=SESSION_COOKIE_NAME, path="/")
+        return JSONResponse({"authenticated": False}, headers=dict(response.headers))
+
+    @app.get("/api/approvals")
+    async def list_approvals(request: Request) -> JSONResponse:
+        _require_cookie_auth(request)
+        items = [
+            _approval_to_event(rec) for rec in memory_store.list_pending_approvals()
+        ]
+        return JSONResponse({"approvals": items})
+
+    @app.post("/api/approvals/{request_id}")
+    async def resolve_approval_http(
+        request_id: str, payload: ApprovalDecisionPayload, request: Request
+    ) -> JSONResponse:
+        _require_cookie_auth(request)
+        try:
+            rec = memory_store.resolve_approval(request_id, decision=payload.decision)
+        except ApprovalError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        event = _resolved_to_event(rec, payload.decision.strip().lower())
+        await _broadcast(event)
+        return JSONResponse(event)
+
+    @app.post("/api/voice")
+    async def voice_transcribe(
+        request: Request, file: Annotated[UploadFile, File()]
+    ) -> JSONResponse:
+        _require_cookie_auth(request)
+        if not config.groq_api_key:
+            raise HTTPException(
+                status_code=503,
+                detail="GROQ_API_KEY is not configured for voice transcription.",
+            )
+
+        raw_bytes = await file.read(MAX_VOICE_BYTES + 1)
+        if not raw_bytes:
+            raise HTTPException(status_code=400, detail="Empty audio upload.")
+        if len(raw_bytes) > MAX_VOICE_BYTES:
+            raise HTTPException(
+                status_code=413, detail="Audio upload exceeds 10 MB limit."
+            )
+
+        filename = file.filename or "voice.webm"
+        content_type = file.content_type or "audio/webm"
+        try:
+            groq_res = await voice_http.post(
+                GROQ_STT_URL,
+                headers={"Authorization": f"Bearer {config.groq_api_key}"},
+                data={"model": config.groq_stt_model},
+                files={"file": (filename, raw_bytes, content_type)},
+            )
+        except httpx.HTTPError as exc:
+            logger.exception("voice.stt_transport_error")
+            raise HTTPException(
+                status_code=502, detail=f"Groq STT request failed: {exc}"
+            ) from exc
+
+        if groq_res.status_code >= 400:
+            raise HTTPException(
+                status_code=502,
+                detail=f"Groq STT error ({groq_res.status_code}): {groq_res.text[:200]}",
+            )
+        try:
+            payload = groq_res.json()
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=502, detail=f"Invalid Groq STT JSON: {exc}"
+            ) from exc
+        text = str(payload.get("text", "")).strip()
+        return JSONResponse({"text": text})
+
+    @app.websocket("/ws")
+    async def websocket_endpoint(websocket: WebSocket) -> None:
+        # Query-string secrets are explicitly forbidden per ADR-004
+        if "secret" in websocket.query_params or "token" in websocket.query_params:
+            await websocket.close(code=4401, reason="Query-string secrets forbidden")
+            return
+
+        ip = extract_client_ip(websocket)
+        locked, retry_after = rate_limiter.is_locked(ip)
+        if locked:
+            await websocket.close(
+                code=4429, reason=f"Locked for {retry_after}s due to failed auth"
+            )
+            return
+
+        await websocket.accept()
+        cookie_token = websocket.cookies.get(SESSION_COOKIE_NAME)
+        authenticated = verify_session_token(cookie_token, config.app_secret)
+
+        try:
+            if not authenticated:
+                try:
+                    first_raw = await websocket.receive_text()
+                    first_msg = json.loads(first_raw)
+                except (WebSocketDisconnect, ValueError):
+                    await websocket.close(code=4401, reason="Authentication required")
+                    return
+
+                if (
+                    not isinstance(first_msg, dict)
+                    or first_msg.get("type") != "auth"
+                    or not verify_app_secret(
+                        str(first_msg.get("secret", "")), config.app_secret
+                    )
+                ):
+                    now_locked, retry_after = rate_limiter.record_failure(ip)
+                    await websocket.send_json(
+                        {
+                            "type": "error",
+                            "code": "auth_locked" if now_locked else "auth_failed",
+                            "message": (
+                                f"Locked for {retry_after}s"
+                                if now_locked
+                                else "Invalid authentication secret"
+                            ),
+                            "details": {},
+                        }
+                    )
+                    await websocket.close(
+                        code=4429 if now_locked else 4401,
+                        reason="Authentication failed",
+                    )
+                    return
+                rate_limiter.reset(ip)
+
+            active_sockets.add(websocket)
+            # Replay all unresolved pending Red-tier Action Cards on connect
+            for rec in memory_store.list_pending_approvals():
+                await websocket.send_json(_approval_to_event(rec))
+
+            while True:
+                raw_text = await websocket.receive_text()
+                try:
+                    msg = json.loads(raw_text)
+                except ValueError:
+                    await websocket.send_json(
+                        {
+                            "type": "error",
+                            "code": "invalid_json",
+                            "message": "Malformed JSON frame.",
+                            "details": {},
+                        }
+                    )
+                    continue
+
+                if not isinstance(msg, dict):
+                    continue
+                msg_type = msg.get("type")
+
+                if msg_type == "ping":
+                    await websocket.send_json({"type": "pong"})
+                    continue
+
+                if msg_type == "approval_response":
+                    request_id = str(msg.get("request_id", ""))
+                    decision = str(msg.get("decision", "")).strip().lower()
+                    try:
+                        resolved = memory_store.resolve_approval(
+                            request_id, decision=decision
+                        )
+                    except ApprovalError as exc:
+                        await websocket.send_json(
+                            {
+                                "type": "error",
+                                "code": "approval_error",
+                                "message": str(exc),
+                                "details": {"request_id": request_id},
+                            }
+                        )
+                        continue
+                    await _broadcast(_resolved_to_event(resolved, decision))
+                    continue
+
+                if msg_type == "user_message":
+                    session_id = str(msg.get("session_id") or "default")
+                    text = str(msg.get("text") or "").strip()
+                    raw_profile = str(msg.get("profile") or "fast").lower()
+                    if not text:
+                        await websocket.send_json(
+                            {
+                                "type": "error",
+                                "code": "empty_message",
+                                "message": "Message text cannot be empty.",
+                                "details": {},
+                            }
+                        )
+                        continue
+                    try:
+                        profile = TaskProfile(raw_profile)
+                    except ValueError:
+                        profile = TaskProfile.FAST
+
+                    memory_store.add_message(session_id, "user", text)
+                    prompt_messages = memory_store.build_prompt_context(
+                        session_id=session_id,
+                        query=text,
+                    )
+                    message_id = str(uuid.uuid4())
+                    parts: list[str] = []
+                    last_provider = "unknown"
+                    try:
+                        async for chunk in llm_router.stream(
+                            prompt_messages, profile=profile
+                        ):
+                            parts.append(chunk.delta)
+                            last_provider = chunk.provider
+                            await websocket.send_json(
+                                {
+                                    "type": "assistant_chunk",
+                                    "message_id": message_id,
+                                    "delta": chunk.delta,
+                                    "provider": chunk.provider,
+                                }
+                            )
+                    except (
+                        RouterExhaustedError,
+                        MidStreamError,
+                        BannedModelError,
+                    ) as exc:
+                        logger.warning("ws.llm_error code=%s err=%s", type(exc).__name__, exc)
+                        await websocket.send_json(
+                            {
+                                "type": "error",
+                                "code": "llm_error",
+                                "message": str(exc),
+                                "details": {"message_id": message_id},
+                            }
+                        )
+                        continue
+
+                    full_text = "".join(parts)
+                    memory_store.add_message(session_id, "assistant", full_text)
+                    await websocket.send_json(
+                        {
+                            "type": "assistant_done",
+                            "message_id": message_id,
+                            "full_text": full_text,
+                            "provider": last_provider,
+                        }
+                    )
+                    continue
+
+                await websocket.send_json(
+                    {
+                        "type": "error",
+                        "code": "unsupported_type",
+                        "message": f"Unsupported message type '{msg_type}'.",
+                        "details": {},
+                    }
+                )
+        except WebSocketDisconnect:
+            pass
+        finally:
+            active_sockets.discard(websocket)
+
+    return app
