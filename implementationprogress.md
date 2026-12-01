@@ -1,7 +1,7 @@
 # Project Sushi (`sushi`) — Implementation Progress
 
-**Current Active Phase:** Phase 2 — Local Windows Body, Wake/Wispr & 4-Tier GUI Pyramid (Gate 4 Part A Complete → Ready for **Gate 4 Part B**)
-**Next Action (`NEXT`):** `Phase 2 Part B (Chat 3) — Slice 4 TDD: Unified Cua Driver + Windows-MCP Adapter (src/sushi/body/cua_mcp.py)`
+**Current Active Phase:** Phase 2 — Local Windows Body, Wake/Wispr & 4-Tier GUI Pyramid (Gate 4 Complete → Ready for **Gate 5 ACR**)
+**Next Action (`NEXT`):** `Phase 2 Gate 5 — Cross-Model ACR Review & Live Session 1 Verification`
 
 ---
 
@@ -39,13 +39,13 @@
 
 ---
 
-## Phase 2 — Local Windows Body, Wake/Wispr & 4-Tier GUI Pyramid (`[~]` In Progress — Gate 3 Complete)
+## Phase 2 — Local Windows Body, Wake/Wispr & 4-Tier GUI Pyramid (`[~]` In Progress — Gate 4 Complete)
 - [x] Gate 0 — Context boot & strictly read-only archive recon (`D:\sushi-v1-archive` whitelist + Windows Session 6/mic/CDP check)
 - [x] Gate 1 — Design Grill Rounds 1–2 (`find-docs` verified for `cua-driver`, `windows-mcp`, `browser-use --cli-mcp`, `silero-vad` ONNX)
 - [x] Gate 2 — Locked `docs/adr/006-local-windows-body-and-voice.md`, `spec.md`, `design.md`, `GLOSSARY.md`, `.env.example` (`36a5dce`)
 - [x] Gate 3 — Two-part vertical-slice `plan.md` & `tasks.md` (`speckit-analyze` + `gstack-plan-eng-review` passed; Part A Slices 1–3, Part B Slices 4–7)
 - [x] Gate 4 Part A (Slices 1–3) — `safety.py` + `os_primitives.py`, `<50 ms` `fast_path.py` (`0.548 ms` p99), `500 MB` `watchdog.py` (`104 passed`, `ruff` + `mypy --strict` clean)
-- [ ] Gate 4 Part B (Slices 4–7) — `cua_mcp.py`, `browser_harness.py`, `clap_vad.py` + `wispr_bridge.py`, `scripts/verify_phase2.py`, `scripts/install_session1_task.ps1`
+- [x] Gate 4 Part B (Slices 4–7) — `cua_mcp.py`, `browser_harness.py`, `clap_vad.py` + `wispr_bridge.py`, `scripts/download_silero_vad.py`, `scripts/verify_phase2.py`, `scripts/install_session1_task.ps1` (`120 passed`, `85.51%` coverage, `0.312 ms` p99, `118.55 MB` integrated live RSS `<= 384 MB`)
 
 ---
 

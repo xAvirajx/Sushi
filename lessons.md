@@ -98,3 +98,11 @@ Do **NOT** configure, fallback to, or test against any of these retired/deprecat
 - **Browser CDP Silent Chromium Fallback Trap:** `browser-use --cli-mcp` silently launches a fresh temp Chromium (`~250–400 MB`) if Chrome/Edge CDP isn't listening. `BrowserHarness` must default to strict attach-only (`BrowserCdpUnreachableError`), allowing bounded headless only via explicit opt-in after verifying RSS headroom and enforcing `try/finally` process-tree cleanup.
 - **Outer-Process Watchdog Supervisor:** Running `watchdog.py` inside the monitored FastAPI process cannot recover from an OOM deadlock. `WatchdogSupervisor` runs as a `< 25 MiB` outer process polling the `sushi start` tree every `5s` (`384 MB` soft reap, `500 MB` x2 consecutive hard kill + `ntfy` Priority 5 + bounded backoff).
 - **Windows-Only Package Markers:** Packages like `pycaw` and `comtypes` must use `; sys_platform == 'win32'` in `pyproject.toml` so the Linux `azure-eastasia` dev workbench stays syncable.
+
+---
+
+## 9. Phase 2 Gate 4B (Cua/MCP, CDP Browser, Voice Wake & Coverage Verification Notes)
+
+- **`pytest-cov` Submodule Import with `numpy` on Python 3.14:** Passing a leaf submodule path like `--cov=sushi.voice.clap_vad` pre-imports `numpy` before pytest collection and triggers `ImportError: cannot load module more than once per process`. Target the package (`--cov=sushi.voice`) instead.
+- **`pytest-cov` `cov-fail-under` Exit Code vs. Output:** In `pytest-cov` 7.1.0 + `pytest` 9.2.0, `pytest -q` can print `FAIL Required test coverage of 85% not reached` while still returning `0` under certain modes; verification wrappers (`scripts/verify_phase2.py`) should explicitly check both `returncode != 0` and `"FAIL Required test coverage"` in captured output.
+- **`onnxruntime` & `sounddevice` Missing `py.typed`:** Neither `onnxruntime` nor `sounddevice` ships `py.typed`; list them under `[[tool.mypy.overrides]]` (`ignore_missing_imports = true`) in `pyproject.toml` while keeping `numpy` strictly typed.
