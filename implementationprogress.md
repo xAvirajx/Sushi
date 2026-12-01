@@ -1,7 +1,7 @@
 # Project Sushi (`sushi`) — Implementation Progress
 
-**Current Active Phase:** Phase 2 — Local Windows Body, Wake/Wispr & 4-Tier GUI Pyramid (Gates 0–3 Complete → Ready for **Gate 4 Part A**)
-**Next Action (`NEXT`):** `Phase 2 Part A (Chat 2) — Slice 1 TDD: Execution Safety Gate (src/sushi/body/safety.py) + OS Primitives (src/sushi/body/os_primitives.py)`
+**Current Active Phase:** Phase 2 — Local Windows Body, Wake/Wispr & 4-Tier GUI Pyramid (Gate 4 Part A Complete → Ready for **Gate 4 Part B**)
+**Next Action (`NEXT`):** `Phase 2 Part B (Chat 3) — Slice 4 TDD: Unified Cua Driver + Windows-MCP Adapter (src/sushi/body/cua_mcp.py)`
 
 ---
 
@@ -44,7 +44,7 @@
 - [x] Gate 1 — Design Grill Rounds 1–2 (`find-docs` verified for `cua-driver`, `windows-mcp`, `browser-use --cli-mcp`, `silero-vad` ONNX)
 - [x] Gate 2 — Locked `docs/adr/006-local-windows-body-and-voice.md`, `spec.md`, `design.md`, `GLOSSARY.md`, `.env.example` (`36a5dce`)
 - [x] Gate 3 — Two-part vertical-slice `plan.md` & `tasks.md` (`speckit-analyze` + `gstack-plan-eng-review` passed; Part A Slices 1–3, Part B Slices 4–7)
-- [ ] Gate 4 Part A (Slices 1–3) — `safety.py` + `os_primitives.py`, `<50 ms` `fast_path.py`, `500 MB` `watchdog.py`
+- [x] Gate 4 Part A (Slices 1–3) — `safety.py` + `os_primitives.py`, `<50 ms` `fast_path.py` (`0.548 ms` p99), `500 MB` `watchdog.py` (`104 passed`, `ruff` + `mypy --strict` clean)
 - [ ] Gate 4 Part B (Slices 4–7) — `cua_mcp.py`, `browser_harness.py`, `clap_vad.py` + `wispr_bridge.py`, `scripts/verify_phase2.py`, `scripts/install_session1_task.ps1`
 
 ---
