@@ -27,6 +27,8 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ValidationError
 from starlette.datastructures import UploadFile as StarletteUploadFile
 
+from sushi.body.fast_path import FastPathError, FastPathRouter
+from sushi.body.safety import SafetyGate
 from sushi.core.config import (
     BannedModelError,
     SushiConfig,
@@ -150,6 +152,8 @@ def create_app(
     router: LLMRouter | None = None,
     stt_client: httpx.AsyncClient | None = None,
     relay_client: RelayClient | None = None,
+    safety_gate: SafetyGate | None = None,
+    fast_path: FastPathRouter | None = None,
     clock: Callable[[], float] | None = None,
 ) -> FastAPI:
     """Build and configure the FastAPI application for the Sushi PWA."""
@@ -158,6 +162,7 @@ def create_app(
     owns_router = router is None
     owns_stt = stt_client is None
     owns_relay_client = relay_client is None
+    owns_safety_gate = safety_gate is None
 
     memory_store = memory or MemoryStore(
         data_dir=config.data_dir,
@@ -168,6 +173,22 @@ def create_app(
     rate_limiter = IPRateLimiter(clock=clock)
     active_sockets: set[WebSocket] = set()
     process = psutil.Process()
+
+    async def _broadcast(payload: dict[str, Any]) -> None:
+        stale: list[WebSocket] = []
+        for sock in list(active_sockets):
+            try:
+                await sock.send_json(payload)
+            except (WebSocketDisconnect, RuntimeError):
+                stale.append(sock)
+        for sock in stale:
+            active_sockets.discard(sock)
+
+    active_safety_gate = safety_gate or SafetyGate(
+        memory_store,
+        on_approval_request=_broadcast,
+    )
+    fast_path_router = fast_path or FastPathRouter(safety_gate=active_safety_gate)
 
     active_relay_client: RelayClient | None = None
     wake_drain_worker: WakeDrainWorker | None = None
@@ -199,6 +220,8 @@ def create_app(
                 await llm_router.aclose()
             if owns_stt:
                 await voice_http.aclose()
+            if owns_safety_gate:
+                active_safety_gate.close()
             if owns_memory:
                 memory_store.close()
 
@@ -243,11 +266,39 @@ def create_app(
         profile: TaskProfile,
     ) -> AsyncIterator[dict[str, Any]]:
         memory_store.add_message(session_id, "user", text)
+        message_id = str(uuid.uuid4())
+        try:
+            fp_res = await fast_path_router.handle(text, session_id=session_id)
+        except FastPathError as exc:
+            logger.warning("chat.fast_path_error err=%s", exc)
+            yield {
+                "type": "error",
+                "code": exc.error_code.lower(),
+                "message": exc.message,
+                "details": {"message_id": message_id},
+            }
+            return
+
+        if fp_res.matched:
+            memory_store.add_message(session_id, "assistant", fp_res.reply)
+            yield {
+                "type": "assistant_chunk",
+                "message_id": message_id,
+                "delta": fp_res.reply,
+                "provider": "fast_path",
+            }
+            yield {
+                "type": "assistant_done",
+                "message_id": message_id,
+                "full_text": fp_res.reply,
+                "provider": "fast_path",
+            }
+            return
+
         prompt_messages = memory_store.build_prompt_context(
             session_id=session_id,
             query=text,
         )
-        message_id = str(uuid.uuid4())
         parts: list[str] = []
         last_provider = "unknown"
         try:
@@ -278,16 +329,6 @@ def create_app(
             "full_text": full_text,
             "provider": last_provider,
         }
-
-    async def _broadcast(payload: dict[str, Any]) -> None:
-        stale: list[WebSocket] = []
-        for sock in list(active_sockets):
-            try:
-                await sock.send_json(payload)
-            except (WebSocketDisconnect, RuntimeError):
-                stale.append(sock)
-        for sock in stale:
-            active_sockets.discard(sock)
 
     @app.get("/")
     async def pwa_index() -> FileResponse:

@@ -2,6 +2,14 @@
 
 from __future__ import annotations
 
+from sushi.body.fast_path import (
+    FastPathError,
+    FastPathResult,
+    FastPathRouter,
+    OSHandlers,
+    TimerManager,
+    try_fast_path,
+)
 from sushi.body.os_primitives import (
     APP_ALLOWLIST,
     OSPrimitiveError,
@@ -33,10 +41,15 @@ __all__ = [
     "ApprovalTimeoutError",
     "ExecutionRequest",
     "ExecutionResult",
+    "FastPathError",
+    "FastPathResult",
+    "FastPathRouter",
+    "OSHandlers",
     "OSPrimitiveError",
     "SafetyError",
     "SafetyGate",
     "SafetyTier",
+    "TimerManager",
     "create_workspace_item",
     "focus_window_by_title",
     "get_master_volume",
@@ -45,5 +58,6 @@ __all__ = [
     "read_clipboard",
     "set_master_volume",
     "set_mute",
+    "try_fast_path",
     "write_clipboard",
 ]
