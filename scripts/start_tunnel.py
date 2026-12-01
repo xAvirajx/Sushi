@@ -5,13 +5,16 @@ from __future__ import annotations
 import argparse
 import io
 import json
+import os
 import re
 import shutil
 import subprocess
 import sys
+from pathlib import Path
 from typing import Literal
 
 import qrcode
+from dotenv import dotenv_values
 
 TunnelProvider = Literal["tailscale", "cloudflared"]
 _TRYCLOUDFLARE_RE = re.compile(r"https://[a-zA-Z0-9-]+\.trycloudflare\.com")
@@ -103,20 +106,54 @@ def _probe_tailscale(tailscale_bin: str | None) -> str | None:
     return extract_tailscale_https_url(proc.stdout)
 
 
-def _print_banner(provider: TunnelProvider, url: str) -> None:
-    print(f"\n[sushi-tunnel] Provider: {provider}")
-    print(f"[sushi-tunnel] Open on phone: {url}\n")
-    print(render_qr_ascii(url))
+def _print_banner(
+    provider: TunnelProvider,
+    url: str,
+    *,
+    relay_url: str = "",
+    funnel: bool = False,
+) -> None:
+    print(f"\n[sushi-tunnel] Provider: {provider}{' (Funnel)' if funnel else ''}")
+    if funnel:
+        print(f"[sushi-tunnel] Tailscale Funnel origin: {url}")
+    if relay_url:
+        print(f"[sushi-tunnel] Permanent Relay PWA URL: {relay_url}")
+    qr_target = relay_url or url
+    print(f"[sushi-tunnel] Open on phone: {qr_target}\n")
+    print(render_qr_ascii(qr_target))
 
 
-def start_tunnel(*, provider: str = "auto", port: int = 8090) -> int:
-    """Start Tailscale Serve or cloudflared Quick Tunnel targeting 127.0.0.1:<port>."""
+def _load_env_hint(env_file: str | Path) -> tuple[str, str]:
+    merged: dict[str, str] = {}
+    env_path = Path(env_file)
+    if env_path.is_file():
+        for k, v in dotenv_values(env_path).items():
+            if v is not None:
+                merged[k] = v
+    for k in ("SUSHI_MODE", "SUSHI_RELAY_URL"):
+        if k in os.environ:
+            merged[k] = os.environ[k]
+    mode = merged.get("SUSHI_MODE", "local").strip().lower() or "local"
+    relay_url = merged.get("SUSHI_RELAY_URL", "").strip().rstrip("/")
+    return mode, relay_url
+
+
+def start_tunnel(
+    *,
+    provider: str = "auto",
+    port: int = 8090,
+    mode: str = "local",
+    funnel: bool = False,
+    relay_url: str = "",
+) -> int:
+    """Start Tailscale Serve/Funnel or cloudflared Quick Tunnel targeting 127.0.0.1:<port>."""
+    use_funnel = funnel or mode.strip().lower() == "hybrid"
     tailscale_bin = shutil.which("tailscale")
     cloudflared_bin = shutil.which("cloudflared")
     tailscale_url = _probe_tailscale(tailscale_bin)
 
     chosen = select_provider(
-        requested=provider,
+        requested="tailscale" if use_funnel else provider,
         tailscale_bin=tailscale_bin,
         tailscale_running=tailscale_url is not None,
         cloudflared_bin=cloudflared_bin,
@@ -124,13 +161,21 @@ def start_tunnel(*, provider: str = "auto", port: int = 8090) -> int:
 
     if chosen == "tailscale":
         assert tailscale_bin is not None and tailscale_url is not None
-        res = subprocess.run(
-            [tailscale_bin, "serve", "--bg", f"http://127.0.0.1:{port}"],
-            check=False,
+        cmd = (
+            [tailscale_bin, "funnel", "--bg", str(port)]
+            if use_funnel
+            else [tailscale_bin, "serve", "--bg", f"http://127.0.0.1:{port}"]
         )
+        res = subprocess.run(cmd, check=False)
         if res.returncode != 0:
-            raise TunnelError(f"tailscale serve exited with code {res.returncode}")
-        _print_banner("tailscale", tailscale_url)
+            subcmd = "funnel" if use_funnel else "serve"
+            raise TunnelError(f"tailscale {subcmd} exited with code {res.returncode}")
+        _print_banner(
+            "tailscale",
+            tailscale_url,
+            relay_url=relay_url,
+            funnel=use_funnel,
+        )
         return 0
 
     assert cloudflared_bin is not None
@@ -149,7 +194,7 @@ def start_tunnel(*, provider: str = "auto", port: int = 8090) -> int:
             if not printed:
                 found = extract_trycloudflare_url(line)
                 if found:
-                    _print_banner("cloudflared", found)
+                    _print_banner("cloudflared", found, relay_url=relay_url)
                     printed = True
         return proc.wait()
     except KeyboardInterrupt:
@@ -173,9 +218,41 @@ def main(argv: list[str] | None = None) -> int:
         default=8090,
         help="Local Sushi server port (default: 8090).",
     )
+    parser.add_argument(
+        "--mode",
+        choices=("local", "hybrid"),
+        default=None,
+        help="Tunnel mode (default: reads SUSHI_MODE from .env, else local).",
+    )
+    parser.add_argument(
+        "--funnel",
+        action="store_true",
+        help="Enable Tailscale Funnel for hybrid Cloudflare Worker relay.",
+    )
+    parser.add_argument(
+        "--env-file",
+        default=".env",
+        help="Path to .env file for SUSHI_MODE and SUSHI_RELAY_URL (default: .env).",
+    )
+    parser.add_argument(
+        "--relay-url",
+        default=None,
+        help="Optional override for SUSHI_RELAY_URL printed in the banner/QR.",
+    )
     args = parser.parse_args(argv)
+    env_mode, env_relay_url = _load_env_hint(args.env_file)
+    effective_mode = args.mode or ("hybrid" if args.funnel else env_mode)
+    effective_relay_url = (
+        args.relay_url.strip().rstrip("/") if args.relay_url else env_relay_url
+    )
     try:
-        return start_tunnel(provider=args.provider, port=args.port)
+        return start_tunnel(
+            provider=args.provider,
+            port=args.port,
+            mode=effective_mode,
+            funnel=args.funnel,
+            relay_url=effective_relay_url,
+        )
     except TunnelError as exc:
         print(f"[sushi-tunnel] ERROR: {exc}", file=sys.stderr)
         return 1

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import subprocess
 import sys
 from pathlib import Path
 
@@ -19,6 +20,7 @@ from start_tunnel import (  # noqa: E402
     render_qr_ascii,
     select_provider,
 )
+from start_tunnel import main as tunnel_main  # noqa: E402
 
 
 def test_extract_trycloudflare_url() -> None:
@@ -78,3 +80,60 @@ def test_render_qr_ascii_produces_non_empty_grid() -> None:
     qr_text = render_qr_ascii("https://sushi-demo-123.trycloudflare.com")
     lines = [line for line in qr_text.splitlines() if line.strip()]
     assert len(lines) > 10
+
+
+def test_hybrid_funnel_mode_runs_tailscale_funnel_and_prints_relay_url(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+) -> None:
+    """Hybrid/--funnel mode invokes `tailscale funnel --bg <port>` and prints SUSHI_RELAY_URL."""
+    recorded_cmds: list[list[str]] = []
+
+    def fake_which(name: str) -> str | None:
+        return f"/usr/bin/{name}" if name == "tailscale" else None
+
+    def fake_run(
+        cmd: list[str], **kwargs: object
+    ) -> subprocess.CompletedProcess[str]:
+        recorded_cmds.append(cmd)
+        if cmd[1:] == ["status", "--json"]:
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                stdout=json.dumps(
+                    {
+                        "BackendState": "Running",
+                        "Self": {"DNSName": "laptop.tailnet.ts.net."},
+                    }
+                ),
+            )
+        return subprocess.CompletedProcess(cmd, 0, stdout="")
+
+    monkeypatch.setattr("start_tunnel.shutil.which", fake_which)
+    monkeypatch.setattr("start_tunnel.subprocess.run", fake_run)
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "SUSHI_MODE=hybrid\nSUSHI_RELAY_URL=https://sushi-relay.example.workers.dev\n",
+        encoding="utf-8",
+    )
+
+    rc = tunnel_main(
+        ["--mode", "hybrid", "--port", "8090", "--env-file", str(env_file)]
+    )
+    assert rc == 0
+    assert any(
+        cmd[1:] == ["funnel", "--bg", "8090"] for cmd in recorded_cmds
+    )
+    out = capsys.readouterr().out
+    assert "https://laptop.tailnet.ts.net" in out
+    assert "https://sushi-relay.example.workers.dev" in out
+
+
+def test_funnel_flag_requires_running_tailscale(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`--funnel` fails fast with TunnelError (exit 1) when Tailscale is unavailable."""
+    monkeypatch.setattr("start_tunnel.shutil.which", lambda _name: None)
+    rc = tunnel_main(["--funnel", "--port", "8090"])
+    assert rc == 1

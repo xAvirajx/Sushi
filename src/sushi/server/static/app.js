@@ -6,6 +6,7 @@ const loginError = document.getElementById("login-error");
 const logoutBtn = document.getElementById("logout-btn");
 const wsStatus = document.getElementById("ws-status");
 const offlineBanner = document.getElementById("offline-banner");
+const sleepBanner = document.getElementById("sleep-banner");
 const chatFeed = document.getElementById("chat-feed");
 const approvalsTray = document.getElementById("approvals-tray");
 const composerForm = document.getElementById("composer-form");
@@ -15,6 +16,7 @@ const micBtn = document.getElementById("mic-btn");
 
 let ws = null;
 let reconnectDelay = 1000;
+let laptopOnline = true;
 let mediaRecorder = null;
 let audioChunks = [];
 const streamingBubbles = new Map();
@@ -51,7 +53,7 @@ function showLogin(errorText = "") {
 function showApp() {
   loginView.classList.add("hidden");
   appView.classList.remove("hidden");
-  connectWebSocket();
+  checkRelayHealth().finally(() => connectWebSocket());
 }
 
 function setWsBadge(state, label) {
@@ -59,19 +61,58 @@ function setWsBadge(state, label) {
   wsStatus.textContent = label;
 }
 
-function appendMessage(role, text, meta = role === "user" ? "You" : "Sushi") {
+function setSleepMode(isSleeping, queuedCount = 0) {
+  laptopOnline = !isSleeping;
+  if (isSleeping) {
+    setWsBadge("sleeping", "Laptop Sleeping (Queued)");
+    if (sleepBanner) {
+      sleepBanner.textContent =
+        queuedCount > 0
+          ? `Laptop Sleeping (Queued) — ${queuedCount} pending sync on wake`
+          : "Laptop Sleeping (Queued) — Edge AI chat & voice remain active";
+      sleepBanner.classList.remove("hidden");
+    }
+  } else if (sleepBanner) {
+    sleepBanner.classList.add("hidden");
+  }
+}
+
+async function checkRelayHealth() {
+  try {
+    const res = await fetch("/api/health");
+    if (!res.ok) {
+      return;
+    }
+    const data = await res.json();
+    if (data && data.laptop_online === false) {
+      setSleepMode(true, Number(data.queued_count || 0));
+    } else {
+      setSleepMode(false, 0);
+    }
+  } catch {
+    // Network offline banner handles browser disconnect
+  }
+}
+
+function appendMessage(role, text, meta = role === "user" ? "You" : "Sushi", queued = false) {
   const wrapper = document.createElement("div");
   wrapper.className = `msg ${role}`;
   const metaEl = document.createElement("div");
   metaEl.className = "msg-meta";
   metaEl.textContent = meta;
+  if (queued) {
+    const badge = document.createElement("span");
+    badge.className = "msg-badge queued";
+    badge.textContent = "Queued for laptop wake";
+    metaEl.appendChild(badge);
+  }
   const bodyEl = document.createElement("div");
   bodyEl.className = "msg-body";
   bodyEl.textContent = text;
   wrapper.append(metaEl, bodyEl);
   chatFeed.appendChild(wrapper);
   chatFeed.scrollTop = chatFeed.scrollHeight;
-  return bodyEl;
+  return { wrapper, metaEl, bodyEl };
 }
 
 function renderApprovalCard(ev) {
@@ -133,11 +174,14 @@ function connectWebSocket() {
 
   ws.addEventListener("open", () => {
     reconnectDelay = 1000;
+    setSleepMode(false, 0);
     setWsBadge("online", "Online");
   });
 
   ws.addEventListener("close", (event) => {
-    setWsBadge("offline", "Disconnected");
+    if (laptopOnline) {
+      setWsBadge("offline", "Disconnected");
+    }
     if (event.code === 4401) {
       showLogin("Session expired. Please unlock again.");
       return;
@@ -146,6 +190,7 @@ function connectWebSocket() {
       showLogin("Too many failed attempts. Wait 5 minutes before retrying.");
       return;
     }
+    checkRelayHealth();
     setTimeout(() => {
       if (!appView.classList.contains("hidden")) {
         reconnectDelay = Math.min(reconnectDelay * 2, 15000);
@@ -162,10 +207,16 @@ function connectWebSocket() {
       appendMessage("error", "Received malformed frame from server.", "Socket");
       return;
     }
-    if (data.type === "assistant_chunk") {
+    if (data.type === "relay_status") {
+      if (data.laptop_online === false) {
+        setSleepMode(true, Number(data.queued_count || 0));
+      } else {
+        setSleepMode(false, 0);
+      }
+    } else if (data.type === "assistant_chunk") {
       let bodyEl = streamingBubbles.get(data.message_id);
       if (!bodyEl) {
-        bodyEl = appendMessage("assistant", "", `Sushi (${data.provider})`);
+        bodyEl = appendMessage("assistant", "", `Sushi (${data.provider})`).bodyEl;
         streamingBubbles.set(data.message_id, bodyEl);
       }
       bodyEl.textContent += data.delta;
@@ -226,22 +277,133 @@ logoutBtn.addEventListener("click", async () => {
   showLogin();
 });
 
-composerForm.addEventListener("submit", (e) => {
-  e.preventDefault();
-  const text = messageInput.value.trim();
-  if (!text || !ws || ws.readyState !== WebSocket.OPEN) {
-    return;
-  }
-  appendMessage("user", text);
-  ws.send(
-    JSON.stringify({
-      type: "user_message",
+async function sendViaSseFallback(text, profile) {
+  const idempotencyKey =
+    typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+      ? crypto.randomUUID()
+      : `${Date.now()}-${Math.random().toString(16).slice(2)}`;
+  const userBubble = appendMessage("user", text, "You", !laptopOnline);
+  const res = await fetch("/api/chat", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
       session_id: "default",
       text,
-      profile: profileSelect.value,
-    })
-  );
+      profile,
+      idempotency_key: idempotencyKey,
+    }),
+  });
+  if (res.status === 429) {
+    appendMessage("error", "Offline queue is full (100 items max). Wake laptop to drain.", "Queue");
+    return;
+  }
+  if (!res.ok || !res.body) {
+    const err = await res.json().catch(() => ({ detail: "Chat request failed" }));
+    appendMessage("error", err.detail || "Chat request failed", "Chat");
+    return;
+  }
+
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  let assistantEl = null;
+
+  const handleSseBlock = (block) => {
+    let eventName = "message";
+    const dataLines = [];
+    for (const line of block.split(/\r?\n/)) {
+      if (line.startsWith("event:")) {
+        eventName = line.slice(6).trim();
+      } else if (line.startsWith("data:")) {
+        dataLines.push(line.slice(5).trim());
+      }
+    }
+    if (dataLines.length === 0) {
+      return;
+    }
+    let parsed;
+    try {
+      parsed = JSON.parse(dataLines.join("\n"));
+    } catch {
+      return;
+    }
+    if (eventName === "queued") {
+      setSleepMode(true);
+      if (!userBubble.metaEl.querySelector(".msg-badge.queued")) {
+        const badge = document.createElement("span");
+        badge.className = "msg-badge queued";
+        badge.textContent = "Queued for laptop wake";
+        userBubble.metaEl.appendChild(badge);
+      }
+    } else if (eventName === "chunk") {
+      if (!assistantEl) {
+        assistantEl = appendMessage(
+          "assistant",
+          "",
+          `Sushi (${parsed.provider || "relay"})`
+        ).bodyEl;
+      }
+      assistantEl.textContent += parsed.delta || "";
+      chatFeed.scrollTop = chatFeed.scrollHeight;
+    } else if (eventName === "done") {
+      if (assistantEl) {
+        assistantEl.textContent = parsed.full_text || assistantEl.textContent;
+      } else {
+        appendMessage(
+          "assistant",
+          parsed.full_text || "",
+          `Sushi (${parsed.provider || "relay"})`,
+          Boolean(parsed.queued)
+        );
+      }
+    } else if (eventName === "error") {
+      appendMessage("error", parsed.message || "Sleep relay error", "Relay");
+    }
+  };
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) {
+      break;
+    }
+    buffer += decoder.decode(value, { stream: true });
+    const parts = buffer.split(/\r?\n\r?\n/);
+    buffer = parts.pop() || "";
+    for (const part of parts) {
+      if (part.trim()) {
+        handleSseBlock(part);
+      }
+    }
+  }
+  if (buffer.trim()) {
+    handleSseBlock(buffer);
+  }
+}
+
+composerForm.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const text = messageInput.value.trim();
+  if (!text) {
+    return;
+  }
   messageInput.value = "";
+  if (ws && ws.readyState === WebSocket.OPEN && laptopOnline) {
+    appendMessage("user", text);
+    ws.send(
+      JSON.stringify({
+        type: "user_message",
+        session_id: "default",
+        text,
+        profile: profileSelect.value,
+      })
+    );
+    return;
+  }
+  try {
+    await sendViaSseFallback(text, profileSelect.value);
+  } catch {
+    appendMessage("error", "Unable to reach Sushi or edge relay.", "Network");
+  }
 });
 
 function filenameForMime(mime) {
@@ -320,6 +482,9 @@ micBtn.addEventListener("click", async () => {
           return;
         }
         const data = await res.json();
+        if (data.queued) {
+          setSleepMode(true);
+        }
         if (data.text) {
           messageInput.value = messageInput.value
             ? `${messageInput.value} ${data.text}`

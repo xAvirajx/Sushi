@@ -198,6 +198,33 @@ textarea:focus {
   background: rgba(239, 68, 68, 0.14);
 }
 
+.status-pill.sleeping {
+  color: var(--amber);
+  background: rgba(245, 158, 11, 0.16);
+}
+
+.sleep-banner {
+  background: rgba(245, 158, 11, 0.14);
+  border-bottom: 1px solid rgba(245, 158, 11, 0.35);
+  color: #fcd34d;
+  font-size: 0.8rem;
+  font-weight: 600;
+  text-align: center;
+  padding: 0.45rem 0.85rem;
+}
+
+.msg-badge.queued {
+  display: inline-block;
+  margin-left: 0.45rem;
+  padding: 0.1rem 0.45rem;
+  border-radius: 999px;
+  font-size: 0.68rem;
+  font-weight: 600;
+  color: #fcd34d;
+  background: rgba(245, 158, 11, 0.16);
+  border: 1px solid rgba(245, 158, 11, 0.35);
+}
+
 .top-actions {
   display: flex;
   align-items: center;
