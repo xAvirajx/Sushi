@@ -44,6 +44,7 @@ docs/codebase-map/.graphify_*
 node_modules/
 .wrangler/
 workers/*/dist/
+relay/dist/
 
 # OS & editor clutter
 .DS_Store
