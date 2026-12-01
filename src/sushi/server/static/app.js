@@ -142,6 +142,10 @@ function connectWebSocket() {
       showLogin("Session expired. Please unlock again.");
       return;
     }
+    if (event.code === 4429) {
+      showLogin("Too many failed attempts. Wait 5 minutes before retrying.");
+      return;
+    }
     setTimeout(() => {
       if (!appView.classList.contains("hidden")) {
         reconnectDelay = Math.min(reconnectDelay * 2, 15000);
@@ -151,7 +155,13 @@ function connectWebSocket() {
   });
 
   ws.addEventListener("message", (event) => {
-    const data = JSON.parse(event.data);
+    let data;
+    try {
+      data = JSON.parse(event.data);
+    } catch {
+      appendMessage("error", "Received malformed frame from server.", "Socket");
+      return;
+    }
     if (data.type === "assistant_chunk") {
       let bodyEl = streamingBubbles.get(data.message_id);
       if (!bodyEl) {
@@ -205,7 +215,11 @@ loginForm.addEventListener("submit", async (e) => {
 });
 
 logoutBtn.addEventListener("click", async () => {
-  await fetch("/api/auth/logout", { method: "POST" });
+  try {
+    await fetch("/api/auth/logout", { method: "POST" });
+  } catch {
+    // Still lock the local UI even when offline
+  }
   if (ws) {
     ws.close();
   }
@@ -230,9 +244,26 @@ composerForm.addEventListener("submit", (e) => {
   messageInput.value = "";
 });
 
+function filenameForMime(mime) {
+  const low = (mime || "").toLowerCase();
+  if (low.includes("mp4") || low.includes("aac")) {
+    return "voice.m4a";
+  }
+  if (low.includes("ogg")) {
+    return "voice.ogg";
+  }
+  if (low.includes("wav")) {
+    return "voice.wav";
+  }
+  return "voice.webm";
+}
+
 function pickSupportedMime() {
   if (typeof MediaRecorder === "undefined") {
     return null;
+  }
+  if (typeof MediaRecorder.isTypeSupported !== "function") {
+    return { mime: "", filename: "voice.m4a" };
   }
   const candidates = [
     ["audio/webm;codecs=opus", "voice.webm"],
@@ -244,7 +275,7 @@ function pickSupportedMime() {
       return { mime, filename };
     }
   }
-  return { mime: "audio/webm", filename: "voice.webm" };
+  return { mime: "", filename: "voice.m4a" };
 }
 
 micBtn.addEventListener("click", async () => {
@@ -261,7 +292,9 @@ micBtn.addEventListener("click", async () => {
   try {
     const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
     audioChunks = [];
-    mediaRecorder = new MediaRecorder(stream, { mimeType: picked.mime });
+    mediaRecorder = picked.mime
+      ? new MediaRecorder(stream, { mimeType: picked.mime })
+      : new MediaRecorder(stream);
     mediaRecorder.addEventListener("dataavailable", (evt) => {
       if (evt.data.size > 0) {
         audioChunks.push(evt.data);
@@ -269,21 +302,34 @@ micBtn.addEventListener("click", async () => {
     });
     mediaRecorder.addEventListener("stop", async () => {
       stream.getTracks().forEach((t) => t.stop());
-      const blob = new Blob(audioChunks, { type: picked.mime });
-      const form = new FormData();
-      form.append("file", blob, picked.filename);
-      const res = await fetch("/api/voice", { method: "POST", body: form });
-      if (!res.ok) {
-        const err = await res.json().catch(() => ({ detail: "Voice upload failed" }));
-        appendMessage("error", err.detail || "Voice upload failed", "Voice");
+      const actualMime = mediaRecorder.mimeType || picked.mime || "audio/mp4";
+      const uploadName = picked.mime ? picked.filename : filenameForMime(actualMime);
+      const blob = new Blob(audioChunks, { type: actualMime });
+      if (blob.size === 0) {
+        appendMessage("error", "No audio captured. Hold slightly longer.", "Voice");
         return;
       }
-      const data = await res.json();
-      if (data.text) {
-        messageInput.value = messageInput.value
-          ? `${messageInput.value} ${data.text}`
-          : data.text;
-        messageInput.focus();
+      const form = new FormData();
+      form.append("file", blob, uploadName);
+      micBtn.disabled = true;
+      try {
+        const res = await fetch("/api/voice", { method: "POST", body: form });
+        if (!res.ok) {
+          const err = await res.json().catch(() => ({ detail: "Voice upload failed" }));
+          appendMessage("error", err.detail || "Voice upload failed", "Voice");
+          return;
+        }
+        const data = await res.json();
+        if (data.text) {
+          messageInput.value = messageInput.value
+            ? `${messageInput.value} ${data.text}`
+            : data.text;
+          messageInput.focus();
+        }
+      } catch {
+        appendMessage("error", "Network error uploading voice note.", "Voice");
+      } finally {
+        micBtn.disabled = false;
       }
     });
     mediaRecorder.start();

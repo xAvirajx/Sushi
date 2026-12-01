@@ -10,6 +10,7 @@
   --green: #34d399;
   --amber: #f59e0b;
   --red: #ef4444;
+  --safe-top: env(safe-area-inset-top, 0px);
   --safe-bottom: env(safe-area-inset-bottom, 0px);
 }
 
@@ -43,7 +44,7 @@ html, body {
   text-align: center;
   font-size: 0.85rem;
   font-weight: 600;
-  padding: 0.45rem 0.75rem;
+  padding: calc(0.45rem + var(--safe-top)) 0.75rem 0.45rem;
 }
 
 .auth-shell {
@@ -153,7 +154,7 @@ textarea:focus {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 0.75rem 1rem;
+  padding: calc(0.75rem + var(--safe-top)) 1rem 0.75rem;
   border-bottom: 1px solid var(--border);
   background: rgba(11, 15, 23, 0.92);
   backdrop-filter: blur(10px);

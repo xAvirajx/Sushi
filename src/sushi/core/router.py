@@ -140,9 +140,18 @@ def _extract_gemini_text(payload: dict[str, Any]) -> str:
     candidates = payload.get("candidates")
     if not isinstance(candidates, list) or not candidates:
         raise _CandidateAttemptError(status_code=None, reason="Empty Gemini candidates")
-    content = candidates[0].get("content", {})
-    parts = content.get("parts", [])
-    texts = [str(p["text"]) for p in parts if isinstance(p, dict) and "text" in p]
+    first = candidates[0]
+    content = first.get("content") if isinstance(first, dict) else None
+    parts = content.get("parts") if isinstance(content, dict) else None
+    if not isinstance(parts, list):
+        raise _CandidateAttemptError(
+            status_code=None, reason="Malformed Gemini candidate content"
+        )
+    texts = [
+        p["text"]
+        for p in parts
+        if isinstance(p, dict) and isinstance(p.get("text"), str)
+    ]
     return "".join(texts)
 
 
@@ -150,8 +159,9 @@ def _extract_openai_text(payload: dict[str, Any]) -> str:
     choices = payload.get("choices")
     if not isinstance(choices, list) or not choices:
         raise _CandidateAttemptError(status_code=None, reason="Empty OpenAI-style choices")
-    msg = choices[0].get("message", {})
-    content = msg.get("content")
+    first = choices[0]
+    msg = first.get("message") if isinstance(first, dict) else None
+    content = msg.get("content") if isinstance(msg, dict) else None
     if not isinstance(content, str):
         raise _CandidateAttemptError(status_code=None, reason="Missing message content")
     return content
@@ -160,19 +170,34 @@ def _extract_openai_text(payload: dict[str, Any]) -> str:
 def _extract_sse_delta(provider: str, data: dict[str, Any]) -> str:
     if provider == "gemini":
         candidates = data.get("candidates")
-        if not isinstance(candidates, list) or not candidates:
+        if (
+            not isinstance(candidates, list)
+            or not candidates
+            or not isinstance(candidates[0], dict)
+        ):
             return ""
-        parts = candidates[0].get("content", {}).get("parts", [])
-        return "".join(str(p["text"]) for p in parts if isinstance(p, dict) and "text" in p)
+        content = candidates[0].get("content")
+        parts = content.get("parts") if isinstance(content, dict) else None
+        if not isinstance(parts, list):
+            return ""
+        return "".join(
+            p["text"]
+            for p in parts
+            if isinstance(p, dict) and isinstance(p.get("text"), str)
+        )
     if provider == "cloudflare":
         response_val = data.get("response")
-        return str(response_val) if isinstance(response_val, str) else ""
+        return response_val if isinstance(response_val, str) else ""
     choices = data.get("choices")
-    if not isinstance(choices, list) or not choices:
+    if (
+        not isinstance(choices, list)
+        or not choices
+        or not isinstance(choices[0], dict)
+    ):
         return ""
-    delta = choices[0].get("delta", {})
-    content = delta.get("content")
-    return str(content) if isinstance(content, str) else ""
+    delta = choices[0].get("delta")
+    content = delta.get("content") if isinstance(delta, dict) else None
+    return content if isinstance(content, str) else ""
 
 
 def _build_gemini_body(messages: Sequence[ChatMessage]) -> dict[str, Any]:
@@ -201,6 +226,7 @@ class LLMRouter:
         clock: Callable[[], float] | None = None,
         sleep_fn: Callable[[float], Awaitable[None]] | None = None,
     ) -> None:
+        config.validate()
         self._config = config
         self._owns_client = client is None
         self._client = client or httpx.AsyncClient()
@@ -233,14 +259,24 @@ class LLMRouter:
         provider_override: str | None = None,
     ) -> list[_Candidate]:
         cfg = self._config
-        if model_override is not None or provider_override is not None:
-            model_val = model_override or cfg.primary_model
-            prov_val = (provider_override or self._infer_provider(model_val)).lower()
+        if provider_override is not None:
+            prov_val = provider_override.strip().lower()
+            validate_model_allowed(model_override or "", provider=prov_val)
+            model_val = model_override or self._default_model_for_provider(prov_val)
             validate_model_allowed(model_val, provider=prov_val)
             key, extra = self._credentials_for(prov_val)
             if not key:
                 return []
             return [_Candidate(provider=prov_val, model=model_val, api_key=key, extra=extra)]
+
+        if model_override is not None:
+            validate_model_allowed(model_override)
+            prov_val = self._infer_provider(model_override)
+            validate_model_allowed(model_override, provider=prov_val)
+            key, extra = self._credentials_for(prov_val)
+            if not key:
+                return []
+            return [_Candidate(provider=prov_val, model=model_override, api_key=key, extra=extra)]
 
         raw_chain: list[tuple[str, str]]
         if profile == TaskProfile.FAST:
@@ -279,7 +315,32 @@ class LLMRouter:
                 )
         return candidates
 
+    def _default_model_for_provider(self, provider: str) -> str:
+        cfg = self._config
+        defaults = {
+            "gemini": cfg.primary_model,
+            "groq": cfg.groq_fast_model,
+            "openrouter": cfg.openrouter_model,
+            "nvidia_nim": cfg.nvidia_nim_model,
+            "cloudflare": cfg.cloudflare_model,
+        }
+        if provider not in defaults:
+            raise RouterError(f"Unsupported provider override '{provider}'.")
+        return defaults[provider]
+
     def _infer_provider(self, model: str) -> str:
+        cfg = self._config
+        if model == cfg.nvidia_nim_model:
+            return "nvidia_nim"
+        if model in {cfg.groq_fast_model, cfg.groq_critic_model}:
+            return "groq"
+        if model in {cfg.primary_model, cfg.reasoning_model}:
+            return "gemini"
+        if model == cfg.openrouter_model:
+            return "openrouter"
+        if model == cfg.cloudflare_model:
+            return "cloudflare"
+
         low = model.lower()
         if "gemini" in low:
             return "gemini"
@@ -287,9 +348,13 @@ class LLMRouter:
             return "openrouter"
         if low.startswith("@cf/"):
             return "cloudflare"
-        if "gpt-oss" in low or "qwen3.8" in low:
+        if "nvidia" in low or "qwen2.5" in low:
+            return "nvidia_nim"
+        if "gpt-oss" in low or "qwen3.8" in low or "whisper" in low:
             return "groq"
-        return "groq"
+        raise RouterError(
+            f"Cannot infer provider for model '{model}'; pass provider_override explicitly."
+        )
 
     def _credentials_for(self, provider: str) -> tuple[str, str]:
         cfg = self._config

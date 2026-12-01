@@ -293,3 +293,89 @@ async def test_stream_failover_before_first_token_and_midstream_abort() -> None:
         async for chunk in router2.stream([ChatMessage(role="user", content="Break")]):
             received.append(chunk.delta)
     assert received == ["Partial"]
+
+
+def test_router_init_validates_banned_config_models() -> None:
+    """Direct SushiConfig instantiation with a banned model still fails at router init."""
+    bad_cfg = SushiConfig(primary_model="codestral-latest", gemini_api_key="k")
+    with pytest.raises(BannedModelError):
+        LLMRouter(bad_cfg)
+
+
+async def test_provider_override_uses_provider_default_model_and_infer_nim() -> None:
+    """provider_override without model_override selects that provider's configured model."""
+    seen_bodies: list[dict[str, object]] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        seen_bodies.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"content": "provider ok"}}]},
+        )
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    router = LLMRouter(_make_config(), client=client)
+
+    res = await router.complete(
+        [ChatMessage(role="user", content="Hello")],
+        provider_override="groq",
+    )
+    assert res.provider == "groq"
+    assert res.model == "openai/gpt-oss-120b"
+    assert seen_bodies[0]["model"] == "openai/gpt-oss-120b"
+
+    res_nim = await router.complete(
+        [ChatMessage(role="user", content="Hello NIM")],
+        model_override="qwen/qwen2.5-72b-instruct",
+    )
+    assert res_nim.provider == "nvidia_nim"
+
+
+async def test_null_json_fields_do_not_crash_router() -> None:
+    """Explicit JSON null payloads in Gemini/OpenAI responses or SSE deltas fail cleanly."""
+    sse_with_null_delta = (
+        "data: " + json.dumps({"choices": [{"delta": None, "finish_reason": None}]}) + "\n\n"
+        + "data: " + json.dumps({"choices": [{"delta": {"content": "OK"}}]}) + "\n\n"
+        + "data: [DONE]\n\n"
+    ).encode()
+
+    async def sse_handler(request: httpx.Request) -> httpx.Response:
+        if "generativelanguage.googleapis.com" in str(request.url):
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/event-stream"},
+                content=(
+                    "data: "
+                    + json.dumps({"candidates": [{"content": None}]})
+                    + "\n\n"
+                ).encode(),
+            )
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=sse_with_null_delta,
+        )
+
+    router_stream = LLMRouter(
+        _make_config(),
+        client=httpx.AsyncClient(transport=httpx.MockTransport(sse_handler)),
+    )
+    chunks = [
+        c
+        async for c in router_stream.stream([ChatMessage(role="user", content="hi")])
+    ]
+    assert "".join(c.delta for c in chunks) == "OK"
+
+    async def null_complete_handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"candidates": [{"content": None}]})
+
+    async def no_sleep(_delay: float) -> None:
+        return None
+
+    router_complete = LLMRouter(
+        _make_config(),
+        client=httpx.AsyncClient(transport=httpx.MockTransport(null_complete_handler)),
+        sleep_fn=no_sleep,
+    )
+    with pytest.raises(RouterExhaustedError):
+        await router_complete.complete([ChatMessage(role="user", content="hi")])

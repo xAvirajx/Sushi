@@ -6,8 +6,10 @@ import base64
 import hashlib
 import hmac
 import time
+from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass
+from urllib.parse import urlparse
 
 from starlette.requests import HTTPConnection
 
@@ -15,20 +17,43 @@ SESSION_COOKIE_NAME = "sushi_session"
 SESSION_TTL_SECONDS = 7 * 24 * 60 * 60  # 7 days
 MAX_AUTH_FAILURES = 5
 LOCKOUT_SECONDS = 5 * 60  # 5 minutes
+MAX_RATE_LIMIT_RECORDS = 1024
+_LOOPBACK_PROXIES = frozenset({"127.0.0.1", "::1", "localhost", "testclient"})
 
 
 @dataclass(slots=True)
 class _AttemptWindow:
     failures: int = 0
     locked_until: float = 0.0
+    last_failure_at: float = 0.0
 
 
 class IPRateLimiter:
-    """In-memory per-IP rate limiter enforcing 5 failed attempts -> 5-minute lockout."""
+    """Bounded in-memory per-IP rate limiter (5 failed attempts -> 5-minute lockout)."""
 
-    def __init__(self, *, clock: Callable[[], float] | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        clock: Callable[[], float] | None = None,
+        max_records: int = MAX_RATE_LIMIT_RECORDS,
+    ) -> None:
         self._clock = clock or time.monotonic
-        self._records: dict[str, _AttemptWindow] = {}
+        self._max_records = max_records
+        self._records: OrderedDict[str, _AttemptWindow] = OrderedDict()
+
+    def _is_expired(self, rec: _AttemptWindow, now: float) -> bool:
+        if rec.locked_until > 0.0:
+            return rec.locked_until <= now
+        return (now - rec.last_failure_at) >= LOCKOUT_SECONDS
+
+    def _evict_if_needed(self, now: float) -> None:
+        expired_ips = [
+            ip for ip, rec in self._records.items() if self._is_expired(rec, now)
+        ]
+        for ip in expired_ips:
+            self._records.pop(ip, None)
+        while len(self._records) >= self._max_records:
+            self._records.popitem(last=False)
 
     def is_locked(self, ip: str) -> tuple[bool, int]:
         """Return (locked, retry_after_seconds) for `ip`."""
@@ -38,7 +63,7 @@ class IPRateLimiter:
         now = self._clock()
         if rec.locked_until > now:
             return True, max(1, int(rec.locked_until - now))
-        if rec.locked_until > 0.0 and rec.locked_until <= now:
+        if self._is_expired(rec, now):
             self._records.pop(ip, None)
         return False, 0
 
@@ -46,9 +71,16 @@ class IPRateLimiter:
         """Record a failed auth attempt; return (now_locked, retry_after_seconds)."""
         now = self._clock()
         rec = self._records.get(ip)
+        if rec is not None and self._is_expired(rec, now):
+            self._records.pop(ip, None)
+            rec = None
         if rec is None:
+            self._evict_if_needed(now)
             rec = _AttemptWindow()
             self._records[ip] = rec
+        else:
+            self._records.move_to_end(ip)
+        rec.last_failure_at = now
         rec.failures += 1
         if rec.failures >= MAX_AUTH_FAILURES:
             rec.locked_until = now + LOCKOUT_SECONDS
@@ -123,13 +155,18 @@ def verify_session_token(
 
 
 def extract_client_ip(conn: HTTPConnection) -> str:
-    """Extract client IP, honoring X-Forwarded-For only when behind loopback proxy."""
+    """Extract client IP using trusted loopback-proxy headers without leftmost XFF spoofing."""
     client_host = conn.client.host if conn.client else "127.0.0.1"
-    if client_host in {"127.0.0.1", "::1", "localhost", "testclient"}:
+    if client_host in _LOOPBACK_PROXIES:
+        cf_ip = conn.headers.get("cf-connecting-ip", "").strip()
+        if cf_ip:
+            return cf_ip[:64]
         forwarded_for = conn.headers.get("x-forwarded-for", "").strip()
         if forwarded_for:
-            return forwarded_for.split(",")[0].strip()
-    return client_host
+            hops = [part.strip() for part in forwarded_for.split(",") if part.strip()]
+            if hops:
+                return hops[-1][:64]
+    return client_host[:64]
 
 
 def is_https_connection(conn: HTTPConnection) -> bool:
@@ -138,3 +175,36 @@ def is_https_connection(conn: HTTPConnection) -> bool:
         return True
     forwarded_proto = conn.headers.get("x-forwarded-proto", "").split(",")[0].strip()
     return forwarded_proto.lower() == "https"
+
+
+def _normalize_host_port(netloc: str, scheme: str) -> str:
+    low = netloc.strip().lower()
+    if scheme == "http" and low.endswith(":80"):
+        return low[:-3]
+    if scheme == "https" and low.endswith(":443"):
+        return low[:-4]
+    return low
+
+
+def is_allowed_ws_origin(conn: HTTPConnection) -> bool:
+    """Validate WebSocket `Origin` header against `Host`/`X-Forwarded-Host` (CSWSH guard)."""
+    origin = conn.headers.get("origin", "").strip()
+    if not origin:
+        return True
+    parsed = urlparse(origin)
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        return False
+
+    origin_host = _normalize_host_port(parsed.netloc, parsed.scheme)
+    allowed_hosts: set[str] = set()
+    host_hdr = conn.headers.get("host", "").strip().lower()
+    if host_hdr:
+        allowed_hosts.add(_normalize_host_port(host_hdr, parsed.scheme))
+
+    client_host = conn.client.host if conn.client else "127.0.0.1"
+    if client_host in _LOOPBACK_PROXIES:
+        fwd_host = conn.headers.get("x-forwarded-host", "").split(",")[0].strip().lower()
+        if fwd_host:
+            allowed_hosts.add(_normalize_host_port(fwd_host, parsed.scheme))
+
+    return origin_host in allowed_hosts

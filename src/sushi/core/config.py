@@ -38,6 +38,7 @@ DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8090
 
 BANNED_PROVIDERS: tuple[str, ...] = (
+    "github",
     "github_models",
     "github-models",
     "cerebras",
@@ -49,16 +50,19 @@ BANNED_PROVIDERS: tuple[str, ...] = (
 BANNED_MODEL_PATTERNS: tuple[str, ...] = (
     "github_models",
     "github-models",
+    "github/",
+    "github:",
+    "models.github.ai",
     "models.inference.ai.azure.com",
-    "llama-3.3-70b-versatile",
+    "llama-3.3-70b",
+    "llama3.3-70b",
     "gemini-2.0-flash",
+    "gemini-2-flash",
     "cerebras",
-    "mistral_free",
-    "mistral-free",
-    "open-mistral",
-    "mistral-large",
-    "mistral-small",
-    "mistral-medium",
+    "mistral",
+    "codestral",
+    "ministral",
+    "pixtral",
 )
 
 
@@ -74,6 +78,10 @@ def validate_model_allowed(model: str, provider: str | None = None) -> None:
         )
 
     normalized_model = model.strip().lower()
+    if normalized_model == "github":
+        raise BannedModelError(
+            f"Model '{model}' matches banned provider 'github' and is hard-rejected."
+        )
     for pattern in BANNED_MODEL_PATTERNS:
         if pattern in normalized_model:
             raise BannedModelError(

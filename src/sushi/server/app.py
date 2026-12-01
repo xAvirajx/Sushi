@@ -2,31 +2,31 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import uuid
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Any
 
 import httpx
 import psutil
 from fastapi import (
     FastAPI,
-    File,
     HTTPException,
     Request,
     Response,
-    UploadFile,
     WebSocket,
     WebSocketDisconnect,
 )
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
+from starlette.datastructures import UploadFile as StarletteUploadFile
 
-from sushi.core.config import BannedModelError, SushiConfig
+from sushi.core.config import BannedModelError, SushiConfig, validate_model_allowed
 from sushi.core.memory import ApprovalError, ApprovalRecord, MemoryStore
 from sushi.core.router import LLMRouter, MidStreamError, RouterExhaustedError, TaskProfile
 from sushi.server.auth import (
@@ -34,6 +34,7 @@ from sushi.server.auth import (
     SESSION_TTL_SECONDS,
     IPRateLimiter,
     extract_client_ip,
+    is_allowed_ws_origin,
     is_https_connection,
     sign_session_token,
     verify_app_secret,
@@ -44,6 +45,8 @@ logger = logging.getLogger(__name__)
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 MAX_VOICE_BYTES = 10 * 1024 * 1024  # 10 MB hard upload cap
+MAX_VOICE_MULTIPART_OVERHEAD = 65_536
+WS_AUTH_TIMEOUT_SECONDS = 10.0
 GROQ_STT_URL = "https://api.groq.com/openai/v1/audio/transcriptions"
 
 
@@ -91,6 +94,7 @@ def create_app(
     clock: Callable[[], float] | None = None,
 ) -> FastAPI:
     """Build and configure the FastAPI application for the Sushi PWA."""
+    config.validate()
     owns_memory = memory is None
     owns_router = router is None
     owns_stt = stt_client is None
@@ -246,17 +250,35 @@ def create_app(
         return JSONResponse(event)
 
     @app.post("/api/voice")
-    async def voice_transcribe(
-        request: Request, file: Annotated[UploadFile, File()]
-    ) -> JSONResponse:
+    async def voice_transcribe(request: Request) -> JSONResponse:
         _require_cookie_auth(request)
+        validate_model_allowed(config.groq_stt_model, provider="groq")
         if not config.groq_api_key:
             raise HTTPException(
                 status_code=503,
                 detail="GROQ_API_KEY is not configured for voice transcription.",
             )
 
-        raw_bytes = await file.read(MAX_VOICE_BYTES + 1)
+        raw_cl = request.headers.get("content-length")
+        if raw_cl is not None:
+            try:
+                if int(raw_cl) > MAX_VOICE_BYTES + MAX_VOICE_MULTIPART_OVERHEAD:
+                    raise HTTPException(
+                        status_code=413, detail="Audio upload exceeds 10 MB limit."
+                    )
+            except ValueError as exc:
+                raise HTTPException(
+                    status_code=400, detail="Invalid Content-Length header."
+                ) from exc
+
+        async with request.form(max_files=1, max_fields=2) as form:
+            uploaded = form.get("file")
+            if not isinstance(uploaded, StarletteUploadFile):
+                raise HTTPException(status_code=400, detail="Missing audio file part.")
+            raw_bytes = await uploaded.read(MAX_VOICE_BYTES + 1)
+            filename = uploaded.filename or "voice.webm"
+            content_type = uploaded.content_type or "audio/webm"
+
         if not raw_bytes:
             raise HTTPException(status_code=400, detail="Empty audio upload.")
         if len(raw_bytes) > MAX_VOICE_BYTES:
@@ -264,14 +286,13 @@ def create_app(
                 status_code=413, detail="Audio upload exceeds 10 MB limit."
             )
 
-        filename = file.filename or "voice.webm"
-        content_type = file.content_type or "audio/webm"
         try:
             groq_res = await voice_http.post(
                 GROQ_STT_URL,
                 headers={"Authorization": f"Bearer {config.groq_api_key}"},
                 data={"model": config.groq_stt_model},
                 files={"file": (filename, raw_bytes, content_type)},
+                timeout=30.0,
             )
         except httpx.HTTPError as exc:
             logger.exception("voice.stt_transport_error")
@@ -300,6 +321,14 @@ def create_app(
             await websocket.close(code=4401, reason="Query-string secrets forbidden")
             return
 
+        if not is_allowed_ws_origin(websocket):
+            await websocket.close(code=4403, reason="Cross-origin WebSocket forbidden")
+            return
+
+        if not config.app_secret:
+            await websocket.close(code=4401, reason="Server secret not configured")
+            return
+
         ip = extract_client_ip(websocket)
         locked, retry_after = rate_limiter.is_locked(ip)
         if locked:
@@ -315,9 +344,16 @@ def create_app(
         try:
             if not authenticated:
                 try:
-                    first_raw = await websocket.receive_text()
+                    first_raw = await asyncio.wait_for(
+                        websocket.receive_text(), timeout=WS_AUTH_TIMEOUT_SECONDS
+                    )
                     first_msg = json.loads(first_raw)
-                except (WebSocketDisconnect, ValueError):
+                except WebSocketDisconnect:
+                    return
+                except TimeoutError:
+                    await websocket.close(code=4401, reason="Authentication timeout")
+                    return
+                except ValueError:
                     await websocket.close(code=4401, reason="Authentication required")
                     return
 
@@ -473,8 +509,8 @@ def create_app(
                         "details": {},
                     }
                 )
-        except WebSocketDisconnect:
-            pass
+        except (WebSocketDisconnect, RuntimeError):
+            logger.debug("ws.disconnected ip=%s", ip)
         finally:
             active_sockets.discard(websocket)
 

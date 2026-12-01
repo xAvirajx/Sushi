@@ -26,6 +26,7 @@
 - [x] Gate 3 Step 4 — Installable Sushi PWA & FastAPI/WS server (`src/sushi/server/`, `127.0.0.1:8090`, cookie auth + IP lockout, `POST /api/voice` Groq STT, Red-tier Action Cards)
 - [x] Gate 3 Step 5 — Urgent Alerts (`src/sushi/channels/urgent_alerts.py`: `ntfy` Priority 5, `AlertSkipped` vs `AlertDeliveryError`)
 - [x] Gate 3 Step 6 — Tunnel launcher & Phase 1A verification gate (`scripts/start_tunnel.py`, `scripts/verify_phase1a.py`, `64.87 MB` RSS `<= 384 MB`, `87.18%` coverage `>= 85%`)
+- [x] Gate 5 (ACR) & Gate 6 (Closure) — Hardened `X-Forwarded-For` / `IPRateLimiter`, WS `Origin` CSWSH + auth timeout, pre-auth multipart DoS on `/api/voice`, banned-model/null-JSON guards, and PNG PWA icons + iOS `safe-area-inset-top` (`73 passed`, `86.76%` coverage, `65.29 MB` RSS `<= 384 MB`, live phone PWA smoke test passed)
 
 ---
 

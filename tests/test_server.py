@@ -308,3 +308,176 @@ def test_websocket_query_secret_rejected_and_streaming_plus_red_cards_work(
             )
     finally:
         memory.close()
+
+
+def test_xff_spoof_cannot_bypass_lockout_and_limiter_is_bounded(tmp_path: Path) -> None:
+    """Leftmost X-Forwarded-For spoofing does not evade IP lockout and _records stays bounded."""
+    from types import SimpleNamespace
+
+    from sushi.server.auth import MAX_RATE_LIMIT_RECORDS, IPRateLimiter, extract_client_ip
+
+    # Spoofed leftmost XFF ignored; CF-Connecting-IP or rightmost XFF wins behind loopback
+    conn_xff = SimpleNamespace(
+        client=SimpleNamespace(host="127.0.0.1"),
+        headers={"x-forwarded-for": "10.0.0.1, 203.0.113.42"},
+    )
+    assert extract_client_ip(conn_xff) == "203.0.113.42"  # type: ignore[arg-type]
+
+    conn_cf = SimpleNamespace(
+        client=SimpleNamespace(host="127.0.0.1"),
+        headers={
+            "x-forwarded-for": "10.0.0.1, 10.0.0.2",
+            "cf-connecting-ip": "198.51.100.77",
+        },
+    )
+    assert extract_client_ip(conn_cf) == "198.51.100.77"  # type: ignore[arg-type]
+
+    conn_direct = SimpleNamespace(
+        client=SimpleNamespace(host="192.0.2.5"),
+        headers={"x-forwarded-for": "10.0.0.1", "cf-connecting-ip": "10.0.0.2"},
+    )
+    assert extract_client_ip(conn_direct) == "192.0.2.5"  # type: ignore[arg-type]
+
+    # End-to-end login lockout resists rotating leftmost X-Forwarded-For values
+    clock_box = [2000.0]
+    client, memory = _make_test_app(tmp_path, clock_box=clock_box)
+    try:
+        for i in range(4):
+            r = client.post(
+                "/api/auth/login",
+                json={"secret": "bad"},
+                headers={"X-Forwarded-For": f"10.0.0.{i}, 203.0.113.9"},
+            )
+            assert r.status_code == 401
+        r5 = client.post(
+            "/api/auth/login",
+            json={"secret": "bad"},
+            headers={"X-Forwarded-For": "10.0.0.99, 203.0.113.9"},
+        )
+        assert r5.status_code == 429
+    finally:
+        memory.close()
+
+    # Rate limiter caps tracked keys and expires stale sub-lockout failure records
+    now_box = [100.0]
+    limiter = IPRateLimiter(clock=lambda: now_box[0])
+    limiter.record_failure("192.0.2.1")
+    now_box[0] += 301.0
+    locked, _ = limiter.is_locked("192.0.2.1")
+    assert not locked
+    assert "192.0.2.1" not in limiter._records
+
+    for idx in range(MAX_RATE_LIMIT_RECORDS + 50):
+        limiter.record_failure(f"198.51.100.{idx}")
+    assert len(limiter._records) <= MAX_RATE_LIMIT_RECORDS
+
+
+def test_ws_rejects_cross_origin_and_early_disconnect_is_clean(tmp_path: Path) -> None:
+    """/ws blocks mismatched Origin (CSWSH) and tolerates disconnects before auth frame."""
+    import pytest
+
+    client, memory = _make_test_app(tmp_path)
+    try:
+        with (
+            pytest.raises(Exception),  # noqa: B017
+            client.websocket_connect(
+                "/ws", headers={"Origin": "https://evil.example"}
+            ),
+        ):
+            pass
+
+        with (
+            pytest.raises(Exception),  # noqa: B017
+            client.websocket_connect(
+                "/ws", headers={"Origin": "http://127.0.0.1:3000"}
+            ),
+        ):
+            pass
+
+        # Matching Origin succeeds with valid auth
+        with client.websocket_connect(
+            "/ws", headers={"Origin": "http://testserver"}
+        ) as ws:
+            ws.send_json({"type": "auth", "secret": "super-secret-pin-123"})
+            ws.send_json({"type": "ping"})
+            assert ws.receive_json() == {"type": "pong"}
+
+        # Connect without cookie and close immediately before sending auth frame
+        with client.websocket_connect("/ws"):
+            pass
+    finally:
+        memory.close()
+
+
+def test_voice_rejects_unauthenticated_before_reading_multipart(tmp_path: Path) -> None:
+    """POST /api/voice returns 401 before multipart body parsing on unauthenticated requests."""
+    client, memory = _make_test_app(tmp_path)
+    try:
+        # Invalid/corrupt multipart body MUST still yield 401 (auth checked before form parse)
+        res = client.post(
+            "/api/voice",
+            content=b"not-valid-multipart-at-all",
+            headers={
+                "Content-Type": "multipart/form-data; boundary=missing",
+                "Content-Length": str(50 * 1024 * 1024),
+            },
+        )
+        assert res.status_code == 401
+
+        assert (
+            client.post("/api/auth/login", json={"secret": "super-secret-pin-123"}).status_code
+            == 200
+        )
+        oversized_hdr = client.post(
+            "/api/voice",
+            content=b"",
+            headers={
+                "Content-Type": "multipart/form-data; boundary=abc",
+                "Content-Length": str(11 * 1024 * 1024),
+            },
+        )
+        assert oversized_hdr.status_code == 413
+    finally:
+        memory.close()
+
+
+def test_pwa_png_icons_safe_area_and_mobile_js_guards(tmp_path: Path) -> None:
+    """Manifest, HTML, CSS, and JS satisfy iOS/Android PWA install and runtime safety."""
+    client, memory = _make_test_app(tmp_path)
+    try:
+        manifest = client.get("/manifest.json").json()
+        icons = manifest["icons"]
+        assert any(i["sizes"] == "192x192" and i["type"] == "image/png" for i in icons)
+        assert any(i["sizes"] == "512x512" and i["type"] == "image/png" for i in icons)
+        assert all("any maskable" not in i.get("purpose", "") for i in icons)
+
+        assert client.get("/static/icon-192.png").headers["content-type"] == "image/png"
+        assert client.get("/static/icon-512.png").headers["content-type"] == "image/png"
+
+        index_html = client.get("/").text
+        assert 'rel="apple-touch-icon"' in index_html
+
+        styles_css = client.get("/static/styles.css").text
+        assert "safe-area-inset-top" in styles_css
+
+        app_js = client.get("/static/app.js").text
+        assert "4429" in app_js
+        assert "new MediaRecorder(stream)" in app_js
+    finally:
+        memory.close()
+
+
+def test_create_app_rejects_banned_stt_model(tmp_path: Path) -> None:
+    """Direct SushiConfig with a banned model fails validation at create_app startup."""
+    import pytest
+
+    from sushi.core.config import BannedModelError
+
+    cfg = SushiConfig(
+        app_secret="pin",
+        groq_stt_model="mistral-large-latest",
+        data_dir=tmp_path / "data",
+        config_dir=tmp_path / "config",
+    )
+    with pytest.raises(BannedModelError):
+        create_app(cfg)

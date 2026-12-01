@@ -56,3 +56,13 @@ Do **NOT** configure, fallback to, or test against any of these retired/deprecat
 - **No Duplicate Skill Triggers:** `@opengsd/gsd-core` is installed as a global CLI (`gsd-tools` / `gsd-mcp-server`); do not install a duplicate local `.agents/skills/gsd-*` copy when global `gsd-*` skills already exist in `~/.gemini/config/skills/`.
 - **Windows Temp SQLite WAL (`-shm`) Cleanup:** On Windows, `subprocess.Popen.terminate()` kills processes abruptly without closing SQLite WAL `-shm` mappings immediately, causing `TemporaryDirectory()` cleanup to raise `PermissionError [WinError 5]`. Always terminate child processes explicitly and pass `TemporaryDirectory(ignore_cleanup_errors=True)` in Windows test/verification harnesses.
 - **FastAPI `Annotated[UploadFile, File()]`:** Use `Annotated[UploadFile, File()]` instead of `file: UploadFile = File(...)` to satisfy Ruff `B008` without per-line ignores.
+
+---
+
+## 4. Phase 1A Gate 5 (ACR Security & Mobile PWA Guardrails)
+
+- **Never Parse `UploadFile` / `File()` Before Auth:** FastAPI resolves `File()` multipart parsing before executing the route body, allowing unauthenticated multi-MB uploads to hit temp disk/RAM before `401`. Always check auth + `Content-Length` on `Request` before calling `await request.form(...)`.
+- **Reverse-Proxy IP Extraction (`cloudflared` / Tailscale):** Behind a loopback tunnel, leftmost `X-Forwarded-For` values are client-spoofable and break per-IP rate limiting. Prefer `CF-Connecting-IP` or the rightmost `X-Forwarded-For` hop, and cap/LRU-evict in-memory rate-limiter buckets.
+- **WebSocket CSWSH & Early Disconnects:** Cookie-authenticated `/ws` endpoints must validate browser `Origin` against `Host`/`X-Forwarded-Host` before `accept()`, timeout pre-auth `receive_text()`, and avoid calling `websocket.close()` after `WebSocketDisconnect`.
+- **JSON `null` Fields in LLM/SSE Payloads:** Providers (especially OpenAI/OpenRouter SSE finish chunks) send `"delta": null` or `"content": null`; `dict.get("delta", {})` returns `None` rather than `{}` when the key exists with `null`. Always guard with `isinstance(..., dict)`.
+- **iOS Safari & Android Chrome PWA Parity:** SVG-only manifests fail Android WebAPK / iOS `apple-touch-icon` installation (`192x192` + `512x512` PNGs required, with `"any"` and `"maskable"` in separate entries); `black-translucent` + `viewport-fit=cover` needs `env(safe-area-inset-top)` padding; and `new MediaRecorder(stream)` without forced `mimeType` avoids `NotSupportedError` when `isTypeSupported` misses.

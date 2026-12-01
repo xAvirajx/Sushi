@@ -100,6 +100,17 @@ def test_locked_security_flags_cannot_be_disabled(tmp_path: Path, flag: str) -> 
         "cerebras/llama3.1-70b",
         "mistral_free",
         "mistral-large-latest",
+        "mistral-saba-24b",
+        "codestral-latest",
+        "ministral-8b-latest",
+        "pixtral-12b-2409",
+        "mistralai/mistral-7b-instruct:free",
+        "github",
+        "github/gpt-4o",
+        "models.github.ai",
+        "llama3.3-70b-versatile",
+        "meta-llama/llama-3.3-70b-instruct",
+        "gemini-2-flash",
     ],
 )
 def test_banned_models_rejected_at_runtime_and_startup(tmp_path: Path, banned_value: str) -> None:

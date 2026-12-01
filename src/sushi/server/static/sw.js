@@ -1,10 +1,12 @@
-const CACHE_NAME = "sushi-pwa-shell-v1";
+const CACHE_NAME = "sushi-pwa-shell-v2";
 const SHELL_ASSETS = [
   "/",
   "/manifest.json",
   "/static/styles.css",
   "/static/app.js",
-  "/static/icon.svg"
+  "/static/icon.svg",
+  "/static/icon-192.png",
+  "/static/icon-512.png"
 ];
 
 self.addEventListener("install", (event) => {
