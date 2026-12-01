@@ -19,14 +19,14 @@ flowchart TD
 
 ### Memory Budget (`local` Mode on HP EliteBook 840 G2)
 
-| Component | Target RSS | Hard Cap | Notes |
+| Component | Steady-State Target | Hard Cap / Lifecycle | Notes |
 | --- | --- | --- | --- |
-| Hermes Agent Orchestrator | ~216 MiB | 260 MiB | Python 3.12 async core |
-| `sushi-os-mcp` + Fast-Path + Watchdog | ~45 MiB | 70 MiB | FastMCP + regex + `psutil` |
-| SQLite + FTS5 Memory | ~20 MiB | 35 MiB | Replaces ChromaDB |
-| Wake Listener (`wakewordlab` Silero VAD ONNX) | ~48 MiB | 70 MiB | Audio-only; zero webcam MediaPipe |
-| `cloudflared` Tunnel Client | ~35 MiB | 50 MiB | Single static binary |
-| **Total System Footprint** | **~364 MiB (<= 384 MB target)** | **500 MB hard cap** | Watchdog recycles/alerts at 500 MB |
+| FastAPI + Uvicorn + LLM Router + `sushi-os-mcp` | ~110 MiB | Resident in Session 1 | Python `>=3.12` async core + `FastMCP` |
+| SQLite + FTS5 Memory (`cache_size=-8000`, `mmap_size=0`) | ~20 MiB | 25 MiB cap | Replaces ChromaDB |
+| Audio Wake (`sounddevice` + `onnxruntime` + `silero_vad.onnx`) | ~45 MiB | 1 ORT thread | Audio-only; zero PyTorch / webcam MediaPipe |
+| Tunnel (`cloudflared` / Tailscale client) | ~35 MiB | 50 MiB | External/managed |
+| Tier 1 (`browser-use --cli-mcp`) & Tier 2 (`windows-mcp` / `cua-driver`) | **0 MiB idle** | Lazy-spawned, `60s` idle reap | Attach-only CDP (`BROWSER_CDP_URL`) |
+| **Total Steady-State Footprint** | **~210 MiB (`<= 384 MB` target)** | **`WATCHDOG_HARD_MB=500` cap** | 2-sample trigger → tree kill + `ntfy` P5 |
 
 ---
 
@@ -233,3 +233,78 @@ Instantiated **only** when `SUSHI_MODE=hybrid` (zero overhead in `SUSHI_MODE=loc
   - Status pill state `"Laptop Sleeping (Queued)"` and banner when `/api/health` or `/ws` reports `laptop_online: false`.
   - Automatic HTTP/SSE fallback via `POST /api/chat` when `/ws` cannot reach the laptop, rendering a subtle `Queued for laptop wake` badge on queued turns.
   - Zero changes to `sw.js` caching exclusions (`/api/*` and `/ws` remain never cached).
+
+---
+
+## 9. Phase 2 Local Windows Body, Broker, Watchdog & Voice Contracts (`src/sushi/local_body/`)
+
+Per [ADR 006](docs/adr/006-local-windows-body-and-voice.md), all Phase 2 desktop execution runs inside **Windows Interactive Session 1** (`scripts/install_session1_task.ps1`), strictly typed (`mypy --strict`, `ruff`), with **zero silent `except: pass`** blocks.
+
+### Module Boundaries
+```text
+src/sushi/local_body/
+├── __init__.py
+├── fastpath.py         # <50 ms pre-LLM fullmatch regex router + asyncio timers
+├── os_primitives.py    # Win32 EnumWindows, LockWorkStation, pycaw volume, clipboard, workspace FS
+├── safety.py           # Green / Yellow (Amber) / Red classifier + 120s fail-closed PWA approval gate
+├── broker.py           # Unified ExecutionBroker (Tier 0 -> Tier 1 -> Tier 2 -> Tier 3) + idle reaper
+├── mcp_server.py       # sushi-os-mcp (FastMCP in-process Tier 0 tools)
+├── browser_bridge.py   # Tier 1 attach-only CDP wrapper around browser-use --cli-mcp
+├── uia_bridge.py       # Tier 2 lazy subprocess manager (windows-mcp primary + cua-driver fallback)
+├── watchdog.py         # 5s process-tree RSS monitor, 384 MB soft reap, 500 MB kill + ntfy + backoff
+└── wake_voice.py       # sounddevice double-clap DSP + Silero VAD ONNX + ephemeral Wispr/Groq dictation
+```
+
+### Typed Interfaces & Error Codes
+- **`FastPathResult` (`fastpath.py`):**
+  `dataclass(frozen=True, slots=True)`: `matched: bool`, `intent: str`, `tier: SafetyTier`, `reply: str`, `data: dict[str, Any]`, `latency_ms: float`.
+- **`SafetyTier` (`safety.py`):** `StrEnum("green" | "yellow" | "red")` (`"amber"` alias normalized to `"yellow"`/`"amber"` policy).
+- **`ExecutionRequest` / `ExecutionResult` (`broker.py`):**
+  - `ExecutionRequest(tool_name: str, tier_level: int, args: dict[str, Any], session_id: str = "default", source: str = "local")`
+  - `ExecutionResult(ok: bool, tier_level: int, safety_tier: SafetyTier, output: Any, error_code: str | None = None, evidence: dict[str, Any] = ...)`
+- **Structured Exceptions (Zero Silent Catches):**
+  - `FastPathError` (`FASTPATH_EXECUTION_ERROR`)
+  - `BridgeUnavailableError` (`BRIDGE_UNAVAILABLE`)
+  - `BrowserCdpUnreachableError` (`BROWSER_CDP_UNREACHABLE` — attach-only guard; never spawns Chromium)
+  - `ApprovalRequiredError` / `ApprovalDeniedError` (`APPROVAL_DENIED`)
+  - `ApprovalTimeoutError` (`APPROVAL_TIMEOUT_FAIL_CLOSED` — raised after `120s` desktop Red TTL)
+  - `WatchdogCapExceededError` (`WATCHDOG_HARD_CAP_EXCEEDED`)
+  - `AudioDeviceUnavailableError` (`AUDIO_DEVICE_UNAVAILABLE`)
+  - `VoiceBackendError` (`VOICE_BACKEND_ERROR`)
+
+### Complete Execution Safety Tier Matrix
+
+| Safety Tier | Enforcement Behavior | Tier 0 (`sushi-os-mcp` / Fast-Path) | Tier 1 (`browser_bridge.py` CDP) | Tier 2 (`uia_bridge.py` UIA/Cua) | Tier 3 (Vision) |
+| --- | --- | --- | --- | --- | --- |
+| **Green** | Auto-execute | `time`, `date`, `battery`, `system_status`, math, `timer_set/cancel`, `list_windows`, `list_processes`, `get_volume`, `read_clipboard`, read-only `data/`/`workspace/` | `list_tabs`, `page_info`, `browser_screenshot`, DOM text read | `list_apps`, `get_desktop_state`, UIA tree read, screenshot | Gemini Vision read-only screenshot inference |
+| **Yellow (Amber)** | Log to `audit_log` + non-blocking toast (fast-path) or `3s` abortable countdown (Tier 1/2 GUI) | Allowlisted `launch_app`, `focus_window`, `set_volume`/`mute`/`unmute`, `lock_screen`, `write_clipboard`, workspace-only non-overwrite `create_folder`/`create_new_file` | `new_tab`, `goto_url`, `scroll`, non-submit/non-auth `click_at_xy`/`type_text` | Safe UI `click`, `type`, `scroll`, `hotkey` on non-destructive controls | — |
+| **Red** | Pause → `pending_approvals` (`120s` TTL) + PWA `/ws` `[Approve]`/`[Deny]` + toast; **fail-closed** on timeout | `run_shell`/PowerShell/`cmd`, non-allowlisted binary launch, `delete_file`/`move_file`/overwrite, `.env`/cred/registry/Task Scheduler edits, Tier-3 Markdown edits | Form `submit`/`checkout`/`pay`/`send`/`post`/`delete`, password/2FA/payment inputs, mutating `js()`, file upload/download exec | Elevated UAC, OS Settings/Security, terminal input, or buttons matching `send|submit|delete|remove|pay|buy|confirm|install|uninstall` | — |
+
+### Watchdog State Machine (`src/sushi/local_body/watchdog.py`)
+
+```mermaid
+stateDiagram-v2
+    [*] --> HEALTHY
+    HEALTHY --> SOFT_REAP: "tree_rss_mb >= WATCHDOG_SOFT_MB (384)"
+    SOFT_REAP --> HEALTHY: "reap idle bridges + gc.collect() -> rss < 384"
+    SOFT_REAP --> HARD_KILL_BACKOFF: "tree_rss_mb >= WATCHDOG_HARD_MB (500) x 2 polls (10s)"
+    HEALTHY --> HARD_KILL_BACKOFF: "tree_rss_mb >= WATCHDOG_HARD_MB (500) x 2 polls (10s)"
+    HARD_KILL_BACKOFF --> RESTARTING: "terminate -> 2s -> kill tree + ntfy Priority 5 (restarts < 5 in 10m)"
+    HARD_KILL_BACKOFF --> CIRCUIT_OPEN: "restarts >= 5 in 10m (halt + ntfy Priority 5)"
+    RESTARTING --> HEALTHY: "backoff (2s/4s/8s) elapsed + child healthy"
+```
+
+### Double-Clap DSP, Silero VAD & Voice Handoff (`src/sushi/local_body/wake_voice.py`)
+1. **Capture & Clap DSP:** `sounddevice` streams `int16` `16 kHz` mono (`512`-sample / `32 ms` chunks). Double-clap fires only when two transients each satisfy `peak >= 0.35` normalized, `peak >= 6.0 * rolling_rms`, impulse duration `<= 90 ms`, inter-clap spacing `150 ms <= delta <= 700 ms`, and `>= 2.0s` since last trigger.
+2. **Silero VAD ONNX:** `silero_vad.onnx` (`~1.8 MB`, `onnxruntime.InferenceSession` with `intra_op_num_threads=1`, `inter_op_num_threads=1`, `state` shape `(2, 1, 128)`, `64` context samples) confirms speech (`prob >= 0.5`, end silence `700 ms`, max `20s`).
+3. **Wispr / Groq Handoff (`VOICE_BACKEND=wispr|groq|handy`):**
+   - `wispr` (default): If Wispr Flow is running, creates an **ephemeral on-demand capture pill** (`0 MB` idle RAM), focuses it, synthesizes `WISPR_HOTKEY` (`ctrl+win+space`) via Win32 `SendInput`, captures dictated text on Enter/silence, destroys the pill, and dispatches to `fastpath.try_fastpath()` → Agent.
+   - `groq` (1-line env switch or automatic fallback when Wispr process is absent): encodes VAD-segmented PCM to in-memory WAV (`io.BytesIO`, zero `ffmpeg`/disk) and posts to Groq `whisper-large-v3`.
+
+### Phase 2 Environment Variables (`.env.example`)
+- `VOICE_BACKEND=wispr` (canonical Phase 2 alias for `SUSHI_VOICE_BACKEND`, values: `wispr` | `groq` | `handy`)
+- `WATCHDOG_SOFT_MB=384` (soft reap threshold, aliased with `SUSHI_TARGET_RAM_MB`)
+- `WATCHDOG_HARD_MB=500` (hard tree-kill threshold, aliased with `SUSHI_MAX_RAM_MB`)
+- `BROWSER_CDP_URL=http://127.0.0.1:9222` (attach-only Chrome/Edge CDP endpoint)
+- `WISPR_HOTKEY=ctrl+win+space` (canonical Phase 2 alias for `SUSHI_WISPR_HOTKEY`)
+- `SUSHI_BRIDGE_IDLE_TTL_S=60` (idle reap TTL for lazy Tier 1/2 child bridges)

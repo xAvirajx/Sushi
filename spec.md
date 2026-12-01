@@ -56,7 +56,7 @@ Project Sushi is a forever-free, open-source portable personal AI agent combinin
 
 ---
 
-## Phase 1B — Forever-Free 24/7 Cloudflare Hybrid Relay (`IN PROGRESS — SPEC LOCKED`)
+## Phase 1B — Forever-Free 24/7 Cloudflare Hybrid Relay (`COMPLETE`)
 
 ### Functional Requirements
 1. **Cloudflare Worker Hybrid Relay (`relay/`, TypeScript, ₹0 Free Tier):**
@@ -80,29 +80,42 @@ Project Sushi is a forever-free, open-source portable personal AI agent combinin
 
 ---
 
-## Phase 2 — Local Windows Body, Wake/Wispr & 4-Tier GUI Pyramid
+## Phase 2 — Local Windows Body, Wake/Wispr & 4-Tier GUI Pyramid (`IN PROGRESS — SPEC LOCKED`)
 
 ### Functional Requirements
-1. **Tier 0 Deterministic Engine (`src/sushi/local_body/`):**
-   - `sushi-os-mcp` FastMCP server exposing safe deterministic Windows tools.
-   - `< 50 ms` regex fast-path router for common OS/app intents (cleanly ported from `"D:\sushi-v1-archive"`).
-   - `sushi_watchdog.py` enforcing `<= 384 MB` soft target & `500 MB` hard RSS cap with graceful recycle (cleanly ported from `"D:\sushi-v1-archive"`, replacing the old `6144 MB` cap).
-   - Permission classifier: Green / Amber (logged + visual countdown) / Red (blocked until HUD or WhatsApp approval).
-2. **Hands-Free Wake & Voice (`src/sushi/local_body/wake_voice.py`):**
-   - Double-clap DSP + `wakewordlab` Silero VAD ONNX listener (zero continuous webcam MediaPipe).
-   - On wake: focuses Sushi HUD pill and fires local Wispr Flow desktop hotkey (`Ctrl+Win+Space` or double-tap `Ctrl+Win`).
-   - 1-line config fallback (`SUSHI_VOICE_BACKEND=groq|handy`) to Groq `whisper-large-v3` or offline `cjpais/Handy`.
-3. **Tier 1–3 GUI Automation:**
-   - **Tier 1:** `browser-use --cli-mcp` (pinned version) attaching to logged-in Chrome via `chrome://inspect/#remote-debugging`.
-   - **Tier 2:** Cua Driver (synthetic cursor) + Windows-MCP (UIA + amber consent countdown).
-   - **Tier 3:** Cloud Gemini Vision (`gemini-3.8-flash`) fallback only (no local OmniParser/LLMs).
-4. **Session 1 Installer (`scripts/install_session1_task.ps1`):**
-   - Registers Task Scheduler task with *"Run only when user is logged on"* (Session 1).
+1. **Archive Port Policy & Module Boundaries (`src/sushi/local_body/`):**
+   - Strictly read-only reference against `"D:\sushi-v1-archive"`; zero wholesale copies, zero Baileys/ChromaDB/Ollama/MediaPipe, zero silent `except: pass`, and zero permanent background `tkinter` HUD thread.
+   - Modules: `fastpath.py`, `os_primitives.py`, `safety.py`, `broker.py`, `mcp_server.py` (`sushi-os-mcp`), `browser_bridge.py` (Tier 1), `uia_bridge.py` (Tier 2), `watchdog.py`, and `wake_voice.py`.
+2. **`< 50 ms` Regex Fast-Path (`src/sushi/local_body/fastpath.py`):**
+   - Evaluates **before** LLM routing using pre-compiled `fullmatch` regexes on normalized commands (compound/ambiguous queries fall through to planner).
+   - Supports quick status (`time`, `date`, `battery`, `system_status`, binary arithmetic), in-process `asyncio` timers, volume/mute/unmute/lock screen, static-allowlisted app launch (`open <alias>` without WMI/Start-Menu scans), and Win32 `EnumWindows` window focus.
+   - Returns structured `FastPathResult(matched, intent, tier, reply, data, latency_ms)`; mutating fast-path calls log synchronously to SQLite `audit_log` and emit a non-blocking Windows toast so end-to-end **p99 latency stays `< 50 ms`**.
+3. **Watchdog & Hard `500 MB` RAM Enforcement (`src/sushi/local_body/watchdog.py`):**
+   - Polls full `sushi` process-tree RSS (including lazy Tier 1/2 child bridges and tunnel) every `5s`:
+     - `< WATCHDOG_SOFT_MB` (`384 MB`): `HEALTHY`.
+     - `>= WATCHDOG_SOFT_MB` (`384 MB`): `SOFT_REAP` — logs `WARNING`, terminates idle Tier 1/2 bridges, runs `gc.collect()`.
+     - `>= WATCHDOG_HARD_MB` (`500 MB`) across `2` consecutive polls (`10s` hysteresis): `HARD_KILL_BACKOFF` — `terminate()` → `2s` wait → `kill()` process tree, fires automatic `ntfy` Priority 5 alert (`AlertDeliveryError` logged, never fatal), and restarts with bounded exponential backoff (`2s`, `4s`, `8s`, max `5` restarts in `10 min` → `CIRCUIT_OPEN` halt).
+4. **Unified Execution Broker & Green / Yellow (Amber) / Red Safety Tiers (`src/sushi/local_body/safety.py`, `broker.py`):**
+   - **Tier 0 (`sushi-os-mcp`):** In-process `FastMCP` deterministic Windows OS/file/clipboard/volume/window tools (`os_primitives.py`).
+   - **Tier 1 (`browser_bridge.py`):** Attach-only CDP via `browser-use --cli-mcp` targeting `BROWSER_CDP_URL` (`http://127.0.0.1:9222` / `chrome://inspect/#remote-debugging`); fails fast with `BrowserCdpUnreachableError` if unreachable (never spawns a `~300+ MB` Chromium fallback), reaped after `60s` idle.
+   - **Tier 2 (`uia_bridge.py`):** `windows-mcp` (primary UIA tree) + `cua-driver` (synthetic cursor fallback), lazy-spawned in Session 1 and reaped after `60s` idle.
+   - **Tier 3:** Cloud Gemini Vision (`gemini-3.8-flash`) fallback only on scaled screenshots.
+   - **Safety Gate:**
+     - **Green:** Read-only OS/DOM/UIA/screenshot/status/timer queries → auto-execute.
+     - **Yellow / Amber:** Reversible local edits, volume, lock screen, allowlisted app launch, window focus, workspace-only non-overwrite file/folder create, safe UI click/type → logged to `audit_log` + non-blocking toast (fast-path) or `3s` abortable countdown (Tier 1/2 GUI).
+     - **Red:** Shell/PowerShell/`cmd`, non-allowlisted launch, file delete/move/overwrite, credential/registry/Task Scheduler/settings edits, browser form submit/purchase/external send/password inputs, and Tier-3 Markdown edits → persists `pending_approvals` row (`120s` TTL for live desktop), pushes Phase 1A PWA `/ws` `[Approve]`/`[Deny]` card + Windows toast, and **fails closed (`ApprovalTimeoutError`)** on timeout.
+5. **Hands-Free Audio Wake & Wispr/Groq Dictation (`src/sushi/local_body/wake_voice.py`):**
+   - `sounddevice` (`int16`, `16 kHz` mono, `512`-sample / `32 ms` blocks) double-clap DSP trigger (`peak >= 0.35`, `>= 6x` rolling RMS, `<= 90 ms` impulse duration, `150–700 ms` inter-clap window, `2.0s` cooldown) + Silero VAD ONNX (`silero_vad.onnx`, `1` ORT thread, zero `torch`).
+   - `VOICE_BACKEND=wispr|groq|handy` (`wispr` default): spawns an **ephemeral on-demand capture pill** (`0 MB` idle RAM), focuses it, and injects `WISPR_HOTKEY` (`ctrl+win+space` via Win32 `SendInput`); auto-falls back to `groq` (`whisper-large-v3`, in-memory WAV `BytesIO`, zero `ffmpeg`) if Wispr is not running or `VOICE_BACKEND=groq` is set.
+6. **Configuration & Session 1 Installer:**
+   - `.env.example` & `SushiConfig` support `VOICE_BACKEND` / `SUSHI_VOICE_BACKEND`, `WATCHDOG_SOFT_MB=384` / `SUSHI_TARGET_RAM_MB=384`, `WATCHDOG_HARD_MB=500` / `SUSHI_MAX_RAM_MB=500`, `BROWSER_CDP_URL=http://127.0.0.1:9222`, and `WISPR_HOTKEY=ctrl+win+space` / `SUSHI_WISPR_HOTKEY`.
+   - `scripts/install_session1_task.ps1` registers Task Scheduler with *"Run only when user is logged on"* (Interactive Session 1).
 
 ### Acceptance Gate
-- Regex fast-path responds `< 50 ms` in benchmark tests.
-- Watchdog terminates/recycles simulated `> 500 MB` child cleanly.
-- Tier 0→1→2→3 routing tests pass; Red gate blocks unapproved destructive calls.
+- `uv run pytest` passes offline with deterministic mocks (zero silent `except: pass`, `ruff` + `mypy --strict` clean).
+- Fast-path benchmark achieves **p99 `< 50 ms`**.
+- Simulated `>= 500 MB` child triggers tree termination, bounded backoff, and `ntfy` Priority 5 alert (`<= 384 MB` steady-state target verified by `scripts/verify_phase2.py`).
+- Tier 0→1→2→3 routing, attach-only CDP guard, and `120s` fail-closed Red-tier approval cards pass all unit/integration assertions.
 
 ---
 
