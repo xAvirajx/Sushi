@@ -161,6 +161,22 @@ class SushiConfig:
     memory_write_approval: bool = True
     max_verification_attempts: int = 3
 
+    # Phase 2 Local Windows Body & Voice Wake
+    voice_backend: str = "wispr"
+    wispr_hotkey: str = "ctrl+win+space"
+    browser_cdp_url: str = "http://127.0.0.1:9222"
+    bridge_idle_ttl_s: int = 60
+
+    @property
+    def watchdog_soft_mb(self) -> int:
+        """Canonical Phase 2 alias for target_ram_mb."""
+        return self.target_ram_mb
+
+    @property
+    def watchdog_hard_mb(self) -> int:
+        """Canonical Phase 2 alias for max_ram_mb."""
+        return self.max_ram_mb
+
     def validate(self) -> None:
         """Enforce constitutional invariants and banned-model guards."""
         if self.target_ram_mb <= 0:
@@ -204,6 +220,13 @@ class SushiConfig:
             )
         if self.max_verification_attempts < 1 or self.max_verification_attempts > 5:
             raise ConfigError("SUSHI_MAX_VERIFICATION_ATTEMPTS must be between 1 and 5.")
+        if self.voice_backend.strip().lower() not in {"wispr", "groq", "handy"}:
+            raise ConfigError(
+                f"Invalid VOICE_BACKEND='{self.voice_backend}'. "
+                "Expected one of: wispr, groq, handy."
+            )
+        if self.bridge_idle_ttl_s < 1:
+            raise ConfigError("SUSHI_BRIDGE_IDLE_TTL_S must be >= 1.")
 
         for model_value in (
             self.primary_model,
@@ -242,6 +265,14 @@ def load_config(
         raw = merged.get(key)
         return default if raw is None or raw == "" else raw.strip()
 
+    def get_alias(primary: str, alias: str, default: str = "") -> str:
+        for src in (source_env, merged):
+            for k in (primary, alias):
+                raw = src.get(k)
+                if raw is not None and raw.strip() != "":
+                    return raw.strip()
+        return default
+
     raw_mode = get("SUSHI_MODE", SushiMode.LOCAL.value).lower()
     try:
         mode = SushiMode(raw_mode)
@@ -252,11 +283,11 @@ def load_config(
     cfg = SushiConfig(
         mode=mode,
         target_ram_mb=_parse_int(
-            get("SUSHI_TARGET_RAM_MB", str(DEFAULT_TARGET_RAM_MB)),
+            get_alias("SUSHI_TARGET_RAM_MB", "WATCHDOG_SOFT_MB", str(DEFAULT_TARGET_RAM_MB)),
             field_name="SUSHI_TARGET_RAM_MB",
         ),
         max_ram_mb=_parse_int(
-            get("SUSHI_MAX_RAM_MB", str(DEFAULT_MAX_RAM_MB)),
+            get_alias("SUSHI_MAX_RAM_MB", "WATCHDOG_HARD_MB", str(DEFAULT_MAX_RAM_MB)),
             field_name="SUSHI_MAX_RAM_MB",
         ),
         log_level=get("SUSHI_LOG_LEVEL", "INFO").upper(),
@@ -299,6 +330,15 @@ def load_config(
         max_verification_attempts=_parse_int(
             get("SUSHI_MAX_VERIFICATION_ATTEMPTS", "3"),
             field_name="SUSHI_MAX_VERIFICATION_ATTEMPTS",
+        ),
+        voice_backend=get_alias("SUSHI_VOICE_BACKEND", "VOICE_BACKEND", "wispr").lower(),
+        wispr_hotkey=get_alias("SUSHI_WISPR_HOTKEY", "WISPR_HOTKEY", "ctrl+win+space"),
+        browser_cdp_url=get_alias(
+            "SUSHI_BROWSER_CDP_URL", "BROWSER_CDP_URL", "http://127.0.0.1:9222"
+        ).rstrip("/"),
+        bridge_idle_ttl_s=_parse_int(
+            get("SUSHI_BRIDGE_IDLE_TTL_S", "60"),
+            field_name="SUSHI_BRIDGE_IDLE_TTL_S",
         ),
     )
     cfg.validate()

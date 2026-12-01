@@ -104,6 +104,7 @@ class MemoryStore:
         self._now = now_fn or _utc_now
         self._lock = threading.RLock()
         self._tier1: dict[str, deque[StoredMessage]] = {}
+        self._approval_listeners: list[Callable[[ApprovalRecord], None]] = []
 
         self._data_dir.mkdir(parents=True, exist_ok=True)
         self._bootstrap_user_md()
@@ -409,6 +410,37 @@ class MemoryStore:
             (event_type, actor, json.dumps(payload), _format_iso(self._now())),
         )
 
+    def log_audit(
+        self,
+        event_type: str,
+        actor: str,
+        payload: dict[str, Any] | None = None,
+    ) -> None:
+        """Persist a structured audit entry to SQLite `audit_log`."""
+        with self._lock:
+            self._log_audit_unlocked(event_type, actor, payload or {})
+            self._conn.commit()
+
+    def register_approval_listener(
+        self, callback: Callable[[ApprovalRecord], None]
+    ) -> Callable[[], None]:
+        """Register a callback invoked whenever an approval resolves or expires."""
+        with self._lock:
+            self._approval_listeners.append(callback)
+
+        def _unsubscribe() -> None:
+            with self._lock:
+                if callback in self._approval_listeners:
+                    self._approval_listeners.remove(callback)
+
+        return _unsubscribe
+
+    def _notify_approval_listeners(self, record: ApprovalRecord) -> None:
+        with self._lock:
+            listeners = list(self._approval_listeners)
+        for listener in listeners:
+            listener(record)
+
     def create_pending_approval(
         self,
         *,
@@ -417,7 +449,7 @@ class MemoryStore:
         action: str,
         summary: str,
         details: dict[str, Any] | None = None,
-        ttl_seconds: int = DEFAULT_APPROVAL_TTL_SECONDS,
+        ttl_seconds: float | int = DEFAULT_APPROVAL_TTL_SECONDS,
     ) -> ApprovalRecord:
         """Persist a new Red-tier (or gated) Action Card to SQLite."""
         now_dt = self._now()
@@ -555,6 +587,12 @@ class MemoryStore:
                     "approval_expired", "system", {"request_id": request_id}
                 )
                 self._conn.commit()
+                expired_row = self._conn.execute(
+                    "SELECT * FROM pending_approvals WHERE request_id = ?",
+                    (request_id,),
+                ).fetchone()
+                if expired_row is not None:
+                    self._notify_approval_listeners(self._row_to_approval(expired_row))
                 raise ApprovalError(f"Approval request '{request_id}' has expired.")
 
             new_status = "approved" if normalized == "approve" else "denied"
@@ -587,7 +625,44 @@ class MemoryStore:
                 (request_id,),
             ).fetchone()
             assert updated is not None
-            return self._row_to_approval(updated)
+            resolved_rec = self._row_to_approval(updated)
+        self._notify_approval_listeners(resolved_rec)
+        return resolved_rec
+
+    def expire_approval(self, request_id: str) -> ApprovalRecord:
+        """Mark a pending approval row `expired` fail-closed so `/ws` never replays it."""
+        now_iso = _format_iso(self._now())
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM pending_approvals WHERE request_id = ?",
+                (request_id,),
+            ).fetchone()
+            if row is None:
+                raise ApprovalError(f"Unknown approval request_id '{request_id}'.")
+            existing = self._row_to_approval(row)
+            if existing.status != "pending":
+                return existing
+
+            self._conn.execute(
+                """
+                UPDATE pending_approvals
+                SET status = 'expired', resolved_at = ?
+                WHERE request_id = ?
+                """,
+                (now_iso, request_id),
+            )
+            self._log_audit_unlocked(
+                "approval_expired", "system", {"request_id": request_id}
+            )
+            self._conn.commit()
+            updated = self._conn.execute(
+                "SELECT * FROM pending_approvals WHERE request_id = ?",
+                (request_id,),
+            ).fetchone()
+            assert updated is not None
+            expired_rec = self._row_to_approval(updated)
+        self._notify_approval_listeners(expired_rec)
+        return expired_rec
 
     def is_relay_event_processed(self, idempotency_key: str) -> bool:
         """Return True if a Worker relay event key was already committed locally."""

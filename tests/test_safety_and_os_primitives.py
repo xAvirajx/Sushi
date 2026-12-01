@@ -1,0 +1,481 @@
+"""TDD tests for Slice 1: Phase 2 config aliases, SafetyGate, and OS primitives."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+from unittest.mock import MagicMock
+
+import pytest
+
+from sushi.core.config import ConfigError, load_config
+from sushi.core.memory import MemoryStore
+
+
+def _make_memory(tmp_path: Path, now_box: list[datetime] | None = None) -> MemoryStore:
+    cfg_dir = tmp_path / "config"
+    data_dir = tmp_path / "data"
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+    (cfg_dir / "SOUL.md").write_text("# SOUL\nTest", encoding="utf-8")
+    (cfg_dir / "USER.md.template").write_text("# USER\nOwner", encoding="utf-8")
+    clock = (lambda: now_box[0]) if now_box is not None else (lambda: datetime.now(UTC))
+    return MemoryStore(data_dir=data_dir, config_dir=cfg_dir, root_dir=tmp_path, now_fn=clock)
+
+
+# ---------------------------------------------------------------------------
+# 1. Config Phase 2 Aliases
+# ---------------------------------------------------------------------------
+
+
+def test_config_loads_phase2_aliases_and_rejects_excess_watchdog_hard_mb(
+    tmp_path: Path,
+) -> None:
+    """Phase 2 aliases load cleanly and WATCHDOG_HARD_MB > 500 is rejected."""
+    cfg = load_config(
+        env_file=tmp_path / "missing.env",
+        environ={
+            "VOICE_BACKEND": "groq",
+            "WATCHDOG_SOFT_MB": "350",
+            "WATCHDOG_HARD_MB": "480",
+            "BROWSER_CDP_URL": "http://127.0.0.1:9333",
+            "WISPR_HOTKEY": "ctrl+alt+space",
+            "SUSHI_BRIDGE_IDLE_TTL_S": "45",
+        },
+    )
+    assert cfg.voice_backend == "groq"
+    assert cfg.target_ram_mb == 350
+    assert cfg.max_ram_mb == 480
+    assert cfg.watchdog_soft_mb == 350
+    assert cfg.watchdog_hard_mb == 480
+    assert cfg.browser_cdp_url == "http://127.0.0.1:9333"
+    assert cfg.wispr_hotkey == "ctrl+alt+space"
+    assert cfg.bridge_idle_ttl_s == 45
+
+    with pytest.raises(ConfigError, match="500"):
+        load_config(
+            env_file=tmp_path / "missing.env",
+            environ={"WATCHDOG_HARD_MB": "501"},
+        )
+
+    with pytest.raises(ConfigError, match="VOICE_BACKEND"):
+        load_config(
+            env_file=tmp_path / "missing.env",
+            environ={"VOICE_BACKEND": "invalid_engine"},
+        )
+
+
+# ---------------------------------------------------------------------------
+# 2. MemoryStore Phase 2 Helpers (expire_approval, log_audit, listener)
+# ---------------------------------------------------------------------------
+
+
+def test_memory_expire_approval_and_audit_and_listener(tmp_path: Path) -> None:
+    """expire_approval marks rows expired so /ws never replays them; listener fires."""
+    now_box = [datetime(2026, 12, 1, 12, 0, tzinfo=UTC)]
+    mem = _make_memory(tmp_path, now_box=now_box)
+    try:
+        events: list[str] = []
+        unsubscribe = mem.register_approval_listener(
+            lambda rec: events.append(f"{rec.request_id}:{rec.status}")
+        )
+
+        rec1 = mem.create_pending_approval(
+            session_id="default",
+            tier="red",
+            action="run_shell",
+            summary="Run command",
+            ttl_seconds=120,
+        )
+        rec2 = mem.create_pending_approval(
+            session_id="default",
+            tier="red",
+            action="delete_file",
+            summary="Delete file",
+            ttl_seconds=120,
+        )
+        assert len(mem.list_pending_approvals()) == 2
+
+        now_box[0] += timedelta(seconds=121)
+        expired = mem.expire_approval(rec1.request_id)
+        assert expired.status == "expired"
+        assert expired.resolved_at is not None
+        assert f"{rec1.request_id}:expired" in events
+
+        # Reset clock back to confirm rec1 is permanently expired in SQLite, not just TTL-filtered
+        now_box[0] -= timedelta(seconds=120)
+        pending_ids = [r.request_id for r in mem.list_pending_approvals()]
+        assert rec1.request_id not in pending_ids
+        assert rec2.request_id in pending_ids
+
+        mem.resolve_approval(rec2.request_id, decision="approve")
+        assert f"{rec2.request_id}:approved" in events
+
+        mem.log_audit("fast_path_action", "local", {"intent": "mute"})
+        row = mem._conn.execute(
+            "SELECT event_type, actor, payload_json FROM audit_log ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+        assert row is not None
+        assert row["event_type"] == "fast_path_action"
+        assert json.loads(str(row["payload_json"]))["intent"] == "mute"
+        unsubscribe()
+    finally:
+        mem.close()
+
+
+# ---------------------------------------------------------------------------
+# 3. SafetyGate Classification & Async Execution Gate
+# ---------------------------------------------------------------------------
+
+
+def test_safety_gate_classification_matrix(tmp_path: Path) -> None:
+    """SafetyGate enforces Green / Yellow (Amber) / Red across Tiers 0-3."""
+    from sushi.body.safety import ExecutionRequest, SafetyGate, SafetyTier
+
+    assert SafetyTier.normalize("amber") == SafetyTier.YELLOW
+    assert SafetyTier.normalize("YELLOW") == SafetyTier.YELLOW
+
+    mem = _make_memory(tmp_path)
+    try:
+        gate = SafetyGate(mem)
+
+        # Tier 0
+        assert gate.classify(ExecutionRequest("time", 0)) == SafetyTier.GREEN
+        assert gate.classify(ExecutionRequest("battery", 0)) == SafetyTier.GREEN
+        assert gate.classify(ExecutionRequest("read_clipboard", 0)) == SafetyTier.GREEN
+        assert gate.classify(ExecutionRequest("set_volume", 0, {"level": 50})) == SafetyTier.YELLOW
+        assert (
+            gate.classify(ExecutionRequest("launch_app", 0, {"app": "notepad"}))
+            == SafetyTier.YELLOW
+        )
+        assert (
+            gate.classify(ExecutionRequest("launch_app", 0, {"app": "powershell.exe"}))
+            == SafetyTier.RED
+        )
+        assert gate.classify(ExecutionRequest("run_shell", 0, {"cmd": "dir"})) == SafetyTier.RED
+        assert (
+            gate.classify(ExecutionRequest("delete_file", 0, {"path": "a.txt"})) == SafetyTier.RED
+        )
+        assert (
+            gate.classify(ExecutionRequest("create_workspace_item", 0, {"name": "../.env"}))
+            == SafetyTier.RED
+        )
+
+        # Tier 1 (Browser CDP)
+        assert gate.classify(ExecutionRequest("list_tabs", 1)) == SafetyTier.GREEN
+        assert (
+            gate.classify(ExecutionRequest("goto_url", 1, {"url": "https://example.com"}))
+            == SafetyTier.YELLOW
+        )
+        assert (
+            gate.classify(ExecutionRequest("click_at_xy", 1, {"label": "Next"}))
+            == SafetyTier.YELLOW
+        )
+        assert (
+            gate.classify(ExecutionRequest("click_at_xy", 1, {"label": "Pay Now"}))
+            == SafetyTier.RED
+        )
+        assert (
+            gate.classify(ExecutionRequest("type_text", 1, {"field_type": "password"}))
+            == SafetyTier.RED
+        )
+        assert gate.classify(ExecutionRequest("js", 1, {"mutating": True})) == SafetyTier.RED
+
+        # Tier 2 (UIA / Cua)
+        assert gate.classify(ExecutionRequest("get_desktop_state", 2)) == SafetyTier.GREEN
+        assert gate.classify(ExecutionRequest("click", 2, {"label": "Play"})) == SafetyTier.YELLOW
+        assert (
+            gate.classify(ExecutionRequest("click", 2, {"label": "Send Email"})) == SafetyTier.RED
+        )
+        assert (
+            gate.classify(ExecutionRequest("click", 2, {"label": "Uninstall App"}))
+            == SafetyTier.RED
+        )
+        assert (
+            gate.classify(ExecutionRequest("hotkey", 2, {"window_title": "Windows PowerShell"}))
+            == SafetyTier.RED
+        )
+
+        # Tier 3 (Vision)
+        assert gate.classify(ExecutionRequest("vision_inspect", 3)) == SafetyTier.GREEN
+
+        # Unknown tool fails safe to RED
+        assert gate.classify(ExecutionRequest("mystery_tool", 0)) == SafetyTier.RED
+    finally:
+        mem.close()
+
+
+async def test_safety_gate_green_yellow_and_countdown_abort(tmp_path: Path) -> None:
+    """Green runs immediately; Yellow audits + toasts and supports abortable countdown."""
+    from sushi.body.safety import (
+        ApprovalDeniedError,
+        ExecutionRequest,
+        SafetyGate,
+        SafetyTier,
+    )
+
+    mem = _make_memory(tmp_path)
+    try:
+        toasts: list[tuple[str, str]] = []
+        gate = SafetyGate(
+            mem,
+            on_toast=lambda msg, tier: toasts.append((msg, tier.value)),
+        )
+
+        res_green = await gate.gate_and_execute(
+            ExecutionRequest("time", 0, summary="Get current time"),
+            lambda: "12:00 PM",
+        )
+        assert res_green.ok is True
+        assert res_green.safety_tier == SafetyTier.GREEN
+        assert res_green.output == "12:00 PM"
+        assert mem.list_pending_approvals() == []
+
+        res_yellow = await gate.gate_and_execute(
+            ExecutionRequest("set_volume", 0, {"level": 40}, summary="Set volume 40%"),
+            lambda: "volume=40",
+        )
+        assert res_yellow.ok is True
+        assert res_yellow.safety_tier == SafetyTier.YELLOW
+        assert toasts == [("Set volume 40%", "yellow")]
+        audit_rows = mem._conn.execute(
+            "SELECT * FROM audit_log WHERE event_type = 'yellow_action'"
+        ).fetchall()
+        assert len(audit_rows) == 1
+
+        # Abortable countdown cancels before execution
+        abort_ev = asyncio.Event()
+        abort_ev.set()
+        executed = False
+
+        def _should_not_run() -> str:
+            nonlocal executed
+            executed = True
+            return "ran"
+
+        with pytest.raises(ApprovalDeniedError):
+            await gate.gate_and_execute(
+                ExecutionRequest("click", 2, {"label": "Play"}, summary="Click Play"),
+                _should_not_run,
+                countdown_s=0.2,
+                abort_event=abort_ev,
+            )
+        assert executed is False
+    finally:
+        mem.close()
+
+
+async def test_safety_gate_red_approve_deny_and_fail_closed_timeout(tmp_path: Path) -> None:
+    """Red actions suspend via asyncio.Event, resolve on approve/deny, and expire fail-closed."""
+    from sushi.body.safety import (
+        ApprovalDeniedError,
+        ApprovalTimeoutError,
+        ExecutionRequest,
+        SafetyGate,
+        SafetyTier,
+    )
+
+    mem = _make_memory(tmp_path)
+    try:
+        pushed_cards: list[dict[str, Any]] = []
+
+        async def on_request(card: dict[str, Any]) -> None:
+            pushed_cards.append(card)
+
+        gate = SafetyGate(mem, on_approval_request=on_request)
+
+        # 1. Approve flow wakes Event immediately without polling
+        async def _approve_soon() -> None:
+            while not pushed_cards:
+                await asyncio.sleep(0.005)
+            mem.resolve_approval(pushed_cards[-1]["request_id"], decision="approve")
+
+        approver = asyncio.create_task(_approve_soon())
+        res = await gate.gate_and_execute(
+            ExecutionRequest("run_shell", 0, {"cmd": "echo hi"}, summary="Run shell"),
+            lambda: "executed-ok",
+            ttl_seconds=120,
+        )
+        await approver
+        assert res.ok is True
+        assert res.safety_tier == SafetyTier.RED
+        assert res.output == "executed-ok"
+        assert gate.pending_event_count == 0
+
+        # 2. Deny flow raises ApprovalDeniedError and skips executor
+        pushed_cards.clear()
+        ran_after_deny = False
+
+        def _denied_exec() -> str:
+            nonlocal ran_after_deny
+            ran_after_deny = True
+            return "bad"
+
+        async def _deny_soon() -> None:
+            while not pushed_cards:
+                await asyncio.sleep(0.005)
+            mem.resolve_approval(pushed_cards[-1]["request_id"], decision="deny")
+
+        denier = asyncio.create_task(_deny_soon())
+        with pytest.raises(ApprovalDeniedError):
+            await gate.gate_and_execute(
+                ExecutionRequest("delete_file", 0, {"path": "x.txt"}, summary="Delete x.txt"),
+                _denied_exec,
+                ttl_seconds=120,
+            )
+        await denier
+        assert ran_after_deny is False
+        assert gate.pending_event_count == 0
+
+        # 3. Timeout flow fails closed, marks SQLite row 'expired', cleans Event map
+        pushed_cards.clear()
+        with pytest.raises(ApprovalTimeoutError):
+            await gate.gate_and_execute(
+                ExecutionRequest("delete_file", 0, {"path": "y.txt"}, summary="Delete y.txt"),
+                lambda: "never",
+                ttl_seconds=0.05,
+            )
+        assert len(pushed_cards) == 1
+        timed_out_id = pushed_cards[0]["request_id"]
+        row = mem._conn.execute(
+            "SELECT status FROM pending_approvals WHERE request_id = ?",
+            (timed_out_id,),
+        ).fetchone()
+        assert row is not None
+        assert row["status"] == "expired"
+        assert mem.list_pending_approvals() == []
+        assert gate.pending_event_count == 0
+    finally:
+        mem.close()
+
+
+# ---------------------------------------------------------------------------
+# 4. OS Primitives (Mocked Win32 / pycaw / subprocess / Workspace Jail)
+# ---------------------------------------------------------------------------
+
+
+def test_os_primitives_allowlist_and_workspace_jail(tmp_path: Path) -> None:
+    """Allowlisted launch uses shell=False; workspace blocks traversal and overwrites."""
+    from sushi.body.os_primitives import (
+        APP_ALLOWLIST,
+        OSPrimitiveError,
+        create_workspace_item,
+        launch_allowlisted_app,
+    )
+
+    assert "notepad" in APP_ALLOWLIST
+
+    popen_mock = MagicMock()
+    launched = launch_allowlisted_app(
+        "Notepad", popen_fn=popen_mock, which_fn=lambda name: f"C:\\Windows\\{name}"
+    )
+    assert "notepad" in launched.lower()
+    popen_mock.assert_called_once()
+    call_args, call_kwargs = popen_mock.call_args
+    assert call_kwargs.get("shell") is False
+    assert isinstance(call_args[0], list)
+
+    with pytest.raises(OSPrimitiveError, match="not in allowlist"):
+        launch_allowlisted_app("powershell", popen_fn=popen_mock)
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+
+    folder_msg = create_workspace_item("notes", kind="folder", workspace_dir=workspace)
+    assert (workspace / "notes").is_dir()
+    assert "notes" in folder_msg
+
+    file_msg = create_workspace_item(
+        "todo.txt", kind="file", workspace_dir=workspace, folder="notes", content="hello"
+    )
+    assert (workspace / "notes" / "todo.txt").read_text(encoding="utf-8") == "hello"
+    assert "todo.txt" in file_msg
+
+    # Non-empty existing file MUST NOT be overwritten
+    with pytest.raises(OSPrimitiveError, match="already exists"):
+        create_workspace_item(
+            "todo.txt", kind="file", workspace_dir=workspace, folder="notes", content="overwrite"
+        )
+    assert (workspace / "notes" / "todo.txt").read_text(encoding="utf-8") == "hello"
+
+    # Traversal / reserved / illegal names MUST be rejected
+    for bad_name in ("../escape.txt", "..", "CON", "bad<name>.txt", "/abs/path.txt"):
+        with pytest.raises(OSPrimitiveError):
+            create_workspace_item(bad_name, kind="file", workspace_dir=workspace)
+
+
+def test_os_primitives_volume_lock_windows_and_clipboard_mocked() -> None:
+    """Volume, lock, window focus, and clipboard work with mocked backends and fail loudly."""
+    from sushi.body.os_primitives import (
+        OSPrimitiveError,
+        focus_window_by_title,
+        get_master_volume,
+        list_windows,
+        lock_workstation,
+        read_clipboard,
+        set_master_volume,
+        set_mute,
+        write_clipboard,
+    )
+
+    class FakeEndpoint:
+        def __init__(self) -> None:
+            self.scalar = 0.42
+            self.muted = 0
+
+        def GetMasterVolumeLevelScalar(self) -> float:
+            return self.scalar
+
+        def SetMasterVolumeLevelScalar(self, val: float, _ctx: Any) -> None:
+            self.scalar = val
+
+        def SetMute(self, val: int, _ctx: Any) -> None:
+            self.muted = val
+
+    ep = FakeEndpoint()
+    assert get_master_volume(endpoint_factory=lambda: ep) == 42
+    assert set_master_volume(75, endpoint_factory=lambda: ep) == 75
+    assert ep.scalar == pytest.approx(0.75)
+    assert set_mute(True, endpoint_factory=lambda: ep) is True
+    assert ep.muted == 1
+
+    with pytest.raises(OSPrimitiveError, match="0 and 100"):
+        set_master_volume(150, endpoint_factory=lambda: ep)
+
+    def _broken_ep() -> Any:
+        raise RuntimeError("COM device lost")
+
+    with pytest.raises(OSPrimitiveError, match="COM device lost"):
+        get_master_volume(endpoint_factory=_broken_ep)
+
+    # Mocked window list & focus
+    fake_windows = [(101, "Visual Studio Code"), (202, "Notepad - draft.txt")]
+    assert list_windows(enum_windows_fn=lambda: fake_windows) == fake_windows
+    focused_hwnds: list[int] = []
+    title = focus_window_by_title(
+        "notepad",
+        enum_windows_fn=lambda: fake_windows,
+        activate_hwnd_fn=lambda hwnd: focused_hwnds.append(hwnd) or True,
+    )
+    assert title == "Notepad - draft.txt"
+    assert focused_hwnds == [202]
+
+    with pytest.raises(OSPrimitiveError, match="No visible window"):
+        focus_window_by_title(
+            "missing-app",
+            enum_windows_fn=lambda: fake_windows,
+            activate_hwnd_fn=lambda _hwnd: True,
+        )
+
+    # Lock screen
+    assert lock_workstation(lock_fn=lambda: 1) is True
+    with pytest.raises(OSPrimitiveError, match="LockWorkStation"):
+        lock_workstation(lock_fn=lambda: 0)
+
+    # Clipboard roundtrip via mocked backend
+    clip_box = ["initial"]
+    assert read_clipboard(reader_fn=lambda: clip_box[0]) == "initial"
+    write_clipboard("updated", writer_fn=lambda text: clip_box.__setitem__(0, text))
+    assert read_clipboard(reader_fn=lambda: clip_box[0]) == "updated"
