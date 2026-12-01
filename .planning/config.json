@@ -1,0 +1,14 @@
+{
+  "model_profile": "quality",
+  "commit_docs": true,
+  "workspace_profile": "sushi-core",
+  "graphify": {
+    "enabled": true,
+    "auto_update": false,
+    "output_dir": "docs/codebase-map"
+  },
+  "workflow": {
+    "tdd": true,
+    "verification_max_attempts": 3
+  }
+}

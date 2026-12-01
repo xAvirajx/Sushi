@@ -1,0 +1,56 @@
+# Secrets & environment
+.env
+.env.*
+!.env.example
+
+# Python & uv
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# Archives & heavy local data
+*.zip
+*.tar.gz
+*.7z
+chroma_db/
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+data/
+logs/
+*.log
+
+# Heavy temporary graph caches (keep curated docs/codebase-map/ outputs light)
+graphify-out/
+.graphify_*
+docs/codebase-map/*.html
+docs/codebase-map/.cache/
+docs/codebase-map/.graphify_*
+
+# Node / Cloudflare Workers
+node_modules/
+.wrangler/
+workers/*/dist/
+
+# OS & editor clutter
+.DS_Store
+Thumbs.db
+desktop.ini
+*.lnk
+.idea/
+.vscode/
+*.swp
+*.swo

@@ -1,0 +1,40 @@
+[project]
+name = "sushi"
+version = "0.1.0"
+description = "Forever-free, open-source portable personal AI agent with Windows 11 local body and 24/7 WhatsApp Cloud API relay"
+readme = "README.md"
+authors = [
+    { name = "Avirajsinh Parmar", email = "avirajparmar20@gmail.com" },
+]
+requires-python = ">=3.12"
+dependencies = []
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.3.0",
+    "ruff>=0.8.0",
+    "mypy>=1.13.0",
+]
+
+[project.scripts]
+sushi = "sushi:main"
+
+[build-system]
+requires = ["uv_build>=0.13.10,<0.14.0"]
+build-backend = "uv_build"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+mypy_path = "src"

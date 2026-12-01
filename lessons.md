@@ -1,0 +1,56 @@
+# Project Sushi (`sushi`) — Lessons Learned & Pitfall Guardrails
+
+This log prevents repeating `sushi-v1-archive` mistakes and blocks deprecated/retired endpoints. Append new entries at the end of every session where a bug or constraint is discovered.
+
+---
+
+## 1. `sushi-v1-archive` Architectural & Code Pitfalls (DO NOT REPEAT)
+
+1. **Baileys WhatsApp Self-Chat Bug & Session Fragility**
+   - *What happened:* Unofficial Baileys WhatsApp Web sessions caused self-chat reply loops, frequent QR disconnections, Node sidecar bloat, and WhatsApp account ban risk.
+   - *Rule:* Always use the official Meta WhatsApp Business Cloud API (`hermes whatsapp-cloud`) with `X-Hub-Signature-256` verification and `WHATSAPP_ALLOWED_NUMBERS`. Never reintroduce Baileys.
+
+2. **6144 MB Watchdog Cap on Low-RAM Laptops**
+   - *What happened:* v1's memory watchdog used a `6144 MB` ceiling, which is useless on an HP EliteBook 840 G2 with ~800 MB free RAM—the OS swapped/froze long before the watchdog fired.
+   - *Rule:* Target `<= 384 MB` total RSS and enforce a hard `500 MB` cap in `sushi_watchdog.py`.
+
+3. **ChromaDB + Ollama / Local LLM + OmniParser RAM Exhaustion**
+   - *What happened:* Embedding models, ChromaDB HNSW indices, local LLMs (Ollama), and local OmniParser blew past laptop RAM and CPU budgets.
+   - *Rule:* Use SQLite + FTS5 + Markdown (`<= 25 MB` RAM) for memory, and Cloud Gemini Vision (`gemini-3.8-flash`) for Tier 3 only. Never add ChromaDB, Ollama, local OmniParser, or Docker Desktop on Windows.
+
+4. **Continuous Webcam MediaPipe Drain**
+   - *What happened:* Keeping the webcam open for gesture/presence wake burned CPU and battery continuously.
+   - *Rule:* Wake detection is audio-only (`double-clap` DSP + `wakewordlab` Silero VAD ONNX).
+
+5. **Session 0 Windows Service Breaking GUI / Hotkeys / Browser**
+   - *What happened:* Running desktop automation inside a Session 0 Windows Service isolated it from Interactive Session 1 windows, UIA trees, Chrome CDP, and Wispr Flow hotkeys.
+   - *Rule:* Always run the Local Body in **Windows Interactive Session 1** via Task Scheduler (*"Run only when user is logged on"*).
+
+6. **Duplicated API Routes & Copy-Pasted Glue**
+   - *What happened:* v1 accumulated duplicate route handlers and diverging helper copies across files.
+   - *Rule:* Single source of truth per module; refactor shared logic immediately.
+
+7. **Silent `except: pass` Swallowing Failures**
+   - *What happened:* Bare `except: pass` hid auth failures, stale tokens, and broken OS calls, causing downstream hallucinations.
+   - *Rule:* Zero silent `except: pass` anywhere in `src/sushi/` or `scripts/`. Log structured context and surface failures through the 4-stage verification loop & 3-attempt circuit breaker.
+
+---
+
+## 2. Retired / Banned Late-2026 LLM Endpoints (HARD REJECT)
+
+Do **NOT** configure, fallback to, or test against any of these retired/deprecated free tiers:
+- **GitHub Models** (retired free endpoint)
+- **Groq `llama-3.3-70b-versatile`** (deprecated; use `openai/gpt-oss-120b` or `qwen/qwen3.8-27b`)
+- **Gemini `2.0-flash`** (deprecated; use `gemini-3.8-flash` & `gemini-2.5-pro`)
+- **Cerebras free tier** (retired)
+- **Mistral free API** (retired)
+
+**Verified Allowed Free Stack:** Google AI Studio (`gemini-3.8-flash`, `gemini-2.5-pro`) → Groq (`openai/gpt-oss-120b`, `qwen/qwen3.8-27b`, `whisper-large-v3`) → OpenRouter `:free` → NVIDIA NIM → Cloudflare Workers AI.
+
+---
+
+## 3. Workspace & Tooling Notes
+
+- **Quoted Windows Paths:** Always quote `"D:\Sushi V2"` in PowerShell/CMD/bash because of the space.
+- **Read-Only Archive:** Never write to `"D:\sushi-v1-archive"`.
+- **No Duplicate Skill Triggers:** `@opengsd/gsd-core` is installed as a global CLI (`gsd-tools` / `gsd-mcp-server`); do not install a duplicate local `.agents/skills/gsd-*` copy when global `gsd-*` skills already exist in `~/.gemini/config/skills/`.

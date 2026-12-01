@@ -1,0 +1,18 @@
+# Exclude Spec Kit scaffolding internals, agent profiles, and generated graph outputs
+.specify/scripts/
+.specify/templates/
+.specify/workflows/
+.specify/integrations/
+.agents/
+.planning/
+docs/codebase-map/
+graphify-out/
+.venv/
+venv/
+node_modules/
+__pycache__/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+data/
+logs/

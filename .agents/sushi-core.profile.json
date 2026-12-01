@@ -1,0 +1,59 @@
+{
+  "profile": "sushi-core",
+  "version": "1.0.0",
+  "description": "Lean Antigravity workspace profile for Project Sushi (~31 focused skills; disables Biology, Chemistry, Flutter, GCP-Spark, and Video clusters).",
+  "enabled_skill_count": 31,
+  "enabled_skills": {
+    "python_and_tooling": [
+      "python-pro",
+      "async-python-patterns",
+      "wshobson-python-code-style",
+      "wshobson-python-type-safety",
+      "wshobson-uv-package-manager"
+    ],
+    "spec_and_architecture": [
+      "speckit-specify",
+      "speckit-plan",
+      "speckit-tasks",
+      "speckit-implement",
+      "speckit-analyze"
+    ],
+    "mcp_agents_and_graph": [
+      "mcp-builder",
+      "autonomous-agent-patterns",
+      "free-llm-router",
+      "graphify",
+      "smart-explore"
+    ],
+    "browser_qa_and_verification": [
+      "browser-use",
+      "browser-automation",
+      "playwright-skill",
+      "tdd-workflow",
+      "verification-loop",
+      "verify-and-stop"
+    ],
+    "security_and_debugging": [
+      "security-review",
+      "systematic-debugging",
+      "investigate-first",
+      "surgical-patch"
+    ],
+    "gsd_and_superpowers": [
+      "gsd-progress",
+      "gsd-plan-phase",
+      "gsd-execute-phase",
+      "gsd-verify-work",
+      "gsd-graphify",
+      "grilling"
+    ]
+  },
+  "disabled_clusters": [
+    "biology_genomics_structural_biology",
+    "chemistry_cheminformatics",
+    "flutter_dart",
+    "gcp_spark_dataform_dbt",
+    "video_remotion_hyperframes_youtube_creator",
+    "linkedin_social_marketing"
+  ]
+}

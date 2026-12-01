@@ -1,0 +1,25 @@
+{
+  "entries": [
+    {
+      "path": "~/.gemini/config/plugins",
+      "include_only": [
+        "chrome-devtools-plugin",
+        "gemini-api"
+      ],
+      "exclude": [
+        "android-cli-plugin",
+        "canva",
+        "chemistry",
+        "data-agent-kit-plugin",
+        "flutter",
+        "genomics",
+        "google_maps_platform",
+        "modern-web-guidance-plugin",
+        "science",
+        "science-overview",
+        "scientific-literature",
+        "structural-biology"
+      ]
+    }
+  ]
+}
