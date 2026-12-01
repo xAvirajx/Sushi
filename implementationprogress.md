@@ -1,7 +1,7 @@
 # Project Sushi (`sushi`) — Implementation Progress
 
-**Current Active Phase:** Phase 1A — Complete (`verify_phase1a.py` + Browser PWA Smoke Check Passed) → Ready for **Phase 1B (`SUSHI_MODE=hybrid`)**
-**Next Action (`NEXT`):** `Phase 1B Step 1 — Scaffold & implement Cloudflare Worker 24/7 WhatsApp relay (workers/whatsapp-relay/) with TDD unit tests`
+**Current Active Phase:** Phase 1B — Gate 3 Complete (ADR-005, Spec, Design, Plan & `tasks.md` Locked) → Ready for **Gate 4 (TDD Implementation)**
+**Next Action (`NEXT`):** `Phase 1B Gate 4 Slice 1 — Execute tasks.md T1.1-T1.5 (Config + SUSHI_MODE=hybrid + ASGI OriginAuthMiddleware + POST /api/chat SSE)`
 
 ---
 
@@ -30,10 +30,10 @@
 
 ---
 
-## Phase 1B — Cloudflare Worker 24/7 Relay (`SUSHI_MODE=hybrid`) (`[ ]` Pending)
-- [ ] **NEXT:** Scaffold & implement `workers/whatsapp-relay/` (24/7 Meta webhook, Gemini/Groq sleep replies, action queue)
-- [ ] Implement HMAC-signed `src/sushi/core/relay_client.py` queue drain on laptop wake
-- [ ] End-to-end sleep/queue/wake simulation tests
+## Phase 1B — Cloudflare Worker 24/7 Hybrid Relay (`SUSHI_MODE=hybrid`) (`[ ]` In Progress — Gates 0–3 Complete)
+- [x] Gate 0–2 — Context boot, Design Grill, locked `docs/adr/005-cloudflare-hybrid-relay.md`, `spec.md`, `design.md`, `GLOSSARY.md`, `.env.example`
+- [x] Gate 3 — Vertical-slice `plan.md` & `tasks.md` (`speckit-analyze` + `gstack-plan-eng-review` passed)
+- [ ] **NEXT (Gate 4 Slice 1–5):** Implement `relay/` (TypeScript Cloudflare Worker + D1 free queue), `src/sushi/relay/` (ASGI `OriginAuthMiddleware`, `RelayClient`, `WakeDrainWorker`), PWA sleep/queued UX, `scripts/start_tunnel.py` Funnel mode, and `scripts/verify_phase1b.py`
 
 ---
 

@@ -66,3 +66,11 @@ Do **NOT** configure, fallback to, or test against any of these retired/deprecat
 - **WebSocket CSWSH & Early Disconnects:** Cookie-authenticated `/ws` endpoints must validate browser `Origin` against `Host`/`X-Forwarded-Host` before `accept()`, timeout pre-auth `receive_text()`, and avoid calling `websocket.close()` after `WebSocketDisconnect`.
 - **JSON `null` Fields in LLM/SSE Payloads:** Providers (especially OpenAI/OpenRouter SSE finish chunks) send `"delta": null` or `"content": null`; `dict.get("delta", {})` returns `None` rather than `{}` when the key exists with `null`. Always guard with `isinstance(..., dict)`.
 - **iOS Safari & Android Chrome PWA Parity:** SVG-only manifests fail Android WebAPK / iOS `apple-touch-icon` installation (`192x192` + `512x512` PNGs required, with `"any"` and `"maskable"` in separate entries); `black-translucent` + `viewport-fit=cover` needs `env(safe-area-inset-top)` padding; and `new MediaRecorder(stream)` without forced `mimeType` avoids `NotSupportedError` when `isTypeSupported` misses.
+
+---
+
+## 5. Phase 1B Gate 3 (Hybrid Relay Engineering Review Guardrails)
+
+- **Pure ASGI Middleware Over `BaseHTTPMiddleware`:** Starlette `BaseHTTPMiddleware` does not reliably guard WebSocket upgrades or SSE streams. `OriginAuthMiddleware` MUST be raw ASGI (`scope["type"] in ("http", "websocket")`) so unauthenticated hits to `wss://<TAILSCALE_HOSTNAME>/ws` cannot bypass `SUSHI_RELAY_SECRET` verification.
+- **Worker → Tailscale Funnel WebSocket `Origin`:** Proxying `/ws` from `https://<worker>` through Tailscale Funnel rewrites `Host` to `<TAILSCALE_HOSTNAME>`. `is_allowed_ws_origin` must allow `urlparse(config.relay_url).netloc` in `SUSHI_MODE=hybrid` (only after `OriginAuthMiddleware` verifies the Worker HMAC signature).
+- **SQLite Idempotency Before Worker Ack:** `WakeDrainWorker` must commit `processed_relay_events(idempotency_key PRIMARY KEY)` inside SQLite **before** calling `POST /api/relay/ack` so flaky Wi-Fi ack failures never cause duplicate execution on the next `30s` tick.
