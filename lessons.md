@@ -54,3 +54,5 @@ Do **NOT** configure, fallback to, or test against any of these retired/deprecat
 - **Quoted Windows Paths:** Always quote `"D:\Sushi V2"` in PowerShell/CMD/bash because of the space.
 - **Read-Only Archive:** Never write to `"D:\sushi-v1-archive"`.
 - **No Duplicate Skill Triggers:** `@opengsd/gsd-core` is installed as a global CLI (`gsd-tools` / `gsd-mcp-server`); do not install a duplicate local `.agents/skills/gsd-*` copy when global `gsd-*` skills already exist in `~/.gemini/config/skills/`.
+- **Windows Temp SQLite WAL (`-shm`) Cleanup:** On Windows, `subprocess.Popen.terminate()` kills processes abruptly without closing SQLite WAL `-shm` mappings immediately, causing `TemporaryDirectory()` cleanup to raise `PermissionError [WinError 5]`. Always terminate child processes explicitly and pass `TemporaryDirectory(ignore_cleanup_errors=True)` in Windows test/verification harnesses.
+- **FastAPI `Annotated[UploadFile, File()]`:** Use `Annotated[UploadFile, File()]` instead of `file: UploadFile = File(...)` to satisfy Ruff `B008` without per-line ignores.

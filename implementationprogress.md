@@ -1,7 +1,7 @@
 # Project Sushi (`sushi`) — Implementation Progress
 
-**Current Active Phase:** Phase 1A — Gate 2 Complete (ADR-004 & Spec Locked) → Ready for **Gate 3 (TDD Build)**
-**Next Action (`NEXT`):** `Phase 1A Gate 3 Step 1 — Implement typed config & CLI entrypoint (src/sushi/core/config.py, sushi start) with TDD tests (tests/test_config.py)`
+**Current Active Phase:** Phase 1A — Complete (`verify_phase1a.py` + Browser PWA Smoke Check Passed) → Ready for **Phase 1B (`SUSHI_MODE=hybrid`)**
+**Next Action (`NEXT`):** `Phase 1B Step 1 — Scaffold & implement Cloudflare Worker 24/7 WhatsApp relay (workers/whatsapp-relay/) with TDD unit tests`
 
 ---
 
@@ -16,21 +16,21 @@
 
 ---
 
-## Phase 1A — All-Local Core + Installable Sushi PWA (`[~]` Gate 0–2 Done → Gate 3 Next)
+## Phase 1A — All-Local Core + Installable Sushi PWA (`[x]` Complete)
 - [x] Gate 0 — Context Boot, `.env` key check, research index (`docs/research/deep_research_index.md`), Graphify refresh
 - [x] Gate 1 — Design Grill completed across Router, WAL+FTS5 Memory, PWA Auth/Voice/Red-Cards, `ntfy` Alerts, Tunnel & Verification
 - [x] Gate 2 — Locked `docs/adr/004-sushi-pwa-mobile-app.md`, `spec.md`, `design.md`, and `GLOSSARY.md`
-- [ ] **NEXT:** Gate 3 Step 1 — Typed config loader, banned-model constants & `sushi start` CLI (`src/sushi/core/config.py`, `src/sushi/__init__.py`)
-- [ ] Gate 3 Step 2 — Verified Late-2026 Free LLM Router (`src/sushi/core/router.py`: `fast`/`reasoning`/`critic`, `60s` 429 cooldown, `RouterExhaustedError`, `BannedModelError`)
-- [ ] Gate 3 Step 3 — 3-Tier SQLite WAL+FTS5 + Markdown Memory (`src/sushi/core/memory.py`, `config/SOUL.md`, `config/USER.md.template`, locked `memory.write_approval=True`)
-- [ ] Gate 3 Step 4 — Installable Sushi PWA & FastAPI/WS server (`src/sushi/server/`, `127.0.0.1:8090`, cookie auth + IP lockout, `POST /api/voice` Groq STT, Red-tier Action Cards)
-- [ ] Gate 3 Step 5 — Urgent Alerts (`src/sushi/channels/urgent_alerts.py`: `ntfy` Priority 5, `AlertSkipped` vs `AlertDeliveryError`)
-- [ ] Gate 3 Step 6 — Tunnel launcher & Phase 1A verification gate (`scripts/start_tunnel.py`, `scripts/verify_phase1a.py`, `<= 384 MB` RSS, `>= 85%` coverage)
+- [x] Gate 3 Step 1 — Typed config loader, banned-model constants & `sushi start` CLI (`src/sushi/core/config.py`, `src/sushi/__init__.py`, `src/sushi/__main__.py`)
+- [x] Gate 3 Step 2 — Verified Late-2026 Free LLM Router (`src/sushi/core/router.py`: `fast`/`reasoning`/`critic`, `60s` 429 cooldown, `RouterExhaustedError`, `BannedModelError`)
+- [x] Gate 3 Step 3 — 3-Tier SQLite WAL+FTS5 + Markdown Memory (`src/sushi/core/memory.py`, `config/SOUL.md`, `config/USER.md.template`, locked `memory.write_approval=True`)
+- [x] Gate 3 Step 4 — Installable Sushi PWA & FastAPI/WS server (`src/sushi/server/`, `127.0.0.1:8090`, cookie auth + IP lockout, `POST /api/voice` Groq STT, Red-tier Action Cards)
+- [x] Gate 3 Step 5 — Urgent Alerts (`src/sushi/channels/urgent_alerts.py`: `ntfy` Priority 5, `AlertSkipped` vs `AlertDeliveryError`)
+- [x] Gate 3 Step 6 — Tunnel launcher & Phase 1A verification gate (`scripts/start_tunnel.py`, `scripts/verify_phase1a.py`, `64.87 MB` RSS `<= 384 MB`, `87.18%` coverage `>= 85%`)
 
 ---
 
 ## Phase 1B — Cloudflare Worker 24/7 Relay (`SUSHI_MODE=hybrid`) (`[ ]` Pending)
-- [ ] Scaffold & implement `workers/whatsapp-relay/` (24/7 Meta webhook, Gemini/Groq sleep replies, action queue)
+- [ ] **NEXT:** Scaffold & implement `workers/whatsapp-relay/` (24/7 Meta webhook, Gemini/Groq sleep replies, action queue)
 - [ ] Implement HMAC-signed `src/sushi/core/relay_client.py` queue drain on laptop wake
 - [ ] End-to-end sleep/queue/wake simulation tests
 
