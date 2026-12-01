@@ -1,2 +1,96 @@
-def main() -> None:
-    print("Hello from sushi!")
+"""Project Sushi CLI entrypoint and package root."""
+
+from __future__ import annotations
+
+import argparse
+from collections.abc import Sequence
+
+from sushi.core.config import DEFAULT_HOST, DEFAULT_PORT, SushiConfig, load_config
+
+LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
+def _run_server(cfg: SushiConfig, *, host: str, port: int) -> int:
+    """Launch the FastAPI/Uvicorn PWA backend."""
+    import importlib
+
+    import uvicorn
+
+    server_mod = importlib.import_module("sushi.server.app")
+    app = server_mod.create_app(cfg)
+    uvicorn.run(app, host=host, port=port, log_level=cfg.log_level.lower())
+    return 0
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    """Build the `sushi` CLI argument parser."""
+    parser = argparse.ArgumentParser(
+        prog="sushi",
+        description="Project Sushi — forever-free portable personal AI agent.",
+    )
+    subparsers = parser.add_subparsers(dest="command")
+
+    start_parser = subparsers.add_parser(
+        "start",
+        help="Start the local FastAPI + Installable PWA server on 127.0.0.1:8090.",
+    )
+    start_parser.add_argument(
+        "--host",
+        default=None,
+        help=f"Bind address (default: {DEFAULT_HOST}; loopback-only unless --allow-lan).",
+    )
+    start_parser.add_argument(
+        "--port",
+        type=int,
+        default=None,
+        help=f"Bind port (default: {DEFAULT_PORT}).",
+    )
+    start_parser.add_argument(
+        "--env-file",
+        default=".env",
+        help="Path to .env configuration file (default: .env).",
+    )
+    start_parser.add_argument(
+        "--allow-lan",
+        action="store_true",
+        help="Explicitly allow binding to a non-loopback interface.",
+    )
+
+    status_parser = subparsers.add_parser(
+        "status",
+        help="Validate configuration and print active mode and RAM bounds.",
+    )
+    status_parser.add_argument(
+        "--env-file",
+        default=".env",
+        help="Path to .env configuration file (default: .env).",
+    )
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """CLI entry point wired to `[project.scripts] sushi = 'sushi:main'`."""
+    parser = _build_parser()
+    args = parser.parse_args(list(argv) if argv is not None else None)
+
+    if args.command == "start":
+        cfg = load_config(env_file=args.env_file)
+        host = args.host or cfg.host
+        port = args.port or cfg.port
+        if host not in LOOPBACK_HOSTS and not args.allow_lan:
+            parser.error(
+                f"Refusing non-loopback bind host '{host}' without --allow-lan "
+                "(ADR-004 requires loopback 127.0.0.1 behind a TLS tunnel)."
+            )
+        return _run_server(cfg, host=host, port=port)
+
+    if args.command == "status":
+        cfg = load_config(env_file=args.env_file)
+        print(
+            f"sushi mode={cfg.mode.value} bind={cfg.host}:{cfg.port} "
+            f"ram_target={cfg.target_ram_mb}MB ram_cap={cfg.max_ram_mb}MB"
+        )
+        return 0
+
+    parser.print_help()
+    return 0

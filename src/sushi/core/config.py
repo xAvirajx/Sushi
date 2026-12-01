@@ -1,0 +1,266 @@
+"""Typed configuration loader, security invariants, and banned-model guards for Sushi."""
+
+from __future__ import annotations
+
+import os
+from collections.abc import Mapping
+from dataclasses import dataclass
+from enum import StrEnum
+from pathlib import Path
+
+from dotenv import dotenv_values
+
+
+class SushiMode(StrEnum):
+    """Supported portable runtime modes."""
+
+    LOCAL = "local"
+    HYBRID = "hybrid"
+    SPLIT = "split"
+
+
+class ConfigError(ValueError):
+    """Raised when configuration values violate schema or operational bounds."""
+
+
+class SecurityPolicyError(ConfigError):
+    """Raised when a locked constitutional security flag is tampered with."""
+
+
+class BannedModelError(ValueError):
+    """Raised when a retired/banned late-2026 model or provider is referenced."""
+
+
+HARD_MAX_RAM_MB = 500
+DEFAULT_TARGET_RAM_MB = 384
+DEFAULT_MAX_RAM_MB = 500
+DEFAULT_HOST = "127.0.0.1"
+DEFAULT_PORT = 8090
+
+BANNED_PROVIDERS: tuple[str, ...] = (
+    "github_models",
+    "github-models",
+    "cerebras",
+    "mistral",
+    "mistral_free",
+    "mistral-free",
+)
+
+BANNED_MODEL_PATTERNS: tuple[str, ...] = (
+    "github_models",
+    "github-models",
+    "models.inference.ai.azure.com",
+    "llama-3.3-70b-versatile",
+    "gemini-2.0-flash",
+    "cerebras",
+    "mistral_free",
+    "mistral-free",
+    "open-mistral",
+    "mistral-large",
+    "mistral-small",
+    "mistral-medium",
+)
+
+
+def validate_model_allowed(model: str, provider: str | None = None) -> None:
+    """Reject any retired or banned late-2026 LLM model or provider."""
+    normalized_provider = (provider or "").strip().lower()
+    if normalized_provider and any(
+        banned == normalized_provider or banned in normalized_provider
+        for banned in BANNED_PROVIDERS
+    ):
+        raise BannedModelError(
+            f"Provider '{provider}' is permanently banned by Project Sushi policy."
+        )
+
+    normalized_model = model.strip().lower()
+    for pattern in BANNED_MODEL_PATTERNS:
+        if pattern in normalized_model:
+            raise BannedModelError(
+                f"Model '{model}' matches banned pattern '{pattern}' and is hard-rejected."
+            )
+
+
+def _parse_bool(raw: str, *, field_name: str) -> bool:
+    """Parse strict boolean env values."""
+    val = raw.strip().lower()
+    if val in {"1", "true", "yes", "on"}:
+        return True
+    if val in {"0", "false", "no", "off"}:
+        return False
+    raise ConfigError(f"Invalid boolean value '{raw}' for {field_name}.")
+
+
+def _parse_int(raw: str, *, field_name: str) -> int:
+    """Parse integer env values with contextual error reporting."""
+    try:
+        return int(raw.strip())
+    except ValueError as exc:
+        raise ConfigError(f"Invalid integer value '{raw}' for {field_name}.") from exc
+
+
+@dataclass(frozen=True, slots=True)
+class SushiConfig:
+    """Immutable, validated runtime configuration for Project Sushi."""
+
+    mode: SushiMode = SushiMode.LOCAL
+    target_ram_mb: int = DEFAULT_TARGET_RAM_MB
+    max_ram_mb: int = DEFAULT_MAX_RAM_MB
+    log_level: str = "INFO"
+
+    # Server & PWA Auth
+    host: str = DEFAULT_HOST
+    port: int = DEFAULT_PORT
+    app_secret: str = ""
+
+    # Verified Late-2026 Free LLM Stack
+    gemini_api_key: str = ""
+    primary_model: str = "gemini-3.8-flash"
+    reasoning_model: str = "gemini-2.5-pro"
+
+    groq_api_key: str = ""
+    groq_fast_model: str = "openai/gpt-oss-120b"
+    groq_critic_model: str = "qwen/qwen3.8-27b"
+    groq_stt_model: str = "whisper-large-v3"
+
+    openrouter_api_key: str = ""
+    openrouter_model: str = "openrouter/free"
+
+    nvidia_nim_api_key: str = ""
+    nvidia_nim_model: str = "qwen/qwen2.5-72b-instruct"
+
+    cloudflare_account_id: str = ""
+    cloudflare_api_token: str = ""
+    cloudflare_model: str = "@cf/meta/llama-3.1-8b-instruct"
+
+    # Urgent Alerts (ntfy Priority 5)
+    ntfy_server: str = "https://ntfy.sh"
+    ntfy_topic: str = ""
+
+    # Storage paths
+    data_dir: Path = Path("data")
+    config_dir: Path = Path("config")
+
+    # Locked constitutional security defaults
+    skills_write_approval: bool = True
+    memory_write_approval: bool = True
+    max_verification_attempts: int = 3
+
+    def validate(self) -> None:
+        """Enforce constitutional invariants and banned-model guards."""
+        if self.target_ram_mb <= 0:
+            raise ConfigError("SUSHI_TARGET_RAM_MB must be positive.")
+        if self.max_ram_mb > HARD_MAX_RAM_MB:
+            raise ConfigError(
+                f"SUSHI_MAX_RAM_MB={self.max_ram_mb} exceeds constitutional hard cap "
+                f"of {HARD_MAX_RAM_MB} MB."
+            )
+        if self.target_ram_mb > self.max_ram_mb:
+            raise ConfigError(
+                f"SUSHI_TARGET_RAM_MB ({self.target_ram_mb}) cannot exceed "
+                f"SUSHI_MAX_RAM_MB ({self.max_ram_mb})."
+            )
+        if not (1 <= self.port <= 65535):
+            raise ConfigError(f"SUSHI_PORT={self.port} must be between 1 and 65535.")
+        if not self.skills_write_approval:
+            raise SecurityPolicyError(
+                "SUSHI_SKILLS_WRITE_APPROVAL is permanently locked to true."
+            )
+        if not self.memory_write_approval:
+            raise SecurityPolicyError(
+                "SUSHI_MEMORY_WRITE_APPROVAL is permanently locked to true."
+            )
+        if self.max_verification_attempts < 1 or self.max_verification_attempts > 5:
+            raise ConfigError("SUSHI_MAX_VERIFICATION_ATTEMPTS must be between 1 and 5.")
+
+        for model_value in (
+            self.primary_model,
+            self.reasoning_model,
+            self.groq_fast_model,
+            self.groq_critic_model,
+            self.groq_stt_model,
+            self.openrouter_model,
+            self.nvidia_nim_model,
+            self.cloudflare_model,
+        ):
+            validate_model_allowed(model_value)
+
+
+def load_config(
+    env_file: Path | str | None = ".env",
+    environ: Mapping[str, str] | None = None,
+) -> SushiConfig:
+    """Load, merge, and validate Project Sushi configuration.
+
+    Precedence: explicit `environ` (or `os.environ` when omitted) overrides `env_file`.
+    """
+    merged: dict[str, str] = {}
+    if env_file is not None:
+        env_path = Path(env_file)
+        if env_path.is_file():
+            for key, value in dotenv_values(env_path).items():
+                if value is not None:
+                    merged[key] = value
+
+    source_env = os.environ if environ is None else environ
+    for key, value in source_env.items():
+        merged[key] = value
+
+    def get(key: str, default: str = "") -> str:
+        raw = merged.get(key)
+        return default if raw is None or raw == "" else raw.strip()
+
+    raw_mode = get("SUSHI_MODE", SushiMode.LOCAL.value).lower()
+    try:
+        mode = SushiMode(raw_mode)
+    except ValueError as exc:
+        valid = ", ".join(m.value for m in SushiMode)
+        raise ConfigError(f"Invalid SUSHI_MODE='{raw_mode}'. Expected one of: {valid}.") from exc
+
+    cfg = SushiConfig(
+        mode=mode,
+        target_ram_mb=_parse_int(
+            get("SUSHI_TARGET_RAM_MB", str(DEFAULT_TARGET_RAM_MB)),
+            field_name="SUSHI_TARGET_RAM_MB",
+        ),
+        max_ram_mb=_parse_int(
+            get("SUSHI_MAX_RAM_MB", str(DEFAULT_MAX_RAM_MB)),
+            field_name="SUSHI_MAX_RAM_MB",
+        ),
+        log_level=get("SUSHI_LOG_LEVEL", "INFO").upper(),
+        host=get("SUSHI_HOST", DEFAULT_HOST),
+        port=_parse_int(get("SUSHI_PORT", str(DEFAULT_PORT)), field_name="SUSHI_PORT"),
+        app_secret=get("SUSHI_APP_SECRET", ""),
+        gemini_api_key=get("GEMINI_API_KEY", ""),
+        primary_model=get("SUSHI_PRIMARY_MODEL", "gemini-3.8-flash"),
+        reasoning_model=get("SUSHI_REASONING_MODEL", "gemini-2.5-pro"),
+        groq_api_key=get("GROQ_API_KEY", ""),
+        groq_fast_model=get("SUSHI_GROQ_FAST_MODEL", "openai/gpt-oss-120b"),
+        groq_critic_model=get("SUSHI_GROQ_CRITIC_MODEL", "qwen/qwen3.8-27b"),
+        groq_stt_model=get("SUSHI_GROQ_STT_MODEL", "whisper-large-v3"),
+        openrouter_api_key=get("OPENROUTER_API_KEY", ""),
+        openrouter_model=get("SUSHI_OPENROUTER_MODEL", "openrouter/free"),
+        nvidia_nim_api_key=get("NVIDIA_NIM_API_KEY", ""),
+        nvidia_nim_model=get("SUSHI_NVIDIA_NIM_MODEL", "qwen/qwen2.5-72b-instruct"),
+        cloudflare_account_id=get("CLOUDFLARE_ACCOUNT_ID", ""),
+        cloudflare_api_token=get("CLOUDFLARE_API_TOKEN", ""),
+        cloudflare_model=get("SUSHI_CLOUDFLARE_MODEL", "@cf/meta/llama-3.1-8b-instruct"),
+        ntfy_server=get("NTFY_SERVER", "https://ntfy.sh").rstrip("/"),
+        ntfy_topic=get("NTFY_TOPIC", ""),
+        data_dir=Path(get("SUSHI_DATA_DIR", "data")),
+        config_dir=Path(get("SUSHI_CONFIG_DIR", "config")),
+        skills_write_approval=_parse_bool(
+            get("SUSHI_SKILLS_WRITE_APPROVAL", "true"),
+            field_name="SUSHI_SKILLS_WRITE_APPROVAL",
+        ),
+        memory_write_approval=_parse_bool(
+            get("SUSHI_MEMORY_WRITE_APPROVAL", "true"),
+            field_name="SUSHI_MEMORY_WRITE_APPROVAL",
+        ),
+        max_verification_attempts=_parse_int(
+            get("SUSHI_MAX_VERIFICATION_ATTEMPTS", "3"),
+            field_name="SUSHI_MAX_VERIFICATION_ATTEMPTS",
+        ),
+    )
+    cfg.validate()
+    return cfg
