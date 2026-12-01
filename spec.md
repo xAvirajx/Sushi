@@ -2,7 +2,7 @@
 
 ## Overview
 
-Project Sushi is a forever-free, open-source portable personal AI agent combining Hermes Agent orchestration, a lean Windows 11 Interactive Session 1 Local Body (`<= 384 MB` target / `500 MB` hard cap), official Meta WhatsApp Business Cloud API messaging, hands-free wake/voice input, and a 4-stage verification loop.
+Project Sushi is a forever-free, open-source portable personal AI agent combining Hermes Agent orchestration, a lean Windows 11 Interactive Session 1 Local Body (`<= 384 MB` target / `500 MB` hard cap), an Installable Sushi PWA mobile app (superseding Meta WhatsApp Cloud API for Phase 1A per [ADR 004](docs/adr/004-sushi-pwa-mobile-app.md)), hands-free wake/voice input, and a 4-stage verification loop.
 
 ---
 
@@ -19,26 +19,40 @@ Project Sushi is a forever-free, open-source portable personal AI agent combinin
 
 ---
 
-## Phase 1A — All-Local Core + WhatsApp Cloud API via `cloudflared` (`NEXT`)
+## Phase 1A — All-Local Core + Installable Sushi PWA (`IN PROGRESS — SPEC LOCKED`)
 
 ### Functional Requirements
-1. **Typed Configuration & Mode Loader (`src/sushi/core/config.py`):**
-   - Parse `SUSHI_MODE` (`local` default, `hybrid`, `split`), RAM caps (`384`/`500`), LLM keys, Meta Cloud API credentials, and locked Hermes security flags (`skills.write_approval=True`, `memory.write_approval=True`).
-2. **Verified Late-2026 Free LLM Router (`src/sushi/core/llm_router.py`):**
-   - Route across Primary (`gemini-3.8-flash`, `gemini-2.5-pro`) → Groq (`openai/gpt-oss-120b`, `qwen/qwen3.8-27b`) → OpenRouter `:free` → NVIDIA NIM → Cloudflare Workers AI.
-   - Startup/config validator rejects any retired endpoint (`GitHub Models`, `llama-3.3-70b-versatile`, `gemini-2.0-flash`, `cerebras`, `mistral` free API).
-3. **3-Tier SQLite + Markdown Memory (`src/sushi/core/memory.py`):**
-   - Tier 1: bounded in-RAM session window.
-   - Tier 2: SQLite + FTS5 episodic & structured state (`<= 25 MB` RAM overhead, zero ChromaDB).
-   - Tier 3: Durable Markdown notes/lessons with `memory.write_approval=True` enforcement.
-4. **Meta WhatsApp Business Cloud API Channel (`src/sushi/core/channels/whatsapp_cloud.py`):**
-   - Webhook verification (`GET /webhook`), HMAC-SHA256 `X-Hub-Signature-256` validation, strict `WHATSAPP_ALLOWED_NUMBERS` E.164 allowlist, interactive approval button payloads (`Red` tier), and `cloudflared` local tunnel launch helper.
-5. **Urgent Alerts (`src/sushi/core/alerts.py`):**
-   - CallMeBot Telegram Voice Call + `ntfy` Priority 5 Android DND override (+ optional Twilio plugin).
+1. **Typed Configuration, Mode Loader & CLI (`src/sushi/core/config.py`, `src/sushi/__init__.py`):**
+   - Parse `SUSHI_MODE` (`local` default, `hybrid`, `split`), RAM caps (`384`/`500`), LLM keys, `SUSHI_APP_SECRET`, `NTFY_SERVER`/`NTFY_TOPIC`, and locked Hermes security flags (`skills.write_approval=True`, `memory.write_approval=True`).
+   - Provide `uv run sushi start` CLI entrypoint binding FastAPI/Uvicorn strictly to `127.0.0.1:8090` (loopback-only behind tunnel).
+2. **Verified Late-2026 Free LLM Router (`src/sushi/core/router.py`):**
+   - Task profiles:
+     - `fast`: `gemini-3.8-flash` → Groq `openai/gpt-oss-120b` → Groq `qwen/qwen3.8-27b` → OpenRouter `:free` → NVIDIA NIM → (optional) Cloudflare Workers AI.
+     - `reasoning`: `gemini-2.5-pro` → `gemini-3.8-flash` → Groq `openai/gpt-oss-120b` → OpenRouter `:free` → NVIDIA NIM → (optional) Cloudflare Workers AI.
+     - `critic`: Groq `qwen/qwen3.8-27b` → Groq `openai/gpt-oss-120b` → OpenRouter `:free` → NVIDIA NIM (preserving cross-model independence).
+   - Failover & backoff: `429` triggers immediate failover + `60s` in-memory cooldown for that model/provider; transient `5xx`/network timeouts (`20s` fast / `45s` reasoning cap) perform `1` short jittered retry (`~1s`) before failover; streaming retries/fallbacks occur only before the first emitted token.
+   - Total exhaustion raises `RouterExhaustedError` containing structured per-provider failure reasons (zero silent `except: pass` or empty fallback strings).
+   - **Banned Model Registry:** Hard-rejects `github_models`, `llama-3.3-70b-versatile`, `gemini-2.0-flash`, `cerebras`, and `mistral` free API at both startup config load and every runtime request (`BannedModelError`).
+3. **3-Tier SQLite WAL+FTS5 + Markdown Memory (`src/sushi/core/memory.py`):**
+   - Tier 1: Bounded RAM sliding window (`20` turns / `~6,000` chars per active session).
+   - Tier 2: Single WAL-mode SQLite database (`data/sushi.db`, `PRAGMA cache_size=-8000`, `mmap_size=0`, `synchronous=NORMAL`) with `sessions`, `messages`, `messages_fts` (`FTS5` synced via triggers), `pending_approvals`, and `audit_log` (`<= 25 MB` RAM overhead, zero ChromaDB).
+   - Tier 3: Tracked `config/SOUL.md` & `config/USER.md.template`; auto-bootstraps gitignored `data/USER.md` from `USER.md.template` if missing; assembles `[SOUL.md + data/USER.md + top-K FTS5 recalled memories + Tier-1 turns]` capped to `12,000` chars.
+   - Locked `memory.write_approval=True`: Tier-2 SQLite episodic logging runs automatically; any agent-initiated Tier-3 Markdown mutation (`SOUL.md`, `USER.md`, `lessons.md`) is blocked behind a Red-tier `[Approve]`/`[Deny]` Action Card.
+4. **Installable Sushi PWA & FastAPI/WebSocket Server (`src/sushi/server/`):**
+   - **Auth & Brute-Force Guard:** `POST /api/auth/login` verifies `SUSHI_APP_SECRET` via `hmac.compare_digest` and sets an `HttpOnly; SameSite=Lax` HMAC-SHA256 signed session cookie (`7-day` TTL; `Secure=True` when `https` or `X-Forwarded-Proto=https`, `Secure=False` only on plain loopback `127.0.0.1`/`localhost`). Enforces `5` failed attempts → `5-minute` per-IP lockout. WebSocket `GET /ws` validates the signed cookie on handshake (plus explicit WS first-frame `{"type": "auth", "secret": "..."}` fallback for non-browser CLI/test clients; query-string secrets forbidden).
+   - **Zero-Build Dark-Mode PWA Shell:** Pure HTML/CSS/JS + `manifest.json` + `sw.js` + app icon. Service Worker caches static shell assets only (network-first + offline banner) and never caches `/api/*` or `/ws`.
+   - **Cross-Browser Mobile Voice (`POST /api/voice`):** PWA probes `MediaRecorder.isTypeSupported` (`audio/webm;codecs=opus` → `audio/mp4` → `audio/ogg;codecs=opus`), uploads up to `10 MB` with real MIME/extension, and forwards directly to Groq `whisper-large-v3` (zero local `ffmpeg`).
+   - **Red-Tier Action Cards:** Persisted in SQLite `pending_approvals` (`10m` default TTL); server pushes `approval_request`, client submits idempotent `approval_response` (`approve` | `deny`), server broadcasts `approval_resolved` and automatically replays unresolved cards on `/ws` reconnect.
+5. **Urgent Alerts (`src/sushi/channels/urgent_alerts.py`):**
+   - Sends `POST ${NTFY_SERVER}/${NTFY_TOPIC}` with `Priority: 5` (Android DND override), `Title`, `Tags`, and optional PWA `Click` URL.
+   - When `NTFY_TOPIC` is unset: logs a structured `WARNING` and returns `AlertSkipped` (non-fatal). When configured and HTTP delivery fails: raises/returns structured `AlertDeliveryError`.
+6. **Tunnel & Phase 1A Verification (`scripts/start_tunnel.py`, `scripts/verify_phase1a.py`):**
+   - `scripts/start_tunnel.py`: auto-detects Tailscale Serve first (`https://<machine>.<tailnet>.ts.net`), falls back to `cloudflared` Quick Tunnel, prints an ASCII/Unicode terminal QR code + URL, and supports `--provider auto|tailscale|cloudflared` and `--port 8090`.
+   - `scripts/verify_phase1a.py`: offline gate checks `pytest` (`>= 85%` coverage), `ruff`, `mypy --strict`, banned-model test, local `127.0.0.1:8090` auth/WS/Red-card/memory round-trip, and `psutil` RSS (`<= 384 MB` pass / `> 500 MB` hard FAIL); `--live` flag adds real Gemini/Groq/`ntfy` smoke checks.
 
 ### Acceptance Gate
-- Unit & mocked integration tests pass with `>= 85%` coverage on `sushi.core`.
-- End-to-end WhatsApp Cloud API round-trip via `cloudflared` on Windows Interactive Session 1 with total RSS `<= 384 MB`.
+- `uv run python scripts/verify_phase1a.py` exits `0` with `>= 85%` coverage across `sushi.core`, `sushi.server`, and `sushi.channels`, zero `ruff`/`mypy` errors, and live server RSS `<= 384 MB` (hard fail `> 500 MB`).
+- Optional `uv run python scripts/verify_phase1a.py --live` verifies end-to-end LLM routing, Groq Whisper STT, and `ntfy` Priority 5 delivery.
 
 ---
 

@@ -44,6 +44,7 @@ This file governs every AI coding session working on **Project Sushi** across Wi
 
 ### Start of Every Chat
 1. Read `AGENTS.md`, `implementationprogress.md`, `lessons.md`, and `docs/codebase-map/GRAPH_REPORT.md` (if present).
+   - For Phase 0→1A context and research summaries, see `docs/session_summary_phase0_to_1a.md` (or `docs/project_sushi_setup_architecture_summary.md`) and `docs/research/`.
 2. Run `git status` and confirm branch `main` is synced cleanly (`git pull --ff-only` if working across machines).
 3. Announce the active `NEXT` step from `implementationprogress.md` and proceed using TDD (`tests/` first).
 

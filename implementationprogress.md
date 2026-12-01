@@ -1,7 +1,7 @@
 # Project Sushi (`sushi`) — Implementation Progress
 
-**Current Active Phase:** Phase 0 Complete → Ready for **Phase 1A**
-**Next Action (`NEXT`):** `Phase 1A Step 1 — Implement typed config & mode loader (src/sushi/core/config.py) with TDD tests (tests/test_config.py)`
+**Current Active Phase:** Phase 1A — Gate 2 Complete (ADR-004 & Spec Locked) → Ready for **Gate 3 (TDD Build)**
+**Next Action (`NEXT`):** `Phase 1A Gate 3 Step 1 — Implement typed config & CLI entrypoint (src/sushi/core/config.py, sushi start) with TDD tests (tests/test_config.py)`
 
 ---
 
@@ -16,13 +16,16 @@
 
 ---
 
-## Phase 1A — All-Local Core + WhatsApp Cloud API via `cloudflared` (`[ ]` Queued)
-- [ ] **NEXT:** Step 1 — Typed config loader & banned-endpoint validator (`src/sushi/core/config.py`)
-- [ ] Step 2 — Verified Late-2026 Free LLM Fallback Router (`src/sushi/core/llm_router.py`)
-- [ ] Step 3 — 3-Tier SQLite + FTS5 + Markdown Memory (`src/sushi/core/memory.py`) with locked `memory.write_approval=True`
-- [ ] Step 4 — Meta WhatsApp Business Cloud API channel (`src/sushi/core/channels/whatsapp_cloud.py`) + `cloudflared` runner
-- [ ] Step 5 — Urgent Alerts (`src/sushi/core/alerts.py`: CallMeBot Telegram Voice + `ntfy` Priority 5 + optional Twilio)
-- [ ] Step 6 — Phase 1A integration test & RAM check (`<= 384 MB`)
+## Phase 1A — All-Local Core + Installable Sushi PWA (`[~]` Gate 0–2 Done → Gate 3 Next)
+- [x] Gate 0 — Context Boot, `.env` key check, research index (`docs/research/deep_research_index.md`), Graphify refresh
+- [x] Gate 1 — Design Grill completed across Router, WAL+FTS5 Memory, PWA Auth/Voice/Red-Cards, `ntfy` Alerts, Tunnel & Verification
+- [x] Gate 2 — Locked `docs/adr/004-sushi-pwa-mobile-app.md`, `spec.md`, `design.md`, and `GLOSSARY.md`
+- [ ] **NEXT:** Gate 3 Step 1 — Typed config loader, banned-model constants & `sushi start` CLI (`src/sushi/core/config.py`, `src/sushi/__init__.py`)
+- [ ] Gate 3 Step 2 — Verified Late-2026 Free LLM Router (`src/sushi/core/router.py`: `fast`/`reasoning`/`critic`, `60s` 429 cooldown, `RouterExhaustedError`, `BannedModelError`)
+- [ ] Gate 3 Step 3 — 3-Tier SQLite WAL+FTS5 + Markdown Memory (`src/sushi/core/memory.py`, `config/SOUL.md`, `config/USER.md.template`, locked `memory.write_approval=True`)
+- [ ] Gate 3 Step 4 — Installable Sushi PWA & FastAPI/WS server (`src/sushi/server/`, `127.0.0.1:8090`, cookie auth + IP lockout, `POST /api/voice` Groq STT, Red-tier Action Cards)
+- [ ] Gate 3 Step 5 — Urgent Alerts (`src/sushi/channels/urgent_alerts.py`: `ntfy` Priority 5, `AlertSkipped` vs `AlertDeliveryError`)
+- [ ] Gate 3 Step 6 — Tunnel launcher & Phase 1A verification gate (`scripts/start_tunnel.py`, `scripts/verify_phase1a.py`, `<= 384 MB` RSS, `>= 85%` coverage)
 
 ---
 

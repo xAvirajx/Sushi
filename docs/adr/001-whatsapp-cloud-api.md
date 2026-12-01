@@ -1,6 +1,6 @@
 # ADR 001: Official Meta WhatsApp Business Cloud API (`hermes whatsapp-cloud`)
 
-- **Status:** Accepted
+- **Status:** Superseded for Phase 1A by [ADR 004: Installable Sushi PWA Mobile App](004-sushi-pwa-mobile-app.md) (`WHATSAPP_CLOUD_*` dormant/optional for Phase 1B+)
 - **Date:** 2026-12-01
 - **Context:** Project Sushi v1 (`sushi-v1-archive`) used unofficial Baileys self-chat, which suffered from self-chat message loops, brittle QR session drops, and account ban risk. Meanwhile, the newer WhatsApp Agent Platform beta is unavailable on the project's Meta account.
 - **Decision:** Use the official **Meta WhatsApp Business Cloud API** (`hermes whatsapp-cloud`) exclusively:
