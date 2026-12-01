@@ -38,6 +38,7 @@ graphify-out/
 .graphify_*
 docs/codebase-map/*.html
 docs/codebase-map/.cache/
+docs/codebase-map/cache/
 docs/codebase-map/.graphify_*
 
 # Node / Cloudflare Workers

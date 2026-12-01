@@ -1,7 +1,7 @@
 # Project Sushi (`sushi`) — Implementation Progress
 
-**Current Active Phase:** Phase 1B — Gate 3 Complete (ADR-005, Spec, Design, Plan & `tasks.md` Locked) → Ready for **Gate 4 (TDD Implementation)**
-**Next Action (`NEXT`):** `Phase 1B Gate 4 Slice 1 — Execute tasks.md T1.1-T1.5 (Config + SUSHI_MODE=hybrid + ASGI OriginAuthMiddleware + POST /api/chat SSE)`
+**Current Active Phase:** Phase 1B — Gate 4 Complete (Slices 1–5 TDD Built & Verified) → Ready for **Gate 5 (Cross-Model ACR Review)**
+**Next Action (`NEXT`):** `Phase 1B Gate 5 — Run Cross-Model ACR Review on relay/, src/sushi/relay/, and PWA hybrid changes before live Cloudflare deploy`
 
 ---
 
@@ -30,10 +30,11 @@
 
 ---
 
-## Phase 1B — Cloudflare Worker 24/7 Hybrid Relay (`SUSHI_MODE=hybrid`) (`[ ]` In Progress — Gates 0–3 Complete)
+## Phase 1B — Cloudflare Worker 24/7 Hybrid Relay (`SUSHI_MODE=hybrid`) (`[ ]` In Progress — Gates 0–4 Complete)
 - [x] Gate 0–2 — Context boot, Design Grill, locked `docs/adr/005-cloudflare-hybrid-relay.md`, `spec.md`, `design.md`, `GLOSSARY.md`, `.env.example`
 - [x] Gate 3 — Vertical-slice `plan.md` & `tasks.md` (`speckit-analyze` + `gstack-plan-eng-review` passed)
-- [ ] **NEXT (Gate 4 Slice 1–5):** Implement `relay/` (TypeScript Cloudflare Worker + D1 free queue), `src/sushi/relay/` (ASGI `OriginAuthMiddleware`, `RelayClient`, `WakeDrainWorker`), PWA sleep/queued UX, `scripts/start_tunnel.py` Funnel mode, and `scripts/verify_phase1b.py`
+- [x] Gate 4 (Slices 1–5 TDD) — Implemented `relay/` (TypeScript Cloudflare Worker + D1 free queue + Vitest), `src/sushi/relay/` (ASGI `OriginAuthMiddleware`, `RelayClient`, `WakeDrainWorker`, SQLite `processed_relay_events` idempotency), `POST /api/chat` SSE, PWA sleep/queued UX, `scripts/start_tunnel.py` Funnel mode, `docs/deploy_phase1b_relay.md`, and `scripts/verify_phase1b.py` (`87 passed`, `86.47%` coverage, `local` RSS `65.47 MB`, `hybrid` RSS `67.43 MB` `<= 384 MB`)
+- [ ] **NEXT (Gate 5 ACR & Gate 6 Closure):** Run Cross-Model ACR Review, then deploy Worker to live Cloudflare (`docs/deploy_phase1b_relay.md`)
 
 ---
 

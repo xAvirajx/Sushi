@@ -74,3 +74,10 @@ Do **NOT** configure, fallback to, or test against any of these retired/deprecat
 - **Pure ASGI Middleware Over `BaseHTTPMiddleware`:** Starlette `BaseHTTPMiddleware` does not reliably guard WebSocket upgrades or SSE streams. `OriginAuthMiddleware` MUST be raw ASGI (`scope["type"] in ("http", "websocket")`) so unauthenticated hits to `wss://<TAILSCALE_HOSTNAME>/ws` cannot bypass `SUSHI_RELAY_SECRET` verification.
 - **Worker → Tailscale Funnel WebSocket `Origin`:** Proxying `/ws` from `https://<worker>` through Tailscale Funnel rewrites `Host` to `<TAILSCALE_HOSTNAME>`. `is_allowed_ws_origin` must allow `urlparse(config.relay_url).netloc` in `SUSHI_MODE=hybrid` (only after `OriginAuthMiddleware` verifies the Worker HMAC signature).
 - **SQLite Idempotency Before Worker Ack:** `WakeDrainWorker` must commit `processed_relay_events(idempotency_key PRIMARY KEY)` inside SQLite **before** calling `POST /api/relay/ack` so flaky Wi-Fi ack failures never cause duplicate execution on the next `30s` tick.
+
+---
+
+## 6. Phase 1B Gate 4 (Cloudflare Worker & Hybrid Relay Implementation Notes)
+
+- **`wrangler@4` Peer Dependency & `D1PreparedStatement.raw()` Overloads:** `@cloudflare/workers-types` v5 (`^5.20261127.1`) is required by current `wrangler` and defines `raw()` with overloaded `columnNames?: boolean` signatures. Any D1 test mock must implement both overloads cleanly without `any`.
+- **Graphify Query Cache Directory:** `graphify query` writes `docs/codebase-map/cache/last_query_stamp`; `.gitignore` must ignore `docs/codebase-map/cache/` alongside `docs/codebase-map/.cache/` so `git status` stays clean.
