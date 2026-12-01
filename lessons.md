@@ -116,6 +116,7 @@ Do **NOT** configure, fallback to, or test against any of these retired/deprecat
 - **Windows `shutil.which` CWD Hijack & COM Release Order:** `shutil.which("foo.exe")` on Windows prepends `os.curdir` (`.`) unless a directory-qualified path is passed; resolve executables per sanitized absolute `PATH` directory excluding `cwd`. For `comtypes` COM pointers, release local references (`endpoint = None`) **before** `CoUninitialize()` in `finally:`.
 - **Regex `\b` Token Normalization & Dual Raw/Split Matching:** Word-boundary `\b...\b` regexes miss snake_case (`user_password`, `btn_send`) and camelCase (`DeleteUser`, `requestSubmit`), while camelCase splitting breaks compound words (`PowerShell` → `Power Shell`). Always match against both raw and token-split forms, and enforce explicit `http`/`https` scheme checks on browser `goto_url`.
 - **Lazy Package `__init__.py` for `< 25 MiB` Outer Watchdog:** Eagerly importing peer modules (`safety.py`, `MemoryStore`, `httpx`) in `sushi/body/__init__.py` inflates `sushi watchdog` RSS to `35 MB`; use PEP 562 `__getattr__` lazy exports so `watchdog` starts well under `25 MiB`.
+- **Synthetic WAV Fixtures vs. Real Laptop Mic AGC/DSP:** Synthetic WAV fixtures pass unit tests cleanly, but real laptop microphones (e.g., HP EliteBook Windows Session 1) apply hardware AGC and noise suppression that attenuate/clip sharp transients; live threshold calibration (`peak_min`, `rms_ratio`, `max_duration_ms`) is required during hardware polish.
 
 ---
 

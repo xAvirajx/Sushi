@@ -1,7 +1,7 @@
 # Project Sushi (`sushi`) — Implementation Progress
 
 **Current Active Phase:** Phase 2 — Local Windows Body, Wake/Wispr & 4-Tier GUI Pyramid (`[x]` Complete)
-**Next Action (`NEXT`):** `Phase 3–4 (4-Stage Cross-Model Verification Loop, Antigravity SDK Bridge, Security Audit & 72-Hour Soak)`
+**Next Action (`NEXT`):** `Phase 3 — Gate 0 (Context Boot & Recon) → Gate 3 (Plan & Eng Review): 4-Stage Cross-Model Verification Loop & Antigravity SDK Bridge`
 
 ---
 
@@ -48,8 +48,14 @@
 - [x] Gate 4 Part B (Slices 4–7) — `cua_mcp.py`, `browser_harness.py`, `clap_vad.py` + `wispr_bridge.py`, `scripts/download_silero_vad.py`, `scripts/verify_phase2.py`, `scripts/install_session1_task.ps1` (`120 passed`, `85.51%` coverage, `0.312 ms` p99, `118.55 MB` integrated live RSS `<= 384 MB`)
 - [x] Gate 5 (ACR) — Hardened `safety.py` (camelCase/snake_case, `goto_url` URI scheme allowlist, `win+r`/LOLBin Red gates, waiter wake on `close()`/`_emit` failure), `wispr_bridge.py` (`40B` Win64 `_INPUT`, extended VK flags, `SUSHI_HANDY_PATH` + timeout), `cua_mcp.py` (owner-task `_StdioMcpSession` lifecycle + transport eviction), `browser_harness.py` (CDP timeout + dead WS recovery + loopback check), `os_primitives.py` (safe `PATH` lookup + COM release before `CoUninitialize`), `watchdog.py` (lazy `sushi.body` `< 25 MiB` + orphan child cleanup + `env_file` forwarding), `clap_vad.py` (`float32` VAD + mic reconnect), and `app.py` (expired Red broadcast + timer shutdown cleanup) (`130 passed`)
 - [x] Gate 6 Hotfix (Live Session 1 Smoke Fixes) — Wired workspace-jailed `delete_workspace_item` + `run_shell_command` through `FastPathRouter` + `SafetyGate` (`SafetyTier.RED`), made `/ws` `user_message` non-blocking so `approval_response` can resolve live `asyncio.Event` cards without deadlocking, added PWA HTTP approval fallback in `app.js`, parsed `SUSHI_WAKE_ENABLED` and wired `VoiceWakeWorker` into `create_app()` lifespan, tuned real-mic double-clap DSP (`peak_min=0.08`, `rms_ratio=5.0`, `max_duration_ms=140`, median noise floor, sample-rate fallback/resampling), and added `sushi mic-test` diagnostic CLI.
-- [x] Gate 6 (Closure) — Live Windows Interactive Session 1 hardware smoke test passed (`138 passed in 20.75s`, `0.312 ms` regex fast-path p99, `118.55 MB` integrated live RSS `<= 384 MB`); Graphify map refreshed (`1656` nodes, `3598` edges, `112` communities) and `HANDOFF.md` updated.
-- [x] **NEXT:** Transition to **Phase 3–4 (4-Stage Cross-Model Verification Loop, Antigravity SDK Bridge, Security Audit & 72-Hour Soak)**
+- [x] Gate 6 (Closure) — Live Windows Interactive Session 1 hardware smoke test passed (`138 passed in 26.21s`, `ruff` + `mypy --strict` clean, `0.312 ms` regex fast-path p99, `118.55 MB` integrated live RSS `<= 384 MB`); key commits `b37842c`, `d02bd59` (Gate 4B), `2837e92` (Gate 5 ACR), `88e861c` (Gate 6 hotfix), `51f2673` (handoff); Graphify map refreshed.
+- [x] **NEXT:** `Phase 3 — Gate 0 (Context Boot & Recon) → Gate 3 (Plan & Eng Review): 4-Stage Cross-Model Verification Loop & Antigravity SDK Bridge`
+
+---
+
+## Post-Core Polish Backlog (Deferred Until After Core Agent Phases)
+1. **PWA Red-Tier Approval Card Rendering & UI Overhaul:** Interactive `[Approve]` / `[Deny]` card did not visibly render in the PWA during initial live chat test, plus general mobile/desktop PWA UI polish deferred until core agent phases complete.
+2. **Real Laptop Mic Double-Clap Tuning:** Fine-tune real HP EliteBook mic AGC/noise-suppression thresholds on Windows Session 1 during final hardware polish.
 
 ---
 
