@@ -155,13 +155,16 @@ export async function sleepChatReply(params: {
 
   if (env.GEMINI_API_KEY) {
     try {
-      const url = `${GEMINI_BASE_URL}/${encodeURIComponent(geminiModel)}:generateContent?key=${encodeURIComponent(env.GEMINI_API_KEY)}`;
+      const url = `${GEMINI_BASE_URL}/${encodeURIComponent(geminiModel)}:generateContent`;
       const res = await fetchWithTimeout(
         fetcher,
         url,
         {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: {
+            "Content-Type": "application/json",
+            "x-goog-api-key": env.GEMINI_API_KEY,
+          },
           body: JSON.stringify({
             systemInstruction: { parts: [{ text: systemPrompt }] },
             contents: [{ role: "user", parts: [{ text }] }],
@@ -180,7 +183,9 @@ export async function sleepChatReply(params: {
         failures.push("gemini:empty_response");
       }
     } catch (err) {
-      failures.push(`gemini:${err instanceof Error ? err.message : String(err)}`);
+      const tag = err instanceof Error && err.name === "AbortError" ? "timeout" : "transport_error";
+      console.error("sleepChatReply.gemini_error", { tag });
+      failures.push(`gemini:${tag}`);
     }
   } else {
     failures.push("gemini:missing_key");
@@ -218,7 +223,9 @@ export async function sleepChatReply(params: {
         failures.push("groq:empty_response");
       }
     } catch (err) {
-      failures.push(`groq:${err instanceof Error ? err.message : String(err)}`);
+      const tag = err instanceof Error && err.name === "AbortError" ? "timeout" : "transport_error";
+      console.error("sleepChatReply.groq_error", { tag });
+      failures.push(`groq:${tag}`);
     }
   } else {
     failures.push("groq:missing_key");
@@ -256,8 +263,8 @@ export async function transcribeSleepVoice(params: {
   );
 
   if (!res.ok) {
-    const errText = await res.text().catch(() => "");
-    throw new Error(`Groq STT error (${res.status}): ${errText.slice(0, 200)}`);
+    console.error("transcribeSleepVoice.groq_error", { status: res.status });
+    throw new Error(`Groq STT upstream error (${res.status}).`);
   }
 
   const data: unknown = await res.json();

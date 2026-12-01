@@ -9,7 +9,6 @@ compatibility_date = "2025-12-01"
 #   - GEMINI_API_KEY
 #   - GROQ_API_KEY
 [vars]
-TAILSCALE_ORIGIN = "https://replace-with-your-node.tailnet.ts.net"
 SUSHI_PRIMARY_MODEL = "gemini-3.8-flash"
 SUSHI_GROQ_FAST_MODEL = "openai/gpt-oss-120b"
 SUSHI_GROQ_STT_MODEL = "whisper-large-v3"
@@ -17,4 +16,4 @@ SUSHI_GROQ_STT_MODEL = "whisper-large-v3"
 [[d1_databases]]
 binding = "SUSHI_DB"
 database_name = "sushi-relay-db"
-database_id = "00000000-0000-0000-0000-000000000000"
+database_id = "7da5b4fd-5b35-42b8-8977-81875e02a9fb"

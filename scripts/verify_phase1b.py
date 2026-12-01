@@ -79,12 +79,19 @@ def _terminate_proc(proc: subprocess.Popen[str]) -> None:
         proc.stdout.close()
 
 
-def _wait_for_health(base_url: str, timeout_s: float = 15.0) -> dict[str, Any]:
+def _wait_for_health(
+    base_url: str, *, relay_secret: str | None = None, timeout_s: float = 15.0
+) -> dict[str, Any]:
     deadline = time.monotonic() + timeout_s
     with httpx.Client(base_url=base_url, timeout=2.0) as client:
         while True:
             try:
-                res = client.get("/api/health")
+                headers = (
+                    sign_origin_headers(relay_secret, "GET", "/api/health", b"")
+                    if relay_secret
+                    else {}
+                )
+                res = client.get("/api/health", headers=headers)
                 if res.status_code == 200:
                     return dict(res.json())
             except httpx.HTTPError:
@@ -336,12 +343,18 @@ def _check_hybrid_e2e_wake_drain_and_rss() -> float:
         )
         base_url = f"http://127.0.0.1:{server_port}"
         try:
-            health = _wait_for_health(base_url)
+            health = _wait_for_health(base_url, relay_secret=relay_secret)
             if health.get("mode") != "hybrid" or health.get("laptop_online") is not True:
                 raise RuntimeError(f"Unexpected hybrid health payload: {health}")
 
             with httpx.Client(base_url=base_url, timeout=5.0) as client:
-                # Direct unsigned Funnel hit MUST be rejected with 401
+                # Direct unsigned Funnel /api/health and /api/auth/login MUST be rejected with 401
+                unauth_health = client.get("/api/health")
+                if unauth_health.status_code != 401:
+                    raise RuntimeError(
+                        "Expected 401 for unsigned hybrid /api/health, "
+                        f"got {unauth_health.status_code}"
+                    )
                 unauth = client.post("/api/auth/login", json={"secret": app_secret})
                 if unauth.status_code != 401:
                     raise RuntimeError(

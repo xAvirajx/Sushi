@@ -158,9 +158,10 @@ def extract_client_ip(conn: HTTPConnection) -> str:
     """Extract client IP using trusted loopback-proxy headers without leftmost XFF spoofing."""
     client_host = conn.client.host if conn.client else "127.0.0.1"
     if client_host in _LOOPBACK_PROXIES:
-        cf_ip = conn.headers.get("cf-connecting-ip", "").strip()
-        if cf_ip:
-            return cf_ip[:64]
+        if not conn.headers.get("tailscale-user-login"):
+            cf_ip = conn.headers.get("cf-connecting-ip", "").strip()
+            if cf_ip:
+                return cf_ip[:64]
         forwarded_for = conn.headers.get("x-forwarded-for", "").strip()
         if forwarded_for:
             hops = [part.strip() for part in forwarded_for.split(",") if part.strip()]

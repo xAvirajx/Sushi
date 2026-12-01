@@ -2,6 +2,7 @@ import type { QueueKind, QueuedItem } from "./types";
 
 export const MAX_QUEUE_ITEMS = 100;
 export const QUEUE_TTL_SECONDS = 24 * 60 * 60; // 24 hours
+const MAX_D1_IN_PARAMS = 90; // Cloudflare D1 hard cap is 100 bound parameters per query
 
 interface RawQueueRow {
   id: number;
@@ -119,14 +120,19 @@ export async function listPendingQueue(
 }
 
 export async function ackQueueItems(db: D1Database, ids: number[]): Promise<number> {
-  const cleanIds = ids.filter((id) => Number.isInteger(id) && id > 0);
+  const cleanIds = Array.from(new Set(ids.filter((id) => Number.isInteger(id) && id > 0)));
   if (cleanIds.length === 0) {
     return 0;
   }
-  const placeholders = cleanIds.map(() => "?").join(", ");
-  const res = await db
-    .prepare(`UPDATE offline_queue SET status = 'acked' WHERE id IN (${placeholders})`)
-    .bind(...cleanIds)
-    .run();
-  return Number(res.meta.changes ?? 0);
+  let totalChanges = 0;
+  for (let i = 0; i < cleanIds.length; i += MAX_D1_IN_PARAMS) {
+    const chunk = cleanIds.slice(i, i + MAX_D1_IN_PARAMS);
+    const placeholders = chunk.map(() => "?").join(", ");
+    const res = await db
+      .prepare(`UPDATE offline_queue SET status = 'acked' WHERE id IN (${placeholders})`)
+      .bind(...chunk)
+      .run();
+    totalChanges += Number(res.meta.changes ?? 0);
+  }
+  return totalChanges;
 }

@@ -81,3 +81,11 @@ Do **NOT** configure, fallback to, or test against any of these retired/deprecat
 
 - **`wrangler@4` Peer Dependency & `D1PreparedStatement.raw()` Overloads:** `@cloudflare/workers-types` v5 (`^5.20261127.1`) is required by current `wrangler` and defines `raw()` with overloaded `columnNames?: boolean` signatures. Any D1 test mock must implement both overloads cleanly without `any`.
 - **Graphify Query Cache Directory:** `graphify query` writes `docs/codebase-map/cache/last_query_stamp`; `.gitignore` must ignore `docs/codebase-map/cache/` alongside `docs/codebase-map/.cache/` so `git status` stays clean.
+
+---
+
+## 7. Phase 1B Gate 5–6 (Live Cloudflare Worker, Tailscale Funnel & Sleep/Wake Findings)
+
+- **Worker Header API Keys & Sanitized Errors:** Never pass LLM/STT API keys in URL query strings or leak raw upstream error bodies to PWA clients. Pass keys in request headers and return sanitized error tags while logging structured error context on the Worker.
+- **Catch-All Auth & Concurrent Lockout on Worker:** Every non-public Worker route must pass through catch-all auth, and login/lockout checks must guard against concurrent brute-force races and D1 parameter/chunking limits.
+- **Tailscale Funnel + Sleep/Wake Offline Queue:** When the laptop sleeps, Tailscale Funnel becomes unreachable and the Worker transitions cleanly to D1-backed sleep-chat + offline action queuing. On wake, `WakeDrainWorker` drains queued events in strict FIFO order, committing `processed_relay_events` in SQLite before calling `POST /api/relay/ack` so flaky acks never cause duplicate execution.

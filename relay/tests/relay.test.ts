@@ -61,26 +61,73 @@ class MockD1Database {
   }
 
   _execute(sql: string, bindings: unknown[]): { results: Record<string, unknown>[]; changes: number } {
+    if (bindings.length > 100) {
+      throw new Error(`D1_ERROR: too many SQL variables (${bindings.length} > 100)`);
+    }
     const norm = sql.replace(/\s+/g, " ").trim();
 
-    if (norm.startsWith("SELECT failures, locked_until FROM edge_rate_limits WHERE ip = ?")) {
+    if (
+      norm.startsWith(
+        "SELECT failures, locked_until, updated_at FROM edge_rate_limits WHERE ip = ?"
+      )
+    ) {
       const ip = String(bindings[0] ?? "");
       const row = this.rateLimits.get(ip);
       return { results: row ? [{ ...row }] : [], changes: 0 };
     }
 
+    if (norm.startsWith("DELETE FROM edge_rate_limits WHERE (locked_until > 0")) {
+      const now = Number(bindings[0] ?? 0);
+      const staleThreshold = Number(bindings[1] ?? 0);
+      let removed = 0;
+      for (const [k, row] of this.rateLimits.entries()) {
+        if (
+          (row.locked_until > 0 && row.locked_until <= now) ||
+          (row.locked_until === 0 && row.updated_at <= staleThreshold)
+        ) {
+          this.rateLimits.delete(k);
+          removed++;
+        }
+      }
+      return { results: [], changes: removed };
+    }
+
     if (norm.startsWith("INSERT INTO edge_rate_limits")) {
       const ip = String(bindings[0] ?? "");
-      const failures = Number(bindings[1] ?? 0);
-      const lockedUntil = Number(bindings[2] ?? 0);
-      const updatedAt = Number(bindings[3] ?? 0);
-      this.rateLimits.set(ip, {
-        ip,
-        failures,
-        locked_until: lockedUntil,
-        updated_at: updatedAt,
-      });
-      return { results: [], changes: 1 };
+      const nowSeconds = Number(bindings[1] ?? 0);
+      const lockoutWindow = Number(bindings[2] ?? 300);
+      const maxFailures = Number(bindings[4] ?? 5);
+      const lockoutDuration = Number(bindings[5] ?? 300);
+      const existing = this.rateLimits.get(ip);
+      let nextRow: RateLimitRow;
+      if (!existing) {
+        nextRow = { ip, failures: 1, locked_until: 0, updated_at: nowSeconds };
+      } else if (existing.locked_until > nowSeconds) {
+        nextRow = {
+          ip,
+          failures: existing.failures + 1,
+          locked_until: existing.locked_until,
+          updated_at: nowSeconds,
+        };
+      } else if (
+        existing.locked_until > 0 ||
+        nowSeconds - existing.updated_at >= lockoutWindow
+      ) {
+        nextRow = { ip, failures: 1, locked_until: 0, updated_at: nowSeconds };
+      } else {
+        const nextFailures = existing.failures + 1;
+        nextRow = {
+          ip,
+          failures: nextFailures,
+          locked_until: nextFailures >= maxFailures ? nowSeconds + lockoutDuration : 0,
+          updated_at: nowSeconds,
+        };
+      }
+      this.rateLimits.set(ip, nextRow);
+      return {
+        results: [{ failures: nextRow.failures, locked_until: nextRow.locked_until }],
+        changes: 1,
+      };
     }
 
     if (norm.startsWith("DELETE FROM edge_rate_limits WHERE ip = ?")) {
@@ -369,8 +416,24 @@ describe("Sushi Hybrid Relay Worker", () => {
 
     const deps: WorkerDeps = { nowSeconds: () => nowSec, fetcher: mockFetch };
 
-    // Health check reports laptop_online: true
-    const healthRes = await worker.handle(new Request("https://relay.workers.dev/api/health"), env, deps);
+    // Unauthenticated health probe stays minimal without leaking presence or calling upstream
+    const publicHealthRes = await worker.handle(
+      new Request("https://relay.workers.dev/api/health"),
+      env,
+      deps
+    );
+    expect(publicHealthRes.status).toBe(200);
+    expect(await publicHealthRes.json()).toEqual({ status: "ok", relay: true });
+    expect(seenRequests).toHaveLength(0);
+
+    // Authenticated health check probes laptop with Origin Auth and reports laptop_online: true
+    const healthRes = await worker.handle(
+      new Request("https://relay.workers.dev/api/health", {
+        headers: { Cookie: `sushi_session=${token}` },
+      }),
+      env,
+      deps
+    );
     expect(healthRes.status).toBe(200);
     expect(await healthRes.json()).toMatchObject({
       status: "ok",
@@ -378,6 +441,8 @@ describe("Sushi Hybrid Relay Worker", () => {
       laptop_online: true,
       queued_count: 0,
     });
+    const healthUpstream = seenRequests.find((r) => r.url.endsWith("/api/health"));
+    expect(healthUpstream?.sig).toMatch(/^[a-f0-9]{64}$/);
 
     // POST /api/chat proxied with Origin Auth headers
     const chatRes = await worker.handle(
@@ -419,6 +484,9 @@ describe("Sushi Hybrid Relay Worker", () => {
       new Request("https://relay.workers.dev/ws", {
         headers: {
           Upgrade: "websocket",
+          Origin: "https://relay.workers.dev",
+          "Sec-WebSocket-Key": "dGhlIHNhbXBsZSBub25jZQ==",
+          "Sec-WebSocket-Version": "13",
           Cookie: `sushi_session=${token}`,
         },
       }),
@@ -536,8 +604,14 @@ describe("Sushi Hybrid Relay Worker", () => {
     expect(db.queue[1]?.payload_json).toContain("transcribed while asleep");
     expect(db.queue[1]?.payload_json).not.toContain("9,8,7");
 
-    // 3. Health reports laptop_online: false & queued_count: 2
-    const healthRes = await worker.handle(new Request("https://relay.workers.dev/api/health"), env, deps);
+    // 3. Authenticated health reports laptop_online: false & queued_count: 2
+    const healthRes = await worker.handle(
+      new Request("https://relay.workers.dev/api/health", {
+        headers: { Cookie: `sushi_session=${token}` },
+      }),
+      env,
+      deps
+    );
     expect(await healthRes.json()).toMatchObject({
       laptop_online: false,
       queued_count: 2,
@@ -693,5 +767,257 @@ describe("Sushi Hybrid Relay Worker", () => {
     expect(await ackRes.json()).toEqual({ acked: 1 });
     expect(db.queue.find((r) => r.id === 1)?.status).toBe("acked");
     expect(db.queue.find((r) => r.id === 2)?.status).toBe("pending");
+  });
+
+  it("enforces Critical/High security guards: header API keys, sanitized errors, catch-all auth, D1 chunking, concurrent lockout, and WS guards", async () => {
+    const { ackQueueItems } = await import("../src/queue");
+    const env = makeEnv(db, {
+      GEMINI_API_KEY: "AIzaSy-SUPER-SECRET-KEY",
+      GROQ_API_KEY: "gsk_SUPER_SECRET_GROQ",
+      TAILSCALE_ORIGIN: "https://secret-host-99.tailnet.ts.net",
+    });
+    const token = await signSessionToken("app-secret-123", nowSec);
+
+    const seenUrls: string[] = [];
+    const seenGeminiHeaders: Array<string | null> = [];
+    const mockFetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const req = input instanceof Request ? input : new Request(input, init);
+      seenUrls.push(req.url);
+      if (req.url.includes("generativelanguage.googleapis.com")) {
+        seenGeminiHeaders.push(req.headers.get("x-goog-api-key"));
+        throw new Error(`Fetch failed for ${req.url}`);
+      }
+      if (req.url.includes("api.groq.com")) {
+        return new Response("upstream secret groq internal detail", { status: 500 });
+      }
+      if (req.url.startsWith("https://secret-host-99.tailnet.ts.net")) {
+        throw new Error(`connect ECONNREFUSED ${req.url}`);
+      }
+      return new Response("unexpected", { status: 500 });
+    });
+    const deps: WorkerDeps = { nowSeconds: () => nowSec, fetcher: mockFetch };
+
+    // 1. Gemini key sent in header (never ?key= URL) & errors never leak keys or upstream details
+    const sleepErrChat = await worker.handle(
+      new Request("https://relay.workers.dev/api/chat", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Cookie: `sushi_session=${token}`,
+        },
+        body: JSON.stringify({ text: "hello", idempotency_key: "sec-err-1" }),
+      }),
+      env,
+      deps
+    );
+    expect(sleepErrChat.status).toBe(200);
+    const sseErrText = await sleepErrChat.text();
+    expect(seenGeminiHeaders).toEqual(["AIzaSy-SUPER-SECRET-KEY"]);
+    expect(seenUrls.some((u) => u.includes("?key=") || u.includes("AIzaSy"))).toBe(false);
+    expect(sseErrText).toContain("event: error");
+    expect(sseErrText).not.toContain("AIzaSy");
+    expect(sseErrText).not.toContain("gsk_");
+
+    const voiceForm = new FormData();
+    voiceForm.append("file", new File([new Uint8Array([1, 2])], "a.webm", { type: "audio/webm" }));
+    const voiceErr = await worker.handle(
+      new Request("https://relay.workers.dev/api/voice", {
+        method: "POST",
+        headers: { Cookie: `sushi_session=${token}` },
+        body: voiceForm,
+      }),
+      env,
+      deps
+    );
+    expect(voiceErr.status).toBe(502);
+    const voiceErrText = await voiceErr.text();
+    expect(voiceErrText).not.toContain("upstream secret groq internal detail");
+    expect(voiceErrText).not.toContain("secret-host-99.tailnet.ts.net");
+
+    // 2. Unauthenticated OpenAPI/docs/catch-all routes blocked without probing laptop
+    const fetchCallsBefore = mockFetch.mock.calls.length;
+    expect(
+      (await worker.handle(new Request("https://relay.workers.dev/openapi.json"), env, deps)).status
+    ).toBe(404);
+    expect(
+      (await worker.handle(new Request("https://relay.workers.dev/docs"), env, deps)).status
+    ).toBe(404);
+    expect(
+      (
+        await worker.handle(
+          new Request("https://relay.workers.dev/api/approvals", { method: "GET" }),
+          env,
+          deps
+        )
+      ).status
+    ).toBe(401);
+    expect(
+      (
+        await worker.handle(
+          new Request("https://relay.workers.dev/api/approvals/1", {
+            method: "POST",
+            body: JSON.stringify({ decision: "approve" }),
+          }),
+          env,
+          deps
+        )
+      ).status
+    ).toBe(401);
+    expect(mockFetch.mock.calls.length).toBe(fetchCallsBefore);
+
+    // 3. Concurrent login burst cannot bypass 5-attempt lockout & XFF without CF-Connecting-IP cannot spoof IPs
+    const burst = await Promise.all(
+      Array.from({ length: 6 }, () =>
+        worker.handle(
+          new Request("https://relay.workers.dev/api/auth/login", {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              "CF-Connecting-IP": "198.51.100.44",
+            },
+            body: JSON.stringify({ secret: "wrong" }),
+          }),
+          env,
+          deps
+        )
+      )
+    );
+    expect(burst.some((r) => r.status === 429)).toBe(true);
+
+    // Sub-lockout failures (<5) expire after 5 minutes and get pruned lazily
+    for (let i = 0; i < 4; i++) {
+      await worker.handle(
+        new Request("https://relay.workers.dev/api/auth/login", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "CF-Connecting-IP": "198.51.100.55",
+          },
+          body: JSON.stringify({ secret: "wrong" }),
+        }),
+        env,
+        deps
+      );
+    }
+    nowSec += 305;
+    const afterWindow = await worker.handle(
+      new Request("https://relay.workers.dev/api/auth/login", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "CF-Connecting-IP": "198.51.100.55",
+        },
+        body: JSON.stringify({ secret: "wrong" }),
+      }),
+      env,
+      deps
+    );
+    expect(afterWindow.status).toBe(401); // reset to 1 rather than locking on 5th lifetime attempt
+    expect(db.rateLimits.has("198.51.100.44")).toBe(false); // stale locked IP pruned
+
+    // 4. D1 ackQueueItems chunks >100 IDs cleanly & payload caps enforce 413/400
+    for (let i = 1; i <= 150; i++) {
+      db.queue.push({
+        id: 1000 + i,
+        idempotency_key: `bulk-${i}`,
+        session_id: "default",
+        kind: "chat",
+        payload_json: "{}",
+        status: "pending",
+        created_at: nowSec,
+        expires_at: nowSec + 3600,
+      });
+    }
+    const bulkAcked = await ackQueueItems(
+      db as unknown as D1Database,
+      Array.from({ length: 150 }, (_, idx) => 1001 + idx)
+    );
+    expect(bulkAcked).toBe(150);
+
+    const bigChat = await worker.handle(
+      new Request("https://relay.workers.dev/api/chat", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Cookie: `sushi_session=${token}`,
+        },
+        body: JSON.stringify({ text: "x".repeat(70_000) }),
+      }),
+      env,
+      deps
+    );
+    expect(bigChat.status).toBe(413);
+
+    // Ack enforces missing headers pre-read and >100 ID array limit
+    const unauthAck = await worker.handle(
+      new Request("https://relay.workers.dev/api/relay/ack", {
+        method: "POST",
+        body: JSON.stringify({ ids: [1] }),
+      }),
+      env,
+      deps
+    );
+    expect(unauthAck.status).toBe(401);
+
+    const tooManyIdsBody = new TextEncoder().encode(
+      JSON.stringify({ ids: Array.from({ length: 101 }, (_, i) => i + 1) })
+    );
+    const tooManyIdsHdrs = await signOriginHeaders(
+      "relay-secret-456",
+      "POST",
+      "/api/relay/ack",
+      tooManyIdsBody,
+      nowSec
+    );
+    const tooManyAck = await worker.handle(
+      new Request("https://relay.workers.dev/api/relay/ack", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", ...tooManyIdsHdrs },
+        body: tooManyIdsBody,
+      }),
+      env,
+      deps
+    );
+    expect(tooManyAck.status).toBe(400);
+
+    // 5. /ws rejects non-GET, missing Upgrade: websocket, and cross-origin Origin headers
+    expect(
+      (
+        await worker.handle(
+          new Request("https://relay.workers.dev/ws", {
+            method: "POST",
+            headers: { Upgrade: "websocket", Cookie: `sushi_session=${token}` },
+          }),
+          env,
+          deps
+        )
+      ).status
+    ).toBe(405);
+    expect(
+      (
+        await worker.handle(
+          new Request("https://relay.workers.dev/ws", {
+            headers: { Cookie: `sushi_session=${token}` },
+          }),
+          env,
+          deps
+        )
+      ).status
+    ).toBe(426);
+    expect(
+      (
+        await worker.handle(
+          new Request("https://relay.workers.dev/ws", {
+            headers: {
+              Upgrade: "websocket",
+              Origin: "https://evil.example",
+              Cookie: `sushi_session=${token}`,
+            },
+          }),
+          env,
+          deps
+        )
+      ).status
+    ).toBe(403);
   });
 });

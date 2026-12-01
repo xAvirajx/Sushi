@@ -16,13 +16,89 @@ import {
   verifySessionToken,
 } from "./auth";
 import { BannedModelError, sleepChatReply, transcribeSleepVoice } from "./llm";
-import { probeLaptopHealth, proxyToLaptop } from "./proxy";
+import { probeLaptopHealth, proxyToLaptop, proxyWebSocketToLaptop } from "./proxy";
 import { ackQueueItems, countPendingQueue, enqueueOfflineItem, listPendingQueue } from "./queue";
 import type { Env, WorkerDeps } from "./types";
 
 const MAX_VOICE_BYTES = 10 * 1024 * 1024;
 const MAX_VOICE_MULTIPART_OVERHEAD = 65_536;
+const MAX_JSON_BODY_BYTES = 65_536;
+const MAX_CHAT_TEXT_CHARS = 16_000;
+const MAX_KEY_CHARS = 128;
+const MAX_ACK_IDS = 100;
+const PUBLIC_STATIC_PATHS = new Set(["/", "/index.html", "/manifest.json", "/sw.js", "/favicon.ico"]);
 const encoder = new TextEncoder();
+const decoder = new TextDecoder();
+
+async function readBytesLimited(
+  request: Request,
+  maxBytes: number,
+  tooLargeDetail: string
+): Promise<{ ok: true; bytes: Uint8Array } | { ok: false; response: Response }> {
+  const rawCl = request.headers.get("Content-Length");
+  if (rawCl !== null) {
+    const parsedCl = Number(rawCl);
+    if (!Number.isFinite(parsedCl) || parsedCl < 0) {
+      return {
+        ok: false,
+        response: Response.json({ detail: "Invalid Content-Length header." }, { status: 400 }),
+      };
+    }
+    if (parsedCl > maxBytes) {
+      return { ok: false, response: Response.json({ detail: tooLargeDetail }, { status: 413 }) };
+    }
+  }
+  if (!request.body) {
+    return { ok: true, bytes: new Uint8Array(0) };
+  }
+  const reader = request.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) {
+      break;
+    }
+    if (value) {
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        return { ok: false, response: Response.json({ detail: tooLargeDetail }, { status: 413 }) };
+      }
+      chunks.push(value);
+    }
+  }
+  const bytes = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return { ok: true, bytes };
+}
+
+function isStaticShellPath(path: string): boolean {
+  if (PUBLIC_STATIC_PATHS.has(path)) {
+    return true;
+  }
+  return path.startsWith("/static/") && !path.includes("..") && !path.includes("\\");
+}
+
+function isAllowedWsOriginHeader(request: Request, requestUrl: URL): boolean {
+  const originHdr = request.headers.get("Origin")?.trim();
+  if (!originHdr) {
+    return true;
+  }
+  try {
+    const parsed = new URL(originHdr);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return false;
+    }
+    return parsed.host.toLowerCase() === requestUrl.host.toLowerCase();
+  } catch {
+    return false;
+  }
+}
 
 function sleepShellHtml(): string {
   return `<!DOCTYPE html>
@@ -69,9 +145,17 @@ async function handleAuthLogin(
     );
   }
 
+  const bodyRead = await readBytesLimited(
+    request,
+    MAX_JSON_BODY_BYTES,
+    "Login payload exceeds 64 KB limit."
+  );
+  if (!bodyRead.ok) {
+    return bodyRead.response;
+  }
   let body: unknown;
   try {
-    body = await request.json();
+    body = JSON.parse(decoder.decode(bodyRead.bytes));
   } catch {
     return Response.json({ detail: "Invalid JSON body." }, { status: 400 });
   }
@@ -132,15 +216,29 @@ async function handleRelayAck(
   url: URL,
   nowSeconds: number
 ): Promise<Response> {
-  const bodyBytes = new Uint8Array(await request.arrayBuffer());
+  const tsHeader = request.headers.get(ORIGIN_TIMESTAMP_HEADER);
+  const sigHeader = request.headers.get(ORIGIN_SIGNATURE_HEADER);
+  if (!tsHeader || !sigHeader) {
+    return Response.json({ detail: "Missing origin authentication headers." }, { status: 401 });
+  }
+
+  const bodyRead = await readBytesLimited(
+    request,
+    MAX_JSON_BODY_BYTES,
+    "Relay ack payload exceeds 64 KB limit."
+  );
+  if (!bodyRead.ok) {
+    return bodyRead.response;
+  }
+  const bodyBytes = bodyRead.bytes;
   const pathAndQuery = `${url.pathname}${url.search}`;
   const auth = await verifyOriginHeaders(
     env.SUSHI_RELAY_SECRET,
     request.method,
     pathAndQuery,
     bodyBytes,
-    request.headers.get(ORIGIN_TIMESTAMP_HEADER),
-    request.headers.get(ORIGIN_SIGNATURE_HEADER),
+    tsHeader,
+    sigHeader,
     nowSeconds
   );
   if (!auth.ok) {
@@ -149,7 +247,7 @@ async function handleRelayAck(
 
   let parsed: unknown;
   try {
-    parsed = JSON.parse(new TextDecoder().decode(bodyBytes));
+    parsed = JSON.parse(decoder.decode(bodyBytes));
   } catch {
     return Response.json({ detail: "Invalid JSON body." }, { status: 400 });
   }
@@ -157,6 +255,12 @@ async function handleRelayAck(
     typeof parsed === "object" && parsed !== null ? (parsed as { ids?: unknown }).ids : undefined;
   if (!Array.isArray(rawIds)) {
     return Response.json({ detail: "Field 'ids' must be an array of integers." }, { status: 400 });
+  }
+  if (rawIds.length > MAX_ACK_IDS) {
+    return Response.json(
+      { detail: `Field 'ids' exceeds ${MAX_ACK_IDS} item limit.` },
+      { status: 400 }
+    );
   }
   const ids = rawIds.filter((v): v is number => typeof v === "number" && Number.isInteger(v));
   const acked = await ackQueueItems(env.SUSHI_DB, ids);
@@ -173,10 +277,18 @@ async function handleChat(
     return Response.json({ detail: "Authentication required." }, { status: 401 });
   }
 
-  const bodyBytes = new Uint8Array(await request.arrayBuffer());
+  const bodyRead = await readBytesLimited(
+    request,
+    MAX_JSON_BODY_BYTES,
+    "Chat payload exceeds 64 KB limit."
+  );
+  if (!bodyRead.ok) {
+    return bodyRead.response;
+  }
+  const bodyBytes = bodyRead.bytes;
   let payload: unknown;
   try {
-    payload = JSON.parse(new TextDecoder().decode(bodyBytes));
+    payload = JSON.parse(decoder.decode(bodyBytes));
   } catch {
     return Response.json({ detail: "Invalid JSON body." }, { status: 400 });
   }
@@ -189,15 +301,32 @@ async function handleChat(
   if (!text) {
     return Response.json({ detail: "Message text cannot be empty." }, { status: 400 });
   }
+  if (text.length > MAX_CHAT_TEXT_CHARS) {
+    return Response.json(
+      { detail: `Message text exceeds ${MAX_CHAT_TEXT_CHARS} character limit.` },
+      { status: 413 }
+    );
+  }
   const sessionId =
     typeof obj.session_id === "string" && obj.session_id.trim() ? obj.session_id.trim() : "default";
-  const profile = typeof obj.profile === "string" && obj.profile.trim() ? obj.profile.trim() : "fast";
+  if (sessionId.length > MAX_KEY_CHARS) {
+    return Response.json({ detail: "session_id exceeds 128 characters." }, { status: 400 });
+  }
+  const rawProfile =
+    typeof obj.profile === "string" && obj.profile.trim() ? obj.profile.trim().toLowerCase() : "fast";
+  if (rawProfile !== "fast" && rawProfile !== "reasoning") {
+    return Response.json({ detail: "Invalid routing profile." }, { status: 400 });
+  }
+  const profile = rawProfile;
   const idempotencyKey =
     typeof obj.idempotency_key === "string" && obj.idempotency_key.trim()
       ? obj.idempotency_key.trim()
       : crypto.randomUUID();
+  if (idempotencyKey.length > MAX_KEY_CHARS) {
+    return Response.json({ detail: "idempotency_key exceeds 128 characters." }, { status: 400 });
+  }
 
-  const probe = await probeLaptopHealth(env, deps.fetcher);
+  const probe = await probeLaptopHealth(env, deps.fetcher, nowSeconds);
   if (probe.online) {
     return proxyToLaptop({
       request,
@@ -243,10 +372,10 @@ async function handleChat(
       laptop_online: false,
     })}\n\n`;
   } catch (err) {
-    const status = err instanceof BannedModelError ? 400 : 502;
     if (err instanceof BannedModelError) {
-      return Response.json({ detail: err.message }, { status });
+      return Response.json({ detail: err.message }, { status: 400 });
     }
+    console.error("handleChat.sleep_llm_error", { name: err instanceof Error ? err.name : "Error" });
     sse += `event: queued\ndata: ${JSON.stringify({
       queue_id: queued.item.id,
       idempotency_key: queued.item.idempotency_key,
@@ -255,7 +384,7 @@ async function handleChat(
     })}\n\n`;
     sse += `event: error\ndata: ${JSON.stringify({
       code: "sleep_llm_error",
-      message: err instanceof Error ? err.message : String(err),
+      message: "Sleep fallback LLM providers are temporarily unavailable.",
       queued: true,
     })}\n\n`;
   }
@@ -290,17 +419,21 @@ async function handleVoice(
     }
   }
 
-  const probe = await probeLaptopHealth(env, deps.fetcher);
+  const probe = await probeLaptopHealth(env, deps.fetcher, nowSeconds);
   if (probe.online) {
-    const bodyBytes = new Uint8Array(await request.arrayBuffer());
-    if (bodyBytes.byteLength > MAX_VOICE_BYTES + MAX_VOICE_MULTIPART_OVERHEAD) {
-      return Response.json({ detail: "Audio upload exceeds 10 MB limit." }, { status: 413 });
+    const bodyRead = await readBytesLimited(
+      request,
+      MAX_VOICE_BYTES + MAX_VOICE_MULTIPART_OVERHEAD,
+      "Audio upload exceeds 10 MB limit."
+    );
+    if (!bodyRead.ok) {
+      return bodyRead.response;
     }
     return proxyToLaptop({
       request,
       env,
       fetcher: deps.fetcher,
-      bodyBytes,
+      bodyBytes: bodyRead.bytes,
       nowSeconds,
     });
   }
@@ -321,20 +454,25 @@ async function handleVoice(
   try {
     transcript = await transcribeSleepVoice({ env, file: uploaded, fetcher: deps.fetcher });
   } catch (err) {
-    return Response.json(
-      { detail: err instanceof Error ? err.message : String(err) },
-      { status: 502 }
-    );
+    if (err instanceof BannedModelError) {
+      return Response.json({ detail: err.message }, { status: 400 });
+    }
+    console.error("handleVoice.stt_error", { name: err instanceof Error ? err.name : "Error" });
+    return Response.json({ detail: "Voice transcription service unavailable." }, { status: 502 });
   }
 
+  const rawSession = form.get("session_id");
   const sessionId =
-    typeof form.get("session_id") === "string" && String(form.get("session_id")).trim()
-      ? String(form.get("session_id")).trim()
-      : "default";
+    typeof rawSession === "string" && rawSession.trim() ? rawSession.trim() : "default";
+  if (sessionId.length > MAX_KEY_CHARS) {
+    return Response.json({ detail: "session_id exceeds 128 characters." }, { status: 400 });
+  }
+  const rawIdem = form.get("idempotency_key");
   const idempotencyKey =
-    typeof form.get("idempotency_key") === "string" && String(form.get("idempotency_key")).trim()
-      ? String(form.get("idempotency_key")).trim()
-      : crypto.randomUUID();
+    typeof rawIdem === "string" && rawIdem.trim() ? rawIdem.trim() : crypto.randomUUID();
+  if (idempotencyKey.length > MAX_KEY_CHARS) {
+    return Response.json({ detail: "idempotency_key exceeds 128 characters." }, { status: 400 });
+  }
 
   // Never store raw audio bytes in D1; store only the transcribed text
   const queued = await enqueueOfflineItem(env.SUSHI_DB, {
@@ -361,6 +499,15 @@ async function handleWebSocket(
   url: URL,
   deps: Required<WorkerDeps>
 ): Promise<Response> {
+  if (request.method !== "GET") {
+    return Response.json({ detail: "Method not allowed." }, { status: 405 });
+  }
+  if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket") {
+    return Response.json({ detail: "Expected Upgrade: websocket." }, { status: 426 });
+  }
+  if (!isAllowedWsOriginHeader(request, url)) {
+    return Response.json({ detail: "Cross-origin WebSocket forbidden." }, { status: 403 });
+  }
   const nowSeconds = deps.nowSeconds();
   if (url.searchParams.has("secret") || url.searchParams.has("token")) {
     return Response.json({ detail: "Query-string secrets forbidden." }, { status: 401 });
@@ -369,13 +516,12 @@ async function handleWebSocket(
     return Response.json({ detail: "Authentication required." }, { status: 401 });
   }
 
-  const probe = await probeLaptopHealth(env, deps.fetcher);
+  const probe = await probeLaptopHealth(env, deps.fetcher, nowSeconds);
   if (probe.online) {
-    return proxyToLaptop({
+    return proxyWebSocketToLaptop({
       request,
       env,
       fetcher: deps.fetcher,
-      bodyBytes: new Uint8Array(0),
       nowSeconds,
     });
   }
@@ -420,8 +566,15 @@ export async function handleRequest(
   const path = url.pathname;
 
   if (request.method === "GET" && path === "/api/health") {
+    const authed = await requireSessionCookie(request, env, nowSeconds);
+    if (!authed) {
+      return Response.json({
+        status: "ok",
+        relay: true,
+      });
+    }
     const [probe, queuedCount] = await Promise.all([
-      probeLaptopHealth(env, deps.fetcher),
+      probeLaptopHealth(env, deps.fetcher, nowSeconds),
       countPendingQueue(env.SUSHI_DB, nowSeconds),
     ]);
     return Response.json({
@@ -470,13 +623,32 @@ export async function handleRequest(
     return handleVoice(request, env, deps);
   }
 
-  // Remaining routes (static PWA shell, approvals) proxy to laptop when online
-  const probe = await probeLaptopHealth(env, deps.fetcher);
+  const staticAllowed =
+    (request.method === "GET" || request.method === "HEAD") && isStaticShellPath(path);
+  let bodyBytes: Uint8Array = new Uint8Array(0);
+  if (!staticAllowed) {
+    if (!path.startsWith("/api/")) {
+      return Response.json({ detail: "Not found." }, { status: 404 });
+    }
+    if (!(await requireSessionCookie(request, env, nowSeconds))) {
+      return Response.json({ detail: "Authentication required." }, { status: 401 });
+    }
+    if (request.method !== "GET" && request.method !== "HEAD") {
+      const bodyRead = await readBytesLimited(
+        request,
+        MAX_JSON_BODY_BYTES,
+        "API request payload exceeds 64 KB limit."
+      );
+      if (!bodyRead.ok) {
+        return bodyRead.response;
+      }
+      bodyBytes = bodyRead.bytes;
+    }
+  }
+
+  // Only static PWA shell paths and authenticated /api/* routes proxy to laptop when online
+  const probe = await probeLaptopHealth(env, deps.fetcher, nowSeconds);
   if (probe.online) {
-    const bodyBytes =
-      request.method === "GET" || request.method === "HEAD"
-        ? new Uint8Array(0)
-        : new Uint8Array(await request.arrayBuffer());
     return proxyToLaptop({
       request,
       env,

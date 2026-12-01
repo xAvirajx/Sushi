@@ -24,7 +24,7 @@ from fastapi import (
 )
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 from starlette.datastructures import UploadFile as StarletteUploadFile
 
 from sushi.core.config import (
@@ -53,6 +53,7 @@ from sushi.server.auth import (
 logger = logging.getLogger(__name__)
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
+MAX_JSON_BODY_BYTES = 65_536  # 64 KiB cap for JSON control/chat payloads
 MAX_VOICE_BYTES = 10 * 1024 * 1024  # 10 MB hard upload cap
 MAX_VOICE_MULTIPART_OVERHEAD = 65_536
 WS_AUTH_TIMEOUT_SECONDS = 10.0
@@ -101,6 +102,45 @@ def _resolved_to_event(record: ApprovalRecord, decision: str) -> dict[str, Any]:
         "status": record.status,
         "resolved_at": record.resolved_at,
     }
+
+
+async def _read_json_payload[ModelT: BaseModel](
+    request: Request,
+    model_cls: type[ModelT],
+    *,
+    max_bytes: int = MAX_JSON_BODY_BYTES,
+) -> ModelT:
+    """Enforce bounded JSON body reads and validate against a Pydantic model."""
+    raw_cl = request.headers.get("content-length")
+    if raw_cl is not None:
+        try:
+            parsed_cl = int(raw_cl)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="Invalid Content-Length header.") from exc
+        if parsed_cl < 0:
+            raise HTTPException(status_code=400, detail="Invalid Content-Length header.")
+        if parsed_cl > max_bytes:
+            raise HTTPException(status_code=413, detail="JSON payload exceeds size limit.")
+
+    chunks: list[bytes] = []
+    total = 0
+    async for chunk in request.stream():
+        total += len(chunk)
+        if total > max_bytes:
+            raise HTTPException(status_code=413, detail="JSON payload exceeds size limit.")
+        if chunk:
+            chunks.append(chunk)
+
+    raw_bytes = b"".join(chunks)
+    try:
+        parsed = json.loads(raw_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail="Invalid JSON body.") from exc
+
+    try:
+        return model_cls.model_validate(parsed)
+    except ValidationError as exc:
+        raise HTTPException(status_code=422, detail=exc.errors()) from exc
 
 
 def create_app(
@@ -162,7 +202,14 @@ def create_app(
             if owns_memory:
                 memory_store.close()
 
-    app = FastAPI(title="Sushi PWA", version="0.1.0", lifespan=lifespan)
+    app = FastAPI(
+        title="Sushi PWA",
+        version="0.1.0",
+        lifespan=lifespan,
+        docs_url=None,
+        redoc_url=None,
+        openapi_url=None,
+    )
     app.state.wake_drain_worker = wake_drain_worker
     if config.mode == SushiMode.HYBRID:
         app.add_middleware(
@@ -279,9 +326,7 @@ def create_app(
         return JSONResponse({"authenticated": True})
 
     @app.post("/api/auth/login")
-    async def auth_login(
-        payload: LoginPayload, request: Request, response: Response
-    ) -> JSONResponse:
+    async def auth_login(request: Request, response: Response) -> JSONResponse:
         if not config.app_secret:
             raise HTTPException(
                 status_code=503,
@@ -298,6 +343,7 @@ def create_app(
                 headers={"Retry-After": str(retry_after)},
             )
 
+        payload = await _read_json_payload(request, LoginPayload)
         if not verify_app_secret(payload.secret, config.app_secret):
             now_locked, retry_after = rate_limiter.record_failure(ip)
             if now_locked:
@@ -343,9 +389,10 @@ def create_app(
 
     @app.post("/api/approvals/{request_id}")
     async def resolve_approval_http(
-        request_id: str, payload: ApprovalDecisionPayload, request: Request
+        request_id: str, request: Request
     ) -> JSONResponse:
         _require_cookie_auth(request)
+        payload = await _read_json_payload(request, ApprovalDecisionPayload)
         try:
             rec = memory_store.resolve_approval(request_id, decision=payload.decision)
         except ApprovalError as exc:
@@ -420,8 +467,9 @@ def create_app(
         return JSONResponse({"text": text})
 
     @app.post("/api/chat")
-    async def chat_sse(payload: ChatPayload, request: Request) -> StreamingResponse:
+    async def chat_sse(request: Request) -> StreamingResponse:
         _require_cookie_auth(request)
+        payload = await _read_json_payload(request, ChatPayload)
         text = payload.text.strip()
         if not text:
             raise HTTPException(status_code=400, detail="Message text cannot be empty.")

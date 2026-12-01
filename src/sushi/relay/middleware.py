@@ -134,10 +134,6 @@ class OriginAuthMiddleware:
         path_and_query = f"{path}?{raw_qs}" if raw_qs else path
         method = str(scope.get("method", "GET")).upper()
 
-        if scope_type == "http" and method == "GET" and path == "/api/health":
-            await self.app(scope, receive, send)
-            return
-
         ts_hdr = _extract_header(scope, ORIGIN_TIMESTAMP_HEADER)
         sig_hdr = _extract_header(scope, ORIGIN_SIGNATURE_HEADER)
         now = self._clock()

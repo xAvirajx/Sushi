@@ -1,7 +1,7 @@
 # Project Sushi (`sushi`) — Implementation Progress
 
-**Current Active Phase:** Phase 1B — Gate 4 Complete (Slices 1–5 TDD Built & Verified) → Ready for **Gate 5 (Cross-Model ACR Review)**
-**Next Action (`NEXT`):** `Phase 1B Gate 5 — Run Cross-Model ACR Review on relay/, src/sushi/relay/, and PWA hybrid changes before live Cloudflare deploy`
+**Current Active Phase:** Phase 1B Complete (Gates 0–6 Passed, Live Cloudflare + Tailscale Funnel + Sleep/Wake Verified) → Ready for **Phase 2 (Local Windows Body, Wake/Wispr & 4-Tier GUI Pyramid)**
+**Next Action (`NEXT`):** `Phase 2 — Inspect "D:\sushi-v1-archive" (READ-ONLY) to port <50 ms regex fast-path & 500 MB sushi_watchdog.py, then build sushi-os-mcp`
 
 ---
 
@@ -30,11 +30,12 @@
 
 ---
 
-## Phase 1B — Cloudflare Worker 24/7 Hybrid Relay (`SUSHI_MODE=hybrid`) (`[ ]` In Progress — Gates 0–4 Complete)
+## Phase 1B — Cloudflare Worker 24/7 Hybrid Relay (`SUSHI_MODE=hybrid`) (`[x]` Complete)
 - [x] Gate 0–2 — Context boot, Design Grill, locked `docs/adr/005-cloudflare-hybrid-relay.md`, `spec.md`, `design.md`, `GLOSSARY.md`, `.env.example`
 - [x] Gate 3 — Vertical-slice `plan.md` & `tasks.md` (`speckit-analyze` + `gstack-plan-eng-review` passed)
-- [x] Gate 4 (Slices 1–5 TDD) — Implemented `relay/` (TypeScript Cloudflare Worker + D1 free queue + Vitest), `src/sushi/relay/` (ASGI `OriginAuthMiddleware`, `RelayClient`, `WakeDrainWorker`, SQLite `processed_relay_events` idempotency), `POST /api/chat` SSE, PWA sleep/queued UX, `scripts/start_tunnel.py` Funnel mode, `docs/deploy_phase1b_relay.md`, and `scripts/verify_phase1b.py` (`87 passed`, `86.47%` coverage, `local` RSS `65.47 MB`, `hybrid` RSS `67.43 MB` `<= 384 MB`)
-- [ ] **NEXT (Gate 5 ACR & Gate 6 Closure):** Run Cross-Model ACR Review, then deploy Worker to live Cloudflare (`docs/deploy_phase1b_relay.md`)
+- [x] Gate 4 (Slices 1–5 TDD) — Implemented `relay/` (TypeScript Cloudflare Worker + D1 free queue + Vitest), `src/sushi/relay/` (ASGI `OriginAuthMiddleware`, `RelayClient`, `WakeDrainWorker`, SQLite `processed_relay_events` idempotency), `POST /api/chat` SSE, PWA sleep/queued UX, `scripts/start_tunnel.py` Funnel mode, `docs/deploy_phase1b_relay.md`, and `scripts/verify_phase1b.py`
+- [x] Gate 5 (ACR) & Gate 6 (Closure) — Hardened `relay/src/{auth,index,llm,proxy,queue}.ts`, `relay/wrangler.toml`, `src/sushi/relay/middleware.py`, `src/sushi/server/{app,auth}.py`; live Cloudflare Worker + Tailscale Funnel permanent HTTPS + laptop sleep/wake smoke test passed (`88 passed`, `86.22%` Python coverage `>= 85%`, `5 passed` Worker Vitest, `local` RSS `65.47 MB` / `hybrid` RSS `67.43 MB` `<= 384 MB`)
+- [x] **NEXT:** Transition to **Phase 2 (Local Windows Body, Wake/Wispr & 4-Tier GUI Pyramid)**
 
 ---
 

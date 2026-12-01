@@ -1,42 +1,23 @@
-# Handoff
+# Project Sushi (`sushi`) — Phase 1B → Phase 2 Handoff
 
-> Generated: 2026-12-01T14:20:00+05:30  
-> Project: Project Sushi (`D:\Sushi V2`)  
-> Session summary: Completed Phase 1A Gate 5 (ACR security, banned-model, null-JSON, and mobile PWA hardening) and Gate 6 closure.
+**Date:** 2026-12-01  
+**Branch:** `main`  
+**Status:** Phase 1B Complete (Gates 0–6 Passed) → Ready for **Phase 2 (Local Windows Body, Wake/Wispr & 4-Tier GUI Pyramid)**
 
-## Goal
+## 1. Phase 1B Closure Summary
+- **Deliverables:**
+  - `relay/` — Cloudflare Worker + D1 free-tier offline queue (`sushi-relay-db`), HMAC origin auth, catch-all route protection, header-only API keys, sanitized error responses, and Vitest suite (`5 passed`).
+  - `src/sushi/relay/` — ASGI `OriginAuthMiddleware` (HTTP + `/ws`), `RelayClient`, `WakeDrainWorker` (strict FIFO, SQLite `processed_relay_events` commit-before-ack idempotency).
+  - `src/sushi/server/` & `scripts/start_tunnel.py` — `POST /api/chat` SSE, PWA sleep/queued UX, and Tailscale Funnel permanent HTTPS mode.
+- **Verification:**
+  - `uv run python scripts/verify_phase1b.py`: **ALL CHECKS PASSED**
+  - Python `pytest`: **88 passed**, **86.22% coverage** (`>= 85%`)
+  - `ruff check` & `mypy --strict`: **0 issues** (17 source files)
+  - Worker `tsc --noEmit` & `vitest run`: **5 passed**
+  - Measured RSS RAM: `local` = **65.53 MB**, `hybrid` = **67.73 MB** (`<= 384 MB` target, `< 500 MB` hard cap)
+  - Live Cloudflare Worker + Tailscale Funnel permanent HTTPS + laptop sleep/wake smoke test: **PASSED**
 
-Build **Project Sushi (`sushi`)**, a forever-free, portable personal AI agent (`<= 384 MB` RSS target / `500 MB` hard cap) running in Windows Interactive Session 1 with an Installable Sushi PWA mobile app, verified late-2026 free LLM fallback router, 3-tier SQLite WAL+FTS5 + Markdown memory, and a 4-stage verification loop.
-
-## Current State
-
-**Working:**
-- Phase 0 & Phase 1A (Gates 0–6) complete and pushed to `origin main`.
-- `uv run pytest`: `73 passed` (`86.76%` coverage across `sushi.core`, `sushi.server`, `sushi.channels`).
-- `uv run python scripts/verify_phase1a.py`: `ruff`, `mypy --strict`, banned-model registry, WAL+FTS5/Red-tier round-trip, and live `127.0.0.1:8090` RSS (`65.29 MB <= 384 MB`) all pass; live phone PWA smoke test passed.
-
-**Pending / Remaining:**
-- Optional Medium/Low ACR items (`F08`–`F16`) deferred unless needed before Phase 1B/2.
-- Phase 1B (`workers/whatsapp-relay/` + `src/sushi/core/relay_client.py`) and Phase 2 (Local Windows Body) not started yet.
-
-## Files in Play
-
-| File | Why It Matters |
-| --- | --- |
-| `src/sushi/server/auth.py` | Bounded `IPRateLimiter`, rightmost `X-Forwarded-For` / `CF-Connecting-IP` extraction, WS `Origin` CSWSH guard. |
-| `src/sushi/server/app.py` | Pre-auth `POST /api/voice` guard, WS `Origin` + `10s` auth timeout + clean disconnect handling. |
-| `src/sushi/core/config.py` | Expanded `BANNED_PROVIDERS` / `BANNED_MODEL_PATTERNS` (`mistral`, `codestral`, `ministral`, `pixtral`, `github/`, `llama-3.3-70b`). |
-| `src/sushi/core/router.py` | `config.validate()` at init, `provider_override` defaults, `nvidia_nim` inference, null-safe JSON/SSE extractors. |
-| `src/sushi/server/static/*` | `icon-192.png`, `icon-512.png`, `manifest.json`, `index.html`, `styles.css` (`safe-area-inset-top`), `app.js` (`4429`, `MediaRecorder`), `sw.js`. |
-| `implementationprogress.md` / `lessons.md` | Updated Phase 1A closure status and Gate 5 ACR guardrails. |
-
-## Next Steps
-
-1. Start **Phase 1B Step 1**: Scaffold & implement `workers/whatsapp-relay/` (24/7 Meta WhatsApp webhook, Gemini/Groq sleep replies, KV action queue) with TDD unit tests, **or** proceed directly to **Phase 2** (Local Windows Body in `src/sushi/local_body/`).
-2. Read `AGENTS.md`, `implementationprogress.md`, `lessons.md`, and `docs/codebase-map/GRAPH_REPORT.md` at session start.
-
-## Key Constraints
-
-- Always quote `"D:\Sushi V2"` in shell commands; `"D:\sushi-v1-archive"` is strictly read-only.
-- Never configure banned models (`github_models`, `llama-3.3-70b-versatile`, `gemini-2.0-flash`, `cerebras`, `mistral`).
-- Target `<= 384 MB` RSS (`500 MB` hard cap); zero silent `except: pass`.
+## 2. Next Session Boot (`Phase 2`)
+1. Read `AGENTS.md`, `implementationprogress.md`, `lessons.md`, and `docs/codebase-map/GRAPH_REPORT.md`.
+2. Run `git status` and `uv run pytest -q` to confirm clean baseline.
+3. **First Phase 2 Action:** Inspect `"D:\sushi-v1-archive"` (**READ-ONLY**) to cleanly port `<50 ms` regex fast-path & `sushi_watchdog.py` (capped at `500 MB`), then build `sushi-os-mcp` FastMCP server + Green/Amber/Red permission gate.

@@ -174,17 +174,6 @@ export function extractClientIp(request: Request): string {
   if (cfIp) {
     return cfIp.slice(0, 64);
   }
-  const xff = request.headers.get("X-Forwarded-For")?.trim();
-  if (xff) {
-    const hops = xff
-      .split(",")
-      .map((s) => s.trim())
-      .filter((s) => s.length > 0);
-    const last = hops[hops.length - 1];
-    if (last) {
-      return last.slice(0, 64);
-    }
-  }
   return "0.0.0.0";
 }
 
@@ -196,6 +185,19 @@ export interface RateLimitStatus {
 interface RateLimitRow {
   failures: number;
   locked_until: number;
+  updated_at?: number;
+}
+
+export async function pruneExpiredRateLimits(db: D1Database, nowSeconds: number): Promise<void> {
+  const staleThreshold = nowSeconds - LOCKOUT_SECONDS;
+  await db
+    .prepare(
+      `DELETE FROM edge_rate_limits
+       WHERE (locked_until > 0 AND locked_until <= ?)
+          OR (locked_until = 0 AND updated_at <= ?)`
+    )
+    .bind(nowSeconds, staleThreshold)
+    .run();
 }
 
 export async function checkEdgeRateLimit(
@@ -204,7 +206,7 @@ export async function checkEdgeRateLimit(
   nowSeconds: number
 ): Promise<RateLimitStatus> {
   const row = await db
-    .prepare("SELECT failures, locked_until FROM edge_rate_limits WHERE ip = ?")
+    .prepare("SELECT failures, locked_until, updated_at FROM edge_rate_limits WHERE ip = ?")
     .bind(ip)
     .first<RateLimitRow>();
   if (!row) {
@@ -213,7 +215,10 @@ export async function checkEdgeRateLimit(
   if (row.locked_until > nowSeconds) {
     return { locked: true, retryAfter: Math.max(1, Math.ceil(row.locked_until - nowSeconds)) };
   }
-  if (row.locked_until > 0 && row.locked_until <= nowSeconds) {
+  const stale =
+    row.locked_until > 0 ||
+    (typeof row.updated_at === "number" && nowSeconds - row.updated_at >= LOCKOUT_SECONDS);
+  if (stale) {
     await db.prepare("DELETE FROM edge_rate_limits WHERE ip = ?").bind(ip).run();
   }
   return { locked: false, retryAfter: 0 };
@@ -224,32 +229,44 @@ export async function recordEdgeAuthFailure(
   ip: string,
   nowSeconds: number
 ): Promise<RateLimitStatus> {
-  const existing = await db
-    .prepare("SELECT failures, locked_until FROM edge_rate_limits WHERE ip = ?")
-    .bind(ip)
-    .first<RateLimitRow>();
-
-  const prevFailures =
-    existing && (existing.locked_until === 0 || existing.locked_until > nowSeconds)
-      ? existing.failures
-      : 0;
-  const failures = prevFailures + 1;
-  const locked = failures >= MAX_AUTH_FAILURES;
-  const lockedUntil = locked ? nowSeconds + LOCKOUT_SECONDS : 0;
-
-  await db
+  await pruneExpiredRateLimits(db, nowSeconds);
+  const row = await db
     .prepare(
       `INSERT INTO edge_rate_limits (ip, failures, locked_until, updated_at)
-       VALUES (?, ?, ?, ?)
+       VALUES (?, 1, 0, ?)
        ON CONFLICT(ip) DO UPDATE SET
-         failures = excluded.failures,
-         locked_until = excluded.locked_until,
-         updated_at = excluded.updated_at`
+         failures = CASE
+           WHEN edge_rate_limits.locked_until > excluded.updated_at THEN edge_rate_limits.failures + 1
+           WHEN edge_rate_limits.locked_until > 0 THEN 1
+           WHEN (excluded.updated_at - edge_rate_limits.updated_at) >= ? THEN 1
+           ELSE edge_rate_limits.failures + 1
+         END,
+         locked_until = CASE
+           WHEN edge_rate_limits.locked_until > excluded.updated_at THEN edge_rate_limits.locked_until
+           WHEN edge_rate_limits.locked_until = 0
+             AND (excluded.updated_at - edge_rate_limits.updated_at) < ?
+             AND (edge_rate_limits.failures + 1) >= ?
+             THEN excluded.updated_at + ?
+           ELSE 0
+         END,
+         updated_at = excluded.updated_at
+       RETURNING failures, locked_until`
     )
-    .bind(ip, failures, lockedUntil, nowSeconds)
-    .run();
+    .bind(
+      ip,
+      nowSeconds,
+      LOCKOUT_SECONDS,
+      LOCKOUT_SECONDS,
+      MAX_AUTH_FAILURES,
+      LOCKOUT_SECONDS
+    )
+    .first<RateLimitRow>();
 
-  return locked ? { locked: true, retryAfter: LOCKOUT_SECONDS } : { locked: false, retryAfter: 0 };
+  const lockedUntil = row?.locked_until ?? 0;
+  if (lockedUntil > nowSeconds) {
+    return { locked: true, retryAfter: Math.max(1, Math.ceil(lockedUntil - nowSeconds)) };
+  }
+  return { locked: false, retryAfter: 0 };
 }
 
 export async function resetEdgeRateLimit(db: D1Database, ip: string): Promise<void> {

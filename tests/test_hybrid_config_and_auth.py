@@ -151,13 +151,23 @@ def test_local_mode_does_not_require_origin_headers(tmp_path: Path) -> None:
         memory.close()
 
 
-def test_hybrid_health_allows_unauthenticated_and_reports_laptop_online(
+def test_hybrid_health_requires_origin_auth_and_reports_laptop_online(
     tmp_path: Path,
 ) -> None:
-    """GET /api/health bypasses OriginAuthMiddleware for Worker liveness probes."""
-    client, memory = _make_hybrid_test_app(tmp_path)
+    """GET /api/health requires OriginAuthMiddleware in hybrid mode and disables OpenAPI docs."""
+    now = 1_700_000_000.0
+    relay_secret = "relay-hmac-secret-123"
+    client, memory = _make_hybrid_test_app(
+        tmp_path, relay_secret=relay_secret, clock_box=[now]
+    )
     try:
-        res = client.get("/api/health")
+        unauth_res = client.get("/api/health")
+        assert unauth_res.status_code == 401
+
+        hdrs = sign_origin_headers(
+            relay_secret, "GET", "/api/health", b"", timestamp=int(now)
+        )
+        res = client.get("/api/health", headers=hdrs)
         assert res.status_code == 200
         body = res.json()
         assert body["status"] == "ok"
@@ -165,6 +175,54 @@ def test_hybrid_health_allows_unauthenticated_and_reports_laptop_online(
         assert body["laptop_online"] is True
         assert body["hybrid_relay"] is True
         assert isinstance(body["rss_mb"], float)
+
+        # OpenAPI / Swagger docs must stay disabled even when Origin Auth passes
+        for doc_path in ("/openapi.json", "/docs", "/redoc"):
+            doc_hdrs = sign_origin_headers(
+                relay_secret, "GET", doc_path, b"", timestamp=int(now)
+            )
+            assert client.get(doc_path, headers=doc_hdrs).status_code == 404
+    finally:
+        memory.close()
+
+
+def test_local_mode_disables_docs_and_checks_auth_before_json_parse(
+    tmp_path: Path,
+) -> None:
+    """FastAPI disables /openapi.json & /docs and checks cookie auth before parsing JSON bodies."""
+    client, memory = _make_hybrid_test_app(tmp_path, mode=SushiMode.LOCAL)
+    try:
+        assert client.get("/openapi.json").status_code == 404
+        assert client.get("/docs").status_code == 404
+        assert client.get("/redoc").status_code == 404
+
+        # Malformed/oversized JSON on protected endpoints must return 401 unauthenticated first
+        bad_chat = client.post(
+            "/api/chat",
+            content=b"{broken-json",
+            headers={"Content-Type": "application/json"},
+        )
+        assert bad_chat.status_code == 401
+
+        bad_approval = client.post(
+            "/api/approvals/req-1",
+            content=b"x" * 70_000,
+            headers={"Content-Type": "application/json"},
+        )
+        assert bad_approval.status_code == 401
+
+        assert (
+            client.post(
+                "/api/auth/login", json={"secret": "super-secret-pin-123"}
+            ).status_code
+            == 200
+        )
+        oversized_chat = client.post(
+            "/api/chat",
+            content=b'{"text":"' + b"a" * 70_000 + b'"}',
+            headers={"Content-Type": "application/json"},
+        )
+        assert oversized_chat.status_code == 413
     finally:
         memory.close()
 
