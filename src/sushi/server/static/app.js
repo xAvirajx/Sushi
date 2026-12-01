@@ -151,17 +151,41 @@ function renderApprovalCard(ev) {
   approvalsTray.appendChild(card);
 }
 
-function sendApproval(requestId, decision) {
-  if (!ws || ws.readyState !== WebSocket.OPEN) {
+async function sendApproval(requestId, decision) {
+  const card = document.getElementById(`approval-${requestId}`);
+  const buttons = card ? Array.from(card.querySelectorAll("button")) : [];
+  buttons.forEach((b) => {
+    b.disabled = true;
+  });
+  if (ws && ws.readyState === WebSocket.OPEN) {
+    ws.send(
+      JSON.stringify({
+        type: "approval_response",
+        request_id: requestId,
+        decision,
+      })
+    );
     return;
   }
-  ws.send(
-    JSON.stringify({
-      type: "approval_response",
-      request_id: requestId,
-      decision,
-    })
-  );
+  try {
+    const res = await fetch(`/api/approvals/${encodeURIComponent(requestId)}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ decision }),
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({ detail: "Approval request failed" }));
+      appendMessage("error", err.detail || "Approval request failed", "Approval");
+      buttons.forEach((b) => {
+        b.disabled = false;
+      });
+    }
+  } catch {
+    appendMessage("error", "Unable to reach Sushi to submit approval.", "Approval");
+    buttons.forEach((b) => {
+      b.disabled = false;
+    });
+  }
 }
 
 function connectWebSocket() {

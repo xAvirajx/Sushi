@@ -144,6 +144,134 @@ def create_workspace_item(
     return f"Created file '{segment}' in workspace."
 
 
+_SENSITIVE_WORKSPACE_FILENAMES = frozenset(
+    {".env", ".envrc", "sushi.db", "soul.md", "user.md", "lessons.md"}
+)
+
+
+def delete_workspace_item(path_str: str, *, workspace_dir: Path) -> str:
+    """Delete a regular file strictly inside `workspace_dir` (blocks traversal, dirs, symlinks)."""
+    raw = path_str.strip()
+    if len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in {"'", '"'}:
+        raw = raw[1:-1].strip()
+    if (
+        not raw
+        or raw.startswith(("/", "\\", "~"))
+        or (len(raw) >= 2 and raw[1] == ":" and raw[0].isalpha())
+    ):
+        raise OSPrimitiveError(
+            "WORKSPACE_ESCAPE",
+            f"Path '{path_str}' must be a relative path inside the workspace.",
+        )
+
+    raw_parts = [p for p in raw.replace("\\", "/").split("/") if p != ""]
+    if not raw_parts:
+        raise OSPrimitiveError("INVALID_NAME", "File path cannot be empty.")
+
+    parts = tuple(_validate_workspace_segment(seg, "path segment") for seg in raw_parts)
+    if any(seg.lower() in _SENSITIVE_WORKSPACE_FILENAMES or seg.lower() == ".ssh" for seg in parts):
+        raise OSPrimitiveError(
+            "SENSITIVE_PATH",
+            f"Refusing to delete protected path '{'/'.join(parts)}'.",
+        )
+
+    root = workspace_dir.expanduser().resolve()
+    cursor = root
+    for seg in parts:
+        cursor = cursor / seg
+        if cursor.is_symlink():
+            raise OSPrimitiveError(
+                "WORKSPACE_ESCAPE",
+                f"Refusing to follow symlink '{cursor}' inside workspace.",
+            )
+
+    target = _resolve_workspace_path(workspace_dir, parts)
+    if not target.exists():
+        raise OSPrimitiveError(
+            "FILE_NOT_FOUND",
+            f"File '{'/'.join(parts)}' not found in workspace.",
+        )
+    if target.is_dir():
+        raise OSPrimitiveError(
+            "PATH_IS_DIR",
+            f"Refusing to delete directory '{'/'.join(parts)}'; only regular files can be deleted.",
+        )
+
+    try:
+        target.unlink()
+    except OSError as exc:
+        logger.warning("os_primitives.workspace_delete_failed path=%s err=%s", target, exc)
+        raise OSPrimitiveError(
+            "WORKSPACE_IO_ERROR",
+            f"Could not delete file '{'/'.join(parts)}': {exc}",
+        ) from exc
+    return f"Deleted file '{'/'.join(parts)}' from workspace."
+
+
+def run_shell_command(
+    engine: str,
+    command: str,
+    *,
+    workspace_dir: Path,
+    timeout_s: float = 15.0,
+) -> str:
+    """Execute a Red-approved shell/PowerShell/cmd command via `shell=False` in `workspace_dir`."""
+    cleaned_cmd = command.strip()
+    if not cleaned_cmd:
+        raise OSPrimitiveError("INVALID_COMMAND", "Shell command cannot be empty.")
+
+    norm_engine = engine.strip().lower()
+    if norm_engine in {"powershell", "pwsh", "shell"}:
+        if _IS_WIN:
+            exe = resolve_safe_executable("pwsh.exe" if norm_engine == "pwsh" else "powershell.exe")
+            if not exe and norm_engine == "shell":
+                exe = resolve_safe_executable("cmd.exe")
+            if not exe:
+                raise OSPrimitiveError(
+                    "EXECUTABLE_NOT_FOUND", f"Shell executable for '{engine}' not found on PATH."
+                )
+            argv = (
+                [exe, "/c", cleaned_cmd]
+                if exe.lower().endswith("cmd.exe")
+                else [exe, "-NoProfile", "-Command", cleaned_cmd]
+            )
+        else:
+            argv = ["/bin/sh", "-c", cleaned_cmd]
+    elif norm_engine == "cmd":
+        if not _IS_WIN:
+            raise OSPrimitiveError("UNSUPPORTED_PLATFORM", "cmd.exe is only available on Windows.")
+        exe = resolve_safe_executable("cmd.exe")
+        if not exe:
+            raise OSPrimitiveError("EXECUTABLE_NOT_FOUND", "cmd.exe not found on safe PATH.")
+        argv = [exe, "/c", cleaned_cmd]
+    else:
+        raise OSPrimitiveError("INVALID_COMMAND", f"Unsupported shell engine '{engine}'.")
+
+    cwd_path = workspace_dir.expanduser().resolve()
+    cwd_path.mkdir(parents=True, exist_ok=True)
+    try:
+        proc = subprocess.run(
+            argv,
+            shell=False,
+            cwd=str(cwd_path),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+            check=False,
+            creationflags=_CREATE_NO_WINDOW,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise OSPrimitiveError("SHELL_TIMEOUT", f"Command timed out after {timeout_s}s.") from exc
+    except OSError as exc:
+        raise OSPrimitiveError("SHELL_EXEC_FAILED", f"Failed to execute command: {exc}") from exc
+
+    output = (proc.stdout or "").strip() or (proc.stderr or "").strip() or "(no output)"
+    if len(output) > 2000:
+        output = output[:2000] + "\n...[truncated]"
+    return f"Command exited with code {proc.returncode}:\n{output}"
+
+
 def resolve_safe_executable(
     exe_name: str,
     *,

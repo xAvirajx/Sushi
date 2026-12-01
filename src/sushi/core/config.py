@@ -163,6 +163,7 @@ class SushiConfig:
     max_verification_attempts: int = 3
 
     # Phase 2 Local Windows Body & Voice Wake
+    wake_enabled: bool = False
     voice_backend: str = "wispr"
     wispr_hotkey: str = "ctrl+win+space"
     handy_path: str = ""
@@ -344,6 +345,10 @@ def load_config(
         max_verification_attempts=_parse_int(
             get("SUSHI_MAX_VERIFICATION_ATTEMPTS", "3"),
             field_name="SUSHI_MAX_VERIFICATION_ATTEMPTS",
+        ),
+        wake_enabled=_parse_bool(
+            get("SUSHI_WAKE_ENABLED", "true"),
+            field_name="SUSHI_WAKE_ENABLED",
         ),
         voice_backend=get_alias("SUSHI_VOICE_BACKEND", "VOICE_BACKEND", "wispr").lower(),
         wispr_hotkey=get_alias("SUSHI_WISPR_HOTKEY", "WISPR_HOTKEY", "ctrl+win+space"),

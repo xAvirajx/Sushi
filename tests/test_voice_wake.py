@@ -654,3 +654,257 @@ async def test_win64_sendinput_struct_size_handy_config_vad_float32_and_mic_reco
         )
     )
     assert attempts == 2 and len(blocks) >= 1
+
+
+async def test_real_mic_dsp_thresholds_sample_rate_resample_wake_worker_and_mic_test(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Covers quiet/reverb claps, 44.1k->16k resampling, lifespan wake worker, and mic-test CLI."""
+    import threading
+
+    from fastapi.testclient import TestClient
+
+    import sushi
+    import sushi.voice.clap_vad as clap_mod
+    from sushi.core.config import load_config
+    from sushi.server.app import create_app
+
+    # 1. Quiet & mildly reverberant claps (real HP EliteBook mic profile: peak ~0.11, 105ms tail)
+    rng = np.random.default_rng(123)
+    noise_bg = (rng.normal(0.0, 0.004, size=int(SAMPLE_RATE * 0.2)) * 32767.0).astype(np.int16)
+    reverb_clap = _make_clap_impulse(duration_ms=105.0, peak=0.11)
+    gap = (rng.normal(0.0, 0.004, size=int(SAMPLE_RATE * 0.32)) * 32767.0).astype(np.int16)
+    tail = (rng.normal(0.0, 0.004, size=int(SAMPLE_RATE * 0.2)) * 32767.0).astype(np.int16)
+    quiet_pcm = np.concatenate([noise_bg, reverb_clap, gap, reverb_clap, tail])
+
+    detector = clap_mod.DoubleClapDetector()
+    events = detector.process_wav_bytes(_pcm_to_wav_bytes(quiet_pcm))
+    assert len(events) == 1
+    assert 150.0 <= events[0].gap_ms <= 750.0
+
+    # 2. Sample-rate fallback (16000 unsupported -> 44100 Hz) + clean resample to 512-sample blocks
+    opened_rates: list[int] = []
+
+    class _RateFallbackStream:
+        def __init__(self, *, samplerate: int, blocksize: int, **_kw: Any) -> None:
+            opened_rates.append(samplerate)
+            if samplerate == 16_000:
+                raise OSError("PaErrorCode -9997: Invalid sample rate")
+            self._n = blocksize
+
+        def __enter__(self) -> _RateFallbackStream:
+            return self
+
+        def __exit__(self, *_a: Any) -> None:
+            return None
+
+        def read(self, n: int) -> tuple[np.ndarray, bool]:
+            t = np.arange(n, dtype=np.float32) / 44_100.0
+            tone = (0.25 * np.sin(2.0 * np.pi * 440.0 * t) * 32767.0).astype(np.int16)
+            return tone.reshape(-1, 1), False
+
+    monkeypatch.setattr(clap_mod.sd, "InputStream", _RateFallbackStream)
+    monkeypatch.setattr(
+        clap_mod.sd,
+        "query_devices",
+        lambda *_a, **_kw: {"name": "Fake Realtek Mic", "index": 1, "default_samplerate": 44100.0},
+    )
+
+    def _check_settings(*, samplerate: int, **_kw: Any) -> None:
+        if samplerate == 16_000:
+            raise OSError("Invalid sample rate")
+
+    monkeypatch.setattr(clap_mod.sd, "check_input_settings", _check_settings)
+    resampled_blocks = list(clap_mod.iter_microphone_blocks(max_seconds=0.1, max_reconnects=1))
+    assert opened_rates[0] == 44_100
+    assert len(resampled_blocks) >= 2
+    assert all(
+        b.shape == (clap_mod.BLOCK_SAMPLES,) and b.dtype == np.int16
+        for b in resampled_blocks
+    )
+
+    # 3. load_config parses SUSHI_WAKE_ENABLED (default true) & lifespan starts/stops worker
+    cfg_default = load_config(env_file=tmp_path / "missing.env", environ={})
+    assert cfg_default.wake_enabled is True
+    cfg_off = load_config(
+        env_file=tmp_path / "missing.env", environ={"SUSHI_WAKE_ENABLED": "false"}
+    )
+    assert cfg_off.wake_enabled is False
+
+    cfg_dir = tmp_path / "config"
+    data_dir = tmp_path / "data"
+    cfg_dir.mkdir(exist_ok=True)
+    (cfg_dir / "SOUL.md").write_text("You are Sushi.", encoding="utf-8")
+    (cfg_dir / "USER.md.template").write_text("Name: Tester", encoding="utf-8")
+    cfg_wake = SushiConfig(
+        app_secret="wake-secret",
+        data_dir=data_dir,
+        config_dir=cfg_dir,
+        wake_enabled=True,
+    )
+
+    class _QuietStream:
+        def __init__(self, **_kw: Any) -> None:
+            pass
+
+        def __enter__(self) -> _QuietStream:
+            return self
+
+        def __exit__(self, *_a: Any) -> None:
+            return None
+
+        def read(self, n: int) -> tuple[np.ndarray, bool]:
+            return np.zeros((n, 1), dtype=np.int16), False
+
+    monkeypatch.setattr(clap_mod.sd, "InputStream", _QuietStream)
+    monkeypatch.setattr(clap_mod.sd, "check_input_settings", lambda **_kw: None)
+
+    threads_before = threading.active_count()
+    app = create_app(cfg_wake)
+    with TestClient(app):
+        assert app.state.wake_worker is not None
+        assert app.state.wake_worker.is_running is True
+    assert app.state.wake_worker.is_running is False
+    assert threading.active_count() <= threads_before
+
+    # 4. `sushi mic-test` CLI prints input device, RMS/peak levels, and clap detections
+    blk_sz = clap_mod.BLOCK_SAMPLES
+    stream_chunks = iter(
+        [quiet_pcm[i : i + blk_sz] for i in range(0, quiet_pcm.size, blk_sz)]
+    )
+
+    class _PlaybackStream:
+        def __init__(self, **_kw: Any) -> None:
+            pass
+
+        def __enter__(self) -> _PlaybackStream:
+            return self
+
+        def __exit__(self, *_a: Any) -> None:
+            return None
+
+        def read(self, n: int) -> tuple[np.ndarray, bool]:
+            blk = next(stream_chunks, np.zeros(n, dtype=np.int16))
+            if blk.size < n:
+                blk = np.pad(blk, (0, n - blk.size))
+            return blk.reshape(-1, 1), False
+
+    monkeypatch.setattr(clap_mod.sd, "InputStream", _PlaybackStream)
+    monkeypatch.setattr(
+        clap_mod.sd,
+        "query_devices",
+        lambda *_a, **_kw: {
+            "name": "HP EliteBook Mic",
+            "index": 1,
+            "max_input_channels": 2,
+            "default_samplerate": 44100.0,
+        },
+    )
+    rc = sushi.main(["mic-test", "--duration", "0.9"])
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert "HP EliteBook Mic" in out
+    assert "rms=" in out.lower() and "peak=" in out.lower()
+    assert "DOUBLE_CLAP_WAKE" in out
+
+
+async def test_voice_wake_worker_dispatches_wispr_and_groq_vad_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """VoiceWakeWorker dispatches double-clap wake events to WisprBridge and cleans up."""
+    import asyncio
+    from datetime import UTC, datetime
+
+    import sushi.voice.clap_vad as clap_mod
+    from sushi.voice.wispr_bridge import WisprBridge
+
+    mem = _make_memory(tmp_path)
+    try:
+        gate = SafetyGate(mem)
+        fp = FastPathRouter(
+            safety_gate=gate,
+            handlers=OSHandlers(now_fn=lambda: datetime(2026, 12, 1, 16, 0, tzinfo=UTC)),
+        )
+        cfg = SushiConfig(
+            data_dir=tmp_path / "data",
+            config_dir=tmp_path / "config",
+            voice_backend="wispr",
+            groq_api_key="gsk-test",
+        )
+        dispatched: list[str] = []
+        done_ev = asyncio.Event()
+
+        class _FakePill:
+            def focus(self) -> None:
+                return None
+
+            def await_text(self, _t: float) -> str:
+                return "time now"
+
+            def destroy(self) -> None:
+                return None
+
+        async def _agent_cb(txt: str) -> str:
+            dispatched.append(txt)
+            return txt
+
+        bridge = WisprBridge(
+            config=cfg,
+            fast_path=fp,
+            agent_fallback_fn=_agent_cb,
+            is_wispr_running_fn=lambda: True,
+            pill_factory=_FakePill,
+            hotkey_fn=lambda _hk: None,
+            focus_settle_s=0.0,
+        )
+
+        # Feed double-clap blocks followed by silence
+        clap_pcm = np.concatenate(
+            [_silence(120), _make_clap_impulse(30, 0.5), _silence(280), _make_clap_impulse(30, 0.5)]
+        )
+        feed_blocks = [
+            clap_pcm[i : i + clap_mod.BLOCK_SAMPLES]
+            for i in range(0, clap_pcm.size, clap_mod.BLOCK_SAMPLES)
+        ] + [np.zeros(clap_mod.BLOCK_SAMPLES, dtype=np.int16) for _ in range(4)]
+
+        idx_box = [0]
+
+        class _WakeStream:
+            def __init__(self, **_kw: Any) -> None:
+                pass
+
+            def __enter__(self) -> _WakeStream:
+                return self
+
+            def __exit__(self, *_a: Any) -> None:
+                return None
+
+            def read(self, n: int) -> tuple[np.ndarray, bool]:
+                i = idx_box[0]
+                idx_box[0] += 1
+                if i < len(feed_blocks):
+                    blk = feed_blocks[i]
+                    if blk.size < n:
+                        blk = np.pad(blk, (0, n - blk.size))
+                    return blk.reshape(-1, 1), False
+                return np.zeros((n, 1), dtype=np.int16), False
+
+        monkeypatch.setattr(clap_mod.sd, "InputStream", _WakeStream)
+        monkeypatch.setattr(clap_mod.sd, "check_input_settings", lambda **_kw: None)
+
+        seen_wakes: list[clap_mod.WakeEvent] = []
+        loop = asyncio.get_running_loop()
+        worker = clap_mod.VoiceWakeWorker(
+            bridge=bridge,
+            on_wake=lambda ev: (seen_wakes.append(ev), loop.call_soon_threadsafe(done_ev.set)),
+        )
+        worker.start()
+        try:
+            await asyncio.wait_for(done_ev.wait(), timeout=2.0)
+            await asyncio.sleep(0.05)
+            assert len(seen_wakes) == 1
+        finally:
+            await worker.stop()
+        assert worker.is_running is False
+    finally:
+        mem.close()

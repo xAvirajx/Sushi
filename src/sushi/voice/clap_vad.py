@@ -2,19 +2,25 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import io
 import logging
+import threading
 import time
 import wave
 from collections import deque
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Protocol, cast
+from typing import TYPE_CHECKING, Any, Protocol, cast
 
 import numpy as np
 import onnxruntime as ort
 import sounddevice as sd
+
+if TYPE_CHECKING:
+    from sushi.voice.wispr_bridge import WisprBridge
 
 logger = logging.getLogger(__name__)
 
@@ -22,11 +28,11 @@ SAMPLE_RATE = 16_000
 BLOCK_SAMPLES = 512
 CONTEXT_SAMPLES = 64
 
-CLAP_PEAK_MIN = 0.35
-CLAP_RMS_RATIO = 6.0
-CLAP_MAX_DURATION_MS = 90.0
+CLAP_PEAK_MIN = 0.08
+CLAP_RMS_RATIO = 5.0
+CLAP_MAX_DURATION_MS = 140.0
 CLAP_MIN_GAP_MS = 150.0
-CLAP_MAX_GAP_MS = 700.0
+CLAP_MAX_GAP_MS = 750.0
 CLAP_COOLDOWN_S = 2.0
 
 VAD_THRESHOLD = 0.5
@@ -53,6 +59,18 @@ class WakeEvent:
     first_peak: float
     second_peak: float
     gap_ms: float
+
+
+@dataclass(frozen=True, slots=True)
+class BlockTelemetry:
+    """Per-block DSP telemetry for live diagnostics and clap detection."""
+
+    rms: float
+    peak: float
+    noise_floor: float
+    snr_ratio: float
+    candidate: bool
+    wake_event: WakeEvent | None
 
 
 class OrtSessionProtocol(Protocol):
@@ -120,8 +138,10 @@ class DoubleClapDetector:
         self._pending_clap: tuple[float, float] | None = None
         self._last_trigger_s: float | None = None
         self._chatter_suppress_until_s: float | None = None
+        self._last_candidate_accepted = False
 
     def _finalize_impulse(self) -> WakeEvent | None:
+        self._last_candidate_accepted = False
         if not self._in_impulse:
             return None
         self._in_impulse = False
@@ -143,6 +163,7 @@ class DoubleClapDetector:
             self._pending_clap = None
             return None
 
+        self._last_candidate_accepted = True
         if self._pending_clap is None:
             self._pending_clap = (clap_s, self._imp_peak)
             return None
@@ -152,6 +173,7 @@ class DoubleClapDetector:
         if gap_ms < self._min_gap_ms:
             self._pending_clap = None
             self._chatter_suppress_until_s = clap_s + (self._min_gap_ms / 1000.0)
+            self._last_candidate_accepted = False
             return None
         if gap_ms <= self._max_gap_ms:
             self._pending_clap = None
@@ -166,11 +188,19 @@ class DoubleClapDetector:
         self._pending_clap = (clap_s, self._imp_peak)
         return None
 
-    def process_block(self, block: np.ndarray) -> WakeEvent | None:
-        """Process one PCM block and emit `WakeEvent` when a valid double-clap completes."""
+    def process_block_with_telemetry(self, block: np.ndarray) -> BlockTelemetry:
+        """Process one PCM block and return DSP telemetry plus any emitted `WakeEvent`."""
+        self._last_candidate_accepted = False
         samples = _to_float32(block)
         if samples.size == 0:
-            return None
+            return BlockTelemetry(
+                rms=0.0,
+                peak=0.0,
+                noise_floor=1e-4,
+                snr_ratio=0.0,
+                candidate=False,
+                wake_event=None,
+            )
 
         block_start = self._total_samples
         self._total_samples += int(samples.size)
@@ -178,11 +208,13 @@ class DoubleClapDetector:
         abs_samples = np.abs(samples)
         block_peak = float(np.max(abs_samples))
         block_rms = float(np.sqrt(np.mean(samples * samples)))
-        noise_floor = max(float(np.mean(self._noise_rms)) if self._noise_rms else 1e-4, 1e-4)
+        noise_floor = max(float(np.median(self._noise_rms)) if self._noise_rms else 1e-4, 1e-4)
+        snr_ratio = block_peak / noise_floor
 
-        active_indices = np.flatnonzero(abs_samples >= 0.12)
         if not self._in_impulse:
-            if block_peak >= self._peak_min and block_peak >= self._rms_ratio * noise_floor:
+            entry_thresh = max(0.02, 0.25 * block_peak)
+            active_indices = np.flatnonzero(abs_samples >= entry_thresh)
+            if block_peak >= self._peak_min and snr_ratio >= self._rms_ratio:
                 first_idx = int(active_indices[0]) if active_indices.size else 0
                 last_idx = int(active_indices[-1]) if active_indices.size else int(samples.size - 1)
                 self._in_impulse = True
@@ -194,19 +226,47 @@ class DoubleClapDetector:
                 ) > self._max_duration_ms
             else:
                 self._noise_rms.append(block_rms)
-            return None
+            return BlockTelemetry(
+                rms=block_rms,
+                peak=block_peak,
+                noise_floor=noise_floor,
+                snr_ratio=snr_ratio,
+                candidate=False,
+                wake_event=None,
+            )
 
-        if active_indices.size > 0 and block_peak >= 0.12:
+        tail_thresh = max(0.02, 0.25 * self._imp_peak, 3.0 * noise_floor)
+        active_indices = np.flatnonzero(abs_samples >= tail_thresh)
+        if active_indices.size > 0 and block_peak >= tail_thresh:
             self._imp_last_sample = block_start + int(active_indices[-1])
             self._imp_peak = max(self._imp_peak, block_peak)
             if (
                 (self._imp_last_sample - self._imp_start_sample) / self._sample_rate * 1000.0
             ) > self._max_duration_ms:
                 self._imp_too_long = True
-            return None
+            return BlockTelemetry(
+                rms=block_rms,
+                peak=block_peak,
+                noise_floor=noise_floor,
+                snr_ratio=snr_ratio,
+                candidate=False,
+                wake_event=None,
+            )
 
         self._noise_rms.append(block_rms)
-        return self._finalize_impulse()
+        wake_ev = self._finalize_impulse()
+        return BlockTelemetry(
+            rms=block_rms,
+            peak=block_peak,
+            noise_floor=noise_floor,
+            snr_ratio=snr_ratio,
+            candidate=self._last_candidate_accepted,
+            wake_event=wake_ev,
+        )
+
+    def process_block(self, block: np.ndarray) -> WakeEvent | None:
+        """Process one PCM block and emit `WakeEvent` when a valid double-clap completes."""
+        return self.process_block_with_telemetry(block).wake_event
 
     def process_pcm(
         self,
@@ -346,6 +406,74 @@ class SileroVadGate:
         return pcm_to_wav_bytes(np.concatenate(captured), sample_rate=self._sample_rate)
 
 
+def _resample_mono_int16(
+    samples: np.ndarray,
+    *,
+    src_rate: int,
+    dst_rate: int,
+    out_len: int,
+) -> np.ndarray:
+    arr = np.asarray(samples, dtype=np.int16).reshape(-1)
+    if src_rate == dst_rate and arr.size == out_len:
+        return arr.copy()
+    if arr.size == 0:
+        return np.zeros(out_len, dtype=np.int16)
+    if arr.size == 1:
+        return np.full(out_len, int(arr[0]), dtype=np.int16)
+    src_idx = np.linspace(0.0, float(arr.size - 1), num=out_len, dtype=np.float32)
+    base_idx = np.arange(arr.size, dtype=np.float32)
+    interp_f32 = np.interp(src_idx, base_idx, arr.astype(np.float32))
+    return cast(np.ndarray, np.clip(np.round(interp_f32), -32768, 32767).astype(np.int16))
+
+
+def select_input_stream_params(
+    target_rate: int = SAMPLE_RATE,
+    device: int | str | None = None,
+) -> tuple[int, int | str | None, str, float]:
+    """Select an active input device and supported capture sample rate."""
+    dev_name = "default"
+    default_sr = float(target_rate)
+    resolved_device: int | str | None = device
+
+    try:
+        info = sd.query_devices(device, kind="input")
+        if isinstance(info, dict):
+            dev_name = str(info.get("name") or "default")
+            default_sr = float(info.get("default_samplerate") or target_rate)
+            if resolved_device is None and "index" in info:
+                resolved_device = int(info["index"])
+    except Exception:
+        try:
+            all_devs = sd.query_devices()
+            for idx, dev in enumerate(all_devs):
+                if isinstance(dev, dict) and int(dev.get("max_input_channels") or 0) > 0:
+                    resolved_device = idx
+                    dev_name = str(dev.get("name") or f"device-{idx}")
+                    default_sr = float(dev.get("default_samplerate") or target_rate)
+                    break
+        except Exception as exc:
+            logger.debug("clap_vad.query_devices_note err=%s", exc)
+
+    candidates: list[int] = []
+    for sr in (target_rate, round(default_sr), 48_000, 44_100, 16_000):
+        if sr > 0 and sr not in candidates:
+            candidates.append(sr)
+
+    check_fn = getattr(sd, "check_input_settings", None)
+    if callable(check_fn):
+        for sr in candidates:
+            try:
+                if device is not None:
+                    check_fn(device=device, samplerate=sr, channels=1, dtype="int16")
+                else:
+                    check_fn(samplerate=sr, channels=1, dtype="int16")
+                return sr, device, dev_name, default_sr
+            except Exception:
+                continue
+
+    return target_rate, device, dev_name, default_sr
+
+
 def iter_microphone_blocks(
     *,
     sample_rate: int = SAMPLE_RATE,
@@ -353,8 +481,10 @@ def iter_microphone_blocks(
     max_seconds: float | None = 30.0,
     max_reconnects: int = 3,
     reconnect_delay_s: float = 0.5,
+    device: int | str | None = None,
+    stop_event: threading.Event | None = None,
 ) -> Iterator[np.ndarray]:
-    """Yield mono `int16` audio blocks from default mic with bounded disconnect recovery."""
+    """Yield mono `int16` 16 kHz blocks from mic with sample-rate fallback & disconnect recovery."""
     max_blocks = (
         max(1, round(max_seconds * sample_rate / block_samples))
         if max_seconds is not None
@@ -362,22 +492,41 @@ def iter_microphone_blocks(
     )
     emitted = 0
     reconnects = 0
-    while max_blocks is None or emitted < max_blocks:
+    while (max_blocks is None or emitted < max_blocks) and not (
+        stop_event is not None and stop_event.is_set()
+    ):
+        native_rate, selected_dev, _dev_name, _def_sr = select_input_stream_params(
+            sample_rate, device=device
+        )
+        native_block = max(1, round(block_samples * native_rate / sample_rate))
+        stream_kwargs: dict[str, Any] = {
+            "samplerate": native_rate,
+            "channels": 1,
+            "dtype": "int16",
+            "blocksize": native_block,
+        }
+        if selected_dev is not None:
+            stream_kwargs["device"] = selected_dev
+
         try:
-            with sd.InputStream(
-                samplerate=sample_rate,
-                channels=1,
-                dtype="int16",
-                blocksize=block_samples,
-            ) as stream:
+            with sd.InputStream(**stream_kwargs) as stream:
                 reconnects = 0
-                while max_blocks is None or emitted < max_blocks:
-                    frames, overflowed = stream.read(block_samples)
+                while (max_blocks is None or emitted < max_blocks) and not (
+                    stop_event is not None and stop_event.is_set()
+                ):
+                    frames, overflowed = stream.read(native_block)
                     if overflowed:
                         logger.debug("clap_vad.input_overflow")
                     emitted += 1
-                    yield np.asarray(frames, dtype=np.int16).reshape(-1).copy()
+                    yield _resample_mono_int16(
+                        frames,
+                        src_rate=native_rate,
+                        dst_rate=sample_rate,
+                        out_len=block_samples,
+                    )
         except Exception as exc:
+            if stop_event is not None and stop_event.is_set():
+                break
             reconnects += 1
             if reconnects > max_reconnects:
                 raise AudioDeviceUnavailableError(f"Microphone stream failed: {exc}") from exc
@@ -394,4 +543,208 @@ def iter_microphone_blocks(
                 except Exception as reinit_exc:
                     logger.debug("clap_vad.sd_reinit_note err=%s", reinit_exc)
             if reconnect_delay_s > 0:
-                time.sleep(reconnect_delay_s)
+                if stop_event is not None:
+                    stop_event.wait(reconnect_delay_s)
+                else:
+                    time.sleep(reconnect_delay_s)
+
+
+def run_mic_diagnostic(
+    *,
+    duration_s: float = 15.0,
+    device: int | str | None = None,
+    peak_min: float | None = None,
+    rms_ratio: float | None = None,
+) -> int:
+    """Print active input device, live RMS/peak meter, and clap detections for `duration_s`."""
+    native_rate, selected_dev, dev_name, def_sr = select_input_stream_params(
+        SAMPLE_RATE, device=device
+    )
+    detector = DoubleClapDetector(
+        peak_min=peak_min if peak_min is not None else CLAP_PEAK_MIN,
+        rms_ratio=rms_ratio if rms_ratio is not None else CLAP_RMS_RATIO,
+    )
+    print(
+        f"[sushi mic-test] device='{dev_name}' (default_sr={def_sr:.0f} Hz, "
+        f"capture_sr={native_rate} Hz -> {SAMPLE_RATE} Hz, "
+        f"peak_min={detector._peak_min:.2f}, rms_ratio={detector._rms_ratio:.1f}x, "
+        f"gap={detector._min_gap_ms:.0f}-{detector._max_gap_ms:.0f} ms)"
+    )
+    print(f"[sushi mic-test] Listening for {duration_s:.1f}s — clap twice to test wake...")
+
+    candidates = 0
+    wakes = 0
+    max_peak_seen = 0.0
+    blocks_per_report = max(1, round(0.5 * SAMPLE_RATE / BLOCK_SAMPLES))
+    window_peaks: list[float] = []
+    window_rms: list[float] = []
+
+    try:
+        for idx, blk in enumerate(
+            iter_microphone_blocks(max_seconds=duration_s, device=selected_dev),
+            start=1,
+        ):
+            tel = detector.process_block_with_telemetry(blk)
+            max_peak_seen = max(max_peak_seen, tel.peak)
+            window_peaks.append(tel.peak)
+            window_rms.append(tel.rms)
+
+            if tel.candidate:
+                candidates += 1
+                print(
+                    f"  [CLAP_CANDIDATE #{candidates}] peak={tel.peak:.4f} "
+                    f"rms={tel.rms:.4f} noise={tel.noise_floor:.4f} snr={tel.snr_ratio:.1f}x"
+                )
+            if tel.wake_event is not None:
+                wakes += 1
+                ev = tel.wake_event
+                print(
+                    f"  [DOUBLE_CLAP_WAKE #{wakes}] first_peak={ev.first_peak:.4f} "
+                    f"second_peak={ev.second_peak:.4f} gap={ev.gap_ms:.0f}ms"
+                )
+            if idx % blocks_per_report == 0:
+                avg_rms = sum(window_rms) / len(window_rms)
+                win_peak = max(window_peaks)
+                print(
+                    f"  [meter] rms={avg_rms:.4f} peak={win_peak:.4f} "
+                    f"noise_floor={tel.noise_floor:.4f} snr={win_peak / tel.noise_floor:.1f}x"
+                )
+                window_peaks.clear()
+                window_rms.clear()
+    except AudioDeviceUnavailableError as exc:
+        print(f"[sushi mic-test] ERROR: {exc}")
+        return 1
+
+    print(
+        f"[sushi mic-test] Done: max_peak={max_peak_seen:.4f}, "
+        f"clap_candidates={candidates}, double_clap_wakes={wakes}"
+    )
+    return 0
+
+
+class VoiceWakeWorker:
+    """Background Double-Clap + Silero VAD wake listener with clean thread shutdown."""
+
+    def __init__(
+        self,
+        *,
+        bridge: WisprBridge,
+        model_path: Path | str = DEFAULT_SILERO_MODEL_PATH,
+        detector_factory: Callable[[], DoubleClapDetector] | None = None,
+        vad_factory: Callable[[], SileroVadGate] | None = None,
+        device: int | str | None = None,
+        on_wake: Callable[[WakeEvent], None] | None = None,
+    ) -> None:
+        self._bridge = bridge
+        self._model_path = Path(model_path)
+        self._detector_factory = detector_factory or DoubleClapDetector
+        self._vad_factory = vad_factory or (
+            lambda: SileroVadGate(model_path=self._model_path)
+        )
+        self._device = device
+        self._on_wake = on_wake
+        self._stop_event = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._dispatch_tasks: set[asyncio.Task[None]] = set()
+
+    @property
+    def is_running(self) -> bool:
+        """Return True while the background microphone capture thread is alive."""
+        return self._thread is not None and self._thread.is_alive()
+
+    def _schedule_route(self, wav_bytes: bytes | None) -> None:
+        loop = self._loop
+        if loop is None or loop.is_closed():
+            return
+
+        async def _dispatch() -> None:
+            try:
+                res = await self._bridge.capture_and_route(wav_bytes=wav_bytes)
+                logger.info(
+                    "voice_wake.dispatched backend=%s text=%r",
+                    res.backend,
+                    res.text[:80],
+                )
+            except Exception as exc:
+                logger.warning("voice_wake.dispatch_failed err=%s", exc)
+
+        def _spawn() -> None:
+            task = loop.create_task(_dispatch(), name="sushi-voice-dispatch")
+            self._dispatch_tasks.add(task)
+            task.add_done_callback(self._dispatch_tasks.discard)
+
+        with contextlib.suppress(RuntimeError):
+            loop.call_soon_threadsafe(_spawn)
+
+    def _run_thread(self) -> None:
+        detector = self._detector_factory()
+        vad: SileroVadGate | None = None
+        try:
+            blocks = iter_microphone_blocks(
+                max_seconds=None,
+                device=self._device,
+                stop_event=self._stop_event,
+            )
+            for blk in blocks:
+                if self._stop_event.is_set():
+                    break
+                ev = detector.process_block(blk)
+                if ev is None:
+                    continue
+                logger.info(
+                    "voice_wake.double_clap gap_ms=%.1f p1=%.3f p2=%.3f",
+                    ev.gap_ms,
+                    ev.first_peak,
+                    ev.second_peak,
+                )
+                if self._on_wake is not None:
+                    self._on_wake(ev)
+
+                backend = self._bridge._config.voice_backend.strip().lower()
+                needs_vad = backend == "groq" or (
+                    backend == "wispr" and not self._bridge._is_wispr_running()
+                )
+                wav_bytes: bytes | None = None
+                if needs_vad:
+                    if vad is None:
+                        try:
+                            vad = self._vad_factory()
+                        except AudioDeviceUnavailableError as exc:
+                            logger.warning("voice_wake.vad_unavailable err=%s", exc)
+                            continue
+                    wav_bytes = vad.capture_speech(blocks)
+                    if wav_bytes is None:
+                        continue
+                self._schedule_route(wav_bytes)
+        except AudioDeviceUnavailableError as exc:
+            logger.warning("voice_wake.mic_unavailable err=%s", exc)
+        except Exception:
+            logger.exception("voice_wake.thread_crashed")
+
+    def start(self) -> None:
+        """Start the background audio wake listener thread."""
+        if self.is_running:
+            return
+        self._loop = asyncio.get_running_loop()
+        self._stop_event.clear()
+        self._thread = threading.Thread(
+            target=self._run_thread,
+            name="sushi-voice-wake",
+            daemon=True,
+        )
+        self._thread.start()
+
+    async def stop(self) -> None:
+        """Signal the mic loop to stop, join the thread cleanly, and cancel pending dispatches."""
+        self._stop_event.set()
+        thread = self._thread
+        if thread is not None:
+            await asyncio.to_thread(thread.join, 2.0)
+            self._thread = None
+        for task in list(self._dispatch_tasks):
+            task.cancel()
+        for task in list(self._dispatch_tasks):
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await task
+        self._dispatch_tasks.clear()

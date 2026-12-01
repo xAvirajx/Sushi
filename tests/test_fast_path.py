@@ -280,3 +280,73 @@ async def test_fast_path_1000_query_p99_under_50ms(tmp_path: Path) -> None:
         assert p99_ms < 50.0
     finally:
         mem.close()
+
+
+async def test_fast_path_red_delete_and_shell_routes_through_safety_gate(tmp_path: Path) -> None:
+    """Red-tier OS intents (`delete <path>`, `run powershell ...`) gate on SafetyGate."""
+    import pytest
+
+    from sushi.body.fast_path import FastPathRouter, OSHandlers
+    from sushi.body.os_primitives import create_workspace_item
+    from sushi.body.safety import ApprovalDeniedError
+
+    mem = _make_memory(tmp_path)
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    create_workspace_item("secret.txt", kind="file", workspace_dir=workspace, content="keep")
+
+    try:
+        pushed_cards: list[dict[str, Any]] = []
+
+        async def _on_req(card: dict[str, Any]) -> None:
+            pushed_cards.append(card)
+
+        gate = SafetyGate(mem, on_approval_request=_on_req)
+        shell_calls: list[tuple[str, str]] = []
+        handlers = OSHandlers(
+            workspace_dir=workspace,
+            run_shell_fn=lambda engine, cmd: shell_calls.append((engine, cmd)) or f"{engine}:ok",
+        )
+        router = FastPathRouter(safety_gate=gate, handlers=handlers)
+
+        # 1. Deny leaves workspace file untouched
+        async def _deny_next() -> None:
+            while not pushed_cards:
+                await asyncio.sleep(0.005)
+            mem.resolve_approval(pushed_cards[-1]["request_id"], decision="deny")
+
+        deny_task = asyncio.create_task(_deny_next())
+        with pytest.raises(ApprovalDeniedError):
+            await router.handle("delete secret.txt", session_id="fp-red")
+        await deny_task
+        assert (workspace / "secret.txt").is_file()
+        assert pushed_cards[-1]["tier"] == "red"
+        assert pushed_cards[-1]["action"] == "delete_file"
+
+        # 2. Approve deletes workspace file
+        prev_count = len(pushed_cards)
+
+        async def _approve_next() -> None:
+            while len(pushed_cards) == prev_count:
+                await asyncio.sleep(0.005)
+            mem.resolve_approval(pushed_cards[-1]["request_id"], decision="approve")
+
+        approve_task = asyncio.create_task(_approve_next())
+        res = await router.handle("delete secret.txt", session_id="fp-red")
+        await approve_task
+        assert res.matched is True
+        assert res.tier == SafetyTier.RED
+        assert res.intent == "delete_file"
+        assert not (workspace / "secret.txt").exists()
+
+        # 3. `run powershell <cmd>` routes through SafetyGate RED
+        prev_count = len(pushed_cards)
+        approve_ps = asyncio.create_task(_approve_next())
+        res_ps = await router.handle("run powershell Get-Date", session_id="fp-red")
+        await approve_ps
+        assert res_ps.matched is True
+        assert res_ps.tier == SafetyTier.RED
+        assert pushed_cards[-1]["action"] == "powershell"
+        assert shell_calls == [("powershell", "Get-Date")]
+    finally:
+        mem.close()

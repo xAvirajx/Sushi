@@ -2,10 +2,13 @@
 
 from sushi.voice.clap_vad import (
     AudioDeviceUnavailableError,
+    BlockTelemetry,
     DoubleClapDetector,
     SileroVadGate,
+    VoiceWakeWorker,
     WakeEvent,
     pcm_to_wav_bytes,
+    run_mic_diagnostic,
 )
 from sushi.voice.wispr_bridge import (
     DictationResult,
@@ -17,13 +20,16 @@ from sushi.voice.wispr_bridge import (
 
 __all__ = [
     "AudioDeviceUnavailableError",
+    "BlockTelemetry",
     "DictationResult",
     "DoubleClapDetector",
     "SileroVadGate",
     "VoiceBackendError",
+    "VoiceWakeWorker",
     "WakeEvent",
     "WisprBridge",
     "pcm_to_wav_bytes",
+    "run_mic_diagnostic",
     "send_hotkey",
     "transcribe_groq_wav",
 ]

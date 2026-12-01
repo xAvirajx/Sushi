@@ -730,3 +730,80 @@ async def test_safety_gate_close_and_emit_failure_and_memory_listener_isolation(
             await asyncio.wait_for(task, timeout=1.0)
     finally:
         mem.close()
+
+
+def test_os_primitives_delete_workspace_item_jailed_and_rejects_escape(tmp_path: Path) -> None:
+    """delete_workspace_item deletes regular files inside workspace and blocks escapes/dirs."""
+    from sushi.body.os_primitives import (
+        OSPrimitiveError,
+        create_workspace_item,
+        delete_workspace_item,
+    )
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    outside = tmp_path / "outside.txt"
+    outside.write_text("keep me", encoding="utf-8")
+
+    create_workspace_item("notes", kind="folder", workspace_dir=workspace)
+    create_workspace_item(
+        "todo.txt", kind="file", workspace_dir=workspace, folder="notes", content="bye"
+    )
+    assert (workspace / "notes" / "todo.txt").is_file()
+
+    msg = delete_workspace_item("notes/todo.txt", workspace_dir=workspace)
+    assert "todo.txt" in msg
+    assert not (workspace / "notes" / "todo.txt").exists()
+
+    # Missing file, directory, sensitive names, and traversal/absolute paths MUST fail
+    with pytest.raises(OSPrimitiveError, match="not found"):
+        delete_workspace_item("notes/todo.txt", workspace_dir=workspace)
+    with pytest.raises(OSPrimitiveError, match="directory"):
+        delete_workspace_item("notes", workspace_dir=workspace)
+    for bad in ("../outside.txt", "..\\outside.txt", "/etc/passwd", "C:\\temp\\x.txt", ".env"):
+        with pytest.raises(OSPrimitiveError):
+            delete_workspace_item(bad, workspace_dir=workspace)
+    assert outside.read_text(encoding="utf-8") == "keep me"
+
+
+def test_os_primitives_run_shell_command_mocked_and_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """run_shell_command enforces shell=False, safe PATH, and handles timeouts/errors."""
+    import subprocess
+    from types import SimpleNamespace
+
+    import sushi.body.os_primitives as osp_mod
+
+    workspace = tmp_path / "workspace"
+    with pytest.raises(osp_mod.OSPrimitiveError, match="empty"):
+        osp_mod.run_shell_command("powershell", "   ", workspace_dir=workspace)
+    with pytest.raises(osp_mod.OSPrimitiveError, match="Unsupported"):
+        osp_mod.run_shell_command("fish", "echo hi", workspace_dir=workspace)
+
+    monkeypatch.setattr(osp_mod, "_IS_WIN", True)
+    monkeypatch.setattr(
+        osp_mod,
+        "resolve_safe_executable",
+        lambda exe: f"C:\\Windows\\System32\\{exe}",
+    )
+    calls: list[tuple[list[str], bool]] = []
+
+    def _ok_run(argv: list[str], *, shell: bool, **_kw: Any) -> Any:
+        calls.append((argv, shell))
+        return SimpleNamespace(returncode=0, stdout="hello world\n", stderr="")
+
+    monkeypatch.setattr(osp_mod.subprocess, "run", _ok_run)
+    out = osp_mod.run_shell_command("powershell", "Write-Output hi", workspace_dir=workspace)
+    assert "exit" in out.lower() and "hello world" in out
+    assert calls[0][1] is False and "powershell.exe" in calls[0][0][0]
+
+    out_cmd = osp_mod.run_shell_command("cmd", "echo hi", workspace_dir=workspace)
+    assert "hello world" in out_cmd and "cmd.exe" in calls[1][0][0]
+
+    def _timeout_run(*_a: Any, **_kw: Any) -> Any:
+        raise subprocess.TimeoutExpired(cmd="pwsh", timeout=15)
+
+    monkeypatch.setattr(osp_mod.subprocess, "run", _timeout_run)
+    with pytest.raises(osp_mod.OSPrimitiveError, match="timed out"):
+        osp_mod.run_shell_command("shell", "sleep 99", workspace_dir=workspace)

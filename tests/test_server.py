@@ -536,3 +536,123 @@ def test_server_broadcasts_expired_red_card_and_cancels_timers_on_shutdown(
         assert app.state.fast_path.timers.active_count == 0
     finally:
         memory.close()
+
+
+def test_ws_delete_file_red_approval_card_deny_then_approve_and_pwa_contract(
+    tmp_path: Path,
+) -> None:
+    """Chat 'delete <path>' emits WS Red card; Deny keeps file, Approve deletes workspace file."""
+    from unittest.mock import MagicMock
+
+    cfg_dir = tmp_path / "config"
+    data_dir = tmp_path / "data"
+    workspace = data_dir / "workspace"
+    cfg_dir.mkdir(exist_ok=True)
+    (workspace / "notes").mkdir(parents=True, exist_ok=True)
+    (cfg_dir / "SOUL.md").write_text("You are Sushi.", encoding="utf-8")
+    (cfg_dir / "USER.md.template").write_text("Name: Tester", encoding="utf-8")
+
+    target_file = workspace / "notes" / "todo.txt"
+    target_file.write_text("important", encoding="utf-8")
+    outside_file = tmp_path / "outside.txt"
+    outside_file.write_text("do-not-delete", encoding="utf-8")
+
+    cfg = SushiConfig(
+        app_secret="super-secret-pin-123",
+        data_dir=data_dir,
+        config_dir=cfg_dir,
+    )
+    memory = MemoryStore(data_dir=data_dir, config_dir=cfg_dir)
+    mock_router = MagicMock(spec=LLMRouter)
+
+    async def _fail_llm(*_a: object, **_kw: object) -> object:
+        raise AssertionError("LLMRouter.stream() must NOT run for 'delete <path>'!")
+        yield  # pragma: no cover
+
+    mock_router.stream = _fail_llm
+    app = create_app(cfg, memory=memory, router=mock_router)
+
+    try:
+        with TestClient(app) as client:
+            assert (
+                client.post("/api/auth/login", json={"secret": "super-secret-pin-123"}).status_code
+                == 200
+            )
+            app_js = client.get("/static/app.js").text
+            assert "renderApprovalCard" in app_js
+            assert "btn-approve" in app_js and "btn-deny" in app_js
+            assert "approval_response" in app_js
+            assert "/api/approvals/" in app_js
+
+            with client.websocket_connect("/ws") as ws:
+                # 1. Request delete -> Red card arrives IMMEDIATELY; Deny keeps file
+                ws.send_json(
+                    {"type": "user_message", "session_id": "del1", "text": "delete notes/todo.txt"}
+                )
+                req1 = ws.receive_json()
+                assert req1["type"] == "approval_request"
+                assert req1["tier"] == "red"
+                assert req1["action"] == "delete_file"
+                assert target_file.is_file()
+
+                ws.send_json(
+                    {
+                        "type": "approval_response",
+                        "request_id": req1["request_id"],
+                        "decision": "deny",
+                    }
+                )
+                ev_a = ws.receive_json()
+                ev_b = ws.receive_json()
+                types = {ev_a["type"]: ev_a, ev_b["type"]: ev_b}
+                assert "approval_resolved" in types
+                assert types["approval_resolved"]["status"] == "denied"
+                assert "error" in types
+                assert types["error"]["code"] == "approval_denied"
+                assert target_file.is_file()
+
+                # 2. Request delete -> Approve deletes only the workspace-jailed file
+                ws.send_json(
+                    {"type": "user_message", "session_id": "del1", "text": "delete notes/todo.txt"}
+                )
+                req2 = ws.receive_json()
+                assert req2["type"] == "approval_request"
+                ws.send_json(
+                    {
+                        "type": "approval_response",
+                        "request_id": req2["request_id"],
+                        "decision": "approve",
+                    }
+                )
+                seen: list[dict[str, object]] = [
+                    ws.receive_json(),
+                    ws.receive_json(),
+                    ws.receive_json(),
+                ]
+                by_type = {str(m["type"]): m for m in seen}
+                assert by_type["approval_resolved"]["status"] == "approved"
+                assert by_type["assistant_done"]["provider"] == "fast_path"
+                assert "todo.txt" in str(by_type["assistant_done"]["full_text"])
+                assert not target_file.exists()
+
+                # 3. Path traversal even if approved MUST fail safely without touching outside_file
+                ws.send_json(
+                    {"type": "user_message", "session_id": "del1", "text": "delete ../outside.txt"}
+                )
+                req3 = ws.receive_json()
+                assert req3["type"] == "approval_request"
+                ws.send_json(
+                    {
+                        "type": "approval_response",
+                        "request_id": req3["request_id"],
+                        "decision": "approve",
+                    }
+                )
+                ev3_a = ws.receive_json()
+                ev3_b = ws.receive_json()
+                types3 = {ev3_a["type"]: ev3_a, ev3_b["type"]: ev3_b}
+                assert types3["approval_resolved"]["status"] == "approved"
+                assert types3["error"]["code"] == "fastpath_execution_error"
+                assert outside_file.read_text(encoding="utf-8") == "do-not-delete"
+    finally:
+        memory.close()

@@ -10,6 +10,7 @@ import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import datetime
+from pathlib import Path
 from typing import Any
 
 import psutil
@@ -17,10 +18,12 @@ import psutil
 from sushi.body.os_primitives import (
     APP_ALLOWLIST,
     OSPrimitiveError,
+    delete_workspace_item,
     focus_window_by_title,
     get_master_volume,
     launch_allowlisted_app,
     lock_workstation,
+    run_shell_command,
     set_master_volume,
     set_mute,
 )
@@ -86,6 +89,18 @@ _FOCUS_WINDOW_RE = re.compile(
     r"^(?:focus|switch to|bring up)\s+(?:window\s+)?([a-z0-9_. -]+)$",
     re.IGNORECASE,
 )
+_DELETE_FILE_EXPLICIT_RE = re.compile(
+    r"^(?:delete|remove|erase)\s+(?:the\s+)?file\s+(.+)$",
+    re.IGNORECASE,
+)
+_DELETE_PATH_RE = re.compile(
+    r"^(?:delete|remove|rm)\s+(?:the\s+)?(?:\"([^\"]+)\"|'([^']+)'|(\S+))$",
+    re.IGNORECASE,
+)
+_RUN_SHELL_RE = re.compile(
+    r"^(?:run|execute)\s+(?:a\s+)?(shell|powershell|pwsh|cmd)(?:\s+command)?\s+(.+)$",
+    re.IGNORECASE,
+)
 _COMPOUND_AND_RE = re.compile(r"\band\b", re.IGNORECASE)
 
 
@@ -132,6 +147,9 @@ class OSHandlers:
     lock_screen_fn: Callable[[], bool] = lock_workstation
     launch_app_fn: Callable[[str], str] = launch_allowlisted_app
     focus_window_fn: Callable[[str], str] = focus_window_by_title
+    workspace_dir: Path = Path("data/workspace")
+    delete_file_fn: Callable[[str], str] | None = None
+    run_shell_fn: Callable[[str, str], str] | None = None
 
 
 class TimerManager:
@@ -601,6 +619,73 @@ class FastPathRouter:
                 tier=tier,
                 reply=f"Focused window: {focused_title}.",
                 data={"title": focused_title},
+                start_ns=start_ns,
+            )
+
+        # --- Red-Tier OS Intents (Pause on SafetyGate asyncio.Event until PWA Approve) ---
+        delete_target: str | None = None
+        del_explicit = _DELETE_FILE_EXPLICIT_RE.fullmatch(normalized)
+        if del_explicit:
+            delete_target = del_explicit.group(1).strip()
+        else:
+            del_path = _DELETE_PATH_RE.fullmatch(normalized)
+            if del_path:
+                quoted = del_path.group(1) or del_path.group(2)
+                bare = del_path.group(3)
+                if quoted:
+                    delete_target = quoted.strip()
+                elif bare and ("." in bare or "/" in bare or "\\" in bare):
+                    delete_target = bare.strip()
+
+        if delete_target:
+            delete_fn = self._handlers.delete_file_fn or (
+                lambda p: delete_workspace_item(p, workspace_dir=self._handlers.workspace_dir)
+            )
+            tier, del_msg = await self._run_gated(
+                tool_name="delete_file",
+                args={"path": delete_target},
+                session_id=session_id,
+                summary=f"Delete workspace file '{delete_target}'",
+                fn=lambda: delete_fn(delete_target),
+            )
+            return self._result(
+                matched=True,
+                intent="delete_file",
+                tier=tier,
+                reply=str(del_msg),
+                data={"path": delete_target},
+                start_ns=start_ns,
+            )
+
+        shell_match = _RUN_SHELL_RE.fullmatch(normalized)
+        if shell_match:
+            engine_raw = shell_match.group(1).strip().lower()
+            cmd_text = shell_match.group(2).strip()
+            tool_name = (
+                "powershell"
+                if engine_raw in {"powershell", "pwsh"}
+                else "cmd"
+                if engine_raw == "cmd"
+                else "run_shell"
+            )
+            shell_fn = self._handlers.run_shell_fn or (
+                lambda eng, cmd: run_shell_command(
+                    eng, cmd, workspace_dir=self._handlers.workspace_dir
+                )
+            )
+            tier, shell_out = await self._run_gated(
+                tool_name=tool_name,
+                args={"engine": engine_raw, "command": cmd_text},
+                session_id=session_id,
+                summary=f"Run {engine_raw}: {cmd_text[:80]}",
+                fn=lambda: shell_fn(engine_raw, cmd_text),
+            )
+            return self._result(
+                matched=True,
+                intent=tool_name,
+                tier=tier,
+                reply=str(shell_out),
+                data={"engine": engine_raw, "command": cmd_text},
                 start_ns=start_ns,
             )
 

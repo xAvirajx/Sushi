@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import uuid
@@ -27,8 +28,8 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ValidationError
 from starlette.datastructures import UploadFile as StarletteUploadFile
 
-from sushi.body.fast_path import FastPathError, FastPathRouter
-from sushi.body.safety import SafetyGate
+from sushi.body.fast_path import FastPathError, FastPathRouter, OSHandlers
+from sushi.body.safety import SafetyError, SafetyGate
 from sushi.core.config import (
     BannedModelError,
     SushiConfig,
@@ -154,6 +155,7 @@ def create_app(
     relay_client: RelayClient | None = None,
     safety_gate: SafetyGate | None = None,
     fast_path: FastPathRouter | None = None,
+    wake_worker: Any | None = None,
     clock: Callable[[], float] | None = None,
 ) -> FastAPI:
     """Build and configure the FastAPI application for the Sushi PWA."""
@@ -172,17 +174,24 @@ def create_app(
     voice_http = stt_client or httpx.AsyncClient(timeout=30.0)
     rate_limiter = IPRateLimiter(clock=clock)
     active_sockets: set[WebSocket] = set()
+    socket_locks: dict[WebSocket, asyncio.Lock] = {}
     process = psutil.Process()
+
+    async def _send_ws_json(sock: WebSocket, payload: dict[str, Any]) -> None:
+        lock = socket_locks.setdefault(sock, asyncio.Lock())
+        async with lock:
+            await sock.send_json(payload)
 
     async def _broadcast(payload: dict[str, Any]) -> None:
         stale: list[WebSocket] = []
         for sock in list(active_sockets):
             try:
-                await sock.send_json(payload)
+                await _send_ws_json(sock, payload)
             except (WebSocketDisconnect, RuntimeError):
                 stale.append(sock)
         for sock in stale:
             active_sockets.discard(sock)
+            socket_locks.pop(sock, None)
 
     async def _broadcast_approval_resolved(record: ApprovalRecord) -> None:
         await _broadcast(_resolved_to_event(record, record.status))
@@ -192,7 +201,10 @@ def create_app(
         on_approval_request=_broadcast,
         on_approval_resolved=_broadcast_approval_resolved,
     )
-    fast_path_router = fast_path or FastPathRouter(safety_gate=active_safety_gate)
+    fast_path_router = fast_path or FastPathRouter(
+        safety_gate=active_safety_gate,
+        handlers=OSHandlers(workspace_dir=Path(config.data_dir) / "workspace"),
+    )
 
     active_relay_client: RelayClient | None = None
     wake_drain_worker: WakeDrainWorker | None = None
@@ -208,14 +220,49 @@ def create_app(
             interval_seconds=float(config.relay_drain_interval_s),
         )
 
+    active_wake_worker = wake_worker
+    if active_wake_worker is None and config.wake_enabled:
+        from sushi.voice.clap_vad import VoiceWakeWorker
+        from sushi.voice.wispr_bridge import WisprBridge
+
+        async def _voice_agent_fallback(spoken_text: str) -> str:
+            chunks: list[str] = []
+            async for ev in _stream_chat_turn(
+                session_id="voice",
+                text=spoken_text,
+                profile=TaskProfile.FAST,
+            ):
+                if ev["type"] == "assistant_done":
+                    return str(ev["full_text"])
+                if ev["type"] == "assistant_chunk":
+                    chunks.append(str(ev["delta"]))
+                elif ev["type"] == "error":
+                    return str(ev["message"])
+            return "".join(chunks)
+
+        voice_bridge = WisprBridge(
+            config=config,
+            fast_path=fast_path_router,
+            agent_fallback_fn=_voice_agent_fallback,
+        )
+        active_wake_worker = VoiceWakeWorker(
+            bridge=voice_bridge,
+            model_path=Path(config.data_dir) / "models" / "silero_vad.onnx",
+        )
+
     @asynccontextmanager
     async def lifespan(fastapi_app: FastAPI) -> AsyncIterator[None]:
         fastapi_app.state.wake_drain_worker = wake_drain_worker
+        fastapi_app.state.wake_worker = active_wake_worker
         if wake_drain_worker is not None:
             wake_drain_worker.start()
+        if active_wake_worker is not None:
+            active_wake_worker.start()
         try:
             yield
         finally:
+            if active_wake_worker is not None:
+                await active_wake_worker.stop()
             if wake_drain_worker is not None:
                 await wake_drain_worker.stop()
             if active_relay_client is not None and owns_relay_client:
@@ -239,6 +286,7 @@ def create_app(
         openapi_url=None,
     )
     app.state.wake_drain_worker = wake_drain_worker
+    app.state.wake_worker = active_wake_worker
     app.state.safety_gate = active_safety_gate
     app.state.fast_path = fast_path_router
     if config.mode == SushiMode.HYBRID:
@@ -276,6 +324,16 @@ def create_app(
         message_id = str(uuid.uuid4())
         try:
             fp_res = await fast_path_router.handle(text, session_id=session_id)
+        except SafetyError as exc:
+            logger.warning("chat.safety_blocked code=%s err=%s", exc.error_code, exc)
+            memory_store.add_message(session_id, "assistant", exc.message)
+            yield {
+                "type": "error",
+                "code": exc.error_code.lower(),
+                "message": exc.message,
+                "details": {"message_id": message_id},
+            }
+            return
         except FastPathError as exc:
             logger.warning("chat.fast_path_error err=%s", exc)
             yield {
@@ -581,6 +639,7 @@ def create_app(
         cookie_token = websocket.cookies.get(SESSION_COOKIE_NAME)
         authenticated = verify_session_token(cookie_token, config.app_secret)
 
+        ws_tasks: set[asyncio.Task[None]] = set()
         try:
             if not authenticated:
                 try:
@@ -624,23 +683,34 @@ def create_app(
                     return
                 rate_limiter.reset(ip)
 
+            socket_locks[websocket] = asyncio.Lock()
             active_sockets.add(websocket)
             # Replay all unresolved pending Red-tier Action Cards on connect
             for rec in memory_store.list_pending_approvals():
-                await websocket.send_json(_approval_to_event(rec))
+                await _send_ws_json(websocket, _approval_to_event(rec))
+
+            async def _run_user_turn(sid: str, txt: str, prof: TaskProfile) -> None:
+                try:
+                    async for ev in _stream_chat_turn(
+                        session_id=sid, text=txt, profile=prof
+                    ):
+                        await _send_ws_json(websocket, ev)
+                except (WebSocketDisconnect, RuntimeError):
+                    logger.debug("ws.turn_send_closed session_id=%s", sid)
 
             while True:
                 raw_text = await websocket.receive_text()
                 try:
                     msg = json.loads(raw_text)
                 except ValueError:
-                    await websocket.send_json(
+                    await _send_ws_json(
+                        websocket,
                         {
                             "type": "error",
                             "code": "invalid_json",
                             "message": "Malformed JSON frame.",
                             "details": {},
-                        }
+                        },
                     )
                     continue
 
@@ -649,7 +719,7 @@ def create_app(
                 msg_type = msg.get("type")
 
                 if msg_type == "ping":
-                    await websocket.send_json({"type": "pong"})
+                    await _send_ws_json(websocket, {"type": "pong"})
                     continue
 
                 if msg_type == "approval_response":
@@ -660,13 +730,14 @@ def create_app(
                             request_id, decision=decision
                         )
                     except ApprovalError as exc:
-                        await websocket.send_json(
+                        await _send_ws_json(
+                            websocket,
                             {
                                 "type": "error",
                                 "code": "approval_error",
                                 "message": str(exc),
                                 "details": {"request_id": request_id},
-                            }
+                            },
                         )
                         continue
                     await _broadcast(_resolved_to_event(resolved, decision))
@@ -677,33 +748,41 @@ def create_app(
                     text = str(msg.get("text") or "").strip()
                     raw_profile = str(msg.get("profile") or "fast")
                     if not text:
-                        await websocket.send_json(
+                        await _send_ws_json(
+                            websocket,
                             {
                                 "type": "error",
                                 "code": "empty_message",
                                 "message": "Message text cannot be empty.",
                                 "details": {},
-                            }
+                            },
                         )
                         continue
                     profile = _parse_profile(raw_profile)
-                    async for ev in _stream_chat_turn(
-                        session_id=session_id, text=text, profile=profile
-                    ):
-                        await websocket.send_json(ev)
+                    # Run chat turn asynchronously so /ws stays free to receive approval_response
+                    turn_task = asyncio.create_task(_run_user_turn(session_id, text, profile))
+                    ws_tasks.add(turn_task)
+                    turn_task.add_done_callback(ws_tasks.discard)
                     continue
 
-                await websocket.send_json(
+                await _send_ws_json(
+                    websocket,
                     {
                         "type": "error",
                         "code": "unsupported_type",
                         "message": f"Unsupported message type '{msg_type}'.",
                         "details": {},
-                    }
+                    },
                 )
         except (WebSocketDisconnect, RuntimeError):
             logger.debug("ws.disconnected ip=%s", ip)
         finally:
+            for pending_task in list(ws_tasks):
+                pending_task.cancel()
+            for pending_task in list(ws_tasks):
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await pending_task
             active_sockets.discard(websocket)
+            socket_locks.pop(websocket, None)
 
     return app

@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
-import argparse
 from collections.abc import Sequence
+from typing import TYPE_CHECKING
 
-from sushi.core.config import DEFAULT_HOST, DEFAULT_PORT, SushiConfig, load_config
+if TYPE_CHECKING:
+    import argparse
+
+    from sushi.core.config import SushiConfig
 
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
@@ -24,6 +27,10 @@ def _run_server(cfg: SushiConfig, *, host: str, port: int) -> int:
 
 def _build_parser() -> argparse.ArgumentParser:
     """Build the `sushi` CLI argument parser."""
+    import argparse
+
+    from sushi.core.config import DEFAULT_HOST, DEFAULT_PORT
+
     parser = argparse.ArgumentParser(
         prog="sushi",
         description="Project Sushi — forever-free portable personal AI agent.",
@@ -81,11 +88,41 @@ def _build_parser() -> argparse.ArgumentParser:
         default=5.0,
         help="RSS polling interval in seconds (default: 5.0).",
     )
+
+    mic_parser = subparsers.add_parser(
+        "mic-test",
+        help="List active input mic, stream live RMS/peak levels, and test double-clap wake.",
+    )
+    mic_parser.add_argument(
+        "--duration",
+        type=float,
+        default=15.0,
+        help="Diagnostic capture duration in seconds (default: 15.0).",
+    )
+    mic_parser.add_argument(
+        "--device",
+        default=None,
+        help="Optional sounddevice input device index or substring.",
+    )
+    mic_parser.add_argument(
+        "--peak-min",
+        type=float,
+        default=None,
+        help="Override double-clap peak threshold (default: 0.08).",
+    )
+    mic_parser.add_argument(
+        "--rms-ratio",
+        type=float,
+        default=None,
+        help="Override double-clap peak/noise-floor SNR ratio (default: 5.0).",
+    )
     return parser
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     """CLI entry point wired to `[project.scripts] sushi = 'sushi:main'`."""
+    from sushi.core.config import load_config
+
     parser = _build_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)
 
@@ -113,6 +150,19 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         cfg = load_config(env_file=args.env_file)
         return run_watchdog_cli(cfg, poll_interval_s=args.poll_interval)
+
+    if args.command == "mic-test":
+        from sushi.voice.clap_vad import run_mic_diagnostic
+
+        dev_arg: int | str | None = args.device
+        if isinstance(dev_arg, str) and dev_arg.isdigit():
+            dev_arg = int(dev_arg)
+        return run_mic_diagnostic(
+            duration_s=args.duration,
+            device=dev_arg,
+            peak_min=args.peak_min,
+            rms_ratio=args.rms_ratio,
+        )
 
     parser.print_help()
     return 0
