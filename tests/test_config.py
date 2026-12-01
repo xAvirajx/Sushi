@@ -42,7 +42,10 @@ def test_default_config_values(tmp_path: Path) -> None:
 @pytest.mark.parametrize("mode", ["local", "hybrid", "split"])
 def test_valid_sushi_modes(tmp_path: Path, mode: str) -> None:
     """All three architectural SUSHI_MODE values parse cleanly."""
-    cfg = load_config(env_file=tmp_path / "missing.env", environ={"SUSHI_MODE": mode})
+    env = {"SUSHI_MODE": mode}
+    if mode == "hybrid":
+        env["SUSHI_RELAY_SECRET"] = "test-relay-secret"
+    cfg = load_config(env_file=tmp_path / "missing.env", environ=env)
     assert cfg.mode == SushiMode(mode)
 
 
@@ -142,7 +145,10 @@ def test_loads_from_env_file_with_environ_override(tmp_path: Path) -> None:
     """Values load from .env file and explicit environ overrides file values."""
     env_path = tmp_path / ".env"
     env_path.write_text(
-        "SUSHI_MODE=hybrid\nSUSHI_APP_SECRET=file-secret\nNTFY_TOPIC=topic-from-file\n",
+        "SUSHI_MODE=hybrid\n"
+        "SUSHI_RELAY_SECRET=relay-from-file\n"
+        "SUSHI_APP_SECRET=file-secret\n"
+        "NTFY_TOPIC=topic-from-file\n",
         encoding="utf-8",
     )
     cfg = load_config(
@@ -150,6 +156,7 @@ def test_loads_from_env_file_with_environ_override(tmp_path: Path) -> None:
         environ={"NTFY_TOPIC": "topic-from-env"},
     )
     assert cfg.mode == SushiMode.HYBRID
+    assert cfg.relay_secret == "relay-from-file"
     assert cfg.app_secret == "file-secret"
     assert cfg.ntfy_topic == "topic-from-env"
 

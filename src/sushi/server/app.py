@@ -10,6 +10,7 @@ from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 import httpx
 import psutil
@@ -21,14 +22,20 @@ from fastapi import (
     WebSocket,
     WebSocketDisconnect,
 )
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from starlette.datastructures import UploadFile as StarletteUploadFile
 
-from sushi.core.config import BannedModelError, SushiConfig, validate_model_allowed
+from sushi.core.config import (
+    BannedModelError,
+    SushiConfig,
+    SushiMode,
+    validate_model_allowed,
+)
 from sushi.core.memory import ApprovalError, ApprovalRecord, MemoryStore
 from sushi.core.router import LLMRouter, MidStreamError, RouterExhaustedError, TaskProfile
+from sushi.relay.middleware import OriginAuthMiddleware
 from sushi.server.auth import (
     SESSION_COOKIE_NAME,
     SESSION_TTL_SECONDS,
@@ -60,6 +67,15 @@ class ApprovalDecisionPayload(BaseModel):
     """JSON body for POST /api/approvals/{request_id}."""
 
     decision: str
+
+
+class ChatPayload(BaseModel):
+    """JSON body for POST /api/chat (SSE)."""
+
+    session_id: str = "default"
+    text: str
+    profile: str = "fast"
+    idempotency_key: str | None = None
 
 
 def _approval_to_event(record: ApprovalRecord) -> dict[str, Any]:
@@ -122,12 +138,73 @@ def create_app(
                 memory_store.close()
 
     app = FastAPI(title="Sushi PWA", version="0.1.0", lifespan=lifespan)
+    if config.mode == SushiMode.HYBRID:
+        app.add_middleware(
+            OriginAuthMiddleware,
+            relay_secret=config.relay_secret,
+            clock=clock,
+        )
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+
+    extra_ws_hosts: tuple[str, ...] = ()
+    if config.mode == SushiMode.HYBRID and config.relay_url:
+        relay_netloc = urlparse(config.relay_url).netloc
+        if relay_netloc:
+            extra_ws_hosts = (relay_netloc,)
 
     def _require_cookie_auth(request: Request) -> None:
         token = request.cookies.get(SESSION_COOKIE_NAME)
         if not verify_session_token(token, config.app_secret):
             raise HTTPException(status_code=401, detail="Authentication required.")
+
+    def _parse_profile(raw_profile: str) -> TaskProfile:
+        try:
+            return TaskProfile(raw_profile.strip().lower())
+        except ValueError:
+            return TaskProfile.FAST
+
+    async def _stream_chat_turn(
+        *,
+        session_id: str,
+        text: str,
+        profile: TaskProfile,
+    ) -> AsyncIterator[dict[str, Any]]:
+        memory_store.add_message(session_id, "user", text)
+        prompt_messages = memory_store.build_prompt_context(
+            session_id=session_id,
+            query=text,
+        )
+        message_id = str(uuid.uuid4())
+        parts: list[str] = []
+        last_provider = "unknown"
+        try:
+            async for chunk in llm_router.stream(prompt_messages, profile=profile):
+                parts.append(chunk.delta)
+                last_provider = chunk.provider
+                yield {
+                    "type": "assistant_chunk",
+                    "message_id": message_id,
+                    "delta": chunk.delta,
+                    "provider": chunk.provider,
+                }
+        except (RouterExhaustedError, MidStreamError, BannedModelError) as exc:
+            logger.warning("chat.llm_error code=%s err=%s", type(exc).__name__, exc)
+            yield {
+                "type": "error",
+                "code": "llm_error",
+                "message": str(exc),
+                "details": {"message_id": message_id},
+            }
+            return
+
+        full_text = "".join(parts)
+        memory_store.add_message(session_id, "assistant", full_text)
+        yield {
+            "type": "assistant_done",
+            "message_id": message_id,
+            "full_text": full_text,
+            "provider": last_provider,
+        }
 
     async def _broadcast(payload: dict[str, Any]) -> None:
         stale: list[WebSocket] = []
@@ -160,13 +237,15 @@ def create_app(
     @app.get("/api/health")
     async def health() -> JSONResponse:
         rss_mb = round(process.memory_info().rss / (1024 * 1024), 2)
-        return JSONResponse(
-            {
-                "status": "ok",
-                "mode": config.mode.value,
-                "rss_mb": rss_mb,
-            }
-        )
+        payload: dict[str, Any] = {
+            "status": "ok",
+            "mode": config.mode.value,
+            "laptop_online": True,
+            "rss_mb": rss_mb,
+        }
+        if config.mode == SushiMode.HYBRID:
+            payload["hybrid_relay"] = True
+        return JSONResponse(payload)
 
     @app.get("/api/auth/me")
     async def auth_me(request: Request) -> JSONResponse:
@@ -314,6 +393,45 @@ def create_app(
         text = str(payload.get("text", "")).strip()
         return JSONResponse({"text": text})
 
+    @app.post("/api/chat")
+    async def chat_sse(payload: ChatPayload, request: Request) -> StreamingResponse:
+        _require_cookie_auth(request)
+        text = payload.text.strip()
+        if not text:
+            raise HTTPException(status_code=400, detail="Message text cannot be empty.")
+        session_id = payload.session_id.strip() or "default"
+        profile = _parse_profile(payload.profile)
+
+        async def event_stream() -> AsyncIterator[str]:
+            async for ev in _stream_chat_turn(
+                session_id=session_id, text=text, profile=profile
+            ):
+                ev_type = ev["type"]
+                if ev_type == "assistant_chunk":
+                    data = {
+                        "message_id": ev["message_id"],
+                        "delta": ev["delta"],
+                        "provider": ev["provider"],
+                    }
+                    yield f"event: chunk\ndata: {json.dumps(data)}\n\n"
+                elif ev_type == "assistant_done":
+                    data = {
+                        "message_id": ev["message_id"],
+                        "full_text": ev["full_text"],
+                        "provider": ev["provider"],
+                        "queued": False,
+                    }
+                    yield f"event: done\ndata: {json.dumps(data)}\n\n"
+                elif ev_type == "error":
+                    data = {
+                        "code": ev["code"],
+                        "message": ev["message"],
+                        "details": ev.get("details", {}),
+                    }
+                    yield f"event: error\ndata: {json.dumps(data)}\n\n"
+
+        return StreamingResponse(event_stream(), media_type="text/event-stream")
+
     @app.websocket("/ws")
     async def websocket_endpoint(websocket: WebSocket) -> None:
         # Query-string secrets are explicitly forbidden per ADR-004
@@ -321,7 +439,7 @@ def create_app(
             await websocket.close(code=4401, reason="Query-string secrets forbidden")
             return
 
-        if not is_allowed_ws_origin(websocket):
+        if not is_allowed_ws_origin(websocket, extra_allowed_hosts=extra_ws_hosts):
             await websocket.close(code=4403, reason="Cross-origin WebSocket forbidden")
             return
 
@@ -435,7 +553,7 @@ def create_app(
                 if msg_type == "user_message":
                     session_id = str(msg.get("session_id") or "default")
                     text = str(msg.get("text") or "").strip()
-                    raw_profile = str(msg.get("profile") or "fast").lower()
+                    raw_profile = str(msg.get("profile") or "fast")
                     if not text:
                         await websocket.send_json(
                             {
@@ -446,59 +564,11 @@ def create_app(
                             }
                         )
                         continue
-                    try:
-                        profile = TaskProfile(raw_profile)
-                    except ValueError:
-                        profile = TaskProfile.FAST
-
-                    memory_store.add_message(session_id, "user", text)
-                    prompt_messages = memory_store.build_prompt_context(
-                        session_id=session_id,
-                        query=text,
-                    )
-                    message_id = str(uuid.uuid4())
-                    parts: list[str] = []
-                    last_provider = "unknown"
-                    try:
-                        async for chunk in llm_router.stream(
-                            prompt_messages, profile=profile
-                        ):
-                            parts.append(chunk.delta)
-                            last_provider = chunk.provider
-                            await websocket.send_json(
-                                {
-                                    "type": "assistant_chunk",
-                                    "message_id": message_id,
-                                    "delta": chunk.delta,
-                                    "provider": chunk.provider,
-                                }
-                            )
-                    except (
-                        RouterExhaustedError,
-                        MidStreamError,
-                        BannedModelError,
-                    ) as exc:
-                        logger.warning("ws.llm_error code=%s err=%s", type(exc).__name__, exc)
-                        await websocket.send_json(
-                            {
-                                "type": "error",
-                                "code": "llm_error",
-                                "message": str(exc),
-                                "details": {"message_id": message_id},
-                            }
-                        )
-                        continue
-
-                    full_text = "".join(parts)
-                    memory_store.add_message(session_id, "assistant", full_text)
-                    await websocket.send_json(
-                        {
-                            "type": "assistant_done",
-                            "message_id": message_id,
-                            "full_text": full_text,
-                            "provider": last_provider,
-                        }
-                    )
+                    profile = _parse_profile(raw_profile)
+                    async for ev in _stream_chat_turn(
+                        session_id=session_id, text=text, profile=profile
+                    ):
+                        await websocket.send_json(ev)
                     continue
 
                 await websocket.send_json(

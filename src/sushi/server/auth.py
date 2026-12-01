@@ -7,7 +7,7 @@ import hashlib
 import hmac
 import time
 from collections import OrderedDict
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from urllib.parse import urlparse
 
@@ -186,7 +186,11 @@ def _normalize_host_port(netloc: str, scheme: str) -> str:
     return low
 
 
-def is_allowed_ws_origin(conn: HTTPConnection) -> bool:
+def is_allowed_ws_origin(
+    conn: HTTPConnection,
+    *,
+    extra_allowed_hosts: Iterable[str] | None = None,
+) -> bool:
     """Validate WebSocket `Origin` header against `Host`/`X-Forwarded-Host` (CSWSH guard)."""
     origin = conn.headers.get("origin", "").strip()
     if not origin:
@@ -206,5 +210,11 @@ def is_allowed_ws_origin(conn: HTTPConnection) -> bool:
         fwd_host = conn.headers.get("x-forwarded-host", "").split(",")[0].strip().lower()
         if fwd_host:
             allowed_hosts.add(_normalize_host_port(fwd_host, parsed.scheme))
+
+    if extra_allowed_hosts:
+        for extra in extra_allowed_hosts:
+            cleaned = extra.strip().lower()
+            if cleaned:
+                allowed_hosts.add(_normalize_host_port(cleaned, parsed.scheme))
 
     return origin_host in allowed_hosts

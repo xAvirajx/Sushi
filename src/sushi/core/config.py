@@ -7,6 +7,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
+from urllib.parse import urlparse
 
 from dotenv import dotenv_values
 
@@ -149,6 +150,12 @@ class SushiConfig:
     data_dir: Path = Path("data")
     config_dir: Path = Path("config")
 
+    # Hybrid Cloudflare Relay (`SUSHI_MODE=hybrid` only)
+    relay_url: str = ""
+    relay_secret: str = ""
+    tailscale_hostname: str = ""
+    relay_drain_interval_s: int = 30
+
     # Locked constitutional security defaults
     skills_write_approval: bool = True
     memory_write_approval: bool = True
@@ -170,6 +177,23 @@ class SushiConfig:
             )
         if not (1 <= self.port <= 65535):
             raise ConfigError(f"SUSHI_PORT={self.port} must be between 1 and 65535.")
+        if self.relay_drain_interval_s < 1:
+            raise ConfigError("SUSHI_RELAY_DRAIN_INTERVAL_S must be >= 1.")
+        if self.mode == SushiMode.HYBRID:
+            if not self.relay_secret:
+                raise ConfigError(
+                    "SUSHI_RELAY_SECRET is required when SUSHI_MODE=hybrid."
+                )
+            if self.relay_url:
+                parsed = urlparse(self.relay_url)
+                host = (parsed.hostname or "").lower()
+                is_loopback = host in {"127.0.0.1", "localhost", "::1"}
+                if not parsed.netloc or (
+                    parsed.scheme != "https" and not (parsed.scheme == "http" and is_loopback)
+                ):
+                    raise ConfigError(
+                        "SUSHI_RELAY_URL must use https:// (or loopback http:// for tests)."
+                    )
         if not self.skills_write_approval:
             raise SecurityPolicyError(
                 "SUSHI_SKILLS_WRITE_APPROVAL is permanently locked to true."
@@ -257,6 +281,13 @@ def load_config(
         ntfy_topic=get("NTFY_TOPIC", ""),
         data_dir=Path(get("SUSHI_DATA_DIR", "data")),
         config_dir=Path(get("SUSHI_CONFIG_DIR", "config")),
+        relay_url=get("SUSHI_RELAY_URL", "").rstrip("/"),
+        relay_secret=get("SUSHI_RELAY_SECRET", ""),
+        tailscale_hostname=get("TAILSCALE_HOSTNAME", "").rstrip("/"),
+        relay_drain_interval_s=_parse_int(
+            get("SUSHI_RELAY_DRAIN_INTERVAL_S", "30"),
+            field_name="SUSHI_RELAY_DRAIN_INTERVAL_S",
+        ),
         skills_write_approval=_parse_bool(
             get("SUSHI_SKILLS_WRITE_APPROVAL", "true"),
             field_name="SUSHI_SKILLS_WRITE_APPROVAL",
