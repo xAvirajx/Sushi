@@ -89,3 +89,12 @@ Do **NOT** configure, fallback to, or test against any of these retired/deprecat
 - **Worker Header API Keys & Sanitized Errors:** Never pass LLM/STT API keys in URL query strings or leak raw upstream error bodies to PWA clients. Pass keys in request headers and return sanitized error tags while logging structured error context on the Worker.
 - **Catch-All Auth & Concurrent Lockout on Worker:** Every non-public Worker route must pass through catch-all auth, and login/lockout checks must guard against concurrent brute-force races and D1 parameter/chunking limits.
 - **Tailscale Funnel + Sleep/Wake Offline Queue:** When the laptop sleeps, Tailscale Funnel becomes unreachable and the Worker transitions cleanly to D1-backed sleep-chat + offline action queuing. On wake, `WakeDrainWorker` drains queued events in strict FIFO order, committing `processed_relay_events` in SQLite before calling `POST /api/relay/ack` so flaky acks never cause duplicate execution.
+
+---
+
+## 8. Phase 2 Gate 3 (Windows Body & Voice Engineering Review Guardrails)
+
+- **`silero-vad` PyPI Package vs. Pure ONNX Runtime:** Installing `silero-vad` directly pulls `torch`/`torchaudio` (~500+ MB disk, blowing RAM). Use `onnxruntime` (`intra_op_num_threads=1`, `inter_op_num_threads=1`) + `numpy` + standalone `silero_vad.onnx` (`~1.8 MB`) to stay around `~45 MiB` total audio wake RSS.
+- **Browser CDP Silent Chromium Fallback Trap:** `browser-use --cli-mcp` silently launches a fresh temp Chromium (`~250–400 MB`) if Chrome/Edge CDP isn't listening. `BrowserHarness` must default to strict attach-only (`BrowserCdpUnreachableError`), allowing bounded headless only via explicit opt-in after verifying RSS headroom and enforcing `try/finally` process-tree cleanup.
+- **Outer-Process Watchdog Supervisor:** Running `watchdog.py` inside the monitored FastAPI process cannot recover from an OOM deadlock. `WatchdogSupervisor` runs as a `< 25 MiB` outer process polling the `sushi start` tree every `5s` (`384 MB` soft reap, `500 MB` x2 consecutive hard kill + `ntfy` Priority 5 + bounded backoff).
+- **Windows-Only Package Markers:** Packages like `pycaw` and `comtypes` must use `; sys_platform == 'win32'` in `pyproject.toml` so the Linux `azure-eastasia` dev workbench stays syncable.

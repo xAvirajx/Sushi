@@ -8,10 +8,10 @@
 
 1. **Read-Only Archive Porting Policy (`D:\sushi-v1-archive`):**
    - `D:\sushi-v1-archive` remains strictly **read-only**. Zero wholesale file copies, vendored repos, Baileys state, ChromaDB, Ollama scripts, or multi-threaded background `tkinter` HUD loops are brought into `src/sushi/`.
-   - Only pure, deterministic logic is ported and rewritten into strictly typed (`mypy --strict`, `ruff` clean), zero-silent-error (`except: pass` forbidden) modules under `src/sushi/local_body/`:
-     - Process-tree RSS accounting & tree termination from `sushi_watchdog.py` (replacing the legacy `6144 MB` cap with `384 MB` soft / `500 MB` hard).
-     - Deterministic `<50 ms` `fullmatch` regex fast-path patterns from `sakshi_backend.py` (`try_local_fastpath` / `route_local_command`).
-     - `pycaw` COM + Win32 shell volume fallback (`core/volume_control.py`) and `LockWorkStation` (`ctypes.windll.user32`).
+   - Only pure, deterministic logic is ported and rewritten into strictly typed (`mypy --strict`, `ruff` clean), zero-silent-error (`except: pass` forbidden) modules under `src/sushi/body/` and `src/sushi/voice/` (superseding the empty Phase 0 `src/sushi/local_body/` placeholder):
+     - Process-tree RSS accounting & tree termination from `sushi_watchdog.py` (`src/sushi/body/watchdog.py`, replacing the legacy `6144 MB` cap with `384 MB` soft / `500 MB` hard).
+     - Deterministic `<50 ms` `fullmatch` regex fast-path patterns from `sakshi_backend.py` (`src/sushi/body/fast_path.py`).
+     - `pycaw` COM + Win32 shell volume fallback (`core/volume_control.py`) and `LockWorkStation` (`ctypes.windll.user32`) in `src/sushi/body/os_primitives.py`.
 
 2. **Windows Interactive Session 1 Execution & RAM Budget (`<= 384 MB` / `500 MB` Hard Cap):**
    - All desktop UIA, CDP attachment, audio wake, and Wispr Flow hotkey synthesis MUST execute inside **Windows Interactive Session 1** (or active logged-in desktop session) via Task Scheduler (*"Run only when user is logged on"*, `scripts/install_session1_task.ps1`), never as a Session 0 Windows Service.
@@ -25,15 +25,15 @@
      - `>= WATCHDOG_SOFT_MB` (`384 MB`): logs structured `WARNING`, reaps idle Tier 1/2 child bridges, triggers `gc.collect()`.
      - `>= WATCHDOG_HARD_MB` (`500 MB`) for `2` consecutive samples (`10s` hysteresis): `terminate()` → `2s` wait → `kill()` process tree, sends automatic `ntfy` Priority 5 alert, and restarts with bounded exponential backoff (`2s`, `4s`, `8s`, max `5` restarts in `10 min` → `CIRCUIT_OPEN` halt to prevent crash loops).
 
-3. **`<50 ms` Regex Fast-Path Bypass Contract (`src/sushi/local_body/fastpath.py`):**
+3. **`<50 ms` Regex Fast-Path Bypass Contract (`src/sushi/body/fast_path.py`):**
    - Evaluates incoming commands **before** any LLM router call using pre-compiled `fullmatch` regexes (normalized wake prefix + trailing punctuation; compound/ambiguous prompts fall through to the planner).
    - Covers: quick status (`time`, `date`, `battery`, `system_status`, binary arithmetic), in-process `asyncio` timers, system controls (`mute`, `unmute`, `volume_up/down`, `set_volume`, `lock_screen`), static-allowlisted app launch (`open <alias>` without WMI/Start-Menu scans), and Win32 `EnumWindows` window focus.
    - Mutating fast-path actions log synchronously to SQLite `audit_log` and emit a non-blocking Windows toast notification (avoiding a blocking `3s` sleep inside the fast-path so end-to-end **p99 latency stays `< 50 ms`**).
 
 4. **Unified Execution Broker & Green / Yellow (Amber) / Red Safety Tiers:**
-   - Every Tier 0–3 tool executes exclusively through a central `ExecutionBroker` enforcing a deterministic policy table:
-     - **Tier 0 (`sushi-os-mcp`):** In-process `FastMCP` deterministic Windows OS/file/clipboard/volume/window tools.
-     - **Tier 1 (Attach-Only CDP Browser Harness):** `browser-use --cli-mcp` attaches strictly to an existing user Chrome/Edge session (`BROWSER_CDP_URL`, e.g., `http://127.0.0.1:9222` or `chrome://inspect/#remote-debugging`). If CDP is unreachable, fails fast with `BrowserCdpUnreachableError` rather than spawning a second `~300+ MB` Chromium instance.
+   - Every Tier 0–3 tool executes exclusively through the central Safety Gate (`src/sushi/body/safety.py`) and unified adapters (`src/sushi/body/os_primitives.py`, `cua_mcp.py`, `browser_harness.py`):
+     - **Tier 0 (`os_primitives.py` / `cua_mcp.py`):** Deterministic Windows OS/file/clipboard/volume/window tools (`shell=False`).
+     - **Tier 1 (CDP Browser Harness — `src/sushi/body/browser_harness.py`):** Attaches strictly to an existing user Chrome/Edge session (`BROWSER_CDP_URL`, e.g., `http://127.0.0.1:9222` or `chrome://inspect/#remote-debugging`) by default (`BrowserCdpUnreachableError` if absent), with an explicit RAM-checked `allow_bounded_headless=True` mode enforcing strict `try/finally` process-tree cleanup so browser RAM never leaks into Sushi.
      - **Tier 2 (Native Desktop UIA & Synthetic Input):** `windows-mcp` (primary UIA tree) + `cua-driver` (synthetic cursor fallback for unlabeled controls), lazy-spawned in Session 1 with `60s` idle reap.
      - **Tier 3 (Cloud Vision Fallback):** Cloud Gemini Vision (`gemini-3.8-flash`) on scaled screenshots only when Tier 1/2 fail.
    - **Safety Tiers:**

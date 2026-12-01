@@ -1,7 +1,7 @@
 # Project Sushi (`sushi`) — Implementation Progress
 
-**Current Active Phase:** Phase 1B Complete (Gates 0–6 Passed, Live Cloudflare + Tailscale Funnel + Sleep/Wake Verified) → Ready for **Phase 2 (Local Windows Body, Wake/Wispr & 4-Tier GUI Pyramid)**
-**Next Action (`NEXT`):** `Phase 2 — Inspect "D:\sushi-v1-archive" (READ-ONLY) to port <50 ms regex fast-path & 500 MB sushi_watchdog.py, then build sushi-os-mcp`
+**Current Active Phase:** Phase 2 — Local Windows Body, Wake/Wispr & 4-Tier GUI Pyramid (Gates 0–3 Complete → Ready for **Gate 4 Part A**)
+**Next Action (`NEXT`):** `Phase 2 Part A (Chat 2) — Slice 1 TDD: Execution Safety Gate (src/sushi/body/safety.py) + OS Primitives (src/sushi/body/os_primitives.py)`
 
 ---
 
@@ -39,12 +39,13 @@
 
 ---
 
-## Phase 2 — Local Windows Body, Wake/Wispr & 4-Tier GUI Pyramid (`[ ]` Pending)
-- [ ] Inspect `"D:\sushi-v1-archive"` (READ-ONLY) to cleanly port `<50 ms` regex fast-path & `sushi_watchdog.py` (capped at `500 MB`)
-- [ ] Build `sushi-os-mcp` FastMCP server + Green/Amber/Red permission gate
-- [ ] Build audio-only wake (`double-clap` + `wakewordlab` Silero VAD ONNX) & Wispr Flow hotkey + `groq`/`handy` fallback
-- [ ] Wire Tier 1 (`browser-use --cli-mcp` CDP), Tier 2 (Cua Driver + Windows-MCP UIA), Tier 3 (Cloud Gemini Vision)
-- [ ] Add Windows Interactive Session 1 Task Scheduler installer (`scripts/install_session1_task.ps1`)
+## Phase 2 — Local Windows Body, Wake/Wispr & 4-Tier GUI Pyramid (`[~]` In Progress — Gate 3 Complete)
+- [x] Gate 0 — Context boot & strictly read-only archive recon (`D:\sushi-v1-archive` whitelist + Windows Session 6/mic/CDP check)
+- [x] Gate 1 — Design Grill Rounds 1–2 (`find-docs` verified for `cua-driver`, `windows-mcp`, `browser-use --cli-mcp`, `silero-vad` ONNX)
+- [x] Gate 2 — Locked `docs/adr/006-local-windows-body-and-voice.md`, `spec.md`, `design.md`, `GLOSSARY.md`, `.env.example` (`36a5dce`)
+- [x] Gate 3 — Two-part vertical-slice `plan.md` & `tasks.md` (`speckit-analyze` + `gstack-plan-eng-review` passed; Part A Slices 1–3, Part B Slices 4–7)
+- [ ] Gate 4 Part A (Slices 1–3) — `safety.py` + `os_primitives.py`, `<50 ms` `fast_path.py`, `500 MB` `watchdog.py`
+- [ ] Gate 4 Part B (Slices 4–7) — `cua_mcp.py`, `browser_harness.py`, `clap_vad.py` + `wispr_bridge.py`, `scripts/verify_phase2.py`, `scripts/install_session1_task.ps1`
 
 ---
 

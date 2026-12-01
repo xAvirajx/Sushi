@@ -1,46 +1,67 @@
-# Phase 1B Implementation Plan — Forever-Free 24/7 Cloudflare Hybrid Relay (`SUSHI_MODE=hybrid`)
+# Phase 2 Implementation Plan — Local Windows Body, Wake/Wispr & 4-Tier GUI Pyramid
 
-**Spec & Contract Sources:** [ADR 005](docs/adr/005-cloudflare-hybrid-relay.md) · [spec.md](spec.md) · [design.md](design.md) · [constitution.md](.specify/memory/constitution.md)
-**Baseline:** Phase 1A Complete (`73 passed`, `<= 66 MB` RSS, `SUSHI_MODE=local` default)
-**Target Execution:** 5 thin vertical slices (TDD-first) executed in Gate 4.
+**Spec & Contract Sources:** [ADR 006](docs/adr/006-local-windows-body-and-voice.md) · [spec.md](spec.md) · [design.md](design.md) · [constitution.md](.specify/memory/constitution.md)
+**Baseline:** Phase 1B Complete (`88 passed`, `<= 67.43 MB` RSS, `SUSHI_MODE=local|hybrid` verified)
+**Execution Split:** **Part A (Chat 2: Slices 1–3)** and **Part B (Chat 3: Slices 4–7)**, strict Red-first TDD.
 
 ---
 
-## Architecture & Request Flow Summary
+## Architecture & Dependency DAG (Zero Cycles)
 
 ```mermaid
-flowchart LR
-    Phone["Phone PWA (Installable)"] -- "1. SUSHI_APP_SECRET cookie / WS / SSE" --> Worker["Cloudflare Worker (relay/) + D1 Free"]
-    Worker -- "2a. Awake: Origin Auth HMAC -> Tailscale Funnel" --> Laptop["FastAPI 127.0.0.1:8090 (OriginAuthMiddleware)"]
-    Worker -- "2b. Asleep: Groq STT + Gemini/Groq SSE + D1 queue" --> D1[("D1 offline_queue (<=100, 24h TTL)")]
-    Laptop -- "3. Wake-Drain Sync (30s + startup, id ASC)" --> Worker
+flowchart TD
+    Cfg["Phase 1 Core: config.py + memory.py + urgent_alerts.py + server/app.py"]
+    S1["Slice 1: body/safety.py + body/os_primitives.py"]
+    S2["Slice 2: body/fast_path.py (wired before LLM in _stream_chat_turn)"]
+    S3["Slice 3: body/watchdog.py (outer 384/500 MB tree supervisor + ntfy P5)"]
+    S4["Slice 4: body/cua_mcp.py (Windows-MCP + Cua Driver lazy adapter)"]
+    S5["Slice 5: body/browser_harness.py (attach-only CDP + bounded cleanup)"]
+    S6["Slice 6: voice/clap_vad.py + voice/wispr_bridge.py (DSP + ONNX VAD + Wispr/Groq)"]
+    S7["Slice 7: scripts/verify_phase2.py + scripts/install_session1_task.ps1"]
+
+    Cfg --> S1
+    S1 --> S2
+    S1 --> S3
+    S1 --> S4
+    S1 --> S5
+    S2 --> S6
+    S3 --> S7
+    S4 --> S7
+    S5 --> S7
+    S6 --> S7
 ```
 
 ---
 
-## Engineering Review Findings & Edge-Case Guards (Baked Into Slices)
+## `gstack-plan-eng-review` & `speckit-analyze` Findings (Baked Into Slices)
 
-1. **Raw ASGI `OriginAuthMiddleware` (Not HTTP-only `BaseHTTPMiddleware`):**
-   - Starlette's `BaseHTTPMiddleware` misses WebSocket handshakes and buffers poorly on SSE streams. `OriginAuthMiddleware` MUST be a pure ASGI middleware inspecting both `scope["type"] == "http"` (bypassing only `GET /api/health`) and `scope["type"] == "websocket"` when `config.mode == SushiMode.HYBRID`.
-   - For HTTP requests with bodies (`<= 11 MB` cap matching `/api/voice` + multipart overhead), it buffers the body once, computes `sha256_hex(body)`, verifies `X-Sushi-Origin-Timestamp` (`±60s`) and `X-Sushi-Origin-Signature`, and replays the buffered body chunks to FastAPI.
-2. **WebSocket CSWSH Through Worker + Tailscale Funnel:**
-   - When the browser opens `wss://<worker>/ws`, `Origin` is `https://<worker>`, while Tailscale Funnel sets `Host` to `<TAILSCALE_HOSTNAME>`.
-   - After `OriginAuthMiddleware` verifies the Worker HMAC signature, `is_allowed_ws_origin(...)` additionally permits `urlparse(config.relay_url).netloc` so CSWSH protection remains airtight without breaking Worker-proxied WebSockets.
-3. **Shared `_stream_chat_turn()` Helper (`POST /api/chat` + `/ws`):**
-   - Extract the LLM streaming + `MemoryStore` persistence logic from `websocket_endpoint` into one shared helper so `POST /api/chat` (SSE `text/event-stream`) and `/ws` behave identically with zero duplicated logic.
-4. **Atomic Idempotency on Flaky Wi-Fi Wake-Drain:**
-   - Add a `processed_relay_events(idempotency_key TEXT PRIMARY KEY, processed_at TEXT)` table in `MemoryStore` (`data/sushi.db`) so even if `POST /api/relay/ack` fails after local commit, the next 30s drain cycle safely skips already-committed `idempotency_key`s without duplicate execution.
-5. **100% `SUSHI_MODE=local` Isolation:**
-   - `OriginAuthMiddleware`, `RelayClient`, and `WakeDrainWorker` are instantiated **only** when `config.mode == SushiMode.HYBRID`. Default `local` mode boots with zero Cloudflare/Tailscale dependencies and zero extra RAM.
+1. **Package Layout Reconciliation (`src/sushi/body/` & `src/sushi/voice/`):**
+   - Reconciled `ADR-006`, `spec.md`, and `design.md` onto `src/sushi/body/` (`safety.py`, `os_primitives.py`, `fast_path.py`, `watchdog.py`, `cua_mcp.py`, `browser_harness.py`) and `src/sushi/voice/` (`clap_vad.py`, `wispr_bridge.py`), superseding the empty Phase 0 `src/sushi/local_body/` placeholder. Zero spec-vs-tasks drift.
+2. **Non-Blocking Async Red-Tier Gate (`SafetyGate` ↔ `MemoryStore` + PWA `/ws`):**
+   - `SafetyGate.gate_and_execute()` persists `pending_approvals` (`ttl_seconds=120`) in `MemoryStore`, broadcasts `approval_request` over `/ws` (plus optional Windows toast), and suspends via an in-memory `asyncio.Event` keyed by `request_id` (cleaned up in `finally:`) rather than busy-polling SQLite. Timeout marks the row `expired` and raises `ApprovalTimeoutError` (fail-closed `deny`).
+3. **Single Fast-Path Hook Ahead of LLM (`_stream_chat_turn()` & `wispr_bridge.py`):**
+   - `try_fast_path()` runs once before `llm_router.stream()` inside `_stream_chat_turn()` (`src/sushi/server/app.py`, serving both `/ws` and `POST /api/chat`) and inside `wispr_bridge.py` (`handle_dictated_text`). Mutating fast-path intents log synchronously to `audit_log` and trigger a non-blocking toast so p99 latency stays `< 50 ms`.
+4. **Outer-Process Watchdog Supervisor (Eliminates Self-OOM Hang):**
+   - `src/sushi/body/watchdog.py` runs as a tiny outer supervisor (`< 25 MiB` own RSS) monitoring the `sushi start` child tree every `5s`:
+     - `>= WATCHDOG_SOFT_MB` (`384 MB`): calls the idle-bridge reaper / soft-prune hook + logs `WARNING`.
+     - `>= WATCHDOG_HARD_MB` (`500 MB`) for `2` consecutive polls (`10s` hysteresis): `terminate()` → `2s` → `kill()` process tree, fires `send_urgent_alert()` (`ntfy` Priority 5), and restarts with `2s`/`4s`/`8s` backoff capped at `5` restarts in `10 min` (`CIRCUIT_OPEN` halt).
+5. **No-Leak Browser & Lazy Tier 2 Bridge Lifecycle (`0 MiB` Idle):**
+   - `browser_harness.py` defaults strictly to attach-only CDP (`BROWSER_CDP_URL=http://127.0.0.1:9222`, raising `BrowserCdpUnreachableError` if absent). Any explicit `allow_bounded_headless=True` call verifies `(current_rss + 220 MB) < WATCHDOG_HARD_MB` first and wraps execution in `try/finally` tree termination (`60s` idle reap).
+   - `cua_mcp.py` spawns `windows-mcp` / `cua-driver` lazily on first Tier 2 call and reaps after `SUSHI_BRIDGE_IDLE_TTL_S` (`60s`) idle.
+6. **Zero-PyTorch Audio Wake Stack (`~45 MiB` Total):**
+   - `clap_vad.py` uses `sounddevice` (`16 kHz` `int16`, `512`-sample frames) + `onnxruntime` (`intra_op_num_threads=1`, `inter_op_num_threads=1`, `silero_vad.onnx` `~1.8 MB`) + `numpy` — **zero `torch` or `torchaudio`**.
+   - Windows-only packages (`pycaw`, `comtypes`) carry `; sys_platform == 'win32'` markers in `pyproject.toml` so Linux `azure-eastasia` dev sync never breaks.
 
 ---
 
-## Vertical Slices Overview
+## Vertical Slices & RAM Impact Summary
 
-| Slice | Scope | Primary Files | Gate / Verification |
-| --- | --- | --- | --- |
-| **1** | Config (`SUSHI_MODE=hybrid`, `SUSHI_RELAY_*`, `TAILSCALE_HOSTNAME`) + ASGI `OriginAuthMiddleware` + `POST /api/chat` SSE + `/api/health` heartbeat | `src/sushi/core/config.py`, `src/sushi/relay/__init__.py`, `src/sushi/relay/middleware.py`, `src/sushi/server/auth.py`, `src/sushi/server/app.py` | `tests/test_hybrid_auth.py`, existing 73 `local` tests pass unchanged |
-| **2** | Cloudflare Worker TypeScript scaffold (`relay/`): D1 `schema.sql`, constant-time `SUSHI_APP_SECRET` auth, D1 edge rate limiter, Origin HMAC signer, WS/SSE/HTTP proxy, Groq STT & Gemini/Groq sleep fallback | `relay/package.json`, `relay/wrangler.toml`, `relay/schema.sql`, `relay/src/{index,auth,proxy,queue,llm}.ts` | `npm test` (Vitest + D1/fetch mocks) passes locally with zero secrets in `wrangler.toml` |
-| **3** | Laptop Wake-Drain Client & Sync Loop + SQLite `processed_relay_events` idempotency | `src/sushi/core/memory.py`, `src/sushi/relay/client.py`, `src/sushi/relay/wake_drain.py`, `src/sushi/server/app.py` | `tests/test_wake_drain.py` (strict `id ASC` FIFO, flaky-ack idempotency, exponential backoff, RAM bounds) |
-| **4** | Zero-build PWA `"Laptop Sleeping (Queued)"` banner + HTTP/SSE fallback + `scripts/start_tunnel.py` Tailscale Funnel & permanent URL QR support | `src/sushi/server/static/{index.html,app.js,styles.css}`, `scripts/start_tunnel.py` | `tests/test_pwa_hybrid.py`, `tests/test_tunnel.py` |
-| **5** | End-to-end Phase 1B verification script + deployment guide + Graphify refresh | `scripts/verify_phase1b.py`, `docs/deploy_phase1b_relay.md`, `docs/codebase-map/` | `uv run python scripts/verify_phase1b.py` exits `0` (`<= 384 MB` RSS, `ruff` + `mypy --strict` clean) |
+| Chat | Slice | Scope & Modules | Minimal `uv add` Deps | RAM Impact (Steady / Peak) |
+| --- | --- | --- | --- | --- |
+| **Part A (Chat 2)** | **1** | `config.py` Phase 2 aliases + `src/sushi/body/safety.py` + `src/sushi/body/os_primitives.py` | `pycaw comtypes` (`win32` marker) | `+4 MiB` steady |
+| **Part A (Chat 2)** | **2** | `src/sushi/body/fast_path.py` + `_stream_chat_turn()` pre-LLM hook | *(none — stdlib `re`, `asyncio`, `ctypes`)* | `+1 MiB` steady (`<50 ms` p99) |
+| **Part A (Chat 2)** | **3** | `src/sushi/body/watchdog.py` + CLI `sushi watchdog` + `ntfy` Priority 5 alert | *(none — uses existing `psutil`)* | `<25 MiB` outer supervisor; enforces `384/500 MB` |
+| **Part B (Chat 3)** | **4** | `src/sushi/body/cua_mcp.py` (Windows-MCP + Cua Driver lazy adapter via `SafetyGate`) | `mcp` (client/stdio SDK) | `0 MiB` idle / `~90 MiB` active (`60s` reap) |
+| **Part B (Chat 3)** | **5** | `src/sushi/body/browser_harness.py` (attach-only CDP + bounded headless guard) | *(uses `httpx` + `websockets` already in `uvicorn[standard]`)* | `0 MiB` idle / `~10 MiB` attach (`~220 MiB` bounded opt-in) |
+| **Part B (Chat 3)** | **6** | `src/sushi/voice/clap_vad.py` + `src/sushi/voice/wispr_bridge.py` | `numpy onnxruntime sounddevice` | `~45 MiB` steady (`1` ORT thread, `0 MiB` pill idle) |
+| **Part B (Chat 3)** | **7** | `scripts/verify_phase2.py` + `scripts/install_session1_task.ps1` + Graphify refresh | *(none)* | Total steady-state verified `<= 384 MB` |

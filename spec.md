@@ -83,28 +83,30 @@ Project Sushi is a forever-free, open-source portable personal AI agent combinin
 ## Phase 2 — Local Windows Body, Wake/Wispr & 4-Tier GUI Pyramid (`IN PROGRESS — SPEC LOCKED`)
 
 ### Functional Requirements
-1. **Archive Port Policy & Module Boundaries (`src/sushi/local_body/`):**
+1. **Archive Port Policy & Module Boundaries (`src/sushi/body/`, `src/sushi/voice/`):**
    - Strictly read-only reference against `"D:\sushi-v1-archive"`; zero wholesale copies, zero Baileys/ChromaDB/Ollama/MediaPipe, zero silent `except: pass`, and zero permanent background `tkinter` HUD thread.
-   - Modules: `fastpath.py`, `os_primitives.py`, `safety.py`, `broker.py`, `mcp_server.py` (`sushi-os-mcp`), `browser_bridge.py` (Tier 1), `uia_bridge.py` (Tier 2), `watchdog.py`, and `wake_voice.py`.
-2. **`< 50 ms` Regex Fast-Path (`src/sushi/local_body/fastpath.py`):**
-   - Evaluates **before** LLM routing using pre-compiled `fullmatch` regexes on normalized commands (compound/ambiguous queries fall through to planner).
+   - Modules (superseding Phase 0 `src/sushi/local_body/` placeholder):
+     - `src/sushi/body/`: `safety.py`, `os_primitives.py`, `fast_path.py`, `watchdog.py`, `cua_mcp.py`, `browser_harness.py`
+     - `src/sushi/voice/`: `clap_vad.py`, `wispr_bridge.py`
+2. **`< 50 ms` Regex Fast-Path (`src/sushi/body/fast_path.py`):**
+   - Evaluates **before** LLM routing (wired into `_stream_chat_turn()` and voice dictation) using pre-compiled `fullmatch` regexes on normalized commands (compound/ambiguous queries fall through to planner).
    - Supports quick status (`time`, `date`, `battery`, `system_status`, binary arithmetic), in-process `asyncio` timers, volume/mute/unmute/lock screen, static-allowlisted app launch (`open <alias>` without WMI/Start-Menu scans), and Win32 `EnumWindows` window focus.
    - Returns structured `FastPathResult(matched, intent, tier, reply, data, latency_ms)`; mutating fast-path calls log synchronously to SQLite `audit_log` and emit a non-blocking Windows toast so end-to-end **p99 latency stays `< 50 ms`**.
-3. **Watchdog & Hard `500 MB` RAM Enforcement (`src/sushi/local_body/watchdog.py`):**
-   - Polls full `sushi` process-tree RSS (including lazy Tier 1/2 child bridges and tunnel) every `5s`:
+3. **Watchdog & Hard `500 MB` RAM Enforcement (`src/sushi/body/watchdog.py`):**
+   - Outer supervisor polls full `sushi` process-tree RSS (including lazy Tier 1/2 child bridges and tunnel) every `5s`:
      - `< WATCHDOG_SOFT_MB` (`384 MB`): `HEALTHY`.
-     - `>= WATCHDOG_SOFT_MB` (`384 MB`): `SOFT_REAP` — logs `WARNING`, terminates idle Tier 1/2 bridges, runs `gc.collect()`.
+     - `>= WATCHDOG_SOFT_MB` (`384 MB`): `SOFT_REAP` — logs `WARNING`, terminates idle Tier 1/2 bridges, triggers cache/GC prune.
      - `>= WATCHDOG_HARD_MB` (`500 MB`) across `2` consecutive polls (`10s` hysteresis): `HARD_KILL_BACKOFF` — `terminate()` → `2s` wait → `kill()` process tree, fires automatic `ntfy` Priority 5 alert (`AlertDeliveryError` logged, never fatal), and restarts with bounded exponential backoff (`2s`, `4s`, `8s`, max `5` restarts in `10 min` → `CIRCUIT_OPEN` halt).
-4. **Unified Execution Broker & Green / Yellow (Amber) / Red Safety Tiers (`src/sushi/local_body/safety.py`, `broker.py`):**
-   - **Tier 0 (`sushi-os-mcp`):** In-process `FastMCP` deterministic Windows OS/file/clipboard/volume/window tools (`os_primitives.py`).
-   - **Tier 1 (`browser_bridge.py`):** Attach-only CDP via `browser-use --cli-mcp` targeting `BROWSER_CDP_URL` (`http://127.0.0.1:9222` / `chrome://inspect/#remote-debugging`); fails fast with `BrowserCdpUnreachableError` if unreachable (never spawns a `~300+ MB` Chromium fallback), reaped after `60s` idle.
-   - **Tier 2 (`uia_bridge.py`):** `windows-mcp` (primary UIA tree) + `cua-driver` (synthetic cursor fallback), lazy-spawned in Session 1 and reaped after `60s` idle.
+4. **Cua/Windows-MCP Adapter, Browser Harness & Safety Gate (`src/sushi/body/safety.py`, `os_primitives.py`, `cua_mcp.py`, `browser_harness.py`):**
+   - **Tier 0 (`os_primitives.py`):** Deterministic Windows OS/file/clipboard/volume/window tools (`shell=False`, zero silent catches).
+   - **Tier 1 (`browser_harness.py`):** Lightweight CDP connector attaching strictly to an existing Edge/Chrome debug port (`BROWSER_CDP_URL`, failing fast with `BrowserCdpUnreachableError` if unavailable) or explicit RAM-checked bounded headless session with strict `try/finally` cleanup (`60s` idle reap) so browser RAM never leaks into Sushi.
+   - **Tier 2 (`cua_mcp.py`):** Unified Cua Driver + Windows-MCP adapter routing all GUI/OS actions through `SafetyGate`, lazy-spawned in Session 1 and reaped after `60s` idle.
    - **Tier 3:** Cloud Gemini Vision (`gemini-3.8-flash`) fallback only on scaled screenshots.
    - **Safety Gate:**
      - **Green:** Read-only OS/DOM/UIA/screenshot/status/timer queries → auto-execute.
      - **Yellow / Amber:** Reversible local edits, volume, lock screen, allowlisted app launch, window focus, workspace-only non-overwrite file/folder create, safe UI click/type → logged to `audit_log` + non-blocking toast (fast-path) or `3s` abortable countdown (Tier 1/2 GUI).
      - **Red:** Shell/PowerShell/`cmd`, non-allowlisted launch, file delete/move/overwrite, credential/registry/Task Scheduler/settings edits, browser form submit/purchase/external send/password inputs, and Tier-3 Markdown edits → persists `pending_approvals` row (`120s` TTL for live desktop), pushes Phase 1A PWA `/ws` `[Approve]`/`[Deny]` card + Windows toast, and **fails closed (`ApprovalTimeoutError`)** on timeout.
-5. **Hands-Free Audio Wake & Wispr/Groq Dictation (`src/sushi/local_body/wake_voice.py`):**
+5. **Hands-Free Audio Wake & Wispr/Groq Dictation (`src/sushi/voice/clap_vad.py`, `wispr_bridge.py`):**
    - `sounddevice` (`int16`, `16 kHz` mono, `512`-sample / `32 ms` blocks) double-clap DSP trigger (`peak >= 0.35`, `>= 6x` rolling RMS, `<= 90 ms` impulse duration, `150–700 ms` inter-clap window, `2.0s` cooldown) + Silero VAD ONNX (`silero_vad.onnx`, `1` ORT thread, zero `torch`).
    - `VOICE_BACKEND=wispr|groq|handy` (`wispr` default): spawns an **ephemeral on-demand capture pill** (`0 MB` idle RAM), focuses it, and injects `WISPR_HOTKEY` (`ctrl+win+space` via Win32 `SendInput`); auto-falls back to `groq` (`whisper-large-v3`, in-memory WAV `BytesIO`, zero `ffmpeg`) if Wispr is not running or `VOICE_BACKEND=groq` is set.
 6. **Configuration & Session 1 Installer:**
