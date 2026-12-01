@@ -33,6 +33,14 @@ from sushi.body.safety import (
     SafetyGate,
     SafetyTier,
 )
+from sushi.body.watchdog import (
+    WatchdogCapExceededError,
+    WatchdogSnapshot,
+    WatchdogState,
+    WatchdogSupervisor,
+    kill_proc_tree,
+    process_tree_rss_mb,
+)
 
 __all__ = [
     "APP_ALLOWLIST",
@@ -50,11 +58,17 @@ __all__ = [
     "SafetyGate",
     "SafetyTier",
     "TimerManager",
+    "WatchdogCapExceededError",
+    "WatchdogSnapshot",
+    "WatchdogState",
+    "WatchdogSupervisor",
     "create_workspace_item",
     "focus_window_by_title",
     "get_master_volume",
+    "kill_proc_tree",
     "list_windows",
     "lock_workstation",
+    "process_tree_rss_mb",
     "read_clipboard",
     "set_master_volume",
     "set_mute",

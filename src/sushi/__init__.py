@@ -65,6 +65,22 @@ def _build_parser() -> argparse.ArgumentParser:
         default=".env",
         help="Path to .env configuration file (default: .env).",
     )
+
+    watchdog_parser = subparsers.add_parser(
+        "watchdog",
+        help="Run the outer <25 MiB process-tree watchdog supervising `sushi start`.",
+    )
+    watchdog_parser.add_argument(
+        "--env-file",
+        default=".env",
+        help="Path to .env configuration file (default: .env).",
+    )
+    watchdog_parser.add_argument(
+        "--poll-interval",
+        type=float,
+        default=5.0,
+        help="RSS polling interval in seconds (default: 5.0).",
+    )
     return parser
 
 
@@ -91,6 +107,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             f"ram_target={cfg.target_ram_mb}MB ram_cap={cfg.max_ram_mb}MB"
         )
         return 0
+
+    if args.command == "watchdog":
+        from sushi.body.watchdog import run_watchdog_cli
+
+        cfg = load_config(env_file=args.env_file)
+        return run_watchdog_cli(cfg, poll_interval_s=args.poll_interval)
 
     parser.print_help()
     return 0
