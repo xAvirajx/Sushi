@@ -35,7 +35,9 @@ from sushi.core.config import (
 )
 from sushi.core.memory import ApprovalError, ApprovalRecord, MemoryStore
 from sushi.core.router import LLMRouter, MidStreamError, RouterExhaustedError, TaskProfile
+from sushi.relay.client import RelayClient
 from sushi.relay.middleware import OriginAuthMiddleware
+from sushi.relay.wake_drain import WakeDrainWorker
 from sushi.server.auth import (
     SESSION_COOKIE_NAME,
     SESSION_TTL_SECONDS,
@@ -107,6 +109,7 @@ def create_app(
     memory: MemoryStore | None = None,
     router: LLMRouter | None = None,
     stt_client: httpx.AsyncClient | None = None,
+    relay_client: RelayClient | None = None,
     clock: Callable[[], float] | None = None,
 ) -> FastAPI:
     """Build and configure the FastAPI application for the Sushi PWA."""
@@ -114,6 +117,7 @@ def create_app(
     owns_memory = memory is None
     owns_router = router is None
     owns_stt = stt_client is None
+    owns_relay_client = relay_client is None
 
     memory_store = memory or MemoryStore(
         data_dir=config.data_dir,
@@ -125,11 +129,32 @@ def create_app(
     active_sockets: set[WebSocket] = set()
     process = psutil.Process()
 
+    active_relay_client: RelayClient | None = None
+    wake_drain_worker: WakeDrainWorker | None = None
+    if config.mode == SushiMode.HYBRID and config.relay_url:
+        active_relay_client = relay_client or RelayClient(
+            relay_url=config.relay_url,
+            relay_secret=config.relay_secret,
+            clock=clock,
+        )
+        wake_drain_worker = WakeDrainWorker(
+            client=active_relay_client,
+            memory=memory_store,
+            interval_seconds=float(config.relay_drain_interval_s),
+        )
+
     @asynccontextmanager
-    async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+    async def lifespan(fastapi_app: FastAPI) -> AsyncIterator[None]:
+        fastapi_app.state.wake_drain_worker = wake_drain_worker
+        if wake_drain_worker is not None:
+            wake_drain_worker.start()
         try:
             yield
         finally:
+            if wake_drain_worker is not None:
+                await wake_drain_worker.stop()
+            if active_relay_client is not None and owns_relay_client:
+                await active_relay_client.aclose()
             if owns_router:
                 await llm_router.aclose()
             if owns_stt:
@@ -138,6 +163,7 @@ def create_app(
                 memory_store.close()
 
     app = FastAPI(title="Sushi PWA", version="0.1.0", lifespan=lifespan)
+    app.state.wake_drain_worker = wake_drain_worker
     if config.mode == SushiMode.HYBRID:
         app.add_middleware(
             OriginAuthMiddleware,

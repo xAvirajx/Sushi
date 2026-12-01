@@ -196,6 +196,11 @@ class MemoryStore:
 
         CREATE INDEX IF NOT EXISTS idx_audit_created
             ON audit_log(created_at);
+
+        CREATE TABLE IF NOT EXISTS processed_relay_events (
+            idempotency_key TEXT PRIMARY KEY,
+            processed_at TEXT NOT NULL
+        );
         """
         with self._lock:
             self._conn.executescript(schema)
@@ -583,3 +588,80 @@ class MemoryStore:
             ).fetchone()
             assert updated is not None
             return self._row_to_approval(updated)
+
+    def is_relay_event_processed(self, idempotency_key: str) -> bool:
+        """Return True if a Worker relay event key was already committed locally."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT 1 FROM processed_relay_events WHERE idempotency_key = ?",
+                (idempotency_key,),
+            ).fetchone()
+            return row is not None
+
+    def mark_relay_event_processed(self, idempotency_key: str) -> bool:
+        """Record `idempotency_key` via INSERT OR IGNORE; return True if newly inserted."""
+        now_iso = _format_iso(self._now())
+        with self._lock:
+            cursor = self._conn.execute(
+                """
+                INSERT OR IGNORE INTO processed_relay_events(idempotency_key, processed_at)
+                VALUES (?, ?)
+                """,
+                (idempotency_key, now_iso),
+            )
+            self._conn.commit()
+            return cursor.rowcount > 0
+
+    def commit_relay_event(
+        self,
+        *,
+        idempotency_key: str,
+        session_id: str,
+        message_role: str | None = None,
+        message_content: str | None = None,
+        audit_event_type: str = "relay_event_drained",
+        audit_payload: dict[str, Any] | None = None,
+    ) -> bool:
+        """Atomically record idempotency key, optional message turn, and audit entry."""
+        now_iso = _format_iso(self._now())
+        with self._lock:
+            cursor = self._conn.execute(
+                """
+                INSERT OR IGNORE INTO processed_relay_events(idempotency_key, processed_at)
+                VALUES (?, ?)
+                """,
+                (idempotency_key, now_iso),
+            )
+            if cursor.rowcount == 0:
+                return False
+
+            stored_msg: StoredMessage | None = None
+            if message_role is not None and message_content:
+                self._ensure_session_unlocked(session_id, now_iso)
+                msg_cursor = self._conn.execute(
+                    """
+                    INSERT INTO messages(session_id, role, content, created_at)
+                    VALUES (?, ?, ?, ?)
+                    """,
+                    (session_id, message_role, message_content, now_iso),
+                )
+                stored_msg = StoredMessage(
+                    message_id=int(msg_cursor.lastrowid or 0),
+                    session_id=session_id,
+                    role=message_role,
+                    content=message_content,
+                    created_at=now_iso,
+                )
+
+            self._log_audit_unlocked(
+                audit_event_type,
+                "relay_wake_drain",
+                audit_payload or {"idempotency_key": idempotency_key},
+            )
+            self._conn.commit()
+
+            if stored_msg is not None:
+                window = self._tier1.setdefault(session_id, deque())
+                window.append(stored_msg)
+                self._prune_window(window)
+            return True
