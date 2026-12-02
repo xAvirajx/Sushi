@@ -234,8 +234,28 @@ _TIER_RANK: dict[SafetyTier, int] = {
     SafetyTier.RED: 2,
 }
 
-_PROTECTED_PREFIX_SEGMENTS = frozenset({"skills", "config", "data"})
+PROTECTED_PATH_PREFIXES: tuple[str, ...] = ("skills", "config", "data", ".git", ".ssh")
+_PROTECTED_PREFIX_SEGMENTS = frozenset(PROTECTED_PATH_PREFIXES)
 _PROTECTED_ANY_SEGMENTS = frozenset({".git", ".ssh", "skills"})
+_TIER0_FILE_MUTATION_TOOLS = frozenset(
+    {"delete_file", "overwrite_file", "move_file", "create_workspace_item"}
+)
+_TIER0_IRREVERSIBLE_TOOLS = frozenset(
+    {
+        "run_shell",
+        "powershell",
+        "cmd",
+        "delete_file",
+        "move_file",
+        "overwrite_file",
+        "edit_env",
+        "edit_credentials",
+        "edit_registry",
+        "edit_task_scheduler",
+        "edit_settings",
+        "tier3_markdown_write",
+    }
+)
 _PROTECTED_FILENAMES_NORM = frozenset(
     {
         "soul.md",
@@ -257,12 +277,7 @@ def _normalize_win_segment(segment: str) -> str:
     return base.rstrip(". ").lower()
 
 
-def is_protected_relative_path(raw_path: str) -> bool:
-    """Return True if a workspace-relative path hits protected secrets/skills/config/data."""
-    normalized = raw_path.strip().replace("\\", "/")
-    if not normalized:
-        return False
-    raw_parts = [p for p in normalized.split("/") if p and p != "."]
+def _check_protected_parts(raw_parts: list[str]) -> bool:
     if not raw_parts:
         return False
     parts = [_normalize_win_segment(p) for p in raw_parts]
@@ -274,6 +289,64 @@ def is_protected_relative_path(raw_path: str) -> bool:
         if part in _PROTECTED_ANY_SEGMENTS or part.startswith(".env"):
             return True
     return parts[-1] in _PROTECTED_FILENAMES_NORM
+
+
+def is_protected_relative_path(raw_path: str) -> bool:
+    """Return True if a workspace-relative path hits protected secrets/skills/config/data."""
+    normalized = raw_path.strip().replace("\\", "/")
+    if not normalized:
+        return False
+    raw_parts = [p for p in normalized.split("/") if p and p != "."]
+    return _check_protected_parts(raw_parts)
+
+
+def _targets_protected_prefix_or_file(raw_path: str) -> bool:
+    """Check `PROTECTED_PATH_PREFIXES` and protected filenames (leaving `..` to workspace jail)."""
+    normalized = raw_path.strip().replace("\\", "/")
+    if not normalized:
+        return False
+    raw_parts = [p for p in normalized.split("/") if p and p not in {".", ".."}]
+    return _check_protected_parts(raw_parts)
+
+
+def is_reversible_action(request: ExecutionRequest) -> bool:
+    """Return False when an execution request is destructive or irreversible."""
+    tool = request.tool_name.strip().lower()
+    tier = request.tier_level
+    args = request.args
+
+    if tier == 0:
+        if tool in _TIER0_IRREVERSIBLE_TOOLS:
+            return False
+        return not (tool == "create_workspace_item" and bool(args.get("overwrite")))
+    if tier == 1:
+        if tool in _TIER1_RED:
+            return False
+        if tool == "js" and bool(args.get("mutating", True)):
+            return False
+        if tool in _TIER1_YELLOW:
+            arg_blob = _arg_text(
+                args, "label", "selector", "field_type", "input_type", "action", "url"
+            )
+            if _matches_red_pattern(_BROWSER_RED_ARG_RE, arg_blob):
+                return False
+        return True
+    if tier == 2:
+        if tool in _TIER2_RED:
+            return False
+        if tool in _TIER2_YELLOW:
+            hotkey_norm = _normalize_hotkey(str(args.get("keys") or ""))
+            if tool == "hotkey" and hotkey_norm in _RED_HOTKEYS:
+                return False
+            arg_blob = _arg_text(
+                args, "label", "target", "control_name", "window_title", "keys", "text"
+            )
+            if _matches_red_pattern(_UIA_RED_ARG_RE, arg_blob):
+                return False
+        return True
+    if tier == 3:
+        return tool in _TIER3_GREEN
+    return False
 
 
 class SafetyGate:
@@ -463,10 +536,25 @@ class SafetyGate:
         min_tier: SafetyTier | None = None,
     ) -> ExecutionResult:
         """Enforce Green/Yellow/Red safety policy around `executor`."""
+        reversible = is_reversible_action(request)
         safety_tier = self.classify(request)
+        if not reversible:
+            safety_tier = SafetyTier.RED
         if min_tier is not None and _TIER_RANK[min_tier] > _TIER_RANK[safety_tier]:
             safety_tier = min_tier
         summary = request.summary.strip() or f"Tier {request.tier_level}: {request.tool_name}"
+
+        if (
+            request.tier_level == 0
+            and request.tool_name.strip().lower() in _TIER0_FILE_MUTATION_TOOLS
+        ):
+            for candidate_path in _all_arg_strings(request.args):
+                if _targets_protected_prefix_or_file(candidate_path):
+                    raise SafetyError(
+                        "PROTECTED_PATH_BLOCKED",
+                        f"Action '{request.tool_name}' targeting protected path "
+                        f"'{candidate_path}' is blocked.",
+                    )
 
         if safety_tier == SafetyTier.GREEN:
             output = await self._invoke_executor(executor)
@@ -475,7 +563,11 @@ class SafetyGate:
                 tier_level=request.tier_level,
                 safety_tier=SafetyTier.GREEN,
                 output=output,
-                evidence={"tool_name": request.tool_name, "source": request.source},
+                evidence={
+                    "tool_name": request.tool_name,
+                    "source": request.source,
+                    "reversible": reversible,
+                },
             )
 
         if safety_tier == SafetyTier.YELLOW:
@@ -487,6 +579,7 @@ class SafetyGate:
                     "tier_level": request.tier_level,
                     "summary": summary,
                     "args": request.args,
+                    "reversible": reversible,
                 },
             )
             await self._emit(self._on_toast, summary, SafetyTier.YELLOW)
@@ -508,7 +601,11 @@ class SafetyGate:
                 tier_level=request.tier_level,
                 safety_tier=SafetyTier.YELLOW,
                 output=output,
-                evidence={"tool_name": request.tool_name, "source": request.source},
+                evidence={
+                    "tool_name": request.tool_name,
+                    "source": request.source,
+                    "reversible": reversible,
+                },
             )
 
         # Red Tier: persist pending_approvals row, push /ws card, suspend on asyncio.Event
@@ -521,6 +618,7 @@ class SafetyGate:
                 "tier_level": request.tier_level,
                 "source": request.source,
                 "args": request.args,
+                "reversible": reversible,
             },
             ttl_seconds=ttl_seconds,
         )
@@ -575,6 +673,7 @@ class SafetyGate:
                         "tool_name": request.tool_name,
                         "request_id": record.request_id,
                         "status": resolved.status,
+                        "reversible": reversible,
                     },
                 )
             if resolved.status == "expired":

@@ -843,6 +843,18 @@ def create_app(
                         await _send_ws_json(websocket, ev)
                 except (WebSocketDisconnect, RuntimeError):
                     logger.debug("ws.turn_send_closed session_id=%s", sid)
+                except Exception as exc:
+                    logger.exception("ws.turn_failed session_id=%s", sid)
+                    with contextlib.suppress(WebSocketDisconnect, RuntimeError):
+                        await _send_ws_json(
+                            websocket,
+                            {
+                                "type": "error",
+                                "code": "turn_execution_error",
+                                "message": str(exc),
+                                "details": {"session_id": sid},
+                            },
+                        )
 
             while True:
                 raw_text = await websocket.receive_text()

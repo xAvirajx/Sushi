@@ -90,11 +90,17 @@ _FOCUS_WINDOW_RE = re.compile(
     re.IGNORECASE,
 )
 _DELETE_FILE_EXPLICIT_RE = re.compile(
-    r"^(?:delete|remove|erase)\s+(?:the\s+)?file\s+(.+)$",
+    r"^(?:(?:please|can you|could you)\s+)?"
+    r"(?:delete|remove|erase|rm)\s+"
+    r"(?:(?:the|my)\s+)?(?:workspace\s+)?file(?:\s+(?:named|called))?\s+"
+    r"(.+?)(?:\s+(?:from|in)\s+(?:(?:the|my)\s+)?workspace)?$",
     re.IGNORECASE,
 )
 _DELETE_PATH_RE = re.compile(
-    r"^(?:delete|remove|rm)\s+(?:the\s+)?(?:\"([^\"]+)\"|'([^']+)'|(\S+))$",
+    r"^(?:(?:please|can you|could you)\s+)?"
+    r"(?:delete|remove|erase|rm)\s+"
+    r"(?:the\s+)?(?:\"([^\"]+)\"|'([^']+)'|(\S+))"
+    r"(?:\s+(?:from|in)\s+(?:(?:the|my)\s+)?workspace)?$",
     re.IGNORECASE,
 )
 _RUN_SHELL_RE = re.compile(
@@ -626,7 +632,15 @@ class FastPathRouter:
         delete_target: str | None = None
         del_explicit = _DELETE_FILE_EXPLICIT_RE.fullmatch(normalized)
         if del_explicit:
-            delete_target = del_explicit.group(1).strip()
+            candidate_target = del_explicit.group(1).strip()
+            if (
+                len(candidate_target) >= 2
+                and candidate_target[0] == candidate_target[-1]
+                and candidate_target[0] in {"'", '"'}
+            ):
+                candidate_target = candidate_target[1:-1].strip()
+            if candidate_target and not _COMPOUND_AND_RE.search(candidate_target):
+                delete_target = candidate_target
         else:
             del_path = _DELETE_PATH_RE.fullmatch(normalized)
             if del_path:

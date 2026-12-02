@@ -654,5 +654,36 @@ def test_ws_delete_file_red_approval_card_deny_then_approve_and_pwa_contract(
                 assert types3["approval_resolved"]["status"] == "approved"
                 assert types3["error"]["code"] == "fastpath_execution_error"
                 assert outside_file.read_text(encoding="utf-8") == "do-not-delete"
+
+                # 4. Natural phrasing ('delete workspace file ...') also routes to RED gate
+                draft = workspace / "draft.txt"
+                draft.write_text("temp", encoding="utf-8")
+                ws.send_json(
+                    {
+                        "type": "user_message",
+                        "session_id": "del1",
+                        "text": "please delete workspace file draft.txt",
+                    }
+                )
+                req4 = ws.receive_json()
+                assert req4["type"] == "approval_request"
+                assert req4["tier"] == "red"
+                assert req4["action"] == "delete_file"
+                ws.send_json(
+                    {
+                        "type": "approval_response",
+                        "request_id": req4["request_id"],
+                        "decision": "approve",
+                    }
+                )
+                seen4: list[dict[str, object]] = [
+                    ws.receive_json(),
+                    ws.receive_json(),
+                    ws.receive_json(),
+                ]
+                by_type4 = {str(m["type"]): m for m in seen4}
+                assert by_type4["approval_resolved"]["status"] == "approved"
+                assert by_type4["assistant_done"]["provider"] == "fast_path"
+                assert not draft.exists()
     finally:
         memory.close()

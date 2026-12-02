@@ -350,3 +350,62 @@ async def test_fast_path_red_delete_and_shell_routes_through_safety_gate(tmp_pat
         assert shell_calls == [("powershell", "Get-Date")]
     finally:
         mem.close()
+
+
+async def test_fast_path_natural_workspace_delete_phrases_route_to_red_gate(
+    tmp_path: Path,
+) -> None:
+    """Natural workspace delete phrasings route through SafetyGate(RED) instead of plain chat."""
+    from sushi.body.fast_path import FastPathRouter, OSHandlers
+    from sushi.body.os_primitives import create_workspace_item
+
+    mem = _make_memory(tmp_path)
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+
+    try:
+        pushed_cards: list[dict[str, Any]] = []
+
+        async def _on_req(card: dict[str, Any]) -> None:
+            pushed_cards.append(card)
+
+        gate = SafetyGate(mem, on_approval_request=_on_req)
+        router = FastPathRouter(
+            safety_gate=gate,
+            handlers=OSHandlers(workspace_dir=workspace),
+        )
+
+        phrases = [
+            ("delete workspace file alpha.txt", "alpha.txt"),
+            ("please delete the file beta.txt from workspace", "beta.txt"),
+            ("can you erase gamma.txt", "gamma.txt"),
+            ("remove 'notes/delta.txt' from my workspace", "notes/delta.txt"),
+        ]
+        create_workspace_item("notes", kind="folder", workspace_dir=workspace)
+        for idx, (phrase, fname) in enumerate(phrases):
+            if "/" in fname:
+                folder, leaf = fname.split("/", 1)
+                create_workspace_item(leaf, kind="file", workspace_dir=workspace, folder=folder)
+            else:
+                create_workspace_item(fname, kind="file", workspace_dir=workspace)
+
+            async def _approve(target_len: int = idx + 1) -> None:
+                while len(pushed_cards) < target_len:
+                    await asyncio.sleep(0.005)
+                mem.resolve_approval(pushed_cards[-1]["request_id"], decision="approve")
+
+            task = asyncio.create_task(_approve())
+            try:
+                res = await asyncio.wait_for(
+                    router.handle(phrase, session_id="fp-nat"), timeout=1.0
+                )
+                assert res.matched is True, f"Expected fast-path match for: {phrase}"
+                await asyncio.wait_for(task, timeout=1.0)
+            finally:
+                if not task.done():
+                    task.cancel()
+            assert res.tier == SafetyTier.RED
+            assert res.intent == "delete_file"
+            assert not (workspace / fname).exists()
+    finally:
+        mem.close()

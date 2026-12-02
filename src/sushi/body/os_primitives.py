@@ -169,7 +169,10 @@ def delete_workspace_item(path_str: str, *, workspace_dir: Path) -> str:
         raise OSPrimitiveError("INVALID_NAME", "File path cannot be empty.")
 
     parts = tuple(_validate_workspace_segment(seg, "path segment") for seg in raw_parts)
-    if any(seg.lower() in _SENSITIVE_WORKSPACE_FILENAMES or seg.lower() == ".ssh" for seg in parts):
+    if parts[0].lower() in {"skills", "config", "data", ".git", ".ssh"} or any(
+        seg.lower() in _SENSITIVE_WORKSPACE_FILENAMES or seg.lower() in {".git", ".ssh"}
+        for seg in parts
+    ):
         raise OSPrimitiveError(
             "SENSITIVE_PATH",
             f"Refusing to delete protected path '{'/'.join(parts)}'.",

@@ -807,3 +807,77 @@ def test_os_primitives_run_shell_command_mocked_and_errors(
     monkeypatch.setattr(osp_mod.subprocess, "run", _timeout_run)
     with pytest.raises(osp_mod.OSPrimitiveError, match="timed out"):
         osp_mod.run_shell_command("shell", "sleep 99", workspace_dir=workspace)
+
+
+async def test_safety_gate_reversibility_audit_and_protected_path_prefixes(tmp_path: Path) -> None:
+    """SafetyGate enforces reversibility audit and blocks PROTECTED_PATH_PREFIXES before mutate."""
+    from sushi.body.safety import (
+        PROTECTED_PATH_PREFIXES,
+        ExecutionRequest,
+        SafetyError,
+        SafetyGate,
+        SafetyTier,
+        is_reversible_action,
+    )
+
+    assert {"skills", "config", "data", ".git", ".ssh"}.issubset(set(PROTECTED_PATH_PREFIXES))
+
+    assert is_reversible_action(ExecutionRequest("time", 0)) is True
+    assert is_reversible_action(ExecutionRequest("set_volume", 0, {"level": 50})) is True
+    assert is_reversible_action(ExecutionRequest("delete_file", 0, {"path": "draft.txt"})) is False
+    assert is_reversible_action(ExecutionRequest("run_shell", 0, {"command": "dir"})) is False
+    assert (
+        is_reversible_action(ExecutionRequest("click", 2, {"label": "Delete Production"})) is False
+    )
+
+    mem = _make_memory(tmp_path)
+    try:
+        cards: list[dict[str, Any]] = []
+
+        async def _on_req(card: dict[str, Any]) -> None:
+            cards.append(card)
+
+        gate = SafetyGate(mem, on_approval_request=_on_req)
+        # Reversibility check forces irreversible actions to RED
+        assert (
+            gate.classify(ExecutionRequest("delete_file", 0, {"path": "draft.txt"}))
+            == SafetyTier.RED
+        )
+
+        # Protected path prefixes MUST be blocked BEFORE mutating even if executor is supplied
+        mutated = False
+
+        def _should_never_mutate() -> str:
+            nonlocal mutated
+            mutated = True
+            return "mutated"
+
+        for protected in ("config/SOUL.md", "skills/custom.py", "data/sushi.db", ".git/HEAD"):
+            with pytest.raises(SafetyError) as exc_info:
+                await gate.gate_and_execute(
+                    ExecutionRequest("delete_file", 0, {"path": protected}),
+                    _should_never_mutate,
+                    ttl_seconds=0.5,
+                )
+            assert exc_info.value.error_code == "PROTECTED_PATH_BLOCKED"
+        assert mutated is False
+        assert cards == []
+
+        # Safe workspace-jailed delete records reversible=False in card details & evidence
+        async def _approve_next() -> None:
+            while not cards:
+                await asyncio.sleep(0.005)
+            mem.resolve_approval(cards[-1]["request_id"], decision="approve")
+
+        t = asyncio.create_task(_approve_next())
+        res = await gate.gate_and_execute(
+            ExecutionRequest("delete_file", 0, {"path": "notes/temp.txt"}),
+            lambda: "deleted",
+            ttl_seconds=1.0,
+        )
+        await t
+        assert res.ok is True
+        assert cards[0]["details"]["reversible"] is False
+        assert res.evidence["reversible"] is False
+    finally:
+        mem.close()
