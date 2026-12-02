@@ -191,6 +191,124 @@ def test_hooks_json_wiring_and_no_shell_true() -> None:
         assert "shell=True" not in source
 
 
+def test_hooks_json_wires_stop_hook_and_write_secret_guard() -> None:
+    """Stop hook runs verify_before_stop.py and PreToolUse also guards write/edit tools."""
+    data = json.loads(HOOKS_JSON.read_text(encoding="utf-8"))
+    hooks = data["hooks"]
+
+    stop_entries = hooks.get("Stop")
+    assert isinstance(stop_entries, list) and len(stop_entries) >= 1
+    stop_cmd = stop_entries[0]["hooks"][0]["command"]
+    assert stop_cmd == "uv run python ../scripts/hooks/verify_before_stop.py"
+    assert stop_entries[0]["hooks"][0]["timeout"] >= 60
+
+    agents_dir = REPO_ROOT / ".agents"
+    assert (agents_dir / "../scripts/hooks/verify_before_stop.py").resolve() == VERIFY_BEFORE_STOP
+
+    pre_matchers = [entry["matcher"] for entry in hooks["PreToolUse"]]
+    assert any("write_file" in m and "edit_file" in m for m in pre_matchers)
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"tool_name": "read_file", "tool_input": {"Path": ".git/HEAD"}},
+        {"tool_name": "read_file", "tool_input": {"Path": r".GIT\logs\HEAD"}},
+        {"tool_name": "read_file", "tool_input": {"Path": ".git/index"}},
+        {"tool_name": "read_file", "tool_input": {"Path": ".envrc"}},
+        {"tool_name": "read_file", "tool_input": {"Path": ".Env."}},
+        {"tool_name": "read_file", "tool_input": {"Path": ".ssh/config"}},
+        {"tool_name": "read_file", "tool_input": {"Path": r"C:\Users\hp\.SSH\id_ed25519"}},
+        {"tool_name": "read_file", "tool_input": {"Path": ".aws/credentials"}},
+        {"tool_name": "read_file", "tool_input": {"Path": "secrets/api_key.txt"}},
+        {"tool_name": "read_file", "tool_input": {"Path": "SECRETS/token.json"}},
+        {"tool_name": "read_file", "tool_input": {"Path": "data/sushi.db"}},
+        {"tool_name": "read_file", "tool_input": {"Path": "DATA/sushi.db-wal"}},
+        {"tool_name": "read_file", "tool_input": {"Path": "data/USER.md"}},
+        {"tool_name": "read_file", "tool_input": {"Path": "certs/client.PFX"}},
+        {"tool_name": "read_file", "tool_input": {"Path": "certs/server.P12"}},
+        {"tool_name": "read_file", "tool_input": {"Path": "secrets.JSON"}},
+        {"tool_name": "read_file", "tool_input": {"Path": ".npmrc"}},
+        {"tool_name": "read_file", "tool_input": {"Path": ".pypirc"}},
+        {"tool_name": "write_file", "tool_input": {"Path": "config/SOUL.md"}},
+        {"tool_name": "edit_file", "tool_input": {"Path": "skills/custom/SKILL.md"}},
+        {"tool_name": "write_file", "tool_input": {"Path": r"D:\sushi-v1-archive\foo.py"}},
+        {"tool_name": "run_command", "tool_input": {"CommandLine": "cat .git/HEAD"}},
+        {"tool_name": "run_command", "tool_input": {"CommandLine": "type .SSH\\config"}},
+        {
+            "tool_name": "run_command",
+            "tool_input": {"CommandLine": r"Remove-Item D:\sushi-v1-archive\x"},
+        },
+    ],
+)
+def test_block_secrets_blocks_git_dir_protected_prefixes_and_case_variants(
+    payload: dict[str, object],
+) -> None:
+    res = _run_hook(BLOCK_SECRETS, stdin_text=json.dumps(payload))
+    assert res.returncode != 0
+    assert "block_secrets:" in res.stderr
+    assert "Traceback" not in res.stderr
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"tool_name": "read_file", "tool_input": {"Path": "config/SOUL.md"}},
+        {"tool_name": "read_file", "tool_input": {"Path": "config/USER.md.template"}},
+        {
+            "tool_name": "read_file",
+            "tool_input": {"Path": ".claude/skills/vertical-slice-build/SKILL.md"},
+        },
+        {"tool_name": "read_file", "tool_input": {"Path": ".gitignore"}},
+        {"tool_name": "read_file", "tool_input": {"Path": ".github/workflows/ci.yml"}},
+        {"tool_name": "run_command", "tool_input": {"CommandLine": "git status"}},
+        {"tool_name": "run_command", "tool_input": {"CommandLine": "git diff config/SOUL.md"}},
+    ],
+)
+def test_block_secrets_preserves_safe_config_gitignore_and_skill_reads(
+    payload: dict[str, object],
+) -> None:
+    res = _run_hook(BLOCK_SECRETS, stdin_text=json.dumps(payload))
+    assert res.returncode == 0, res.stderr
+
+
+def test_fast_lint_resolves_relative_path_from_agents_hook_cwd() -> None:
+    """When invoked from .agents/, fast_lint resolves repo-relative .py paths against REPO_ROOT."""
+    env = dict(os.environ)
+    env.setdefault("NO_PROXY", "127.0.0.1,localhost")
+    rel_clean = "scripts/hooks/fast_lint.py"
+    res = subprocess.run(
+        [sys.executable, str(FAST_LINT)],
+        cwd=REPO_ROOT / ".agents",
+        input=json.dumps({"tool_name": "edit_file", "tool_input": {"Path": rel_clean}}),
+        text=True,
+        capture_output=True,
+        env=env,
+        shell=False,
+        check=False,
+    )
+    assert res.returncode == 0, res.stderr
+
+    probe_rel = ".pytest_fast_lint_probe.py"
+    probe_abs = REPO_ROOT / probe_rel
+    probe_abs.write_text("import os\n\nx = 1\n", encoding="utf-8")
+    try:
+        bad_res = subprocess.run(
+            [sys.executable, str(FAST_LINT)],
+            cwd=REPO_ROOT / ".agents",
+            input=json.dumps({"tool_name": "edit_file", "tool_input": {"Path": probe_rel}}),
+            text=True,
+            capture_output=True,
+            env=env,
+            shell=False,
+            check=False,
+        )
+        assert bad_res.returncode != 0
+        assert "F401" in (bad_res.stdout + bad_res.stderr)
+    finally:
+        probe_abs.unlink(missing_ok=True)
+
+
 def test_audit_harness_budget_passes_and_validates_skills() -> None:
     audit_script = REPO_ROOT / "scripts" / "audit_harness_budget.py"
     res = _run_hook(audit_script)
@@ -203,5 +321,8 @@ def test_audit_harness_budget_passes_and_validates_skills() -> None:
         agents_skill = REPO_ROOT / ".agents" / "skills" / skill_name / "SKILL.md"
         assert claude_skill.is_file()
         assert agents_skill.is_file()
-        assert claude_skill.read_text(encoding="utf-8") == agents_skill.read_text(encoding="utf-8")
+        text = claude_skill.read_text(encoding="utf-8")
+        assert text == agents_skill.read_text(encoding="utf-8")
+        assert "disable-model-invocation: true" in text
+        assert "don't use" in text.lower()
 

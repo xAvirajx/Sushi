@@ -5,7 +5,10 @@ from __future__ import annotations
 import json
 import re
 import sys
+from pathlib import Path
 from typing import Any
+
+REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 
 TARGET_KEYS = frozenset(
     {
@@ -25,38 +28,94 @@ TARGET_KEYS = frozenset(
     }
 )
 
+MUTATING_TOOLS = frozenset(
+    {
+        "write_file",
+        "edit_file",
+        "replace_file_content",
+        "multi_replace_file_content",
+    }
+)
+PROTECTED_ROOT_WRITE_PREFIXES = frozenset({"skills", "config", "data"})
+
 ALLOWED_DOTENV_NAMES = frozenset({".env.example"})
 
 DOTENV_RE = re.compile(
-    r"(?:^|[\s\"'`=;,/\\({\[])(\.env(?:\.[A-Za-z0-9_-]+)*)(?=$|[\s\"'`;,:/\\)}\]])",
+    r"(?:^|[\s\"'`=;,/\\({\[])(\.env(?:rc|\.[A-Za-z0-9_.-]+)?\.?)(?=$|[\s\"'`;,:/\\)}\]])",
     re.IGNORECASE,
 )
 SENSITIVE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
-        ".git/config",
-        re.compile(r"(?:^|[\s\"'`=;,/\\])\.git[/\\]config(?=$|[\s\"'`;,:/\\])", re.IGNORECASE),
+        ".git/ internals",
+        re.compile(r"(?:^|[\s\"'`=;,/\\({\[])\.git(?:[/\\]|$)", re.IGNORECASE),
+    ),
+    (
+        ".ssh/ directory",
+        re.compile(r"(?:^|[\s\"'`=;,/\\({\[])\.ssh(?:[/\\]|$)", re.IGNORECASE),
+    ),
+    (
+        ".aws/ directory",
+        re.compile(r"(?:^|[\s\"'`=;,/\\({\[])\.aws(?:[/\\]|$)", re.IGNORECASE),
+    ),
+    (
+        "secrets/ directory",
+        re.compile(r"(?:^|[\s\"'`=;,/\\({\[])secrets[/\\]", re.IGNORECASE),
+    ),
+    (
+        "runtime SQLite DB (sushi.db*)",
+        re.compile(
+            r"(?:^|[\s\"'`=;,/\\({\[])sushi\.db(?:-(?:wal|shm|journal))?(?=$|[\s\"'`;,:/\\)}\]])",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "runtime user profile (data/USER.md)",
+        re.compile(
+            r"(?:^|[\s\"'`=;,/\\({\[])data[/\\]user\.md(?=$|[\s\"'`;,:/\\)}\]])",
+            re.IGNORECASE,
+        ),
     ),
     (
         "SSH private key",
         re.compile(
-            r"(?:^|[\s\"'`=;,/\\])id_(?:rsa|ed25519|ecdsa|dsa)(?:\.ppk)?(?=$|[\s\"'`;,:/\\])",
+            r"(?:^|[\s\"'`=;,/\\])id_(?:rsa|ed25519|ecdsa|dsa)(?:\.(?:ppk|pem|key))?(?=$|[\s\"'`;,:/\\])",
             re.IGNORECASE,
         ),
     ),
     (
-        "private key/certificate file (.pem/.key)",
+        "private key/certificate file",
         re.compile(
-            r"(?:^|[\s\"'`=;,/\\])[^\s\"'`;,/\\]+\.(?:pem|key)(?=$|[\s\"'`;,:/\\])",
+            r"(?:^|[\s\"'`=;,/\\])[^\s\"'`;,/\\]+\.(?:pem|key|p12|pfx|jks|kdbx)(?=$|[\s\"'`;,:/\\])",
             re.IGNORECASE,
         ),
     ),
     (
-        "credentials.json",
+        "credentials/secrets file",
         re.compile(
-            r"(?:^|[\s\"'`=;,/\\])credentials\.json(?=$|[\s\"'`;,:/\\])",
+            r"(?:^|[\s\"'`=;,/\\])(?:credentials|secrets?|tokens?|auth)\.json(?=$|[\s\"'`;,:/\\])",
             re.IGNORECASE,
         ),
     ),
+    (
+        "service account JSON",
+        re.compile(
+            r"(?:^|[\s\"'`=;,/\\])service[-_]?account[^\s\"'`;,/\\]*\.json(?=$|[\s\"'`;,:/\\])",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "package/netrc credential file",
+        re.compile(
+            r"(?:^|[\s\"'`=;,/\\])(?:\.(?:npmrc|pypirc|netrc)|_netrc)(?=$|[\s\"'`;,:/\\])",
+            re.IGNORECASE,
+        ),
+    ),
+)
+_ARCHIVE_RE = re.compile(r"sushi-v1-archive", re.IGNORECASE)
+_DESTRUCTIVE_CMD_RE = re.compile(
+    r"(?:^|[\s;|&])(?:rm|del|erase|rmdir|rd|mv|move|ren|rename|"
+    r"remove-item|move-item|rename-item|set-content|add-content|out-file|clear-content)\b",
+    re.IGNORECASE,
 )
 
 
@@ -81,7 +140,22 @@ def _collect_strings(obj: Any, *, key_hint: str = "") -> tuple[list[str], list[s
     return targeted, all_strs
 
 
-def _find_secret_violation(text: str) -> str | None:
+def _normalize_repo_rel_parts(raw_path: str) -> tuple[str, ...]:
+    cleaned = raw_path.strip().replace("\\", "/")
+    if not cleaned:
+        return ()
+    try:
+        cand = Path(raw_path.strip())
+        if cand.is_absolute():
+            rel = cand.resolve(strict=False).relative_to(REPO_ROOT.resolve(strict=False))
+            return tuple(p.lower() for p in rel.parts)
+    except (ValueError, OSError):
+        pass
+    parts = [p.lower() for p in cleaned.split("/") if p and p != "."]
+    return tuple(parts)
+
+
+def _find_secret_violation(text: str, *, tool_name: str = "") -> str | None:
     """Return a short violation reason if *text* references a blocked secret, else None."""
     for match in DOTENV_RE.finditer(text):
         token = match.group(1)
@@ -91,6 +165,20 @@ def _find_secret_violation(text: str) -> str | None:
     for label, pattern in SENSITIVE_PATTERNS:
         if pattern.search(text):
             return label
+
+    tool_low = tool_name.strip().lower()
+    if tool_low in MUTATING_TOOLS:
+        if _ARCHIVE_RE.search(text):
+            return "read-only archive 'sushi-v1-archive'"
+        parts = _normalize_repo_rel_parts(text)
+        if parts and parts[0] in PROTECTED_ROOT_WRITE_PREFIXES:
+            return f"protected prefix '{parts[0]}/'"
+    elif (
+        tool_low == "run_command"
+        and _ARCHIVE_RE.search(text)
+        and _DESTRUCTIVE_CMD_RE.search(text)
+    ):
+        return "destructive access to read-only archive 'sushi-v1-archive'"
 
     return None
 
@@ -112,11 +200,12 @@ def main() -> int:
         print("block_secrets: expected JSON object on stdin; failing closed.", file=sys.stderr)
         return 2
 
+    tool_name = str(payload.get("tool_name") or payload.get("tool") or "")
     targeted, all_strs = _collect_strings(payload)
     candidates = targeted if targeted else all_strs
 
     for text in candidates:
-        violation = _find_secret_violation(text)
+        violation = _find_secret_violation(text, tool_name=tool_name)
         if violation is not None:
             print(
                 f"block_secrets: blocked tool access referencing {violation}.",

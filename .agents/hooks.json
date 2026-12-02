@@ -10,6 +10,16 @@
             "timeout": 5
           }
         ]
+      },
+      {
+        "matcher": "write_file|edit_file|replace_file_content|multi_replace_file_content",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "uv run python ../scripts/hooks/block_secrets.py",
+            "timeout": 5
+          }
+        ]
       }
     ],
     "PostToolUse": [
@@ -20,6 +30,17 @@
             "type": "command",
             "command": "uv run python ../scripts/hooks/fast_lint.py",
             "timeout": 15
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "uv run python ../scripts/hooks/verify_before_stop.py",
+            "timeout": 120
           }
         ]
       }

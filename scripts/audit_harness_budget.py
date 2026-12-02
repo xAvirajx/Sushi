@@ -91,8 +91,13 @@ def main() -> int:
                     f"{rel}: description is {len(desc)} chars (must be < {DESCRIPTION_MAX_CHARS})."
                 )
 
-            if name in WORKFLOW_SKILLS and fields.get("disable-model-invocation") != "true":
-                errors.append(f"{rel}: workflow skill must set disable-model-invocation: true.")
+            if name in WORKFLOW_SKILLS:
+                if fields.get("disable-model-invocation") != "true":
+                    errors.append(f"{rel}: workflow skill must set disable-model-invocation: true.")
+                if "don't use" not in desc.lower():
+                    errors.append(
+                        f'{rel}: workflow skill description needs a "Don\'t use..." trigger.'
+                    )
 
             if name == "vertical-slice-build" and not body.lower().startswith("vertical slice"):
                 errors.append(f"{rel}: body must lead with 'vertical slice'.")

@@ -58,13 +58,17 @@ def main() -> int:
         return 0
 
     target = Path(file_str)
+    repo_root = Path(__file__).resolve().parent.parent.parent
+    if not target.is_file() and not target.is_absolute():
+        repo_candidate = repo_root / target
+        if repo_candidate.is_file():
+            target = repo_candidate
     if target.suffix.lower() != ".py":
         return 0
     if not target.is_file():
         return 0
 
     uv_bin = shutil.which("uv") or "uv"
-    repo_root = Path(__file__).resolve().parent.parent.parent
     proc = subprocess.run(
         [uv_bin, "run", "ruff", "check", str(target)],
         cwd=repo_root,
