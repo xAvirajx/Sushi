@@ -1,7 +1,7 @@
 # Project Sushi (`sushi`) — Implementation Progress
 
-**Current Active Phase:** Phase 5 (`[x]` Gate 4A & Gate 4B Complete — `v1.0.0` Ready for `git push origin main` → Gate 5 ACR / Closure)
-**Next Action (`NEXT`):** `Push main (git push origin main) -> Phase 5 Gate 5 (ACR) & Gate 6 (Closure)`
+**Current Active Phase:** Phases 0–5 COMPLETE (`[x]` Gate 6 Closure — `v1.0.0` Ready for `git push origin main` & optional `v1.0.0` tag)
+**Next Action (`NEXT`):** `Manual git push origin main (and optional git tag v1.0.0) in normal Windows PowerShell`
 
 ---
 
@@ -106,8 +106,10 @@
 
 ---
 
-## Phase 5 — Headless Batch Pipeline, Hygiene Cadence, `AgySdkBackend` Gate & `v1.0.0` Polish (`[~]` Gate 4A & Gate 4B Complete)
+## Phase 5 — Headless Batch Pipeline, Hygiene Cadence, `AgySdkBackend` Gate & `v1.0.0` Polish (`[x]` Complete — Gates 0–6)
 - [x] Gate 0–3 (`d5d2627`) — Context Boot, Design Grill, locked `docs/adr/009-headless-batch-pipeline-and-hygiene.md` & ADR-007 Phase 5 addendum, vertical-slice `plan.md` & `tasks.md`.
 - [x] Gate 4A (Slices 1–2, `e889ead`, `b1867b1`, `2ffdc3b`) — Bounded headless batch runner (`src/sushi/bridge/batch.py`, `prompts/batch_manifest.schema.json`, `prompts/batch/default_target.md`, `sushi batch` CLI with 1-target dry-run default), `/schedule` PR-only hygiene templates (`prompts/hygiene/*.md`), `docs/lessons_archive.md`, and `scripts/audit_harness_budget.py` `<= 200`-line `lessons.md` + stale-worktree enforcement.
 - [x] Gate 4B Slice 3 (`11b0209`) — Opt-in `AgySdkBackend` (`src/sushi/bridge/sdk_backend.py`) behind `AntigravityBackend` (`SUSHI_AGY_BACKEND=cli|sdk`, `[project.optional-dependencies] agy-sdk = ["google-antigravity>=0.1.24"]`) with canonical pre-tool path-jail + `SafetyGate` hook and `scripts/benchmark_agy_sdk.py`. Live isolated benchmark of `google-antigravity==0.1.24` measured `+42.95 MB` idle RSS delta on import (`37.33 MB -> 80.27 MB`, `1.95 s` import, `40.8 MiB` wheel) vs. `AgyCliBackend` (`0.00 MB` idle, `37.62 MB` peak), tripping `SDK_RSS_GATE_FAILED` (`> 20 MB` idle delta) and permanently locking `AgyCliBackend` (`SUSHI_AGY_BACKEND=cli`) as default in `docs/adr/007-verification-loop-and-antigravity-bridge.md`.
 - [x] Gate 4B Slice 4 — Stdlib `scripts/agentshield_audit.py`, `scripts/verify_phase5.py` (`--live`, `--live-sdk-bench`, `--skip-suite`, `NO_PROXY`, `trust_env=False`, `>= 85%` cov, `< 50 ms` fast-path, `<= 384 MB` live RSS, 1-target batch dry-run with zero soft-denials), MIT `LICENSE`, `README.md` v1.0.0 alignment, `pyproject.toml` `version = "1.0.0"`, and refreshed Graphify map.
+- [x] Gate 5 (ACR) — Hardened `BatchRunner` worktree parent-directory pruning and `monkeypatch.context()` scoping in `test_phase5_verification.py` (`audit_harness_budget.py` clean).
+- [x] Gate 6 (Live Verification & Final Handoff) — Final baseline verified (`379 passed in 136.35s`, `88%` coverage `>= 85%`, `ruff` + `mypy --strict` + `audit_harness_budget.py` + `agentshield_audit.py` clean, `0.041 ms` p50 / `1.436 ms` p99 fast-path `< 50 ms`, `66.22 MB` live RSS `<= 384 MB`, 1-target batch dry-run PASSED with 0 soft-denials & clean worktree, `AgyCliBackend` locked as `SUSHI_AGY_BACKEND=cli` default); **Project Sushi `v1.0.0` (Phases 0–5) COMPLETE.**
