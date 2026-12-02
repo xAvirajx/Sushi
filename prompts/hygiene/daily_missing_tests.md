@@ -1,0 +1,1 @@
+On a fresh `hygiene/<date>-missing-tests` PR branch (never push directly to `main`), find uncovered branches in `src/sushi/` via `pytest --cov=sushi` and open a PR adding minimal regression tests without weakening existing gates.

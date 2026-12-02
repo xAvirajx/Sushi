@@ -1,0 +1,1 @@
+On a fresh `hygiene/<date>-weekly-retro` PR branch (never push directly to `main`), run `scripts/audit_harness_budget.py`, archive resolved entries from `lessons.md` into `docs/lessons_archive.md` to stay `<= 200` lines / `<= 25 KB`, and propose harness ablation cuts.
