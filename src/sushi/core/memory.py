@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import re
@@ -24,6 +25,9 @@ MAX_TIER1_TURNS = 20
 MAX_TIER1_CHARS = 6000
 MAX_CONTEXT_CHARS = 12_000
 DEFAULT_APPROVAL_TTL_SECONDS = 600
+MAX_TRACE_ENTRY_CHARS = 600
+MAX_KNOWLEDGE_NOTE_CHARS = 800
+MAX_KNOWLEDGE_NOTES = 500
 
 CORE_INVARIANTS = (
     "## Core Invariants\n"
@@ -82,6 +86,95 @@ class ApprovalRecord:
     created_at: str
     expires_at: str
     resolved_at: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class KnowledgeNote:
+    """Evidence-gated, deduplicated compiled knowledge entry."""
+
+    note_id: int
+    topic: str
+    content: str
+    evidence_ref: str
+    content_hash: str
+    created_at: str
+    updated_at: str
+
+
+def compact_tool_output(raw_text: str, *, max_chars: int = MAX_TRACE_ENTRY_CHARS) -> str:
+    """Bound verbose tool/stdout logs using head+tail compaction without losing outcome lines."""
+    if max_chars <= 0:
+        return ""
+    lines = [line.rstrip() for line in raw_text.splitlines() if line.strip()]
+    cleaned = "\n".join(lines).strip()
+    if len(cleaned) <= max_chars:
+        return cleaned
+    if max_chars < 64:
+        return cleaned[:max_chars]
+
+    # Reserve room for marker; keep ~60% head, ~40% tail so error/final lines survive
+    marker_tpl = "\n...[compacted {n} chars]...\n"
+    reserve = len(marker_tpl.format(n=len(cleaned)))
+    body_budget = max(16, max_chars - reserve)
+    head_len = max(8, (body_budget * 3) // 5)
+    tail_len = max(8, body_budget - head_len)
+    omitted = max(0, len(cleaned) - head_len - tail_len)
+    compacted = f"{cleaned[:head_len]}{marker_tpl.format(n=omitted)}{cleaned[-tail_len:]}"
+    return compacted[:max_chars]
+
+
+def compact_retry_traces(
+    turns: Sequence[StoredMessage],
+    *,
+    max_entry_chars: int = MAX_TRACE_ENTRY_CHARS,
+) -> list[StoredMessage]:
+    """Collapse older retry/tool traces while keeping the latest trace and user turns intact."""
+    if not turns:
+        return []
+
+    last_tool_idx = -1
+    for idx, turn in enumerate(turns):
+        if turn.role == "tool":
+            last_tool_idx = idx
+
+    compacted: list[StoredMessage] = []
+    suppressed_retries = 0
+    for idx, turn in enumerate(turns):
+        is_older_tool = turn.role == "tool" and idx < last_tool_idx
+        is_retry_chatter = (
+            turn.role == "assistant"
+            and idx < last_tool_idx
+            and "retry" in turn.content.lower()
+        )
+        if is_older_tool or is_retry_chatter:
+            suppressed_retries += 1
+            continue
+
+        if suppressed_retries > 0:
+            compacted.append(
+                StoredMessage(
+                    role="tool",
+                    content=f"[compacted {suppressed_retries} earlier retry/tool trace(s)]",
+                    created_at=turn.created_at,
+                    session_id=turn.session_id,
+                )
+            )
+            suppressed_retries = 0
+
+        if turn.role == "tool":
+            bounded = compact_tool_output(turn.content, max_chars=max_entry_chars)
+            compacted.append(
+                StoredMessage(
+                    message_id=turn.message_id,
+                    session_id=turn.session_id,
+                    role="user",
+                    content=f"[tool_output] {bounded}",
+                    created_at=turn.created_at,
+                )
+            )
+        else:
+            compacted.append(turn)
+    return compacted
 
 
 @dataclass(frozen=True, slots=True)
@@ -254,6 +347,43 @@ class MemoryStore:
 
         CREATE INDEX IF NOT EXISTS idx_verification_runs_session_created
             ON verification_runs(session_id, created_at);
+
+        CREATE TABLE IF NOT EXISTS knowledge_notes (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            topic TEXT NOT NULL,
+            content TEXT NOT NULL,
+            evidence_ref TEXT NOT NULL,
+            content_hash TEXT NOT NULL UNIQUE,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_knowledge_notes_updated
+            ON knowledge_notes(updated_at);
+
+        CREATE VIRTUAL TABLE IF NOT EXISTS knowledge_notes_fts USING fts5(
+            topic,
+            content,
+            content='knowledge_notes',
+            content_rowid='id'
+        );
+
+        CREATE TRIGGER IF NOT EXISTS knowledge_notes_ai AFTER INSERT ON knowledge_notes BEGIN
+            INSERT INTO knowledge_notes_fts(rowid, topic, content)
+            VALUES (new.id, new.topic, new.content);
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS knowledge_notes_ad AFTER DELETE ON knowledge_notes BEGIN
+            INSERT INTO knowledge_notes_fts(knowledge_notes_fts, rowid, topic, content)
+            VALUES ('delete', old.id, old.topic, old.content);
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS knowledge_notes_au AFTER UPDATE ON knowledge_notes BEGIN
+            INSERT INTO knowledge_notes_fts(knowledge_notes_fts, rowid, topic, content)
+            VALUES ('delete', old.id, old.topic, old.content);
+            INSERT INTO knowledge_notes_fts(rowid, topic, content)
+            VALUES (new.id, new.topic, new.content);
+        END;
         """
         with self._lock:
             self._conn.executescript(schema)
@@ -291,7 +421,9 @@ class MemoryStore:
                 message_id=int(cursor.lastrowid or 0),
                 session_id=session_id,
                 role=role,
-                content=content,
+                content=(
+                    compact_tool_output(content) if role == "tool" else content
+                ),
                 created_at=now_iso,
             )
             window = self._tier1.setdefault(session_id, deque())
@@ -323,12 +455,18 @@ class MemoryStore:
                 ).fetchall()
                 window: deque[StoredMessage] = deque()
                 for row in reversed(rows):
+                    raw_role = str(row["role"])
+                    raw_content = str(row["content"])
                     window.append(
                         StoredMessage(
                             message_id=int(row["id"]),
                             session_id=str(row["session_id"]),
-                            role=str(row["role"]),
-                            content=str(row["content"]),
+                            role=raw_role,
+                            content=(
+                                compact_tool_output(raw_content)
+                                if raw_role == "tool"
+                                else raw_content
+                            ),
                             created_at=str(row["created_at"]),
                         )
                     )
@@ -374,6 +512,108 @@ class MemoryStore:
             for row in rows
         ]
 
+    def add_knowledge_note(
+        self,
+        *,
+        topic: str,
+        content: str,
+        evidence_ref: str,
+    ) -> KnowledgeNote:
+        """Persist an evidence-gated, deduplicated knowledge note within bounded capacity."""
+        clean_topic = topic.strip()
+        clean_evidence = evidence_ref.strip()
+        clean_content = compact_tool_output(content, max_chars=MAX_KNOWLEDGE_NOTE_CHARS)
+        if not clean_topic or not clean_content:
+            raise MemoryErrorBase("Knowledge note topic and content cannot be empty.")
+        if not clean_evidence:
+            raise MemoryErrorBase(
+                "Knowledge note rejected: non-empty evidence_ref is required (evidence-gated)."
+            )
+
+        digest_src = f"{clean_topic.lower()}\n{clean_content}".encode()
+        content_hash = hashlib.sha256(digest_src).hexdigest()
+        now_iso = _format_iso(self._now())
+
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO knowledge_notes(
+                    topic, content, evidence_ref, content_hash, created_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(content_hash) DO UPDATE SET
+                    evidence_ref = excluded.evidence_ref,
+                    updated_at = excluded.updated_at
+                """,
+                (clean_topic, clean_content, clean_evidence, content_hash, now_iso, now_iso),
+            )
+            count_row = self._conn.execute("SELECT COUNT(*) FROM knowledge_notes").fetchone()
+            total = int(count_row[0]) if count_row is not None else 0
+            if total > MAX_KNOWLEDGE_NOTES:
+                excess = total - MAX_KNOWLEDGE_NOTES
+                self._conn.execute(
+                    """
+                    DELETE FROM knowledge_notes
+                    WHERE id IN (
+                        SELECT id FROM knowledge_notes
+                        ORDER BY updated_at ASC, id ASC
+                        LIMIT ?
+                    )
+                    """,
+                    (excess,),
+                )
+            self._conn.commit()
+            row = self._conn.execute(
+                "SELECT * FROM knowledge_notes WHERE content_hash = ?",
+                (content_hash,),
+            ).fetchone()
+            assert row is not None
+            return KnowledgeNote(
+                note_id=int(row["id"]),
+                topic=str(row["topic"]),
+                content=str(row["content"]),
+                evidence_ref=str(row["evidence_ref"]),
+                content_hash=str(row["content_hash"]),
+                created_at=str(row["created_at"]),
+                updated_at=str(row["updated_at"]),
+            )
+
+    def recall_knowledge(self, query: str, *, limit: int = 5) -> list[KnowledgeNote]:
+        """Search compiled knowledge notes via FTS5 BM25 ranking."""
+        fts_query = _sanitize_fts_query(query)
+        if not fts_query or limit <= 0:
+            return []
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT k.*
+                FROM knowledge_notes_fts f
+                JOIN knowledge_notes k ON k.id = f.rowid
+                WHERE knowledge_notes_fts MATCH ?
+                ORDER BY bm25(knowledge_notes_fts) ASC
+                LIMIT ?
+                """,
+                (fts_query, limit),
+            ).fetchall()
+        return [
+            KnowledgeNote(
+                note_id=int(row["id"]),
+                topic=str(row["topic"]),
+                content=str(row["content"]),
+                evidence_ref=str(row["evidence_ref"]),
+                content_hash=str(row["content_hash"]),
+                created_at=str(row["created_at"]),
+                updated_at=str(row["updated_at"]),
+            )
+            for row in rows
+        ]
+
+    def count_knowledge_notes(self) -> int:
+        """Return total persisted compiled knowledge note rows."""
+        with self._lock:
+            row = self._conn.execute("SELECT COUNT(*) FROM knowledge_notes").fetchone()
+            return int(row[0]) if row is not None else 0
+
     def _read_tier3_text(self) -> tuple[str, str]:
         soul_path = self._config_dir / "SOUL.md"
         user_path = self._data_dir / "USER.md"
@@ -406,11 +646,17 @@ class MemoryStore:
         *,
         user_md: str,
         recalled: Sequence[StoredMessage],
+        knowledge_hits: Sequence[KnowledgeNote],
         dynamic_state: Mapping[str, Any] | str | None,
     ) -> str:
         sections: list[str] = [f"timestamp: {_format_iso(self._now())}"]
         if user_md:
             sections.append(user_md)
+        if knowledge_hits:
+            k_lines = [
+                f"- [{k.topic} | {k.evidence_ref}] {k.content}" for k in knowledge_hits
+            ]
+            sections.append("## Compiled Knowledge\n" + "\n".join(k_lines))
         if recalled:
             recall_lines = [f"- [{m.session_id}/{m.role}] {m.content}" for m in recalled]
             sections.append("## Recalled Memory\n" + "\n".join(recall_lines))
@@ -441,6 +687,7 @@ class MemoryStore:
         )
         if not recalled:
             recalled = self.recall(query, limit=recall_limit)
+        knowledge_hits = self.recall_knowledge(query, limit=recall_limit)
 
         static_prefix = self.build_static_prefix(tool_declarations=tool_declarations)
         static_budget = max(0, min(len(static_prefix), max(max_chars // 2, max_chars - 4000)))
@@ -456,6 +703,7 @@ class MemoryStore:
         dynamic_text = self._build_dynamic_context(
             user_md=user_md,
             recalled=recalled,
+            knowledge_hits=knowledge_hits,
             dynamic_state=dynamic_state,
         )
         context_cap = max(max_chars // 2, max_chars - 4000)
@@ -464,7 +712,7 @@ class MemoryStore:
             dynamic_text = dynamic_text[:dynamic_budget]
         used_chars += len(dynamic_text)
 
-        tier1_turns = self.get_tier1_window(session_id)
+        tier1_turns = compact_retry_traces(self.get_tier1_window(session_id))
         selected_turns: list[ChatMessage] = []
         for turn in reversed(tier1_turns):
             turn_len = len(turn.content)

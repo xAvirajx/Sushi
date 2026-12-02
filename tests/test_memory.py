@@ -262,3 +262,106 @@ def test_prompt_cache_static_prefix_byte_identical_across_turns(tmp_path: Path) 
         assert "Open browser on port 9222" in msgs_turn2[-1].content
     finally:
         store.close()
+
+
+def test_context_compaction_bounds_verbose_tool_and_retry_traces(tmp_path: Path) -> None:
+    """Verbose tool outputs and repeated retry traces compact cleanly within prompt budget."""
+    from sushi.core.memory import MAX_TRACE_ENTRY_CHARS, compact_tool_output
+
+    store, _cfg_dir, _data_dir = _setup_store(tmp_path)
+    try:
+        huge_output = "LINE_HEAD\n" + ("verbose dom/tool log line\n" * 200) + "FINAL_RESULT_OK"
+        compacted = compact_tool_output(huge_output)
+        assert len(compacted) <= MAX_TRACE_ENTRY_CHARS
+        assert "LINE_HEAD" in compacted
+        assert "FINAL_RESULT_OK" in compacted
+        assert "compacted" in compacted.lower()
+
+        # Simulate multi-retry accumulation + verbose tool traces in a session
+        store.add_message("retry-sess", "user", "Run check")
+        for attempt in range(1, 5):
+            store.add_message(
+                "retry-sess",
+                "tool",
+                f"[retry attempt {attempt}] " + ("traceback noise " * 80) + f"end-{attempt}",
+            )
+            store.add_message(
+                "retry-sess",
+                "assistant",
+                f"Attempt {attempt} failed, retrying...",
+            )
+        store.add_message("retry-sess", "user", "What happened?")
+
+        msgs = store.build_prompt_context(
+            session_id="retry-sess",
+            query="What happened?",
+            max_chars=4500,
+        )
+        total_chars = sum(len(m.content) for m in msgs)
+        assert total_chars <= 4500
+        joined = "\n".join(m.content for m in msgs)
+        # Latest retry and user query remain while earlier retries are compacted
+        assert "What happened?" in msgs[-1].content
+        assert "end-4" in joined
+        assert "end-1" not in joined
+        assert "end-2" not in joined
+        assert "end-3" not in joined
+        assert "earlier retry/tool trace" in joined
+        assert joined.count("traceback noise") <= 40
+    finally:
+        store.close()
+
+
+def test_compiled_knowledge_tier_is_evidence_gated_deduplicated_and_bounded(
+    tmp_path: Path,
+) -> None:
+    """Compiled knowledge notes require evidence, deduplicate, cap storage, and recall via FTS5."""
+    from sushi.core.memory import MAX_KNOWLEDGE_NOTES, MemoryErrorBase
+
+    store, _cfg_dir, _data_dir = _setup_store(tmp_path)
+    try:
+        # 1. Missing evidence must fail closed (evidence-gated)
+        with pytest.raises(MemoryErrorBase, match="evidence"):
+            store.add_knowledge_note(
+                topic="deploy",
+                content="Always run verify_phase3.py before commit.",
+                evidence_ref="",
+            )
+
+        # 2. Valid evidence-backed note persists and deduplicates on identical topic+content
+        note1 = store.add_knowledge_note(
+            topic="deploy",
+            content="Always run verify_phase3.py before commit.",
+            evidence_ref="verify_phase3.py:exit=0",
+        )
+        note2 = store.add_knowledge_note(
+            topic="deploy",
+            content="Always run verify_phase3.py before commit.",
+            evidence_ref="verify_phase3.py:exit=0#run2",
+        )
+        assert note1.content_hash == note2.content_hash
+        assert store.count_knowledge_notes() == 1
+
+        # 3. FTS5 recall returns relevant compiled knowledge and injects into trailing context
+        hits = store.recall_knowledge("verify_phase3 commit")
+        assert len(hits) == 1
+        assert "verify_phase3.py" in hits[0].content
+
+        store.add_message("k1", "user", "How should we verify before commit?")
+        msgs = store.build_prompt_context(
+            session_id="k1",
+            query="verify commit",
+        )
+        assert "verify_phase3.py" not in msgs[0].content  # Static prefix stays pure
+        assert "verify_phase3.py" in "\n".join(m.content for m in msgs[1:])
+
+        # 4. Bounded storage cap prevents unbounded SQLite growth
+        for idx in range(MAX_KNOWLEDGE_NOTES + 15):
+            store.add_knowledge_note(
+                topic=f"topic-{idx}",
+                content=f"Verified fact number {idx}",
+                evidence_ref=f"test-run-{idx}",
+            )
+        assert store.count_knowledge_notes() <= MAX_KNOWLEDGE_NOTES
+    finally:
+        store.close()
