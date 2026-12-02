@@ -1223,6 +1223,7 @@ async def test_agy_stream_bounds_summary_events_and_cancels_sibling_pump_on_over
 
 async def test_bridge_lock_timeout_race_aclose_order_and_backend_headroom_serialization(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Lock timeout never leaks lock, aclose stops new delegates, and direct executes serialize."""
     workspace = tmp_path / "repo"
@@ -1251,17 +1252,27 @@ async def test_bridge_lock_timeout_race_aclose_order_and_backend_headroom_serial
         lock_timeout_s=0.05,
     )
 
-    # 1. Force same-tick lock acquisition race during timeout; lock must not remain wedged
-    await bridge._lock.acquire()
-    waiter = asyncio.create_task(
-        bridge.delegate(
-            DelegationRequest(prompt="Contend", workspace_root=workspace, verify=False)
+    # 1. Deterministic lock contention + timeout: lock must not remain wedged after release
+    acquiring = asyncio.Event()
+    orig_acquire = bridge._lock.acquire
+
+    async def tracked_acquire() -> Any:
+        acquiring.set()
+        return await orig_acquire()
+
+    monkeypatch.setattr(bridge._lock, "acquire", tracked_acquire)
+    await orig_acquire()
+    try:
+        waiter = asyncio.create_task(
+            bridge.delegate(
+                DelegationRequest(prompt="Contend", workspace_root=workspace, verify=False)
+            )
         )
-    )
-    await asyncio.sleep(0.06)
-    bridge._lock.release()
-    with pytest.raises(BridgeBusyError):
-        await waiter
+        await asyncio.wait_for(acquiring.wait(), timeout=5.0)
+        with pytest.raises(BridgeBusyError):
+            await waiter
+    finally:
+        bridge._lock.release()
     assert bridge._lock.locked() is False
 
     # 2. aclose() prevents new spawns cleanly
