@@ -78,43 +78,53 @@ SENSITIVE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "SSH private key",
         re.compile(
-            r"(?:^|[\s\"'`=;,/\\])id_(?:rsa|ed25519|ecdsa|dsa)(?:\.(?:ppk|pem|key))?(?=$|[\s\"'`;,:/\\])",
+            r"(?:^|[\s\"'`=;,/\\({\[])id_(?:rsa|ed25519|ecdsa|dsa)"
+            r"(?:\.(?:ppk|pem|key))?(?=$|[\s\"'`;,:/\\)}\]])",
             re.IGNORECASE,
         ),
     ),
     (
         "private key/certificate file",
         re.compile(
-            r"(?:^|[\s\"'`=;,/\\])[^\s\"'`;,/\\]+\.(?:pem|key|p12|pfx|jks|kdbx)(?=$|[\s\"'`;,:/\\])",
+            r"(?:^|[\s\"'`=;,/\\({\[])[^\s\"'`;,/\\({\[]+\.(?:pem|key|p12|pfx|jks|kdbx)"
+            r"(?=$|[\s\"'`;,:/\\)}\]])",
             re.IGNORECASE,
         ),
     ),
     (
         "credentials/secrets file",
         re.compile(
-            r"(?:^|[\s\"'`=;,/\\])(?:credentials|secrets?|tokens?|auth)\.json(?=$|[\s\"'`;,:/\\])",
+            r"(?:^|[\s\"'`=;,/\\({\[])(?:credentials|secrets?|tokens?|auth)\.json"
+            r"(?=$|[\s\"'`;,:/\\)}\]])",
             re.IGNORECASE,
         ),
     ),
     (
         "service account JSON",
         re.compile(
-            r"(?:^|[\s\"'`=;,/\\])service[-_]?account[^\s\"'`;,/\\]*\.json(?=$|[\s\"'`;,:/\\])",
+            r"(?:^|[\s\"'`=;,/\\({\[])service[-_]?account[^\s\"'`;,/\\)}\]]*\.json"
+            r"(?=$|[\s\"'`;,:/\\)}\]])",
             re.IGNORECASE,
         ),
     ),
     (
         "package/netrc credential file",
         re.compile(
-            r"(?:^|[\s\"'`=;,/\\])(?:\.(?:npmrc|pypirc|netrc)|_netrc)(?=$|[\s\"'`;,:/\\])",
+            r"(?:^|[\s\"'`=;,/\\({\[])(?:\.(?:npmrc|pypirc|netrc)|_netrc)"
+            r"(?=$|[\s\"'`;,:/\\)}\]])",
             re.IGNORECASE,
         ),
     ),
 )
 _ARCHIVE_RE = re.compile(r"sushi-v1-archive", re.IGNORECASE)
 _DESTRUCTIVE_CMD_RE = re.compile(
-    r"(?:^|[\s;|&])(?:rm|del|erase|rmdir|rd|mv|move|ren|rename|"
-    r"remove-item|move-item|rename-item|set-content|add-content|out-file|clear-content)\b",
+    r"(?:^|[\s;|&])(?:rm|del|erase|rmdir|rd|mv|move|ren|rename|copy|cp|"
+    r"remove-item|move-item|rename-item|copy-item|cpi|new-item|ni|mkdir|md|"
+    r"set-content|add-content|out-file|clear-content|tee)\b",
+    re.IGNORECASE,
+)
+_ARCHIVE_REDIRECT_RE = re.compile(
+    r"(?:>>?|\d>>?)\s*[\"']?[^\s;|&]*sushi-v1-archive",
     re.IGNORECASE,
 )
 
@@ -141,18 +151,29 @@ def _collect_strings(obj: Any, *, key_hint: str = "") -> tuple[list[str], list[s
 
 
 def _normalize_repo_rel_parts(raw_path: str) -> tuple[str, ...]:
-    cleaned = raw_path.strip().replace("\\", "/")
+    cleaned = raw_path.strip().strip("\"'`").replace("\\", "/")
     if not cleaned:
         return ()
     try:
-        cand = Path(raw_path.strip())
-        if cand.is_absolute():
-            rel = cand.resolve(strict=False).relative_to(REPO_ROOT.resolve(strict=False))
-            return tuple(p.lower() for p in rel.parts)
+        cand = Path(cleaned)
+        repo_resolved = REPO_ROOT.resolve(strict=False)
+        resolved = (
+            cand if cand.is_absolute() else (repo_resolved / cand)
+        ).resolve(strict=False)
+        rel = resolved.relative_to(repo_resolved)
+        return tuple(p.lower() for p in rel.parts)
     except (ValueError, OSError):
         pass
-    parts = [p.lower() for p in cleaned.split("/") if p and p != "."]
-    return tuple(parts)
+    stack: list[str] = []
+    for part in cleaned.split("/"):
+        if not part or part == ".":
+            continue
+        if part == "..":
+            if stack:
+                stack.pop()
+            continue
+        stack.append(part.lower())
+    return tuple(stack)
 
 
 def _find_secret_violation(text: str, *, tool_name: str = "") -> str | None:
@@ -176,7 +197,7 @@ def _find_secret_violation(text: str, *, tool_name: str = "") -> str | None:
     elif (
         tool_low == "run_command"
         and _ARCHIVE_RE.search(text)
-        and _DESTRUCTIVE_CMD_RE.search(text)
+        and (_DESTRUCTIVE_CMD_RE.search(text) or _ARCHIVE_REDIRECT_RE.search(text))
     ):
         return "destructive access to read-only archive 'sushi-v1-archive'"
 

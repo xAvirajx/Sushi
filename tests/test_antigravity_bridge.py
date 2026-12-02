@@ -1752,3 +1752,127 @@ async def test_agy_cli_backend_plain_stdout_denial_usage_metadata_and_wedged_std
             timeout_s=0.05,
         )
     assert 4545 in killed
+
+
+async def test_agy_cli_backend_handles_stdin_oserror_on_early_exit_and_oversized_json_retry(
+    tmp_path: Path,
+) -> None:
+    """Pipe OSError on drain keeps stderr denial; oversized repair switches format."""
+    from unittest.mock import MagicMock
+
+    from sushi.bridge.antigravity import _MAX_CLI_PROMPT_CHARS
+    from sushi.verification.pipeline import VerificationPipeline
+
+    workspace = tmp_path / "repo"
+    workspace.mkdir()
+    cfg = _make_config(tmp_path)
+
+    class _StreamReaderFake:
+        def __init__(self, chunks: list[bytes]) -> None:
+            self._chunks = list(chunks)
+
+        async def read(self, _n: int = 65536) -> bytes:
+            return self._chunks.pop(0) if self._chunks else b""
+
+    closed = False
+
+    class _BrokenPipeStdin:
+        def write(self, _data: bytes) -> None:
+            return None
+
+        async def drain(self) -> None:
+            raise OSError(22, "Invalid argument")
+
+        def close(self) -> None:
+            nonlocal closed
+            closed = True
+
+    class _EarlyExitProc:
+        def __init__(self) -> None:
+            self.pid = 4646
+            self.returncode: int | None = 0
+            self.stdin = _BrokenPipeStdin()
+            self.stdout = _StreamReaderFake([])
+            self.stderr = _StreamReaderFake([b"Error: permission denied for tool\n"])
+
+        async def wait(self) -> int:
+            return 0
+
+        def kill(self) -> None:
+            self.returncode = -9
+
+    async def pipe_oserr_exec(*_c: str, **_kw: Any) -> _EarlyExitProc:
+        return _EarlyExitProc()
+
+    pipe_backend = AgyCliBackend(
+        config=cfg,
+        which_fn=lambda _n: "/usr/bin/agy",
+        subprocess_exec=pipe_oserr_exec,
+        rss_fn=lambda _pid: 100.0,
+    )
+    res_pipe = await pipe_backend.execute(
+        DelegationRequest(
+            prompt="Y" * (_MAX_CLI_PROMPT_CHARS + 50),
+            workspace_root=workspace,
+            output_format="stream-json",
+        ),
+        resolved_root=workspace.resolve(),
+        timeout_s=5.0,
+    )
+    assert closed is True
+    assert res_pipe.ok is False
+    assert res_pipe.error_code == "BRIDGE_SOFT_DENIAL"
+
+    # 2. Repair prompt > 20KB without conversation_id when initial request used output_format="json"
+    observed_formats: list[str] = []
+
+    class _RetryProc(_FakeProcess):
+        pass
+
+    async def retry_json_exec(*cmd: str, **_kw: Any) -> _RetryProc:
+        if "--output-format" in cmd:
+            observed_formats.append(cmd[cmd.index("--output-format") + 1])
+        payload = json.dumps({"summary": "attempted fix"}).encode()
+        return _RetryProc(returncode=0, stdout=payload + b"\n")
+
+    retry_backend = AgyCliBackend(
+        config=cfg,
+        which_fn=lambda _n: "/usr/bin/agy",
+        subprocess_exec=retry_json_exec,
+        rss_fn=lambda _pid: 100.0,
+    )
+    mem = MagicMock()
+    gate = SafetyGate(mem)
+    pipe = VerificationPipeline(config=cfg, memory=mem, router=MagicMock())
+    bridge = AntigravityBridge(
+        config=cfg,
+        safety_gate=gate,
+        backend=retry_backend,
+        verification_pipeline=pipe,
+    )
+    big_prompt = "Fix bug " + ("Z" * (_MAX_CLI_PROMPT_CHARS - 50))
+    req = DelegationRequest(
+        prompt=big_prompt,
+        workspace_root=workspace,
+        mode=DelegationMode.ACCEPT_EDITS,
+        target_paths=(workspace / "missing.py",),
+        output_format="json",
+        verify=True,
+        goal="create missing.py",
+    )
+    res_retry = await bridge._execute_locked(
+        request=req,
+        resolved_root=workspace.resolve(),
+        resolved_targets=(workspace / "missing.py",),
+        safety_tier=SafetyTier.YELLOW,
+        pre_git_status="",
+        pre_dirty_paths=(),
+        is_git_repo=False,
+        timeout_s=10.0,
+        started=0.0,
+    )
+    assert res_retry.ok is False
+    assert res_retry.error_code == "VERIFICATION_CIRCUIT_OPEN"
+    assert observed_formats[0] == "json"
+    assert "stream-json" in observed_formats[1:]
+

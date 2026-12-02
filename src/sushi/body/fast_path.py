@@ -108,7 +108,33 @@ _RUN_SHELL_RE = re.compile(
     r"(?:run|execute)\s+(?:a\s+)?(shell|powershell|pwsh|cmd)(?:\s+command)?\s+(.+)$",
     re.IGNORECASE,
 )
-_VAGUE_DELETE_NOUNS = frozenset({"files", "items", "all", "everything", "that", "this", "it"})
+_VAGUE_DELETE_NOUNS = frozenset(
+    {
+        "file",
+        "files",
+        "item",
+        "items",
+        "all",
+        "everything",
+        "that",
+        "this",
+        "it",
+        "please",
+        "workspace",
+        "folder",
+        "directory",
+        "dir",
+        "something",
+        "anything",
+        "nothing",
+        "from",
+        "in",
+    }
+)
+_WORKSPACE_SCOPE_FILLER_RE = re.compile(
+    r"^(?:from|in)\s+(?:(?:the|my|this)\s+)?workspace$",
+    re.IGNORECASE,
+)
 _COMPOUND_AND_RE = re.compile(r"\band\b", re.IGNORECASE)
 
 
@@ -634,14 +660,24 @@ class FastPathRouter:
         delete_target: str | None = None
         del_explicit = _DELETE_FILE_EXPLICIT_RE.fullmatch(normalized)
         if del_explicit:
-            candidate_target = del_explicit.group(1).strip()
+            raw_target = del_explicit.group(1).strip()
+            is_quoted = (
+                len(raw_target) >= 2
+                and raw_target[0] == raw_target[-1]
+                and raw_target[0] in {"'", '"', "`"}
+            )
+            candidate_target = raw_target[1:-1].strip() if is_quoted else raw_target
             if (
-                len(candidate_target) >= 2
-                and candidate_target[0] == candidate_target[-1]
-                and candidate_target[0] in {"'", '"', "`"}
+                candidate_target
+                and not _COMPOUND_AND_RE.search(candidate_target)
+                and (
+                    is_quoted
+                    or (
+                        candidate_target.lower() not in _VAGUE_DELETE_NOUNS
+                        and not _WORKSPACE_SCOPE_FILLER_RE.fullmatch(candidate_target)
+                    )
+                )
             ):
-                candidate_target = candidate_target[1:-1].strip()
-            if candidate_target and not _COMPOUND_AND_RE.search(candidate_target):
                 delete_target = candidate_target
         else:
             del_path = _DELETE_PATH_RE.fullmatch(normalized)

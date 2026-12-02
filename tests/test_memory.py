@@ -430,3 +430,23 @@ def test_dynamic_context_truncation_keeps_closing_tag_and_compacts_assistant_ret
     finally:
         store.close()
 
+
+def test_compact_retry_traces_collapses_trailing_assistant_retries_after_tool_turn() -> None:
+    """Assistant retries after an earlier tool turn still compact, preserving latest status."""
+    from sushi.core.memory import StoredMessage, compact_retry_traces
+
+    turns = [
+        StoredMessage(role="tool", content="initial command output", created_at="t0"),
+        StoredMessage(role="assistant", content="Step 1 failed, retrying...", created_at="t1"),
+        StoredMessage(role="assistant", content="Step 2 failed, retry again...", created_at="t2"),
+        StoredMessage(role="assistant", content="Retry 3 succeeded cleanly.", created_at="t3"),
+    ]
+    compacted = compact_retry_traces(turns)
+    joined = "\n".join(msg.content for msg in compacted)
+    assert "initial command output" in joined
+    assert "Retry 3 succeeded cleanly." in joined
+    assert "Step 1 failed" not in joined
+    assert "Step 2 failed" not in joined
+    assert "earlier retry/tool trace" in joined
+
+

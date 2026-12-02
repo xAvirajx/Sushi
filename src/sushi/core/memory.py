@@ -141,8 +141,9 @@ def compact_retry_traces(
         elif turn.role == "assistant" and "retry" in turn.content.lower():
             retry_indices.append(idx)
 
-    retry_cutoff_idx = last_tool_idx if last_tool_idx >= 0 else (
-        retry_indices[-1] if len(retry_indices) >= 2 else -1
+    retry_cutoff_idx = max(
+        last_tool_idx,
+        retry_indices[-1] if len(retry_indices) >= 2 else -1,
     )
 
     compacted: list[StoredMessage] = []

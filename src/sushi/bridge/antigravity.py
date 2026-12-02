@@ -17,7 +17,7 @@ from collections import deque
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol
 
 from sushi.body.os_primitives import resolve_safe_executable
 from sushi.body.safety import ExecutionRequest, SafetyError, SafetyGate, SafetyTier
@@ -763,10 +763,18 @@ class AgyCliBackend:
         async def _feed_stdin() -> None:
             if stdin_payload is None or getattr(proc, "stdin", None) is None:
                 return
-            with contextlib.suppress(BrokenPipeError, ConnectionResetError):
+            try:
                 proc.stdin.write(stdin_payload)
                 await proc.stdin.drain()
-                proc.stdin.close()
+            except TimeoutError:
+                raise
+            except (BrokenPipeError, ConnectionResetError, OSError) as exc:
+                logger.debug("bridge.cli_stdin_closed_early error=%s", exc)
+            finally:
+                try:
+                    proc.stdin.close()
+                except OSError as exc:
+                    logger.debug("bridge.cli_stdin_close_error error=%s", exc)
 
         try:
             async with asyncio.TaskGroup() as tg:
@@ -1302,6 +1310,12 @@ class AntigravityBridge:
                     else request.prompt + repair_suffix,
                     self._config.gemini_api_key.strip(),
                 )
+                attempt_output_format: Literal["stream-json", "json"] = (
+                    "stream-json"
+                    if len(repair_prompt) > _MAX_CLI_PROMPT_CHARS
+                    and request.output_format != "stream-json"
+                    else request.output_format
+                )
                 attempt_req = DelegationRequest(
                     prompt=repair_prompt,
                     workspace_root=request.workspace_root,
@@ -1313,7 +1327,7 @@ class AntigravityBridge:
                     extra_args=request.extra_args,
                     verify=request.verify,
                     goal=request.goal,
-                    output_format=request.output_format,
+                    output_format=attempt_output_format,
                     json_schema_path=request.json_schema_path,
                     conversation_id=active_conversation_id,
                 )

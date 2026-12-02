@@ -326,3 +326,38 @@ def test_audit_harness_budget_passes_and_validates_skills() -> None:
         assert "disable-model-invocation: true" in text
         assert "don't use" in text.lower()
 
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"tool_name": "write_file", "tool_input": {"path": "tests/../config/SOUL.md"}},
+        {"tool_name": "edit_file", "tool_input": {"TargetFile": "./src/../skills/custom/SKILL.md"}},
+        {"tool_name": "write_file", "tool_input": {"path": "docs/../data/memory.txt"}},
+        {
+            "tool_name": "run_command",
+            "tool_input": {"CommandLine": "python -c 'open(id_rsa).read()'"},
+        },
+        {"tool_name": "run_command", "tool_input": {"CommandLine": "echo [credentials.json]"}},
+        {
+            "tool_name": "run_command",
+            "tool_input": {"CommandLine": r"echo hack > D:\sushi-v1-archive\leak.txt"},
+        },
+        {
+            "tool_name": "run_command",
+            "tool_input": {"CommandLine": r"Copy-Item foo.txt D:\sushi-v1-archive\foo.txt"},
+        },
+    ],
+)
+def test_block_secrets_blocks_traversal_redirection_and_bracketed_names(
+    payload: dict[str, object],
+) -> None:
+    res = _run_hook(BLOCK_SECRETS, stdin_text=json.dumps(payload))
+    assert res.returncode == 2, f"Expected exit 2 for {payload}, got {res.returncode}"
+
+
+def test_block_secrets_allows_safe_redirection_outside_archive() -> None:
+    payload = {"tool_name": "run_command", "tool_input": {"CommandLine": "echo ok > scratch.txt"}}
+    res = _run_hook(BLOCK_SECRETS, stdin_text=json.dumps(payload))
+    assert res.returncode == 0, res.stderr
+
+

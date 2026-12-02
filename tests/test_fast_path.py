@@ -482,3 +482,62 @@ async def test_fast_path_ambiguous_natural_delete_and_extensionless_workspace_ta
     finally:
         mem.close()
 
+
+async def test_fast_path_rejects_vague_delete_fillers_without_hitting_red_gate(
+    tmp_path: Path,
+) -> None:
+    """Vague fillers like 'delete this file please' never trigger Red-gate for bogus filenames."""
+    from sushi.body.fast_path import FastPathRouter, OSHandlers
+    from sushi.body.os_primitives import create_workspace_item
+
+    mem = _make_memory(tmp_path)
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+
+    try:
+        pushed_cards: list[dict[str, Any]] = []
+
+        async def _on_req(card: dict[str, Any]) -> None:
+            pushed_cards.append(card)
+
+        gate = SafetyGate(mem, on_approval_request=_on_req)
+        router = FastPathRouter(
+            safety_gate=gate,
+            handlers=OSHandlers(workspace_dir=workspace),
+        )
+        for vague in (
+            "delete this file please",
+            "delete the file please",
+            "delete file from workspace",
+            "delete this please",
+            "delete the file in workspace",
+            "remove the files please",
+        ):
+            res = await asyncio.wait_for(router.handle(vague, session_id="fp-vague"), timeout=0.5)
+            assert res.matched is False, f"Should not match vague phrase: {vague}"
+        assert pushed_cards == []
+
+        # Explicitly quoted literal filename still routes cleanly to RED gate
+        create_workspace_item("please", kind="file", workspace_dir=workspace)
+
+        async def _approve() -> None:
+            while not pushed_cards:
+                await asyncio.sleep(0.005)
+            mem.resolve_approval(pushed_cards[-1]["request_id"], decision="approve")
+
+        task = asyncio.create_task(_approve())
+        try:
+            res_quoted = await asyncio.wait_for(
+                router.handle('delete file "please"', session_id="fp-vague"), timeout=1.0
+            )
+            await asyncio.wait_for(task, timeout=1.0)
+        finally:
+            if not task.done():
+                task.cancel()
+        assert res_quoted.matched is True
+        assert res_quoted.tier == SafetyTier.RED
+        assert not (workspace / "please").exists()
+    finally:
+        mem.close()
+
+
