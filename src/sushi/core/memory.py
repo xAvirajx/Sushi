@@ -51,6 +51,7 @@ _ALLOWED_TIER3_TARGETS: dict[str, str] = {
 }
 
 _FTS_TOKEN_RE = re.compile(r"[A-Za-z0-9_]+")
+_DYNAMIC_TAG_RE = re.compile(r"<\s*(/?)\s*dynamic_context\b", re.IGNORECASE)
 
 
 class MemoryErrorBase(RuntimeError):
@@ -133,9 +134,16 @@ def compact_retry_traces(
         return []
 
     last_tool_idx = -1
+    retry_indices: list[int] = []
     for idx, turn in enumerate(turns):
         if turn.role == "tool":
             last_tool_idx = idx
+        elif turn.role == "assistant" and "retry" in turn.content.lower():
+            retry_indices.append(idx)
+
+    retry_cutoff_idx = last_tool_idx if last_tool_idx >= 0 else (
+        retry_indices[-1] if len(retry_indices) >= 2 else -1
+    )
 
     compacted: list[StoredMessage] = []
     suppressed_retries = 0
@@ -143,7 +151,7 @@ def compact_retry_traces(
         is_older_tool = turn.role == "tool" and idx < last_tool_idx
         is_retry_chatter = (
             turn.role == "assistant"
-            and idx < last_tool_idx
+            and idx < retry_cutoff_idx
             and "retry" in turn.content.lower()
         )
         if is_older_tool or is_retry_chatter:
@@ -692,7 +700,11 @@ class MemoryStore:
             )
             if state_text:
                 sections.append(f"## Runtime State\n{state_text}")
-        return "<dynamic_context>\n" + "\n\n".join(sections) + "\n</dynamic_context>"
+        body = _DYNAMIC_TAG_RE.sub(
+            lambda m: f"&lt;{m.group(1)}dynamic_context",
+            "\n\n".join(sections),
+        )
+        return f"<dynamic_context>\n{body}\n</dynamic_context>"
 
     def build_prompt_context(
         self,
@@ -733,7 +745,12 @@ class MemoryStore:
         context_cap = max(max_chars // 2, max_chars - 4000)
         dynamic_budget = max(0, min(len(dynamic_text), context_cap - used_chars))
         if len(dynamic_text) > dynamic_budget:
-            dynamic_text = dynamic_text[:dynamic_budget]
+            closing_tag = "\n</dynamic_context>"
+            min_len = len("<dynamic_context>") + len(closing_tag)
+            if dynamic_budget > min_len:
+                dynamic_text = dynamic_text[: dynamic_budget - len(closing_tag)] + closing_tag
+            else:
+                dynamic_text = ""
         used_chars += len(dynamic_text)
 
         tier1_turns = compact_retry_traces(self.get_tier1_window(session_id))

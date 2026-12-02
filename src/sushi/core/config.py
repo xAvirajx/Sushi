@@ -42,6 +42,7 @@ DEFAULT_PORT = 8090
 
 ERGO_DEFAULT_MODEL = "global.amazon.ergo-1.0"
 ERGO_DEFAULT_REGION = "us-west-2"
+ERGO_MIN_OUTPUT_TOKENS = 8192
 ERGO_MAX_OUTPUT_TOKENS_CAP = 32_768
 ERGO_DEFAULT_REASONING_EFFORT = "low"
 _AWS_REGION_RE = re.compile(r"^[a-z0-9-]+$")
@@ -316,10 +317,10 @@ class SushiConfig:
                 f"Invalid SUSHI_ERGO_REASONING_EFFORT='{self.ergo_reasoning_effort}'. "
                 "Expected one of: low, medium, high."
             )
-        if not (1 <= self.ergo_max_tokens <= ERGO_MAX_OUTPUT_TOKENS_CAP):
+        if not (ERGO_MIN_OUTPUT_TOKENS <= self.ergo_max_tokens <= ERGO_MAX_OUTPUT_TOKENS_CAP):
             raise ConfigError(
-                f"SUSHI_ERGO_MAX_TOKENS={self.ergo_max_tokens} must be between 1 and "
-                f"{ERGO_MAX_OUTPUT_TOKENS_CAP}."
+                f"SUSHI_ERGO_MAX_TOKENS={self.ergo_max_tokens} must be between "
+                f"{ERGO_MIN_OUTPUT_TOKENS} and {ERGO_MAX_OUTPUT_TOKENS_CAP}."
             )
         if not math.isfinite(self.bedrock_daily_usd_cap) or self.bedrock_daily_usd_cap < 0.0:
             raise ConfigError(

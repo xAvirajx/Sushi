@@ -799,3 +799,23 @@ async def test_ergo_quota_guards_large_prompt_concurrent_burst_usage_and_stream_
             pass
     assert router_drop.bedrock_usage["spend_usd"] > 0.0
 
+
+def test_ergo_build_request_rejects_effort_none_defensively() -> None:
+    """Defense-in-depth: _build_request rejects reasoning.effort='none' for Bedrock Ergo."""
+    from sushi.core.router import RouterError, _Candidate
+
+    cfg = SushiConfig(
+        bedrock_enabled=True,
+        aws_bearer_token_bedrock="ergo-tok",
+    )
+    router = LLMRouter(cfg)
+    object.__setattr__(cfg, "ergo_reasoning_effort", "none")
+    with pytest.raises(RouterError, match="effort"):
+        router._build_request(
+            _Candidate("bedrock", "global.amazon.ergo-1.0", "ergo-tok", "us-west-2"),
+            [ChatMessage(role="user", content="Hello")],
+            stream=False,
+            temperature=0.0,
+            max_tokens=None,
+        )
+

@@ -443,6 +443,10 @@ async def test_fast_path_ambiguous_natural_delete_and_extensionless_workspace_ta
             ("delete README from workspace", "README"),
             ("delete file: epsilon.txt please", "epsilon.txt"),
             ("delete ./zeta.txt", "zeta.txt"),
+            ("can you please delete eta.txt", "eta.txt"),
+            ("could you please delete notes/theta.txt", "notes/theta.txt"),
+            ("delete the iota.txt file", "iota.txt"),
+            ("delete my kappa.txt file from workspace", "kappa.txt"),
         ]
         for idx, (phrase, fname) in enumerate(phrases):
             clean = fname.removeprefix("./")

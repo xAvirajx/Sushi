@@ -662,6 +662,12 @@ class LLMRouter:
             return url, headers, body
 
         if candidate.provider == "bedrock":
+            effort = self._config.ergo_reasoning_effort.strip().lower()
+            if effort not in {"low", "medium", "high"}:
+                raise RouterError(
+                    f"Unsupported Bedrock Ergo reasoning effort '{effort}'; "
+                    "expected low, medium, or high (never 'none')."
+                )
             region = candidate.extra or self._config.bedrock_region.strip().lower()
             url = f"https://bedrock-runtime.{region}.amazonaws.com/openai/v1/chat/completions"
             headers = {
@@ -678,7 +684,7 @@ class LLMRouter:
                 "messages": [{"role": m.role, "content": m.content} for m in messages],
                 "temperature": temperature,
                 "stream": stream,
-                "reasoning": {"effort": self._config.ergo_reasoning_effort.strip().lower()},
+                "reasoning": {"effort": effort},
                 "max_tokens": capped_max,
             }
             return url, headers, body

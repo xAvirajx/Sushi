@@ -729,3 +729,108 @@ def test_ws_turn_execution_error_redacts_internal_exception_details(
     finally:
         memory.close()
 
+
+def test_server_gemini_cache_prefix_identical_and_sse_delete_routes_to_red_gate(
+    tmp_path: Path,
+) -> None:
+    """Consecutive LLM turns send byte-identical systemInstruction; SSE delete uses Red gate."""
+    import json as _json
+    import threading
+    import time
+
+    import httpx
+
+    cfg_dir = tmp_path / "config"
+    data_dir = tmp_path / "data"
+    workspace = data_dir / "workspace"
+    cfg_dir.mkdir(exist_ok=True)
+    (workspace / "notes").mkdir(parents=True, exist_ok=True)
+    (cfg_dir / "SOUL.md").write_text("# SOUL\nYou are Sushi.", encoding="utf-8")
+    (cfg_dir / "USER.md.template").write_text("# USER\nName: Owner\n", encoding="utf-8")
+    target = workspace / "notes" / "sse_target.txt"
+    target.write_text("keep-or-delete", encoding="utf-8")
+
+    captured_system_instructions: list[bytes] = []
+
+    async def gemini_handler(request: httpx.Request) -> httpx.Response:
+        body = _json.loads(request.content.decode("utf-8"))
+        sys_inst = _json.dumps(body.get("systemInstruction"), sort_keys=True).encode("utf-8")
+        captured_system_instructions.append(sys_inst)
+        sse = (
+            "data: "
+            + _json.dumps({"candidates": [{"content": {"parts": [{"text": "OK"}]}}]})
+            + "\n\n"
+        ).encode("utf-8")
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=sse)
+
+    cfg = SushiConfig(
+        app_secret="super-secret-pin-123",
+        gemini_api_key="test-gemini-key",
+        data_dir=data_dir,
+        config_dir=cfg_dir,
+    )
+    memory = MemoryStore(data_dir=data_dir, config_dir=cfg_dir)
+    http_client = httpx.AsyncClient(transport=httpx.MockTransport(gemini_handler))
+    router = LLMRouter(cfg, client=http_client)
+    app = create_app(cfg, memory=memory, router=router)
+
+    try:
+        with TestClient(app) as client:
+            assert (
+                client.post("/api/auth/login", json={"secret": "super-secret-pin-123"}).status_code
+                == 200
+            )
+            with client.websocket_connect("/ws") as ws:
+                for turn_idx, text in enumerate(
+                    ("Explain static cache prefixes", "Summarize our previous turn"),
+                    start=1,
+                ):
+                    if turn_idx == 2:
+                        (data_dir / "USER.md").write_text(
+                            "# USER\nName: Aviraj Updated\n", encoding="utf-8"
+                        )
+                    ws.send_json({"type": "user_message", "session_id": "cache1", "text": text})
+                    for _ in range(5):
+                        ev = ws.receive_json()
+                        if ev["type"] == "assistant_done":
+                            break
+
+            assert len(captured_system_instructions) == 2
+            assert captured_system_instructions[0] == captured_system_instructions[1]
+
+            # POST /api/chat SSE delete -> Deny keeps file, Approve deletes jailed file
+            def _resolve_next(decision: str) -> None:
+                for _ in range(100):
+                    pending = memory.list_pending_approvals()
+                    if pending:
+                        memory.resolve_approval(pending[0].request_id, decision=decision)
+                        return
+                    time.sleep(0.01)
+
+            t_deny = threading.Thread(target=_resolve_next, args=("deny",), daemon=True)
+            t_deny.start()
+            res_deny = client.post(
+                "/api/chat",
+                json={"session_id": "sse1", "text": "delete notes/sse_target.txt"},
+            )
+            t_deny.join(timeout=2.0)
+            assert res_deny.status_code == 200
+            assert "approval_denied" in res_deny.text
+            assert target.is_file()
+
+            t_app = threading.Thread(target=_resolve_next, args=("approve",), daemon=True)
+            t_app.start()
+            res_app = client.post(
+                "/api/chat",
+                json={"session_id": "sse1", "text": "delete notes/sse_target.txt"},
+            )
+            t_app.join(timeout=2.0)
+            assert res_app.status_code == 200
+            assert "fast_path" in res_app.text
+            assert not target.exists()
+    finally:
+        import asyncio
+
+        asyncio.run(http_client.aclose())
+        memory.close()
+

@@ -203,8 +203,13 @@ def test_bedrock_ergo_disabled_by_default_and_validates_bounds(tmp_path: Path) -
     assert cfg_default.bedrock_region == "us-west-2"
     assert cfg_default.ergo_model == "global.amazon.ergo-1.0"
     assert cfg_default.ergo_reasoning_effort == "low"
-    assert 1 <= cfg_default.ergo_max_tokens <= 32_768
+    assert 8192 <= cfg_default.ergo_max_tokens <= 32_768
     assert cfg_default.bedrock_daily_usd_cap >= 0.0
+
+    pyproject_text = (Path(__file__).resolve().parent.parent / "pyproject.toml").read_text(
+        encoding="utf-8"
+    )
+    assert "boto3" not in pyproject_text.lower()
 
     cfg_india = load_config(
         env_file=tmp_path / "missing.env",
@@ -228,17 +233,24 @@ def test_bedrock_ergo_disabled_by_default_and_validates_bounds(tmp_path: Path) -
             environ={"SUSHI_ERGO_MAX_TOKENS": "131072"},
         )
 
+    with pytest.raises(ConfigError, match="8192"):
+        load_config(
+            env_file=tmp_path / "missing.env",
+            environ={"SUSHI_ERGO_MAX_TOKENS": "4096"},
+        )
+
     with pytest.raises(ConfigError, match="SUSHI_BEDROCK_DAILY_USD_CAP"):
         load_config(
             env_file=tmp_path / "missing.env",
             environ={"SUSHI_BEDROCK_DAILY_USD_CAP": "-0.1"},
         )
 
-    with pytest.raises(ConfigError, match="SUSHI_ERGO_REASONING_EFFORT"):
-        load_config(
-            env_file=tmp_path / "missing.env",
-            environ={"SUSHI_ERGO_REASONING_EFFORT": "extreme"},
-        )
+    for bad_effort in ("extreme", "none"):
+        with pytest.raises(ConfigError, match="SUSHI_ERGO_REASONING_EFFORT"):
+            load_config(
+                env_file=tmp_path / "missing.env",
+                environ={"SUSHI_ERGO_REASONING_EFFORT": bad_effort},
+            )
 
     with pytest.raises(ConfigError, match="ergo_model"):
         SushiConfig(ergo_model="   ").validate()

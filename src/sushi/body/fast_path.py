@@ -90,16 +90,16 @@ _FOCUS_WINDOW_RE = re.compile(
     re.IGNORECASE,
 )
 _DELETE_FILE_EXPLICIT_RE = re.compile(
-    r"^(?:(?:please|can you|could you|would you)\s+)?"
+    r"^(?:(?:(?:can|could|would)\s+you(?:\s+please)?|please)\s+)?"
     r"(?:delete|remove|erase|rm)\s+"
     r"(?:(?:the|my|this|that|a)\s+)?(?:workspace\s+)?file(?::|\s+(?:named|called|at))?\s+"
     r"(.+?)(?:\s+(?:from|in)\s+(?:(?:the|my|this)\s+)?workspace)?(?:\s+please)?$",
     re.IGNORECASE,
 )
 _DELETE_PATH_RE = re.compile(
-    r"^(?:(?:please|can you|could you|would you)\s+)?"
+    r"^(?:(?:(?:can|could|would)\s+you(?:\s+please)?|please)\s+)?"
     r"(?:delete|remove|erase|rm)\s+"
-    r"(?:(?:the|my|this|that)\s+)?(?:\"([^\"]+)\"|'([^']+)'|`([^`]+)`|(\S+))"
+    r"(?:(?:the|my|this|that)\s+)?(?:\"([^\"]+)\"|'([^']+)'|`([^`]+)`|(\S+))(?:\s+file)?"
     r"(\s+(?:from|in)\s+(?:(?:the|my|this)\s+)?workspace)?(?:\s+please)?$",
     re.IGNORECASE,
 )
