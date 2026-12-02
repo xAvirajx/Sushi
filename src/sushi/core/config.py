@@ -207,7 +207,8 @@ class SushiConfig:
     browser_cdp_url: str = "http://127.0.0.1:9222"
     bridge_idle_ttl_s: int = 60
 
-    # Phase 3 Antigravity CLI Bridge
+    # Phase 3 Antigravity CLI Bridge & Phase 5 Opt-In SDK / Batch
+    agy_backend: str = "cli"
     agy_bin: str = "agy"
     agy_timeout_s: int = 120
     agy_min_free_mb: int = 150
@@ -281,6 +282,11 @@ class SushiConfig:
             raise ConfigError("SUSHI_MAX_VERIFICATION_ATTEMPTS must be between 1 and 3.")
         if not math.isfinite(self.approval_ttl_s) or self.approval_ttl_s <= 0.0:
             raise ConfigError("SUSHI_APPROVAL_TTL_S must be a finite positive number.")
+        if self.agy_backend.strip().lower() not in {"cli", "sdk"}:
+            raise ConfigError(
+                f"Invalid SUSHI_AGY_BACKEND='{self.agy_backend}'. "
+                "Expected one of: cli, sdk."
+            )
         if not self.agy_bin.strip():
             raise ConfigError("SUSHI_AGY_BIN cannot be empty.")
         if self.agy_timeout_s < 1:
@@ -518,6 +524,7 @@ def load_config(
             get("SUSHI_BRIDGE_IDLE_TTL_S", "60"),
             field_name="SUSHI_BRIDGE_IDLE_TTL_S",
         ),
+        agy_backend=get("SUSHI_AGY_BACKEND", "cli").lower(),
         agy_bin=get_alias("SUSHI_AGY_BIN", "ANTIGRAVITY_CLI_PATH", "agy"),
         agy_timeout_s=_parse_int(
             get("SUSHI_AGY_TIMEOUT_S", "120"),

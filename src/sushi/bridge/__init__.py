@@ -34,6 +34,7 @@ from sushi.bridge.models import (
     DelegationMode,
     DelegationRequest,
     DelegationResult,
+    SdkRssGateError,
     TokenUsage,
 )
 from sushi.bridge.safety_guard import (
@@ -46,10 +47,12 @@ from sushi.bridge.safety_guard import (
     validate_delegation_flags,
     validate_workspace_paths,
 )
+from sushi.bridge.sdk_backend import AgySdkBackend
 
 __all__ = [
     "PROTECTED_PATH_PREFIXES",
     "AgyCliBackend",
+    "AgySdkBackend",
     "AntigravityBackend",
     "AntigravityBridge",
     "BackendExecutionResult",
@@ -72,6 +75,7 @@ __all__ = [
     "DelegationRequest",
     "DelegationResult",
     "GitState",
+    "SdkRssGateError",
     "TokenUsage",
     "Transport",
     "capture_git_diff_stat",

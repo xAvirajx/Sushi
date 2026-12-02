@@ -93,6 +93,13 @@ class BatchMaxRetriesError(BridgeError):
         super().__init__("BATCH_MAX_RETRIES_EXCEEDED", message)
 
 
+class SdkRssGateError(BridgeError):
+    """Raised when AgySdkBackend breaches the 384 MB RSS or idle-delta gate."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__("SDK_RSS_GATE_FAILED", message)
+
+
 @dataclass(frozen=True, slots=True)
 class BridgeEvent:
     """Single parsed stream-json event emitted by the Antigravity CLI."""

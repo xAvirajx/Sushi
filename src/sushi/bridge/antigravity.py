@@ -45,7 +45,7 @@ from sushi.bridge.safety_guard import (
     validate_delegation_flags,
     validate_workspace_paths,
 )
-from sushi.core.config import SushiConfig, validate_model_allowed
+from sushi.core.config import ConfigError, SushiConfig, validate_model_allowed
 from sushi.core.redaction import redact_secrets, redact_value, scrub_child_env
 from sushi.verification import (
     AttemptFeedback,
@@ -134,9 +134,22 @@ class AntigravityBackend(Protocol):
 Transport = AntigravityBackend
 
 
-def create_antigravity_backend(config: SushiConfig) -> AntigravityBackend:
-    """Instantiate default zero-idle-RAM Antigravity transport behind `AntigravityBackend`."""
-    return AgyCliBackend(config)
+def create_antigravity_backend(
+    config: SushiConfig,
+    *,
+    safety_gate: SafetyGate | None = None,
+) -> AntigravityBackend:
+    """Instantiate configured Antigravity transport (`cli` zero-idle-RAM default or `sdk`)."""
+    backend_name = config.agy_backend.strip().lower()
+    if backend_name == "cli":
+        return AgyCliBackend(config)
+    if backend_name == "sdk":
+        from sushi.bridge.sdk_backend import AgySdkBackend
+
+        return AgySdkBackend(config, safety_gate=safety_gate)
+    raise ConfigError(
+        f"Invalid SUSHI_AGY_BACKEND='{config.agy_backend}'. Expected one of: cli, sdk."
+    )
 
 
 def _is_explicit_path(candidate: str) -> bool:
@@ -1025,7 +1038,9 @@ class AntigravityBridge:
     ) -> None:
         self._config = config
         self._safety_gate = safety_gate
-        self._backend: AntigravityBackend = backend or AgyCliBackend(config)
+        self._backend: AntigravityBackend = backend or create_antigravity_backend(
+            config, safety_gate=safety_gate
+        )
         self._verification_pipeline = verification_pipeline
         self._git_runner = git_runner
         self._lock_timeout_s = max(0.01, float(lock_timeout_s))

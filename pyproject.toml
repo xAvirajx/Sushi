@@ -30,6 +30,9 @@ dev = [
     "pytest-cov>=7.1.0",
     "pytest-asyncio>=1.5.0",
 ]
+agy-sdk = [
+    "google-antigravity>=0.1.24",
+]
 
 [project.scripts]
 sushi = "sushi:main"
