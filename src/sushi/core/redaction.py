@@ -56,16 +56,30 @@ _NTFY_URL_RE = re.compile(
     re.IGNORECASE,
 )
 _AUTH_BEARER_RE = re.compile(
-    r"(?i)(Authorization\s*:\s*Bearer\s+)([^\s\"',;]+)"
+    r"(?i)(['\"]?Authorization['\"]?\s*[:=]\s*['\"]?(?:Bearer|Basic)\s+)([^\s\"',;}]+)"
 )
 _BARE_BEARER_RE = re.compile(
     r"(?i)(\bBearer\s+)([A-Za-z0-9._~+/=-]{8,})"
+)
+_API_HEADER_RE = re.compile(
+    r"(?i)(['\"]?(?:x-goog-api-key|x-api-key)['\"]?\s*[:=]\s*['\"]?)([^\s\"',;}]+)"
 )
 _QUERY_SECRET_RE = re.compile(
     r"(?i)([?&](?:api_?key|key|token|secret|access_token)=)([^&\s\"'#]+)"
 )
 _KNOWN_TOKEN_PREFIX_RE = re.compile(
-    r"\b(?:AIza[0-9A-Za-z_-]{8,}|gsk_[0-9A-Za-z_-]{8,}|sk-or-v1-[0-9A-Za-z_-]{8,}|nvapi-[0-9A-Za-z_-]{8,})"
+    r"\b(?:"
+    r"AIza[0-9A-Za-z_-]{8,}"
+    r"|gsk_[0-9A-Za-z_-]{8,}"
+    r"|sk-or-v1-[0-9A-Za-z_-]{8,}"
+    r"|nvapi-[0-9A-Za-z_-]{8,}"
+    r"|ABSK[A-Za-z0-9+/=]{16,}"
+    r"|sk-[0-9A-Za-z_-]{20,}"
+    r")"
+)
+_PEM_PRIVATE_KEY_RE = re.compile(
+    r"-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----[\s\S]*?-----END (?:[A-Z0-9 ]+ )?PRIVATE KEY-----"
+    r"|-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----"
 )
 
 _EXCEPTION_FORMATTER = logging.Formatter()
@@ -122,7 +136,9 @@ def redact_secrets(
     out = _NTFY_URL_RE.sub(rf"\1{REDACTED}", out)
     out = _AUTH_BEARER_RE.sub(rf"\1{REDACTED}", out)
     out = _BARE_BEARER_RE.sub(rf"\1{REDACTED}", out)
+    out = _API_HEADER_RE.sub(rf"\1{REDACTED}", out)
     out = _QUERY_SECRET_RE.sub(rf"\1{REDACTED}", out)
+    out = _PEM_PRIVATE_KEY_RE.sub(REDACTED, out)
     out = _KNOWN_TOKEN_PREFIX_RE.sub(REDACTED, out)
 
     for secret in _gather_secrets(extra_secrets=extra_secrets, config=config):

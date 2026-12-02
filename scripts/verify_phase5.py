@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import importlib.util
 import json
 import os
@@ -325,8 +326,11 @@ def _check_sdk_benchmark_status(*, require_sdk: bool = False) -> None:
 
 def _pick_free_port(preferred: int = 8098) -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        if sock.connect_ex(("127.0.0.1", preferred)) != 0:
+        try:
+            sock.bind(("127.0.0.1", preferred))
             return preferred
+        except OSError:
+            pass
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         sock.bind(("127.0.0.1", 0))
         return int(sock.getsockname()[1])
@@ -385,6 +389,8 @@ def _check_integrated_live_rss_mb() -> float:
             return rss_mb
         finally:
             kill_proc_tree(proc.pid)
+            with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+                proc.wait(timeout=2.0)
             if proc.stdout is not None:
                 proc.stdout.close()
 

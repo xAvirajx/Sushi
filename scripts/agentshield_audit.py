@@ -16,15 +16,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from scripts.audit_harness_budget import (  # noqa: E402
-    AGENTS_MAX_LINES,
-    ANTIGRAVITY_TOKEN_GUARDRAIL,
-    LESSONS_MAX_BYTES,
-    LESSONS_MAX_LINES,
-    _estimate_tokens,
-    _find_stale_worktrees,
-    _parse_frontmatter,
-)
+from scripts.audit_harness_budget import collect_harness_budget  # noqa: E402
 
 _SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("Google API key", re.compile(r"\bAIza[0-9A-Za-z_-]{20,}\b")),
@@ -101,10 +93,10 @@ def _check_secrets(repo_root: Path) -> list[str]:
             issues.append(f"Tracked secret env file detected: {rel_posix}")
             continue
 
-        if rel.parts and (
-            rel.parts[0] in {"tests", "docs"} or rel.parts[:2] == ("relay", "tests")
-        ):
-            continue
+        is_test_path = bool(
+            rel.parts
+            and (rel.parts[0] == "tests" or rel.parts[:2] == ("relay", "tests"))
+        )
         if file_path.suffix.lower() not in _TEXT_EXTS:
             continue
         try:
@@ -113,6 +105,8 @@ def _check_secrets(repo_root: Path) -> list[str]:
             issues.append(f"Unreadable file {rel_posix}: {exc}")
             continue
         for label, pattern in _SECRET_PATTERNS:
+            if is_test_path and label != "Private key block":
+                continue
             for match in pattern.finditer(content):
                 if match.group(0) not in _KNOWN_TEST_FIXTURE_TOKENS:
                     issues.append(f"Potential secret token ({label}) detected in {rel_posix}")
@@ -136,18 +130,28 @@ def _check_shell_false_ast(repo_root: Path) -> list[str]:
             for node in ast.walk(tree):
                 if isinstance(node, ast.Call):
                     for kw in node.keywords:
-                        if (
-                            kw.arg == "shell"
-                            and isinstance(kw.value, ast.Constant)
-                            and kw.value.value is True
+                        if kw.arg == "shell" and not (
+                            isinstance(kw.value, ast.Constant) and kw.value.value is False
                         ):
-                            issues.append(f"Forbidden shell=True call in {rel_posix}:{node.lineno}")
+                            issues.append(
+                                f"Forbidden non-False shell= argument in {rel_posix}:{node.lineno}"
+                            )
                     if isinstance(node.func, ast.Attribute) and node.func.attr in {
                         "create_subprocess_shell",
                         "system",
+                        "popen",
                     }:
                         issues.append(
                             f"Forbidden shell execution ({node.func.attr}) in "
+                            f"{rel_posix}:{node.lineno}"
+                        )
+                    elif isinstance(node.func, ast.Name) and node.func.id in {
+                        "create_subprocess_shell",
+                        "system",
+                        "popen",
+                    }:
+                        issues.append(
+                            f"Forbidden shell execution ({node.func.id}) in "
                             f"{rel_posix}:{node.lineno}"
                         )
     return issues
@@ -181,58 +185,8 @@ def _check_hooks_and_permissions(repo_root: Path) -> list[str]:
 
 
 def _check_harness_budget(repo_root: Path) -> list[str]:
-    issues: list[str] = []
-    agents_path = repo_root / "AGENTS.md"
-    claude_path = repo_root / "CLAUDE.md"
-    if not agents_path.is_file():
-        issues.append("Missing AGENTS.md")
-        agents_text = ""
-    else:
-        agents_text = agents_path.read_text(encoding="utf-8")
-        agents_lines = len(agents_text.splitlines())
-        if agents_lines >= AGENTS_MAX_LINES:
-            issues.append(
-                f"AGENTS.md has {agents_lines} lines (budget requires < {AGENTS_MAX_LINES})."
-            )
-    if not claude_path.is_file() or claude_path.read_text(encoding="utf-8") != agents_text:
-        issues.append("CLAUDE.md is missing or out of parity with AGENTS.md.")
-
-    lessons_path = repo_root / "lessons.md"
-    if not lessons_path.is_file():
-        issues.append("Missing lessons.md")
-    else:
-        raw_lessons = lessons_path.read_bytes()
-        if len(raw_lessons.decode("utf-8").splitlines()) > LESSONS_MAX_LINES:
-            issues.append(f"lessons.md exceeds {LESSONS_MAX_LINES} lines.")
-        if len(raw_lessons) > LESSONS_MAX_BYTES:
-            issues.append(f"lessons.md exceeds {LESSONS_MAX_BYTES} bytes.")
-
-    rules_chars = 0
-    rules_dir = repo_root / ".claude" / "rules"
-    if rules_dir.is_dir():
-        for rf in rules_dir.glob("*.md"):
-            rules_chars += len(rf.read_text(encoding="utf-8"))
-
-    fm_chars = 0
-    for skill_root in (repo_root / ".claude" / "skills", repo_root / ".agents" / "skills"):
-        if skill_root.is_dir():
-            for sm in skill_root.glob("*/SKILL.md"):
-                _, raw_fm, _ = _parse_frontmatter(sm.read_text(encoding="utf-8"))
-                fm_chars += len(raw_fm)
-
-    hooks_path = repo_root / ".agents" / "hooks.json"
-    hooks_chars = len(hooks_path.read_text(encoding="utf-8")) if hooks_path.is_file() else 0
-    total_tok = _estimate_tokens(len(agents_text) + fm_chars + hooks_chars + rules_chars)
-    if total_tok >= ANTIGRAVITY_TOKEN_GUARDRAIL:
-        issues.append(
-            f"Harness customization token budget exceeded: {total_tok} >= "
-            f"{ANTIGRAVITY_TOKEN_GUARDRAIL}."
-        )
-
-    stale = _find_stale_worktrees(repo_root)
-    if stale:
-        issues.append(f"Stale .sushi/worktrees/ entries present: {', '.join(stale)}")
-    return issues
+    errors, _ = collect_harness_budget(repo_root, fail_on_stale_worktrees=True)
+    return errors
 
 
 def _check_release_metadata(repo_root: Path) -> list[str]:

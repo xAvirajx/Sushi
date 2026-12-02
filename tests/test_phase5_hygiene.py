@@ -144,3 +144,17 @@ def test_hygiene_templates_exist_concise_and_pr_only(filename: str) -> None:
     if filename == "daily_stale_worktrees.md":
         assert ".sushi/worktrees/" in text
         assert "only" in lower or "strictly" in lower
+
+
+def test_headless_batch_skill_docs_valid_paths_and_forbid_auto_and_main_push() -> None:
+    """F-13: Mirrored headless-batch-loop skills avoid stale paths, --mode auto, and main push."""
+    claude_path = REPO_ROOT / ".claude" / "skills" / "headless-batch-loop" / "SKILL.md"
+    agent_path = REPO_ROOT / ".agents" / "skills" / "headless-batch-loop" / "SKILL.md"
+    claude_skill = claude_path.read_text(encoding="utf-8")
+    agent_skill = agent_path.read_text(encoding="utf-8")
+    assert claude_skill == agent_skill
+    assert "batch_contract.md" not in claude_skill
+    assert "outside an ephemeral" not in claude_skill.lower()
+    assert "never" in claude_skill.lower() and "main" in claude_skill.lower()
+    assert "prompts/batch/default_target.md" in claude_skill or "sushi batch" in claude_skill
+

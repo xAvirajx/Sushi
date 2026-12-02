@@ -14,14 +14,28 @@ import pytest
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
-def _load_script(name: str, filename: str) -> object:
+def _load_script(
+    name: str, filename: str, monkeypatch: pytest.MonkeyPatch | None = None
+) -> object:
     script = REPO_ROOT / "scripts" / filename
     assert script.is_file(), f"scripts/{filename} does not exist"
     spec = importlib.util.spec_from_file_location(name, script)
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
+    if monkeypatch is not None:
+        monkeypatch.setitem(sys.modules, name, mod)
+        spec.loader.exec_module(mod)
+        return mod
+    had_prev = name in sys.modules
+    prev = sys.modules.get(name)
     sys.modules[name] = mod
-    spec.loader.exec_module(mod)
+    try:
+        spec.loader.exec_module(mod)
+    finally:
+        if had_prev and prev is not None:
+            sys.modules[name] = prev
+        else:
+            sys.modules.pop(name, None)
     return mod
 
 
@@ -205,3 +219,40 @@ def test_verify_phase5_cli_flags_env_guards_and_offline_gates(
     mod._check_sdk_benchmark_status(require_sdk=False)
     rss_mb = mod._check_integrated_live_rss_mb()
     assert 0.0 < rss_mb <= 384.0
+
+
+def test_agentshield_scans_docs_and_catches_popen_bare_shell_and_nonfalse_shell(
+    tmp_path: Path,
+) -> None:
+    """F-11: AgentShield scans docs/ for keys, tests/ for private keys, and catches os.popen."""
+    mod = _load_script("agentshield_audit", "agentshield_audit.py")
+
+    # 1. Real key in docs/ must fail
+    docs_leak = tmp_path / "docs_leak"
+    _seed_clean_release_repo(docs_leak)
+    (docs_leak / "docs").mkdir()
+    (docs_leak / "docs" / "leaked.md").write_text(
+        "AIzaSyLeakedDocSecretKey1234567890\n", encoding="utf-8"
+    )
+    assert any("docs/leaked.md" in i for i in mod.run_audit(docs_leak))
+
+    # 2. Private key block in tests/ must fail
+    tests_pk = tmp_path / "tests_pk"
+    _seed_clean_release_repo(tests_pk)
+    (tests_pk / "tests").mkdir()
+    (tests_pk / "tests" / "test_pk.py").write_text(
+        "KEY = '-----BEGIN RSA " + "PRIVATE KEY-----'\n", encoding="utf-8"
+    )
+    assert any("tests/test_pk.py" in i for i in mod.run_audit(tests_pk))
+
+    # 3. os.popen, bare create_subprocess_shell, and shell=1 must fail AST check
+    for snippet in (
+        "import os\nos.popen('whoami')\n",
+        "from asyncio import create_subprocess_shell\ncreate_subprocess_shell('whoami')\n",
+        "import subprocess\nsubprocess.run(['echo'], shell=1)\n",
+    ):
+        bad_ast = tmp_path / f"bad_ast_{abs(hash(snippet))}"
+        _seed_clean_release_repo(bad_ast)
+        (bad_ast / "src" / "sushi" / "evil.py").write_text(snippet, encoding="utf-8")
+        assert any("shell" in i.lower() or "popen" in i.lower() for i in mod.run_audit(bad_ast))
+

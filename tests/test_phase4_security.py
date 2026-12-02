@@ -1033,3 +1033,33 @@ def test_byo_linux_split_bundle_and_phase4_security_regressions(tmp_path: Path) 
     )
     assert res.ok is False
     assert res.error_code == "BRIDGE_SOFT_DENIAL"
+
+
+def test_redact_secrets_scrubs_api_headers_bedrock_generic_sk_and_pem() -> None:
+    """F-11: redact_secrets scrubs x-goog-api-key, x-api-key, Basic auth, ABSK, sk-, and PEM."""
+    from sushi.core.redaction import redact_secrets
+
+    pem_hdr = "-----BEGIN " + "PRIVATE KEY-----"
+    pem_ftr = "-----END " + "PRIVATE KEY-----"
+    sample = (
+        'x-goog-api-key: googHdrSecret9988 '
+        '"x-api-key": "anthropicHdrKey9988" '
+        "Authorization: Basic dXNlcjpwYXNzd29yZA== "
+        '"Authorization": "Bearer jsonBearerTok12345" '
+        "bedrock=ABSKQmVkcm9ja1NlY3JldFRva2VuMTIzNDU= "
+        "openai=sk-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789 "
+        f"{pem_hdr}\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSj\n{pem_ftr}"
+    )
+    redacted = redact_secrets(sample)
+    for secret in (
+        "googHdrSecret9988",
+        "anthropicHdrKey9988",
+        "dXNlcjpwYXNzd29yZA==",
+        "jsonBearerTok12345",
+        "ABSKQmVkcm9ja1NlY3JldFRva2VuMTIzNDU=",
+        "sk-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789",
+        "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSj",
+        "BEGIN PRIVATE KEY",
+    ):
+        assert secret not in redacted, f"Missed secret redaction for: {secret}"
+

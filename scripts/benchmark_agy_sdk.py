@@ -265,18 +265,20 @@ async def _measure_live_sdk_backend(base_rss_mb: float) -> tuple[float, float, f
                     gemini_api_key=os.environ["GEMINI_API_KEY"].strip(),
                 )
                 real_backend = AgySdkBackend(real_cfg, safety_gate=gate)
-                await real_backend.execute(
-                    DelegationRequest(
-                        prompt="Reply with OK only.",
-                        workspace_root=ws,
-                        mode=DelegationMode.PLAN,
-                    ),
-                    resolved_root=ws.resolve(),
-                    timeout_s=15.0,
-                    safety_tier=SafetyTier.GREEN,
-                )
-                await real_backend.aclose()
-                cleanup_ok = len(real_backend._active_agents) == 0
+                try:
+                    await real_backend.execute(
+                        DelegationRequest(
+                            prompt="Reply with OK only.",
+                            workspace_root=ws,
+                            mode=DelegationMode.PLAN,
+                        ),
+                        resolved_root=ws.resolve(),
+                        timeout_s=15.0,
+                        safety_tier=SafetyTier.GREEN,
+                    )
+                finally:
+                    await real_backend.aclose()
+                    cleanup_ok = len(real_backend._active_agents) == 0
             else:
                 await backend.aclose()
                 cleanup_ok = len(backend._active_agents) == 0

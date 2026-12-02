@@ -7,6 +7,7 @@ import math
 import sys
 from collections.abc import Sequence
 from pathlib import Path
+from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 AGENTS_MAX_LINES = 60
@@ -83,10 +84,12 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def main(argv: Sequence[str] | None = None) -> int:
-    """Audit AGENTS.md, CLAUDE.md, lessons.md, .claude/rules/, skills, and .sushi/worktrees/."""
-    args = _build_parser().parse_args(list(argv) if argv is not None else None)
-    repo_root: Path = args.repo_root.expanduser().resolve()
+def collect_harness_budget(
+    repo_root: Path,
+    *,
+    fail_on_stale_worktrees: bool = False,
+) -> tuple[list[str], dict[str, Any]]:
+    """Evaluate harness size/parity/token caps and return `(errors, metrics)`."""
     errors: list[str] = []
 
     agents_path = repo_root / "AGENTS.md"
@@ -183,29 +186,56 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
 
     stale_worktrees = _find_stale_worktrees(repo_root)
-    if stale_worktrees and args.fail_on_stale_worktrees:
+    if stale_worktrees and fail_on_stale_worktrees:
         errors.append(
             f"Stale .sushi/worktrees/ entries detected ({len(stale_worktrees)}): "
             + ", ".join(stale_worktrees)
         )
 
-    print(f"AGENTS.md lines: {agents_lines} (< {AGENTS_MAX_LINES})")
-    print(f"AGENTS.md chars: {len(agents_text)} (~{_estimate_tokens(len(agents_text))} tok)")
+    metrics = {
+        "agents_lines": agents_lines,
+        "agents_chars": len(agents_text),
+        "lessons_lines": lessons_lines,
+        "lessons_bytes": lessons_bytes,
+        "rule_files_count": len(rule_files),
+        "rules_chars": rules_chars,
+        "skill_reports": skill_reports,
+        "total_fm_chars": total_fm_chars,
+        "always_loaded_tok": always_loaded_tok,
+        "total_repo_tok": total_repo_tok,
+        "stale_worktrees": stale_worktrees,
+    }
+    return errors, metrics
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """Audit AGENTS.md, CLAUDE.md, lessons.md, .claude/rules/, skills, and .sushi/worktrees/."""
+    args = _build_parser().parse_args(list(argv) if argv is not None else None)
+    repo_root: Path = args.repo_root.expanduser().resolve()
+    errors, m = collect_harness_budget(
+        repo_root, fail_on_stale_worktrees=bool(args.fail_on_stale_worktrees)
+    )
+    stale_worktrees = m["stale_worktrees"]
+    total_repo_tok = m["total_repo_tok"]
+
+    print(f"AGENTS.md lines: {m['agents_lines']} (< {AGENTS_MAX_LINES})")
+    print(f"AGENTS.md chars: {m['agents_chars']} (~{_estimate_tokens(m['agents_chars'])} tok)")
     print(
-        f"lessons.md: {lessons_lines} lines (<= {LESSONS_MAX_LINES}), "
-        f"{lessons_bytes} bytes (<= {LESSONS_MAX_BYTES})"
+        f"lessons.md: {m['lessons_lines']} lines (<= {LESSONS_MAX_LINES}), "
+        f"{m['lessons_bytes']} bytes (<= {LESSONS_MAX_BYTES})"
     )
     print(
-        f".claude/rules/ ({len(rule_files)} files): "
-        f"{rules_chars} chars (~{_estimate_tokens(rules_chars)} tok)"
+        f".claude/rules/ ({m['rule_files_count']} files): "
+        f"{m['rules_chars']} chars (~{_estimate_tokens(m['rules_chars'])} tok)"
     )
-    print(f"Repo skills scanned ({len(skill_reports)} files):")
-    for line in skill_reports:
+    print(f"Repo skills scanned ({len(m['skill_reports'])} files):")
+    for line in m["skill_reports"]:
         print(line)
     print(
-        f"Skill frontmatter total: {total_fm_chars} chars (~{_estimate_tokens(total_fm_chars)} tok)"
+        f"Skill frontmatter total: {m['total_fm_chars']} chars "
+        f"(~{_estimate_tokens(m['total_fm_chars'])} tok)"
     )
-    print(f"Always-loaded estimate: {always_loaded_tok} tok")
+    print(f"Always-loaded estimate: {m['always_loaded_tok']} tok")
     print(
         f"Total repo customization budget: {total_repo_tok:,} / {ANTIGRAVITY_TOKEN_GUARDRAIL:,} "
         f"tok ({ANTIGRAVITY_TOKEN_GUARDRAIL - total_repo_tok:,} tok headroom)"
