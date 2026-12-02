@@ -7,6 +7,7 @@ import contextlib
 import inspect
 import json
 import logging
+import sys
 import uuid
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
@@ -31,6 +32,18 @@ from starlette.datastructures import MutableHeaders
 from starlette.datastructures import UploadFile as StarletteUploadFile
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from sushi.body.cua_mcp import CuaMcpBridge
+from sushi.body.desktop_tools import (
+    DESKTOP_TOOL_DECLARATIONS,
+    MAX_TOOL_CALLS_PER_TURN,
+    MAX_TOOL_ITERATIONS,
+    DesktopToolDispatcher,
+    ToolCallOutcome,
+    enforce_honest_reply,
+    format_tool_results,
+    is_desktop_action_intent,
+    parse_tool_calls,
+)
 from sushi.body.fast_path import FastPathError, FastPathRouter, OSHandlers
 from sushi.body.safety import SafetyError, SafetyGate, SafetyTier
 from sushi.bridge import AntigravityBridge
@@ -246,6 +259,8 @@ def create_app(
     relay_client: RelayClient | None = None,
     safety_gate: SafetyGate | None = None,
     fast_path: FastPathRouter | None = None,
+    cua_bridge: CuaMcpBridge | None = None,
+    os_handlers: OSHandlers | None = None,
     verification_pipeline: VerificationPipeline | None = None,
     antigravity_bridge: AntigravityBridge | None = None,
     wake_worker: Any | None = None,
@@ -259,6 +274,7 @@ def create_app(
     owns_stt = stt_client is None
     owns_relay_client = relay_client is None
     owns_safety_gate = safety_gate is None
+    owns_cua_bridge = cua_bridge is None
 
     memory_store = memory or MemoryStore(
         data_dir=config.data_dir,
@@ -303,9 +319,26 @@ def create_app(
         on_approval_resolved=_broadcast_approval_resolved,
         default_ttl_seconds=config.approval_ttl_s,
     )
+    if active_safety_gate._on_approval_request is None:
+        active_safety_gate._on_approval_request = _broadcast
+    if active_safety_gate._on_approval_resolved is None:
+        active_safety_gate._on_approval_resolved = _broadcast_approval_resolved
+    active_os_handlers = os_handlers or OSHandlers(
+        workspace_dir=Path(config.data_dir) / "workspace"
+    )
     fast_path_router = fast_path or FastPathRouter(
         safety_gate=active_safety_gate,
-        handlers=OSHandlers(workspace_dir=Path(config.data_dir) / "workspace"),
+        handlers=active_os_handlers,
+    )
+    active_cua_bridge = cua_bridge or CuaMcpBridge(
+        config=config,
+        safety_gate=active_safety_gate,
+        win32_keyboard_fallback=(sys.platform == "win32"),
+    )
+    desktop_dispatcher = DesktopToolDispatcher(
+        safety_gate=active_safety_gate,
+        handlers=active_os_handlers,
+        cua_bridge=active_cua_bridge,
     )
     active_verification_pipeline = verification_pipeline or VerificationPipeline(
         config=config,
@@ -414,6 +447,11 @@ def create_app(
             if owns_stt:
                 await _run_cleanup_step("voice_http.aclose", voice_http.aclose)
             await _run_cleanup_step("antigravity_bridge.aclose", active_antigravity_bridge.aclose)
+            if owns_cua_bridge:
+                await _run_cleanup_step(
+                    "cua_bridge.reap_idle",
+                    lambda: active_cua_bridge.reap_idle(force=True),
+                )
             await _run_cleanup_step("fast_path.timers.aclose", fast_path_router.timers.aclose)
             if owns_safety_gate:
                 await _run_cleanup_step("safety_gate.close", active_safety_gate.close)
@@ -432,6 +470,7 @@ def create_app(
     app.state.wake_worker = active_wake_worker
     app.state.safety_gate = active_safety_gate
     app.state.fast_path = fast_path_router
+    app.state.cua_bridge = active_cua_bridge
     app.state.verification_pipeline = active_verification_pipeline
     app.state.antigravity_bridge = active_antigravity_bridge
     extra_ws_hosts: tuple[str, ...] = ()
@@ -521,27 +560,163 @@ def create_app(
             session_id=session_id,
             query=text,
             dynamic_state={"mode": config.mode.value},
+            tool_declarations=DESKTOP_TOOL_DECLARATIONS,
         )
-        parts: list[str] = []
+        loop_messages = list(prompt_messages)
+        desktop_intent = is_desktop_action_intent(text)
+        tool_history: list[ToolCallOutcome] = []
+        retried_anti_hallucination = False
+        streamed_live_to_client = False
+        full_text = ""
         last_provider = "unknown"
         last_model = ""
+
         try:
-            if not verify:
-                async for chunk in llm_router.stream(prompt_messages, profile=profile):
-                    parts.append(chunk.delta)
-                    last_provider = chunk.provider
-                    last_model = chunk.model
-                    yield {
-                        "type": "assistant_chunk",
-                        "message_id": message_id,
-                        "delta": chunk.delta,
-                        "provider": chunk.provider,
-                    }
+            for _iteration in range(MAX_TOOL_ITERATIONS):
+                parts: list[str] = []
+                sniff_chunks: list[tuple[str, str]] = []
+                can_stream_live = (
+                    not verify
+                    and not desktop_intent
+                    and not tool_history
+                    and not retried_anti_hallucination
+                )
+                streaming_live = False
+
+                if not verify:
+                    async for chunk in llm_router.stream(loop_messages, profile=profile):
+                        parts.append(chunk.delta)
+                        last_provider = chunk.provider
+                        last_model = chunk.model
+                        if not can_stream_live:
+                            continue
+                        if streaming_live:
+                            yield {
+                                "type": "assistant_chunk",
+                                "message_id": message_id,
+                                "delta": chunk.delta,
+                                "provider": chunk.provider,
+                            }
+                            continue
+                        sniff_chunks.append((chunk.delta, chunk.provider))
+                        probe = "".join(parts).lstrip()
+                        if probe and not (
+                            probe[0] in {"{", "["}
+                            or "```".startswith(probe[:3])
+                            or probe.startswith("```")
+                        ):
+                            streaming_live = True
+                            streamed_live_to_client = True
+                            for delta_s, prov_s in sniff_chunks:
+                                yield {
+                                    "type": "assistant_chunk",
+                                    "message_id": message_id,
+                                    "delta": delta_s,
+                                    "provider": prov_s,
+                                }
+                            sniff_chunks.clear()
+                else:
+                    initial = await llm_router.complete(loop_messages, profile=profile)
+                    parts.append(initial.text)
+                    last_provider = initial.provider
+                    last_model = initial.model
+
+                turn_text = "".join(parts)
+                if streaming_live:
+                    full_text = turn_text
+                    break
+
+                parsed_calls = parse_tool_calls(turn_text)
+                if parsed_calls is not None:
+                    if len(parsed_calls) == 1 and parsed_calls[0][0] == "none":
+                        reason = str(parsed_calls[0][1].get("reason") or "").strip()
+                        full_text = (
+                            f"No desktop action executed: {reason}"
+                            if reason
+                            else "No desktop action was executed."
+                        )
+                        break
+
+                    batch_outcomes: list[ToolCallOutcome] = []
+                    for t_name, t_args in parsed_calls:
+                        if len(tool_history) >= MAX_TOOL_CALLS_PER_TURN:
+                            batch_outcomes.append(
+                                ToolCallOutcome(
+                                    tool=t_name,
+                                    args=t_args,
+                                    ok=False,
+                                    error_code="TOOL_BUDGET_EXCEEDED",
+                                    error=(
+                                        f"Exceeded {MAX_TOOL_CALLS_PER_TURN} tool calls per turn."
+                                    ),
+                                )
+                            )
+                            break
+                        if not verify:
+                            yield {
+                                "type": "assistant_chunk",
+                                "message_id": message_id,
+                                "delta": f"• Running {t_name}...\n",
+                                "provider": "body",
+                            }
+                            streamed_live_to_client = True
+                        try:
+                            outcome = await desktop_dispatcher.execute(
+                                t_name, t_args, session_id=session_id
+                            )
+                        except SafetyError as exc:
+                            safe_msg = redact_secrets(exc.message, config=config)
+                            logger.warning(
+                                "chat.tool_safety_blocked tool=%s code=%s err=%s",
+                                t_name,
+                                exc.error_code,
+                                safe_msg,
+                            )
+                            memory_store.add_message(session_id, "assistant", safe_msg)
+                            yield {
+                                "type": "error",
+                                "code": exc.error_code.lower(),
+                                "message": safe_msg,
+                                "details": {"message_id": message_id, "tool": t_name},
+                            }
+                            return
+                        tool_history.append(outcome)
+                        batch_outcomes.append(outcome)
+
+                    loop_messages.append(ChatMessage(role="assistant", content=turn_text))
+                    loop_messages.append(
+                        ChatMessage(role="user", content=format_tool_results(batch_outcomes))
+                    )
+                    continue
+
+                if desktop_intent and not tool_history:
+                    if not retried_anti_hallucination:
+                        retried_anti_hallucination = True
+                        loop_messages.append(ChatMessage(role="assistant", content=turn_text))
+                        loop_messages.append(
+                            ChatMessage(
+                                role="user",
+                                content=(
+                                    "ANTI-HALLUCINATION CHECK: You have NOT executed any tool yet. "
+                                    "Respond ONLY with JSON {\"tool\": \"...\", \"args\": {...}} "
+                                    "or {\"tools\": [...]} to execute the desktop action, or "
+                                    "{\"tool\": \"none\", \"reason\": \"...\"} if impossible."
+                                ),
+                            )
+                        )
+                        continue
+                    full_text = (
+                        "No desktop action was executed because no OS/GUI tool call was invoked. "
+                        "Nothing was opened or controlled on the desktop."
+                    )
+                    break
+
+                full_text = enforce_honest_reply(turn_text, tool_history)
+                break
             else:
-                initial = await llm_router.complete(prompt_messages, profile=profile)
-                parts.append(initial.text)
-                last_provider = initial.provider
-                last_model = initial.model
+                full_text = enforce_honest_reply(
+                    "Reached maximum desktop action steps for this turn.", tool_history
+                )
         except (RouterExhaustedError, MidStreamError, BannedModelError) as exc:
             safe_err = redact_secrets(str(exc), config=config)
             logger.warning("chat.llm_error code=%s err=%s", type(exc).__name__, safe_err)
@@ -553,8 +728,21 @@ def create_app(
             }
             return
 
-        full_text = "".join(parts)
         if not verify:
+            if not streamed_live_to_client and full_text:
+                yield {
+                    "type": "assistant_chunk",
+                    "message_id": message_id,
+                    "delta": full_text,
+                    "provider": last_provider,
+                }
+            elif tool_history and full_text:
+                yield {
+                    "type": "assistant_chunk",
+                    "message_id": message_id,
+                    "delta": f"\n{full_text}",
+                    "provider": last_provider,
+                }
             memory_store.add_message(session_id, "assistant", full_text)
             yield {
                 "type": "assistant_done",
