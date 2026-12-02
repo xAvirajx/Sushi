@@ -151,10 +151,14 @@ def compact_retry_traces(
             continue
 
         if suppressed_retries > 0:
+            summary = (
+                f"[tool_output] [compacted {suppressed_retries} "
+                "earlier retry/tool trace(s)]"
+            )
             compacted.append(
                 StoredMessage(
-                    role="tool",
-                    content=f"[compacted {suppressed_retries} earlier retry/tool trace(s)]",
+                    role="user",
+                    content=summary,
                     created_at=turn.created_at,
                     session_id=turn.session_id,
                 )
@@ -211,6 +215,12 @@ def _sanitize_fts_query(query: str) -> str:
     if not tokens:
         return ""
     return " OR ".join(f'"{tok}"' for tok in tokens[:12])
+
+
+def _json_default(obj: Any) -> Any:
+    if isinstance(obj, (set, frozenset)):
+        return sorted(str(item) for item in obj)
+    return str(obj)
 
 
 class MemoryStore:
@@ -496,7 +506,7 @@ class MemoryStore:
         if exclude_session_id is not None:
             sql += " AND m.session_id != ?"
             params.append(exclude_session_id)
-        sql += " ORDER BY bm25(messages_fts) ASC LIMIT ?"
+        sql += " ORDER BY bm25(messages_fts) ASC, m.id DESC LIMIT ?"
         params.append(limit)
 
         with self._lock:
@@ -567,7 +577,8 @@ class MemoryStore:
                 "SELECT * FROM knowledge_notes WHERE content_hash = ?",
                 (content_hash,),
             ).fetchone()
-            assert row is not None
+            if row is None:
+                raise MemoryErrorBase("Failed to retrieve persisted knowledge note.")
             return KnowledgeNote(
                 note_id=int(row["id"]),
                 topic=str(row["topic"]),
@@ -590,7 +601,7 @@ class MemoryStore:
                 FROM knowledge_notes_fts f
                 JOIN knowledge_notes k ON k.id = f.rowid
                 WHERE knowledge_notes_fts MATCH ?
-                ORDER BY bm25(knowledge_notes_fts) ASC
+                ORDER BY bm25(knowledge_notes_fts) ASC, k.id DESC
                 LIMIT ?
                 """,
                 (fts_query, limit),
@@ -621,13 +632,12 @@ class MemoryStore:
         user = user_path.read_text(encoding="utf-8") if user_path.is_file() else ""
         return soul.strip(), user.strip()
 
-    def build_static_prefix(
+    def _assemble_static_prefix(
         self,
+        soul: str,
         *,
         tool_declarations: Sequence[str] | None = None,
     ) -> str:
-        """Build the byte-identical static prompt prefix (SOUL + invariants + static tools)."""
-        soul, _ = self._read_tier3_text()
         decls = (
             DEFAULT_STATIC_TOOL_DECLARATIONS
             if tool_declarations is None
@@ -640,6 +650,15 @@ class MemoryStore:
         if decls:
             sections.append("## Tool Declarations\n" + "\n".join(f"- {item}" for item in decls))
         return "\n\n".join(sections)
+
+    def build_static_prefix(
+        self,
+        *,
+        tool_declarations: Sequence[str] | None = None,
+    ) -> str:
+        """Build the byte-identical static prompt prefix (SOUL + invariants + static tools)."""
+        soul, _ = self._read_tier3_text()
+        return self._assemble_static_prefix(soul, tool_declarations=tool_declarations)
 
     def _build_dynamic_context(
         self,
@@ -662,7 +681,12 @@ class MemoryStore:
             sections.append("## Recalled Memory\n" + "\n".join(recall_lines))
         if dynamic_state:
             state_text = (
-                json.dumps(dict(dynamic_state), sort_keys=True, ensure_ascii=False)
+                json.dumps(
+                    dict(dynamic_state),
+                    sort_keys=True,
+                    ensure_ascii=False,
+                    default=_json_default,
+                )
                 if isinstance(dynamic_state, Mapping)
                 else str(dynamic_state).strip()
             )
@@ -681,7 +705,7 @@ class MemoryStore:
         tool_declarations: Sequence[str] | None = None,
     ) -> list[ChatMessage]:
         """Assemble byte-identical static prefix + Tier-1 turns + trailing dynamic context."""
-        _, user_md = self._read_tier3_text()
+        soul, user_md = self._read_tier3_text()
         recalled = self.recall(
             query, limit=recall_limit, exclude_session_id=session_id
         )
@@ -689,7 +713,7 @@ class MemoryStore:
             recalled = self.recall(query, limit=recall_limit)
         knowledge_hits = self.recall_knowledge(query, limit=recall_limit)
 
-        static_prefix = self.build_static_prefix(tool_declarations=tool_declarations)
+        static_prefix = self._assemble_static_prefix(soul, tool_declarations=tool_declarations)
         static_budget = max(0, min(len(static_prefix), max(max_chars // 2, max_chars - 4000)))
         if len(static_prefix) > static_budget:
             static_prefix = static_prefix[:static_budget]
@@ -715,13 +739,24 @@ class MemoryStore:
         tier1_turns = compact_retry_traces(self.get_tier1_window(session_id))
         selected_turns: list[ChatMessage] = []
         for turn in reversed(tier1_turns):
-            turn_len = len(turn.content)
+            role_low = turn.role.strip().lower()
+            if role_low == "system":
+                safe_role = "user"
+                safe_content = f"[session_note] {turn.content}"
+            elif role_low == "tool":
+                safe_role = "user"
+                safe_content = f"[tool_output] {turn.content}"
+            else:
+                safe_role = turn.role
+                safe_content = turn.content
+
+            turn_len = len(safe_content)
             if used_chars + turn_len > max_chars:
                 if not selected_turns and max_chars - used_chars > 64:
-                    clipped = turn.content[: max_chars - used_chars]
-                    selected_turns.append(ChatMessage(role=turn.role, content=clipped))
+                    clipped = safe_content[: max_chars - used_chars]
+                    selected_turns.append(ChatMessage(role=safe_role, content=clipped))
                 break
-            selected_turns.append(ChatMessage(role=turn.role, content=turn.content))
+            selected_turns.append(ChatMessage(role=safe_role, content=safe_content))
             used_chars += turn_len
 
         selected_turns.reverse()
