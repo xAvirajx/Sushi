@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import codecs
 import contextlib
+import inspect
 import json
 import logging
 import os
@@ -24,18 +25,23 @@ from sushi.body.watchdog import kill_proc_tree, process_tree_rss_mb
 from sushi.bridge.models import (
     BridgeAuthError,
     BridgeBusyError,
+    BridgeError,
     BridgeMemoryBudgetError,
     BridgeSafetyError,
     BridgeTimeoutError,
     BridgeUnavailableError,
+    DelegationMode,
     DelegationRequest,
     DelegationResult,
+    TokenUsage,
 )
 from sushi.bridge.safety_guard import (
     GitCommandRunner,
     capture_git_diff_stat,
     classify_delegation_tier,
     inspect_git_state,
+    is_protected_path,
+    isolate_dirty_paths,
     validate_delegation_flags,
     validate_workspace_paths,
 )
@@ -46,6 +52,7 @@ from sushi.verification import (
     VerificationResult,
     VerificationSpec,
     capture_evidence,
+    compute_paths_sha256,
     truncate_excerpt,
 )
 
@@ -103,6 +110,7 @@ _SOFT_DENIAL_RE = re.compile(
     r")",
     re.IGNORECASE,
 )
+_CONVERSATION_ID_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
 _TIER_RANK: dict[SafetyTier, int] = {
     SafetyTier.GREEN: 0,
     SafetyTier.YELLOW: 1,
@@ -126,6 +134,8 @@ class BackendExecutionResult:
     stderr_excerpt: str = ""
     error_code: str | None = None
     soft_denials: tuple[str, ...] = ()
+    conversation_id: str | None = None
+    token_usage: TokenUsage | None = None
 
 
 class AntigravityBackend(Protocol):
@@ -144,6 +154,11 @@ class AntigravityBackend(Protocol):
 
 # Alias emphasizing thin pluggable Transport abstraction
 Transport = AntigravityBackend
+
+
+def create_antigravity_backend(config: SushiConfig) -> AntigravityBackend:
+    """Instantiate default zero-idle-RAM Antigravity transport behind `AntigravityBackend`."""
+    return AgyCliBackend(config)
 
 
 def _is_explicit_path(candidate: str) -> bool:
@@ -255,6 +270,62 @@ def _scan_soft_denials_in_text(text: str) -> list[str]:
     return hits
 
 
+def _validate_conversation_id(raw_id: str | None) -> str | None:
+    if raw_id is None:
+        return None
+    cleaned = raw_id.strip()
+    if not cleaned:
+        return None
+    if cleaned.startswith("-") or not _CONVERSATION_ID_RE.match(cleaned):
+        raise BridgeSafetyError(f"Invalid Antigravity conversation_id '{raw_id}'.")
+    return cleaned
+
+
+def _extract_conversation_id(parsed: dict[str, Any]) -> str | None:
+    for key in ("conversation_id", "session_id", "thread_id"):
+        val = parsed.get(key)
+        if isinstance(val, str) and val.strip():
+            cand = val.strip()
+            if not cand.startswith("-") and _CONVERSATION_ID_RE.match(cand):
+                return cand
+    return None
+
+
+def _as_nonneg_int(val: Any) -> int:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return 0
+    return max(0, int(val))
+
+
+def _extract_token_usage(parsed: dict[str, Any]) -> TokenUsage | None:
+    usage = parsed.get("usage")
+    if not isinstance(usage, dict):
+        msg = parsed.get("message")
+        usage = msg.get("usage") if isinstance(msg, dict) else None
+    if not isinstance(usage, dict):
+        return None
+    inp = _as_nonneg_int(usage.get("input_tokens") or usage.get("prompt_token_count"))
+    out = _as_nonneg_int(usage.get("output_tokens") or usage.get("candidates_token_count"))
+    think = _as_nonneg_int(
+        usage.get("thinking_tokens")
+        or usage.get("thoughts_token_count")
+        or usage.get("reasoning_tokens")
+    )
+    cache_read = _as_nonneg_int(
+        usage.get("cache_read_tokens")
+        or usage.get("cache_read_input_tokens")
+        or usage.get("cached_content_token_count")
+    )
+    if inp == 0 and out == 0 and think == 0 and cache_read == 0:
+        return None
+    return TokenUsage(
+        input_tokens=inp,
+        output_tokens=out,
+        thinking_tokens=think,
+        cache_read_tokens=cache_read,
+    )
+
+
 def _extract_event_summary(parsed: dict[str, Any]) -> tuple[bool, str]:
     ev_type = str(parsed.get("type") or parsed.get("event") or "").strip().lower()
     keys: tuple[str, ...] = ("summary", "result", "text", "message")
@@ -317,7 +388,11 @@ def parse_stream_json_events(stdout_text: str) -> tuple[tuple[dict[str, Any], ..
     return tuple(events), truncate_excerpt(summary, MAX_EVENT_SUMMARY_CHARS)
 
 
-def parse_json_output(stdout_text: str) -> tuple[tuple[dict[str, Any], ...], str, tuple[str, ...]]:
+def parse_json_output(
+    stdout_text: str,
+) -> tuple[
+    tuple[dict[str, Any], ...], str, tuple[str, ...], str | None, TokenUsage | None
+]:
     """Parse `--output-format json` payload (or fall back cleanly to stream-json)."""
     stripped = stdout_text.strip()
     if stripped:
@@ -329,13 +404,19 @@ def parse_json_output(stdout_text: str) -> tuple[tuple[dict[str, Any], ...], str
             bounded = _bound_event_value(parsed)
             _, summary = _extract_event_summary(bounded)
             denials = tuple(_extract_event_denials(bounded)[:8])
+            conv_id = _extract_conversation_id(bounded)
+            usage = _extract_token_usage(bounded)
             final_summary = summary or truncate_excerpt(stripped, MAX_EVENT_SUMMARY_CHARS)
-            return (bounded,), final_summary, denials
+            return (bounded,), final_summary, denials, conv_id, usage
     events, summary = parse_stream_json_events(stdout_text)
     denials_list: list[str] = []
+    fallback_conv_id: str | None = None
+    fallback_usage: TokenUsage | None = None
     for ev in events:
         denials_list.extend(_extract_event_denials(ev))
-    return events, summary, tuple(dict.fromkeys(denials_list))[:8]
+        fallback_conv_id = _extract_conversation_id(ev) or fallback_conv_id
+        fallback_usage = _extract_token_usage(ev) or fallback_usage
+    return events, summary, tuple(dict.fromkeys(denials_list))[:8], fallback_conv_id, fallback_usage
 
 
 class AgyCliBackend:
@@ -484,7 +565,15 @@ class AgyCliBackend:
         proc: Any,
         *,
         output_format: str = "stream-json",
-    ) -> tuple[tuple[dict[str, Any], ...], str, str, str, tuple[str, ...]]:
+    ) -> tuple[
+        tuple[dict[str, Any], ...],
+        str,
+        str,
+        str,
+        tuple[str, ...],
+        str | None,
+        TokenUsage | None,
+    ]:
         total_bytes = 0
         stdout_head: list[str] = []
         stdout_head_len = 0
@@ -497,6 +586,8 @@ class AgyCliBackend:
         result_summary = ""
         fallback_summary = ""
         soft_denials: list[str] = []
+        conversation_id: str | None = None
+        token_usage: TokenUsage | None = None
 
         def _record_denial(msg: str) -> None:
             cleaned = truncate_excerpt(msg.strip(), 300)
@@ -504,7 +595,7 @@ class AgyCliBackend:
                 soft_denials.append(cleaned)
 
         def _consume_line(raw_line: str) -> None:
-            nonlocal text_chars, result_summary, fallback_summary
+            nonlocal text_chars, result_summary, fallback_summary, conversation_id, token_usage
             line = raw_line.strip()
             if not line:
                 return
@@ -518,6 +609,8 @@ class AgyCliBackend:
             if isinstance(parsed, dict):
                 bounded = _bound_event_value(parsed)
                 events.append(bounded)
+                conversation_id = _extract_conversation_id(bounded) or conversation_id
+                token_usage = _extract_token_usage(bounded) or token_usage
                 for denial in _extract_event_denials(bounded):
                     _record_denial(denial)
                 is_res, cand = _extract_event_summary(bounded)
@@ -612,10 +705,18 @@ class AgyCliBackend:
 
         await proc.wait()
         if output_format == "json":
-            parsed_events, summary, json_denials = parse_json_output("".join(json_chunks))
+            (
+                parsed_events,
+                summary,
+                json_denials,
+                json_conv_id,
+                json_usage,
+            ) = parse_json_output("".join(json_chunks))
             for d in json_denials:
                 _record_denial(d)
             out_events = parsed_events
+            conversation_id = json_conv_id or conversation_id
+            token_usage = json_usage or token_usage
         else:
             out_events = tuple(events)
             summary = truncate_excerpt(
@@ -624,7 +725,15 @@ class AgyCliBackend:
             )
         stdout_excerpt = truncate_excerpt("".join(stdout_head), _MAX_STREAM_STDOUT_CHARS)
         stderr_excerpt = truncate_excerpt("".join(stderr_head), _MAX_STREAM_STDERR_CHARS)
-        return out_events, summary, stdout_excerpt, stderr_excerpt, tuple(soft_denials)
+        return (
+            out_events,
+            summary,
+            stdout_excerpt,
+            stderr_excerpt,
+            tuple(soft_denials),
+            conversation_id,
+            token_usage,
+        )
 
     async def execute(
         self,
@@ -632,14 +741,17 @@ class AgyCliBackend:
         *,
         resolved_root: Path,
         timeout_s: float,
+        safety_tier: SafetyTier = SafetyTier.GREEN,
     ) -> BackendExecutionResult:
         """Spawn `agy` cleanly (`shell=False`), stream-parse NDJSON, and reap on exit/cancel."""
+        _ = safety_tier
         if "\x00" in request.prompt:
             raise BridgeSafetyError("Delegation prompt contains disallowed NUL byte.")
         if request.output_format not in {"stream-json", "json"}:
             raise BridgeSafetyError(
                 f"Unsupported Antigravity output_format '{request.output_format}'."
             )
+        conv_arg = _validate_conversation_id(request.conversation_id)
 
         normalized_extra = validate_delegation_flags(request.extra_args)
         resolved_schema: Path | None = None
@@ -695,6 +807,8 @@ class AgyCliBackend:
         argv.extend(["--mode", request.mode.cli_flag_value])
         if not has_model_override:
             argv.extend(["--model", pinned_model])
+        if conv_arg is not None:
+            argv.extend(["--conversation", conv_arg])
         argv.extend(["--add-dir", str(resolved_root), "--print-timeout", f"{print_timeout}s"])
         argv.extend(normalized_extra)
 
@@ -741,6 +855,8 @@ class AgyCliBackend:
                         stdout_excerpt,
                         stderr_excerpt,
                         soft_denials,
+                        conv_id,
+                        token_usage,
                     ) = await asyncio.wait_for(
                         self._read_streamed_output(proc, output_format=request.output_format),
                         timeout=effective_timeout,
@@ -763,14 +879,20 @@ class AgyCliBackend:
                         )
                     stdout_text = out_bytes.decode("utf-8", errors="replace")
                     stderr_text = err_bytes.decode("utf-8", errors="replace")
+                    conv_id = None
+                    token_usage = None
                     if request.output_format == "json":
-                        events, summary, json_denials = parse_json_output(stdout_text)
+                        events, summary, json_denials, conv_id, token_usage = parse_json_output(
+                            stdout_text
+                        )
                         denial_hits = list(json_denials)
                     else:
                         events, summary = parse_stream_json_events(stdout_text)
                         denial_hits = []
                         for ev in events:
                             denial_hits.extend(_extract_event_denials(ev))
+                            conv_id = _extract_conversation_id(ev) or conv_id
+                            token_usage = _extract_token_usage(ev) or token_usage
                     denial_hits.extend(_scan_soft_denials_in_text(stderr_text))
                     soft_denials = tuple(dict.fromkeys(denial_hits))[:8]
                     stdout_excerpt = truncate_excerpt(stdout_text, _MAX_STREAM_STDOUT_CHARS)
@@ -831,6 +953,8 @@ class AgyCliBackend:
             stderr_excerpt=stderr_excerpt,
             error_code=error_code,
             soft_denials=redacted_denials,
+            conversation_id=conv_id or conv_arg,
+            token_usage=token_usage,
         )
 
 
@@ -963,6 +1087,8 @@ class AntigravityBridge:
                         resolved_targets=revalidated_targets,
                         safety_tier=effective_tier,
                         pre_git_status=locked_git_state.porcelain,
+                        pre_dirty_paths=locked_git_state.dirty_paths,
+                        is_git_repo=locked_git_state.is_git_repo,
                         timeout_s=effective_timeout,
                         started=started,
                     )
@@ -981,11 +1107,37 @@ class AntigravityBridge:
                 raise BridgeSafetyError(str(exc)) from exc
 
             output = gate_res.output
-            assert isinstance(output, DelegationResult)
+            if not isinstance(output, DelegationResult):
+                raise BridgeError(
+                    "BRIDGE_INVALID_RESULT",
+                    f"Antigravity bridge returned unexpected output type: {type(output).__name__}",
+                )
             return output
         finally:
             if current_task is not None:
                 self._active_tasks.discard(current_task)
+
+    async def _invoke_backend_execute(
+        self,
+        request: DelegationRequest,
+        *,
+        resolved_root: Path,
+        timeout_s: float,
+        safety_tier: SafetyTier,
+    ) -> BackendExecutionResult:
+        params = inspect.signature(self._backend.execute).parameters
+        if "safety_tier" in params:
+            return await self._backend.execute(  # type: ignore[call-arg]
+                request,
+                resolved_root=resolved_root,
+                timeout_s=timeout_s,
+                safety_tier=safety_tier,
+            )
+        return await self._backend.execute(
+            request,
+            resolved_root=resolved_root,
+            timeout_s=timeout_s,
+        )
 
     async def _execute_locked(
         self,
@@ -995,14 +1147,17 @@ class AntigravityBridge:
         resolved_targets: tuple[Path, ...],
         safety_tier: SafetyTier,
         pre_git_status: str,
+        pre_dirty_paths: tuple[str, ...],
+        is_git_repo: bool,
         timeout_s: float,
         started: float,
     ) -> DelegationResult:
         if not request.verify or self._verification_pipeline is None:
-            backend_res = await self._backend.execute(
+            backend_res = await self._invoke_backend_execute(
                 request,
                 resolved_root=resolved_root,
                 timeout_s=timeout_s,
+                safety_tier=safety_tier,
             )
             post_diff = await asyncio.to_thread(
                 capture_git_diff_stat, resolved_root, runner=self._git_runner
@@ -1026,26 +1181,51 @@ class AntigravityBridge:
                 stdout_excerpt=backend_res.stdout_excerpt,
                 stderr_excerpt=backend_res.stderr_excerpt,
                 soft_denials=backend_res.soft_denials,
+                conversation_id=backend_res.conversation_id,
+                token_usage=backend_res.token_usage,
                 verification=None,
             )
 
         last_backend: BackendExecutionResult | None = None
         last_post_diff = ""
+        active_conversation_id: str | None = request.conversation_id
+        pre_hashes = compute_paths_sha256(resolved_targets)
+        task_id = f"agy-{uuid.uuid4().hex[:12]}"
 
         async def _verify_attempt(attempt: int, feedback: AttemptFeedback | None) -> Any:
-            nonlocal last_backend, last_post_diff
+            nonlocal last_backend, last_post_diff, active_conversation_id
             check_root, check_targets = validate_workspace_paths(
                 resolved_root, request.target_paths
             )
+            for target in check_targets:
+                if (
+                    is_protected_path(target.relative_to(check_root))
+                    and safety_tier != SafetyTier.RED
+                ):
+                    raise BridgeSafetyError(
+                        f"Protected path '{target}' encountered mid-verification without RED."
+                    )
+
             attempt_req = request
             if attempt > 1 and feedback is not None:
+                tail_section = (
+                    f"\nTail Logs (last lines):\n{feedback.tail_logs}"
+                    if feedback.tail_logs.strip()
+                    else ""
+                )
                 repair_suffix = (
                     "\n\n[Verification Repair Feedback]\n"
                     f"Discrepancies: {'; '.join(feedback.discrepancies)}\n"
-                    f"Hint: {feedback.retry_hint}"
+                    f"Hint: {feedback.retry_hint}{tail_section}"
+                )
+                repair_prompt = _redact_secret(
+                    repair_suffix.lstrip()
+                    if active_conversation_id
+                    else request.prompt + repair_suffix,
+                    self._config.gemini_api_key.strip(),
                 )
                 attempt_req = DelegationRequest(
-                    prompt=request.prompt + repair_suffix,
+                    prompt=repair_prompt,
                     workspace_root=request.workspace_root,
                     mode=request.mode,
                     target_paths=request.target_paths,
@@ -1055,13 +1235,20 @@ class AntigravityBridge:
                     extra_args=request.extra_args,
                     verify=request.verify,
                     goal=request.goal,
+                    output_format=request.output_format,
+                    json_schema_path=request.json_schema_path,
+                    conversation_id=active_conversation_id,
                 )
 
-            last_backend = await self._backend.execute(
+            last_backend = await self._invoke_backend_execute(
                 attempt_req,
                 resolved_root=check_root,
                 timeout_s=timeout_s,
+                safety_tier=safety_tier,
             )
+            if last_backend.conversation_id:
+                active_conversation_id = last_backend.conversation_id
+
             _, post_targets = validate_workspace_paths(check_root, request.target_paths)
             last_post_diff = await asyncio.to_thread(
                 capture_git_diff_stat, check_root, runner=self._git_runner
@@ -1073,11 +1260,12 @@ class AntigravityBridge:
                 stderr=last_backend.stderr_excerpt,
                 git_diff_stat=last_post_diff,
                 paths=post_targets or check_targets,
+                pre_file_hashes=pre_hashes,
                 soft_denials=last_backend.soft_denials,
             )
 
         spec = VerificationSpec(
-            task_id=f"agy-{uuid.uuid4().hex[:12]}",
+            task_id=task_id,
             session_id=request.session_id,
             goal=request.goal or request.prompt,
             safety_tier=safety_tier,
@@ -1086,10 +1274,49 @@ class AntigravityBridge:
             required_exit_code=0,
             generator_provider="antigravity",
             generator_model="agy-cli",
+            require_workspace_mutations=(request.mode is DelegationMode.ACCEPT_EDITS),
         )
         v_res: VerificationResult = await self._verification_pipeline.run(spec, _verify_attempt)
         latency_ms = (time.perf_counter() - started) * 1000.0
-        assert last_backend is not None
+
+        isolated_paths: tuple[str, ...] = ()
+        if (
+            not v_res.ok
+            and request.mode is DelegationMode.ACCEPT_EDITS
+            and is_git_repo
+        ):
+            post_git_state = await asyncio.to_thread(
+                inspect_git_state, resolved_root, runner=self._git_runner
+            )
+            pre_dirty_set = set(pre_dirty_paths)
+            newly_dirtied = [p for p in post_git_state.dirty_paths if p not in pre_dirty_set]
+            if newly_dirtied:
+                isolated_paths = await asyncio.to_thread(
+                    isolate_dirty_paths,
+                    resolved_root,
+                    newly_dirtied,
+                    task_id=task_id,
+                    runner=self._git_runner,
+                )
+
+        if last_backend is None:
+            return DelegationResult(
+                ok=False,
+                exit_code=v_res.evidence.exit_code if v_res.evidence.exit_code is not None else 1,
+                mode=request.mode,
+                safety_tier=safety_tier,
+                summary=v_res.evidence.stderr_excerpt or "Antigravity execution failed.",
+                pre_git_status=pre_git_status,
+                post_git_diff_stat=last_post_diff,
+                latency_ms=latency_ms,
+                error_code=f"VERIFICATION_{v_res.status.value.upper()}",
+                stdout_excerpt=v_res.evidence.stdout_excerpt,
+                stderr_excerpt=v_res.evidence.stderr_excerpt,
+                soft_denials=v_res.evidence.soft_denials,
+                conversation_id=active_conversation_id,
+                isolated_dirty_paths=isolated_paths,
+                verification=v_res,
+            )
 
         ok = last_backend.ok and v_res.ok
         err_code: str | None = None
@@ -1113,5 +1340,8 @@ class AntigravityBridge:
             stdout_excerpt=last_backend.stdout_excerpt,
             stderr_excerpt=last_backend.stderr_excerpt,
             soft_denials=last_backend.soft_denials,
+            conversation_id=last_backend.conversation_id or active_conversation_id,
+            token_usage=last_backend.token_usage,
+            isolated_dirty_paths=isolated_paths,
             verification=v_res,
         )

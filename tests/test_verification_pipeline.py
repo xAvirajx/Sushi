@@ -577,3 +577,65 @@ def test_verify_chat_buffers_unverified_chunks_and_tracks_attempt2_provider_drif
     finally:
         asyncio.run(client.aclose())
         memory.close()
+
+
+async def test_pipeline_records_audit_and_escalates_on_action_timeout_and_populates_tail_logs(
+    tmp_path: Path,
+) -> None:
+    """Action runtime timeout/error audits to SQLite, escalates ntfy/WS, and populates tail_logs."""
+    from sushi.bridge import BridgeTimeoutError
+
+    cfg = _make_config(tmp_path)
+    memory = MemoryStore(data_dir=cfg.data_dir, config_dir=cfg.config_dir, root_dir=tmp_path)
+    ws_events: list[dict[str, Any]] = []
+    alerts: list[dict[str, Any]] = []
+    seen_feedbacks: list[AttemptFeedback | None] = []
+
+    async def fake_alert(_cfg: SushiConfig, **kw: Any) -> AlertSent:
+        alerts.append(kw)
+        return AlertSent(topic="sushi-test-alerts", status_code=200)
+
+    async def fake_ws(ev: dict[str, Any]) -> None:
+        ws_events.append(ev)
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(lambda _r: httpx.Response(500)))
+    router = LLMRouter(cfg, client=client)
+    pipeline = VerificationPipeline(
+        config=cfg,
+        memory=memory,
+        router=router,
+        on_verification_failed=fake_ws,
+        alert_fn=fake_alert,
+    )
+
+    # 1. Attempt 1 fails Stage 2 with >60 lines stderr; Attempt 2 gets tail_logs, then times out
+    async def flaky_action(attempt: int, fb: AttemptFeedback | None) -> Any:
+        seen_feedbacks.append(fb)
+        if attempt == 1:
+            long_err = "\n".join(f"line_{i}" for i in range(1, 80))
+            return capture_evidence(attempt=1, exit_code=1, stderr=long_err)
+        raise BridgeTimeoutError("agy timed out on attempt 2")
+
+    try:
+        spec = VerificationSpec(
+            task_id="t-timeout-audit",
+            session_id="sess-timeout",
+            goal="Run verified action",
+            safety_tier=SafetyTier.YELLOW,
+            critical=True,
+        )
+        res = await pipeline.run(spec, flaky_action)
+        assert res.ok is False
+        assert res.status == VerificationStatus.CIRCUIT_OPEN
+        assert res.attempts_used == 3
+        assert seen_feedbacks[1] is not None
+        assert "line_79" in seen_feedbacks[1].tail_logs
+        assert "line_1\n" not in seen_feedbacks[1].tail_logs
+        assert len(ws_events) == 1
+        assert len(alerts) == 1
+        runs = memory.list_verification_runs(session_id="sess-timeout")
+        assert len(runs) == 1
+        assert runs[0].status == "circuit_open"
+    finally:
+        await client.aclose()
+        memory.close()

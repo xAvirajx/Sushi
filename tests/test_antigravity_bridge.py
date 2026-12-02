@@ -1305,3 +1305,229 @@ async def test_bridge_lock_timeout_race_aclose_order_and_backend_headroom_serial
 
     safety.close()
     memory.close()
+
+
+async def test_bridge_resumes_conversation_with_tail_logs_extracts_usage_and_trips_3_strike(
+    tmp_path: Path,
+) -> None:
+    """Resumes via --conversation, extracts token usage, and isolates dirty state on 3-strike."""
+    from sushi.bridge import TokenUsage
+
+    workspace = tmp_path / "repo"
+    (workspace / "src").mkdir(parents=True)
+    target_file = workspace / "src" / "mod.py"
+    target_file.write_bytes(b"def val() -> int:\n    return 1\n")
+
+    cfg = _make_config(tmp_path)
+    memory = MemoryStore(data_dir=cfg.data_dir, config_dir=cfg.config_dir, root_dir=tmp_path)
+    safety = SafetyGate(memory)
+
+    seen_cmds: list[tuple[str, ...]] = []
+    call_idx = 0
+
+    async def fake_exec(*cmd: str, **_kw: Any) -> _FakeProcess:
+        nonlocal call_idx
+        call_idx += 1
+        seen_cmds.append(cmd)
+        if call_idx == 1:
+            # Attempt 1 emits conversation_id, token usage, and exits 1 with 70-line stderr
+            err_lines = "\n".join(f"err_line_{i}" for i in range(1, 71)).encode("utf-8")
+            out = (
+                json.dumps({"type": "init", "conversation_id": "conv-abc-123"})
+                + "\n"
+                + json.dumps(
+                    {
+                        "type": "result",
+                        "summary": "Tests failed",
+                        "usage": {
+                            "input_tokens": 120,
+                            "output_tokens": 45,
+                            "thinking_tokens": 300,
+                            "cache_read_tokens": 80,
+                        },
+                    }
+                )
+                + "\n"
+            ).encode("utf-8")
+            return _FakeProcess(returncode=1, stdout=out, stderr=err_lines)
+
+        # Attempts 2 and 3 edit file cleanly, pass exit 0, but Critic keeps failing -> 3-strike stop
+        target_file.write_bytes(b"def val() -> int:\n    return 2\n")
+        out = json.dumps(
+            {
+                "type": "result",
+                "session_id": "conv-abc-123",
+                "summary": "Edited mod.py",
+                "usage": {
+                    "input_tokens": 200,
+                    "output_tokens": 60,
+                    "thinking_tokens": 150,
+                    "cache_read_tokens": 100,
+                },
+            }
+        ).encode("utf-8")
+        return _FakeProcess(returncode=0, stdout=out, stderr=b"")
+
+    async def fail_critic(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps(
+                                {
+                                    "verdict": "fail",
+                                    "confidence": 0.9,
+                                    "discrepancies": ["Still missing edge-case test"],
+                                    "retry_hint": "Add regression test",
+                                }
+                            )
+                        }
+                    }
+                ]
+            },
+        )
+
+    git_calls: list[list[str]] = []
+    dirty_after_edit = False
+
+    def fake_git(cmd: list[str]) -> tuple[int, str, str]:
+        nonlocal dirty_after_edit
+        git_calls.append(cmd)
+        if "status" in cmd:
+            return (0, " M src/mod.py\n" if dirty_after_edit else "", "")
+        if "diff" in cmd:
+            return (0, " src/mod.py | 2 +-\n 1 file changed", "")
+        if "stash" in cmd:
+            dirty_after_edit = False
+            return (0, "Saved working directory and index state", "")
+        return (0, "", "")
+
+    # Wrap fake_exec so Attempt 2+ marks dirty_after_edit=True
+    async def tracked_exec(*cmd: str, **kw: Any) -> _FakeProcess:
+        nonlocal dirty_after_edit
+        proc = await fake_exec(*cmd, **kw)
+        if call_idx >= 2:
+            dirty_after_edit = True
+        return proc
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(fail_critic))
+    router = LLMRouter(cfg, client=client)
+    pipeline = VerificationPipeline(config=cfg, memory=memory, router=router)
+    backend = AgyCliBackend(
+        config=cfg,
+        which_fn=lambda _n: "/usr/bin/agy",
+        subprocess_exec=tracked_exec,
+        rss_fn=lambda _pid: 100.0,
+    )
+    bridge = AntigravityBridge(
+        config=cfg,
+        safety_gate=safety,
+        backend=backend,
+        verification_pipeline=pipeline,
+        git_runner=fake_git,
+    )
+
+    try:
+        res = await bridge.delegate(
+            DelegationRequest(
+                prompt="Fix mod.py",
+                workspace_root=workspace,
+                mode=DelegationMode.ACCEPT_EDITS,
+                target_paths=(Path("src/mod.py"),),
+                verify=True,
+            )
+        )
+        assert res.ok is False
+        assert res.verification is not None
+        assert res.verification.attempts_used == 3
+        assert res.verification.status == VerificationStatus.CIRCUIT_OPEN
+        assert res.conversation_id == "conv-abc-123"
+        assert isinstance(res.token_usage, TokenUsage)
+        assert res.token_usage.thinking_tokens == 150
+        assert res.token_usage.cache_read_tokens == 100
+        # Attempt 2 & 3 resumed via --conversation conv-abc-123 and included tail log lines
+        assert len(seen_cmds) == 3
+        assert "--conversation" not in seen_cmds[0]
+        assert "--conversation" in seen_cmds[1] and "conv-abc-123" in seen_cmds[1]
+        assert "--conversation" in seen_cmds[2] and "conv-abc-123" in seen_cmds[2]
+        p2 = next(a for a in seen_cmds[1] if a.startswith("-p="))
+        assert "err_line_70" in p2
+        assert "err_line_1\n" not in p2  # head lines truncated, tail 40-60 kept
+        # 3-strike stop isolated newly dirtied state via git stash
+        assert any("stash" in c for c in git_calls)
+        assert "src/mod.py" in res.isolated_dirty_paths
+    finally:
+        await client.aclose()
+        safety.close()
+        memory.close()
+
+
+async def test_antigravity_backend_protocol_supports_sdk_dropin_and_no_runtime_asserts(
+    tmp_path: Path,
+) -> None:
+    """AntigravityBackend supports future AgySdkBackend with safety_tier/aclose without asserts."""
+    from sushi.bridge import BackendExecutionResult, TokenUsage, create_antigravity_backend
+
+    workspace = tmp_path / "repo"
+    workspace.mkdir()
+    cfg = _make_config(tmp_path)
+    memory = MemoryStore(data_dir=cfg.data_dir, config_dir=cfg.config_dir, root_dir=tmp_path)
+    safety = SafetyGate(memory)
+
+    # 1. Factory returns AgyCliBackend by default (zero extra dependencies)
+    default_backend = create_antigravity_backend(cfg)
+    assert isinstance(default_backend, AgyCliBackend)
+
+    # 2. Fake AgySdkBackend accepts safety_tier + pre_tool_hook + aclose
+    seen_tiers: list[SafetyTier] = []
+
+    class _FakeSdkBackend:
+        def __init__(self) -> None:
+            self.closed = False
+
+        async def execute(
+            self,
+            request: DelegationRequest,
+            *,
+            resolved_root: Path,
+            timeout_s: float,
+            safety_tier: SafetyTier = SafetyTier.GREEN,
+        ) -> BackendExecutionResult:
+            seen_tiers.append(safety_tier)
+            return BackendExecutionResult(
+                ok=True,
+                exit_code=0,
+                summary="SDK ok",
+                conversation_id="sdk-conv-1",
+                token_usage=TokenUsage(input_tokens=10, output_tokens=20, thinking_tokens=5),
+            )
+
+        async def aclose(self) -> None:
+            self.closed = True
+
+    sdk_backend = _FakeSdkBackend()
+    bridge = AntigravityBridge(
+        config=cfg,
+        safety_gate=safety,
+        backend=sdk_backend,
+        git_runner=lambda _c: (0, "", ""),
+    )
+    res = await bridge.delegate(
+        DelegationRequest(
+            prompt="Inspect via SDK",
+            workspace_root=workspace,
+            mode=DelegationMode.PLAN,
+            verify=False,
+        )
+    )
+    assert res.ok is True
+    assert res.conversation_id == "sdk-conv-1"
+    assert res.token_usage == TokenUsage(input_tokens=10, output_tokens=20, thinking_tokens=5)
+    assert seen_tiers == [SafetyTier.GREEN]
+    await bridge.aclose()
+    assert sdk_backend.closed is True
+
+    safety.close()
+    memory.close()

@@ -6,6 +6,7 @@ from sushi.bridge.antigravity import (
     AntigravityBridge,
     BackendExecutionResult,
     Transport,
+    create_antigravity_backend,
     parse_stream_json_events,
     resolve_agy_executable,
 )
@@ -21,6 +22,7 @@ from sushi.bridge.models import (
     DelegationMode,
     DelegationRequest,
     DelegationResult,
+    TokenUsage,
 )
 from sushi.bridge.safety_guard import (
     PROTECTED_PATH_PREFIXES,
@@ -51,9 +53,11 @@ __all__ = [
     "DelegationRequest",
     "DelegationResult",
     "GitState",
+    "TokenUsage",
     "Transport",
     "capture_git_diff_stat",
     "classify_delegation_tier",
+    "create_antigravity_backend",
     "inspect_git_state",
     "is_protected_path",
     "parse_stream_json_events",

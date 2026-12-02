@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
 from typing import Any
 
-from sushi.body.safety import SafetyTier
+from sushi.body.safety import SafetyError, SafetyTier
 from sushi.channels.urgent_alerts import (
     AlertDeliveryError,
     AlertResult,
@@ -20,7 +21,12 @@ from sushi.core.memory import MemoryStore
 from sushi.core.router import LLMRouter
 from sushi.verification.checks import run_deterministic_checks
 from sushi.verification.critic import CrossModelCritic
-from sushi.verification.evidence import capture_evidence, evidence_digest
+from sushi.verification.evidence import (
+    capture_evidence,
+    evidence_digest,
+    sanitize_untrusted_text,
+    truncate_excerpt,
+)
 from sushi.verification.models import (
     MAX_VERIFICATION_ATTEMPTS_CAP,
     CriticUnavailableError,
@@ -34,6 +40,19 @@ from sushi.verification.models import (
 
 logger = logging.getLogger(__name__)
 
+_NON_RETRYABLE_BRIDGE_ERROR_CODES = frozenset(
+    {
+        "BRIDGE_SAFETY_VIOLATION",
+        "BRIDGE_AUTH_REQUIRED",
+        "APPROVAL_REQUIRED",
+        "APPROVAL_DENIED",
+        "APPROVAL_TIMEOUT_FAIL_CLOSED",
+    }
+)
+_ABORT_AFTER_AUDIT_ERROR_CODES = frozenset(
+    {"BRIDGE_MEMORY_BUDGET_EXCEEDED", "BRIDGE_UNAVAILABLE"}
+)
+
 
 @dataclass(frozen=True, slots=True)
 class AttemptFeedback:
@@ -43,6 +62,30 @@ class AttemptFeedback:
     discrepancies: tuple[str, ...]
     retry_hint: str
     failed_checks: tuple[str, ...] = ()
+    tail_logs: str = ""
+
+
+def _build_tail_failure_logs(
+    evidence: EvidenceBundle,
+    det: DeterministicCheckResult,
+    *,
+    max_lines: int = 50,
+    max_chars: int = 3000,
+) -> str:
+    """Return sanitized last 40-60 failure log lines from Stage 1/2 evidence."""
+    raw_lines: list[str] = []
+    if det.failed_checks:
+        raw_lines.append("failed_checks=" + ",".join(det.failed_checks))
+    for denial in evidence.soft_denials:
+        raw_lines.append(f"soft_denial: {denial}")
+    if evidence.stderr_excerpt.strip():
+        raw_lines.extend(evidence.stderr_excerpt.splitlines())
+    elif evidence.stdout_excerpt.strip():
+        raw_lines.extend(evidence.stdout_excerpt.splitlines())
+
+    tail = raw_lines[-max_lines:]
+    joined = sanitize_untrusted_text("\n".join(tail))
+    return truncate_excerpt(joined, max_chars)
 
 
 @dataclass(frozen=True, slots=True)
@@ -136,7 +179,43 @@ class VerificationPipeline:
 
         for attempt in range(1, attempt_cap + 1):
             attempts_used = attempt
-            outcome = await _invoke_action(action_fn, attempt, feedback)
+            try:
+                outcome = await _invoke_action(action_fn, attempt, feedback)
+            except asyncio.CancelledError:
+                raise
+            except SafetyError:
+                raise
+            except Exception as exc:
+                err_code = str(getattr(exc, "error_code", "") or "")
+                if err_code in _NON_RETRYABLE_BRIDGE_ERROR_CODES:
+                    raise
+                logger.warning(
+                    "verification.action_failed task_id=%s attempt=%s code=%s err=%s",
+                    spec.task_id,
+                    attempt,
+                    err_code or type(exc).__name__,
+                    exc,
+                )
+                last_evidence = capture_evidence(
+                    attempt=attempt,
+                    exit_code=1,
+                    stderr=str(exc),
+                )
+                last_det = run_deterministic_checks(spec, last_evidence)
+                last_critic = None
+                critic_unavailable = False
+                last_discrepancies = (str(exc),)
+                feedback = AttemptFeedback(
+                    attempt=attempt,
+                    discrepancies=last_discrepancies,
+                    retry_hint="Resolve execution error before retrying.",
+                    failed_checks=last_det.failed_checks,
+                    tail_logs=_build_tail_failure_logs(last_evidence, last_det),
+                )
+                if err_code in _ABORT_AFTER_AUDIT_ERROR_CODES:
+                    break
+                continue
+
             last_evidence = outcome.evidence
             attempt_spec = replace(
                 spec,
@@ -161,6 +240,7 @@ class VerificationPipeline:
                         + ", ".join(last_det.failed_checks)
                     ),
                     failed_checks=last_det.failed_checks,
+                    tail_logs=_build_tail_failure_logs(last_evidence, last_det),
                 )
                 continue
 
@@ -204,6 +284,7 @@ class VerificationPipeline:
                 discrepancies=last_discrepancies,
                 retry_hint=last_critic.retry_hint or "Address critic discrepancies.",
                 failed_checks=last_det.failed_checks,
+                tail_logs=_build_tail_failure_logs(last_evidence, last_det),
             )
 
         # Stage 4: Circuit breaker tripped -> SQLite audit + WS event + selective ntfy P5

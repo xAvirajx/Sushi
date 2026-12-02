@@ -88,6 +88,16 @@ class BridgeEvent:
 
 
 @dataclass(frozen=True, slots=True)
+class TokenUsage:
+    """Token accounting telemetry extracted from Antigravity headless output."""
+
+    input_tokens: int = 0
+    output_tokens: int = 0
+    thinking_tokens: int = 0
+    cache_read_tokens: int = 0
+
+
+@dataclass(frozen=True, slots=True)
 class DelegationRequest:
     """Typed request envelope for dispatching an Antigravity headless task."""
 
@@ -103,6 +113,7 @@ class DelegationRequest:
     goal: str = ""
     output_format: Literal["stream-json", "json"] = "stream-json"
     json_schema_path: Path | None = None
+    conversation_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -122,4 +133,7 @@ class DelegationResult:
     stdout_excerpt: str = ""
     stderr_excerpt: str = ""
     soft_denials: tuple[str, ...] = ()
+    conversation_id: str | None = None
+    token_usage: TokenUsage | None = None
+    isolated_dirty_paths: tuple[str, ...] = ()
     verification: VerificationResult | None = None

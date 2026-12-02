@@ -214,6 +214,43 @@ def capture_git_diff_stat(
     return stdout.strip()
 
 
+def isolate_dirty_paths(
+    workspace_root: Path,
+    paths: Sequence[str],
+    *,
+    task_id: str,
+    runner: GitCommandRunner | None = None,
+) -> tuple[str, ...]:
+    """Stash newly dirtied paths on 3-strike halt so failed edits are isolated without loss."""
+    clean_paths = [p for p in paths if p and "\x00" not in p and not p.startswith("-")]
+    if not clean_paths:
+        return ()
+    run_git = runner or _default_git_runner
+    root = workspace_root.expanduser().resolve(strict=False)
+    cmd = [
+        "git",
+        "-C",
+        str(root),
+        "stash",
+        "push",
+        "-u",
+        "-m",
+        f"sushi-3strike-{task_id[:24]}",
+        "--",
+        *clean_paths,
+    ]
+    code, _stdout, stderr = run_git(cmd)
+    if code != 0:
+        logger.warning(
+            "bridge.git_stash_isolate_failed task_id=%s code=%s err=%s",
+            task_id,
+            code,
+            stderr.strip(),
+        )
+        return ()
+    return tuple(clean_paths)
+
+
 def _validate_flag_value(flag: str, value: str) -> None:
     if not value or value.startswith("-") or "\x00" in value:
         raise BridgeSafetyError(f"Invalid value '{value}' for Antigravity flag '{flag}'.")
