@@ -297,7 +297,7 @@ stateDiagram-v2
 ```
 
 ### Double-Clap DSP, Silero VAD & Voice Handoff (`src/sushi/voice/`)
-1. **Capture & Clap DSP (`clap_vad.py`):** `sounddevice` streams `int16` `16 kHz` mono (`512`-sample / `32 ms` chunks). Double-clap fires only when two transients each satisfy `peak >= 0.35` normalized, `peak >= 6.0 * rolling_rms`, impulse duration `<= 90 ms`, inter-clap spacing `150 ms <= delta <= 700 ms`, and `>= 2.0s` since last trigger.
+1. **Capture & Clap DSP (`clap_vad.py`):** `sounddevice` streams `int16` `16 kHz` mono (or resamples native `default_samplerate` / `48 kHz` / `44.1 kHz` via `np.interp` into `512`-sample / `32 ms` chunks). Double-clap fires only when two transients each satisfy `SUSHI_CLAP_PEAK_MIN` (`0.08` default), `SUSHI_CLAP_RMS_RATIO` (`5.0 *` median noise floor), impulse duration `<= SUSHI_CLAP_MAX_DURATION_MS` (`140 ms`), inter-clap spacing `150 ms <= delta <= 750 ms`, and `>= 2.0s` since last trigger.
 2. **Silero VAD ONNX (`clap_vad.py`):** `silero_vad.onnx` (`~1.8 MB`, `onnxruntime.InferenceSession` with `intra_op_num_threads=1`, `inter_op_num_threads=1`, `state` shape `(2, 1, 128)`, `64` context samples) confirms speech (`prob >= 0.5`, end silence `700 ms`, max `20s`).
 3. **Wispr / Groq Handoff (`wispr_bridge.py`, `VOICE_BACKEND=wispr|groq|handy`):**
    - `wispr` (default): If Wispr Flow is running, creates an **ephemeral on-demand capture pill** (`0 MB` idle RAM), focuses it, synthesizes `WISPR_HOTKEY` (`ctrl+win+space`) via Win32 `SendInput`, captures dictated text on Enter/silence, destroys the pill, and dispatches to `fast_path.try_fast_path()` → Agent.
@@ -396,3 +396,25 @@ sequenceDiagram
   - `SUSHI_AGY_BIN=agy` (Antigravity CLI executable name/path; resolved via safe `PATH` lookup)
   - `SUSHI_AGY_TIMEOUT_S=120` (default per-task subprocess timeout)
   - `SUSHI_AGY_MIN_FREE_MB=150` (minimum RSS headroom required under `WATCHDOG_HARD_MB=500` before spawning `agy`)
+
+---
+
+## 11. Phase 4 Security Hardening, 72h Soak & Post-Core Polish Contracts
+
+Per [ADR 008](docs/adr/008-phase4-security-soak-and-polish.md), Phase 4 hardens all runtime security boundaries, validates 72-hour RAM/stability resilience, ships the zero-build PWA Red-tier card and EliteBook mic calibration polish, and provides the minimal `deploy/byo-linux/` split bundle (`AgySdkBackend` benchmarking and unattended `/schedule` batch loops remain deferred to Phase 5).
+
+### Security Hardening Boundaries
+- **Central Secret Scrubber (`redact_secrets()` + Root `logging.Filter`):** Stdlib pattern + configured-secret (`len >= 8`) scrubber guarding logs, HTTP/WS errors, `urgent_alerts.py` topic URLs, `RouterExhaustedError`, and `MemoryStore` SQLite inserts/audit rows.
+- **Canonical Windows Path-Jail & Child-Env Scrubbing:** Shared helper enforcing `PROTECTED_PATH_PREFIXES`, `..` normalization, UNC/`\\?\`/`\??\`, ADS `:`, trailing dots/spaces, Win32 reserved device names, symlinks, NTFS junctions, and `8.3` short-name handling across `body/safety.py`, `body/os_primitives.py` (`create_workspace_item` + `delete_workspace_item`), and `bridge/safety_guard.py`. Child processes spawned by `os_primitives.py`, `browser_harness.py`, and `cua_mcp.py` scrub `SUSHI_*` secrets and API keys while keeping `shell=False`.
+- **ASGI Security Headers, CSWSH & POST CSRF:** Lightweight ASGI wrapper adds `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, strict local-only `Content-Security-Policy` (zero `'unsafe-inline'`), and `Cache-Control: no-store` on `/api/*`. Cookie-authenticated `/ws` upgrades require a matching `Origin` header (empty `Origin` permitted only for first-frame `{"type":"auth"}`), and state-changing `POST /api/*` routes validate `Origin`/`Referer` when present.
+
+### Dual-Mode 72-Hour Soak & WAL Checkpointing
+- **`MemoryStore` WAL Truncation:** Periodic bounded `PRAGMA wal_checkpoint(TRUNCATE)` when `-wal` exceeds `4 MB`.
+- **Out-of-Process Soak (`scripts/soak_runner.py`):** Exercises zero-quota local paths (`/api/health`, `/ws` ping/reconnect churn, `< 50 ms` `FastPathRouter`, WAL churn, isolated temp Red-card deny/expire) with `60s` rotating JSONL telemetry (`rss_mb`, `vms_mb`, `db_mb`, `wal_mb`, `open_handles`, `asyncio_tasks`, `loop_lag_ms`) plus `--chaos-drill` (`500 MB` watchdog kill/recovery + `ntfy` Priority 5 + `PRAGMA integrity_check`).
+- **Locked Pass Thresholds:** Steady RSS `<= 384 MB` (`< 500 MB` peak), linear slope `<= 0.5 MB/hr` (`<= 2.0 MB` accelerated), WAL `<= 8 MB` post-checkpoint, handles/tasks delta `<= +2`, event-loop lag `< 250 ms`, `100%` chaos recovery.
+
+### PWA Red-Tier Cards, Mic Calibration & Split Bundle
+- **Startup Orphan Sweep & PWA Card Contract (`src/sushi/server/`):** `create_app()` startup auto-expires stale non-`tier3_markdown_write` `pending_approvals` rows (whose in-memory `SafetyGate` waiter died on restart) while preserving `tier3_markdown_write` replay. Zero-build `index.html`/`styles.css`/`app.js`/`sw.js` (`sushi-pwa-shell-v3`) adds `GET /api/approvals` boot/SSE hydration, sticky `#approvals-tray`, live `120s` countdown, structured `details`, duplicate-click lock, and explicit `EXPIRED — FAIL-CLOSED` UI state, verified E2E via `/browser` (`Deny` / `Approve` / short-TTL `Expire`).
+- **Config-Driven Mic Calibration (`config.py`, `clap_vad.py`):** Exposes `SUSHI_MIC_DEVICE` and `SUSHI_CLAP_*` (`PEAK_MIN=0.08`, `RMS_RATIO=5.0`, `MAX_DURATION_MS=140.0`, `MIN_GAP_MS=150.0`, `MAX_GAP_MS=750.0`, `COOLDOWN_S=2.0`), probes native `default_samplerate` cleanly with `resolved_device` before fallbacks (`np.interp`), keeps `VoiceWakeWorker` alive with backoff re-probing on mic loss, and emits `.env` recommendations in `sushi mic-test`.
+- **Minimal BYO Linux Split Bundle (`deploy/byo-linux/`):** `sushi.service` (`MemoryMax=500M`, `Restart=on-failure`) + concise `README.md` for `SUSHI_MODE=split`.
+- **Phase 4 Gate (`scripts/verify_phase4.py`):** Offline default checks (`NO_PROXY=127.0.0.1,localhost`, `trust_env=False`, `>= 85%` coverage, `ruff`, `mypy --strict`, zero `torch`, `< 50 ms` p99, live RSS `<= 384 MB`, adversarial security suite, accelerated soak) + optional `--live-soak` / `--browser-e2e`.

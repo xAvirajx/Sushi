@@ -1,7 +1,7 @@
 # Project Sushi (`sushi`) — Implementation Progress
 
-**Current Active Phase:** Wave 1/2/3 Combined Delta Pass (`[x]` Complete on top of `a59898d`)
-**Next Action (`NEXT`):** `Wave 4: Phase 4 Security Hardening Audit, 72-Hour RAM/Stability Soak Test & Post-Core Polish`
+**Current Active Phase:** Phase 4 Gates 0–3 Locked (`[x]` ADR-008, `spec.md`, `design.md`, `GLOSSARY.md`, `plan.md`, `tasks.md`)
+**Next Action (`NEXT`):** `Phase 4 — Gate 4A (Chat 2: Slices 1–3 — Security Hardening, Stability & 72h Soak Harness)`
 
 ---
 
@@ -91,6 +91,10 @@
 
 ---
 
-## Phase 4 — Security Hardening Audit, BYO Linux Split Bundle, 72h Soak & Post-Core Polish (`[ ]` Pending)
-- [ ] Run Phase 4 security hardening audit + author `deploy/byo-linux/` `systemd` units & Tailscale/Cloudflare split-mode guide
-- [ ] Execute 72-hour Windows 11 soak & chaos test (`<= 384 MB` steady / `< 500 MB` peak) + Post-Core PWA/Mic Polish
+## Phase 4 — Security Hardening Audit, BYO Linux Split Bundle, 72h Soak & Post-Core Polish (`[ ]` In Progress — Spec & Plan Locked)
+- [x] Gate 0 — Context Boot & Recon (`295 passed in 61.63s`, `ruff` + `mypy --strict` + `audit_harness_budget.py` clean, Delta Gap Check all YES)
+- [x] Gate 1 — Relentless Design Grill (Rounds 1–2, `Q1–Q14` resolved across security boundaries, dual-mode 72h soak, PWA Red cards, HP EliteBook mic calibration, and `verify_phase4.py`)
+- [x] Gate 2 — Locked `docs/adr/008-phase4-security-soak-and-polish.md`, `spec.md`, `design.md`, and `GLOSSARY.md` (`AgySdkBackend` & unattended `/schedule` batch loops deferred to Phase 5)
+- [x] Gate 3 — Vertical-slice `plan.md` & `tasks.md` (`speckit-analyze` + `gstack-plan-eng-review` passed; Gate 4A Slices 1–3, Gate 4B Slices 4–6)
+- [ ] Gate 4A (Chat 2: Slices 1–3) — Security hardening (`redaction.py`, `path_jail.py`, child-env scrub, ASGI headers/CSWSH/CSRF, `deploy/byo-linux/`), WAL/orphan/shutdown stability, and `scripts/soak_runner.py` + accelerated soak
+- [ ] Gate 4B (Chat 3: Slices 4–6) — PWA Red-tier `[Approve]`/`[Deny]` card & UI overhaul (`/browser` E2E), `clap_vad.py` config-driven calibration + `mic-test`, and `scripts/verify_phase4.py` + 72h Windows 11 soak sign-off

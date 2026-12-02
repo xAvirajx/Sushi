@@ -80,7 +80,7 @@ Project Sushi is a forever-free, open-source portable personal AI agent combinin
 
 ---
 
-## Phase 2 — Local Windows Body, Wake/Wispr & 4-Tier GUI Pyramid (`IN PROGRESS — SPEC LOCKED`)
+## Phase 2 — Local Windows Body, Wake/Wispr & 4-Tier GUI Pyramid (`COMPLETE`)
 
 ### Functional Requirements
 1. **Archive Port Policy & Module Boundaries (`src/sushi/body/`, `src/sushi/voice/`):**
@@ -107,7 +107,7 @@ Project Sushi is a forever-free, open-source portable personal AI agent combinin
      - **Yellow / Amber:** Reversible local edits, volume, lock screen, allowlisted app launch, window focus, workspace-only non-overwrite file/folder create, safe UI click/type → logged to `audit_log` + non-blocking toast (fast-path) or `3s` abortable countdown (Tier 1/2 GUI).
      - **Red:** Shell/PowerShell/`cmd`, non-allowlisted launch, file delete/move/overwrite, credential/registry/Task Scheduler/settings edits, browser form submit/purchase/external send/password inputs, and Tier-3 Markdown edits → persists `pending_approvals` row (`120s` TTL for live desktop), pushes Phase 1A PWA `/ws` `[Approve]`/`[Deny]` card + Windows toast, and **fails closed (`ApprovalTimeoutError`)** on timeout.
 5. **Hands-Free Audio Wake & Wispr/Groq Dictation (`src/sushi/voice/clap_vad.py`, `wispr_bridge.py`):**
-   - `sounddevice` (`int16`, `16 kHz` mono, `512`-sample / `32 ms` blocks) double-clap DSP trigger (`peak >= 0.35`, `>= 6x` rolling RMS, `<= 90 ms` impulse duration, `150–700 ms` inter-clap window, `2.0s` cooldown) + Silero VAD ONNX (`silero_vad.onnx`, `1` ORT thread, zero `torch`).
+   - `sounddevice` (`int16`, `16 kHz` mono or resampled from native `44.1/48 kHz`, `512`-sample / `32 ms` blocks) double-clap DSP trigger (default calibrated for HP EliteBook AGC: `peak >= 0.08`, `>= 5.0x` rolling RMS, `<= 140 ms` impulse duration, `150–750 ms` inter-clap window, `2.0s` cooldown; configurable via `SUSHI_CLAP_*`) + Silero VAD ONNX (`silero_vad.onnx`, `1` ORT thread, zero `torch`).
    - `VOICE_BACKEND=wispr|groq|handy` (`wispr` default): spawns an **ephemeral on-demand capture pill** (`0 MB` idle RAM), focuses it, and injects `WISPR_HOTKEY` (`ctrl+win+space` via Win32 `SendInput`); auto-falls back to `groq` (`whisper-large-v3`, in-memory WAV `BytesIO`, zero `ffmpeg`) if Wispr is not running or `VOICE_BACKEND=groq` is set.
 6. **Configuration & Session 1 Installer:**
    - `.env.example` & `SushiConfig` support `VOICE_BACKEND` / `SUSHI_VOICE_BACKEND`, `WATCHDOG_SOFT_MB=384` / `SUSHI_TARGET_RAM_MB=384`, `WATCHDOG_HARD_MB=500` / `SUSHI_MAX_RAM_MB=500`, `BROWSER_CDP_URL=http://127.0.0.1:9222`, and `WISPR_HOTKEY=ctrl+win+space` / `SUSHI_WISPR_HOTKEY`.
@@ -121,7 +121,7 @@ Project Sushi is a forever-free, open-source portable personal AI agent combinin
 
 ---
 
-## Phase 3 — Generalized 4-Stage Verification Loop & Antigravity Bridge (`IN PROGRESS — SPEC LOCKED`)
+## Phase 3 — Generalized 4-Stage Verification Loop & Antigravity Bridge (`COMPLETE`)
 
 ### Functional Requirements
 1. **Selective Verification Trigger & `< 50 ms` Fast-Path Exemption:**
@@ -152,17 +152,28 @@ Project Sushi is a forever-free, open-source portable personal AI agent combinin
 
 ---
 
-## Phase 4 — Hardening, BYO Linux Split Bundle & 72h Soak Test (`PENDING`)
+## Phase 4 — Security Hardening Audit, BYO Linux Split Bundle, 72h Soak & Post-Core Polish (`IN PROGRESS — SPEC LOCKED`)
 
 ### Functional Requirements
-1. **BYO Linux Split Bundle (`deploy/byo-linux/`):**
-   - Provider-agnostic `systemd` unit files + Tailscale/Cloudflare tunnel guide for `SUSHI_MODE=split` (Oracle Always Free, Raspberry Pi, spare Termux Android).
-2. **72-Hour Soak & Chaos Verification:**
-   - Continuous 72-hour run on Windows 11 laptop simulating sleep/wake, webhook bursts, LLM provider 429s, and GUI tasks.
-3. **Post-Core Polish Backlog:**
-   - PWA Red-tier `[Approve]`/`[Deny]` card rendering & UI polish; real-hardware HP EliteBook mic double-clap calibration.
+1. **End-to-End Security Hardening (`docs/adr/008-phase4-security-soak-and-polish.md`):**
+   - **Central Secret Scrubber (`redact_secrets()` + root `logging.Filter`):** Scrub configured runtime secrets (`len >= 8`), `ntfy` topic URL paths, Bearer/`key=`/`token=`/`secret=` parameters, and known provider token prefixes (`AIza`, `gsk_`, `sk-or-v1-`, `nvapi-`) across logs, HTTP/WS error responses, `RouterExhaustedError`, and `MemoryStore` SQLite inserts/audits.
+   - **Canonical Windows Path-Jail & Child-Env Scrubbing:** Unify `PROTECTED_PATH_PREFIXES`, `..` normalization, UNC/`\??\`/`\\?\` device namespaces, NTFS ADS `:`, trailing dots/spaces, reserved Win32 devices, symlinks, NTFS junctions, and Windows `8.3` short-name handling across `body/safety.py`, `body/os_primitives.py` (`create_workspace_item` + `delete_workspace_item`), and `bridge/safety_guard.py`. Scrub `SUSHI_*` secrets and API keys from child environments in `os_primitives.py`, `browser_harness.py`, and `cua_mcp.py`, preserving `shell=False` everywhere.
+   - **HTTP Headers, CSWSH & POST CSRF:** Add ASGI security headers (`X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, strict local-only `Content-Security-Policy` with zero `'unsafe-inline'`, `Cache-Control: no-store` on `/api/*`), require matching `Origin` on cookie-auth `/ws` upgrades (empty `Origin` allowed only for first-frame `{"type":"auth"}`), and validate `Origin`/`Referer` when present on state-changing `POST /api/*` routes.
+2. **Minimal BYO Linux Split Bundle (`deploy/byo-linux/`):**
+   - Provide 1 hardened `systemd` unit (`sushi.service` with `MemoryMax=500M`, `Restart=on-failure`) and 1 concise `README.md` documenting `SUSHI_MODE=split` over Tailscale Serve / Cloudflare Tunnel (zero Docker/Ansible).
+3. **Dual-Mode 72-Hour Soak & Chaos Verification (`MemoryStore`, `scripts/soak_runner.py`):**
+   - Add bounded periodic `PRAGMA wal_checkpoint(TRUNCATE)` in `MemoryStore` when `-wal` exceeds `4 MB`.
+   - Provide deterministic accelerated soak tests (`pytest` / `scripts/verify_phase4.py`) plus out-of-process `scripts/soak_runner.py` (60s rotating JSONL telemetry, zero-quota local workload across `/api/health`, `/ws` churn, `< 50 ms` fast-path, WAL churn, isolated temp Red-card deny/expire, plus `--chaos-drill` `500 MB` watchdog kill-recovery + `ntfy` P5 + `PRAGMA integrity_check`).
+4. **Post-Core Polish — PWA Red-Tier Approval Cards & UI Overhaul (`src/sushi/server/`):**
+   - Auto-expire orphaned non-`tier3_markdown_write` `pending_approvals` rows on `create_app()` startup while preserving `tier3_markdown_write` reconnect replay.
+   - Upgrade zero-build `index.html`/`styles.css`/`app.js`/`sw.js` (`sushi-pwa-shell-v3`) with `GET /api/approvals` boot/SSE hydration, sticky auto-focused `#approvals-tray`, live `120s` countdown, structured `details` preview, duplicate-click lock, visible `EXPIRED — FAIL-CLOSED` UI state, and mobile/desktop dark-mode layout polish.
+   - Verify `Deny`, `Approve`, and `Expire` (short configurable test TTL) end-to-end via `/browser` (Playwright) on an isolated temp workspace.
+5. **Post-Core Polish — HP EliteBook 840 G2 Mic & Double-Clap Calibration (`config.py`, `clap_vad.py`):**
+   - Move `SUSHI_MIC_DEVICE` and `SUSHI_CLAP_*` thresholds into `SushiConfig`/`.env.example`, probe native `default_samplerate` cleanly with `resolved_device` before fallback rates (`np.interp`, zero `torch`), keep `VoiceWakeWorker` alive with bounded backoff re-probing on mic absence/disconnect, and output copy-pasteable `.env` threshold recommendations from `uv run sushi mic-test`.
 
-### Acceptance Gate
-- Zero unhandled exceptions or silent `except: pass`.
-- Steady-state RSS `<= 384 MB`, peak `< 500 MB` across 72 hours.
-- 100% Red-tier approval enforcement under chaos tests.
+### Explicit Phase 5 Deferrals (Out of Scope for Phase 4)
+- `AgySdkBackend` benchmarking (`google-antigravity` Apache 2.0 SDK) and unattended `/schedule` batch loops remain deferred to **Phase 5 (Wave 5)**.
+
+### Acceptance Gate (`scripts/verify_phase4.py`)
+- Default offline gate passes with `NO_PROXY=127.0.0.1,localhost`, `trust_env=False`, `uv run pytest` (`>= 85%` coverage), `uv run ruff check .`, `uv run mypy src` (`--strict`), zero `torch`/`torchaudio`, `< 50 ms` fast-path p99, live RSS `<= 384 MB`, adversarial security suite, and accelerated soak thresholds (`RSS <= 384 MB` steady / `< 500 MB` peak, slope `<= 0.5 MB/hr` or `<= 2.0 MB` accelerated, `WAL <= 8 MB` post-checkpoint, tasks/handles delta `<= +2`, event-loop lag `< 250 ms`, `100%` watchdog chaos recovery).
+- Optional `--live-soak <minutes>` and `--browser-e2e` flags execute live telemetry and Playwright Red-card E2E flows.
