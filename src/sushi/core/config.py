@@ -170,6 +170,11 @@ class SushiConfig:
     browser_cdp_url: str = "http://127.0.0.1:9222"
     bridge_idle_ttl_s: int = 60
 
+    # Phase 3 Antigravity CLI Bridge
+    agy_bin: str = "agy"
+    agy_timeout_s: int = 120
+    agy_min_free_mb: int = 150
+
     @property
     def watchdog_soft_mb(self) -> int:
         """Canonical Phase 2 alias for target_ram_mb."""
@@ -221,8 +226,14 @@ class SushiConfig:
             raise SecurityPolicyError(
                 "SUSHI_MEMORY_WRITE_APPROVAL is permanently locked to true."
             )
-        if self.max_verification_attempts < 1 or self.max_verification_attempts > 5:
-            raise ConfigError("SUSHI_MAX_VERIFICATION_ATTEMPTS must be between 1 and 5.")
+        if self.max_verification_attempts < 1 or self.max_verification_attempts > 3:
+            raise ConfigError("SUSHI_MAX_VERIFICATION_ATTEMPTS must be between 1 and 3.")
+        if not self.agy_bin.strip():
+            raise ConfigError("SUSHI_AGY_BIN cannot be empty.")
+        if self.agy_timeout_s < 1:
+            raise ConfigError("SUSHI_AGY_TIMEOUT_S must be >= 1.")
+        if self.agy_min_free_mb < 1:
+            raise ConfigError("SUSHI_AGY_MIN_FREE_MB must be >= 1.")
         if self.voice_backend.strip().lower() not in {"wispr", "groq", "handy"}:
             raise ConfigError(
                 f"Invalid VOICE_BACKEND='{self.voice_backend}'. "
@@ -359,6 +370,15 @@ def load_config(
         bridge_idle_ttl_s=_parse_int(
             get("SUSHI_BRIDGE_IDLE_TTL_S", "60"),
             field_name="SUSHI_BRIDGE_IDLE_TTL_S",
+        ),
+        agy_bin=get("SUSHI_AGY_BIN", "agy"),
+        agy_timeout_s=_parse_int(
+            get("SUSHI_AGY_TIMEOUT_S", "120"),
+            field_name="SUSHI_AGY_TIMEOUT_S",
+        ),
+        agy_min_free_mb=_parse_int(
+            get("SUSHI_AGY_MIN_FREE_MB", "150"),
+            field_name="SUSHI_AGY_MIN_FREE_MB",
         ),
     )
     cfg.validate()

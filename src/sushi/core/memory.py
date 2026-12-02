@@ -10,7 +10,7 @@ import sqlite3
 import threading
 import uuid
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -67,6 +67,23 @@ class ApprovalRecord:
     created_at: str
     expires_at: str
     resolved_at: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class VerificationRunRecord:
+    """Persisted Phase 3 verification pipeline audit row."""
+
+    id: int
+    task_id: str
+    session_id: str
+    safety_tier: str
+    attempts_used: int
+    status: str
+    critic_provider: str | None
+    critic_model: str | None
+    discrepancies: tuple[str, ...]
+    evidence_hash: str
+    created_at: str
 
 
 def _utc_now() -> datetime:
@@ -205,6 +222,23 @@ class MemoryStore:
             idempotency_key TEXT PRIMARY KEY,
             processed_at TEXT NOT NULL
         );
+
+        CREATE TABLE IF NOT EXISTS verification_runs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            task_id TEXT NOT NULL,
+            session_id TEXT NOT NULL,
+            safety_tier TEXT NOT NULL,
+            attempts_used INTEGER NOT NULL,
+            status TEXT NOT NULL,
+            critic_provider TEXT,
+            critic_model TEXT,
+            discrepancies_json TEXT NOT NULL,
+            evidence_hash TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_verification_runs_session_created
+            ON verification_runs(session_id, created_at);
         """
         with self._lock:
             self._conn.executescript(schema)
@@ -746,3 +780,120 @@ class MemoryStore:
                 window.append(stored_msg)
                 self._prune_window(window)
             return True
+
+    def _row_to_verification_run(self, row: sqlite3.Row) -> VerificationRunRecord:
+        raw_disc = json.loads(str(row["discrepancies_json"]))
+        discrepancies = (
+            tuple(str(item) for item in raw_disc) if isinstance(raw_disc, list) else ()
+        )
+        return VerificationRunRecord(
+            id=int(row["id"]),
+            task_id=str(row["task_id"]),
+            session_id=str(row["session_id"]),
+            safety_tier=str(row["safety_tier"]),
+            attempts_used=int(row["attempts_used"]),
+            status=str(row["status"]),
+            critic_provider=(
+                str(row["critic_provider"]) if row["critic_provider"] is not None else None
+            ),
+            critic_model=(
+                str(row["critic_model"]) if row["critic_model"] is not None else None
+            ),
+            discrepancies=discrepancies,
+            evidence_hash=str(row["evidence_hash"]),
+            created_at=str(row["created_at"]),
+        )
+
+    def record_verification_run(
+        self,
+        *,
+        task_id: str,
+        session_id: str,
+        safety_tier: str,
+        attempts_used: int,
+        status: str,
+        critic_provider: str | None = None,
+        critic_model: str | None = None,
+        discrepancies: Sequence[str] = (),
+        evidence_hash: str = "",
+    ) -> VerificationRunRecord:
+        """Persist a 4-stage verification run record without touching Tier-3 Markdown."""
+        now_iso = _format_iso(self._now())
+        disc_tuple = tuple(str(d) for d in discrepancies)
+        with self._lock:
+            cursor = self._conn.execute(
+                """
+                INSERT INTO verification_runs(
+                    task_id, session_id, safety_tier, attempts_used, status,
+                    critic_provider, critic_model, discrepancies_json,
+                    evidence_hash, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    task_id,
+                    session_id,
+                    safety_tier,
+                    attempts_used,
+                    status,
+                    critic_provider,
+                    critic_model,
+                    json.dumps(list(disc_tuple)),
+                    evidence_hash,
+                    now_iso,
+                ),
+            )
+            run_id = int(cursor.lastrowid or 0)
+            self._log_audit_unlocked(
+                "verification_run",
+                "verification",
+                {
+                    "run_id": run_id,
+                    "task_id": task_id,
+                    "session_id": session_id,
+                    "safety_tier": safety_tier,
+                    "attempts_used": attempts_used,
+                    "status": status,
+                },
+            )
+            self._conn.commit()
+        return VerificationRunRecord(
+            id=run_id,
+            task_id=task_id,
+            session_id=session_id,
+            safety_tier=safety_tier,
+            attempts_used=attempts_used,
+            status=status,
+            critic_provider=critic_provider,
+            critic_model=critic_model,
+            discrepancies=disc_tuple,
+            evidence_hash=evidence_hash,
+            created_at=now_iso,
+        )
+
+    def list_verification_runs(
+        self,
+        *,
+        session_id: str | None = None,
+        limit: int = 20,
+    ) -> list[VerificationRunRecord]:
+        """Return recent verification audit runs ordered newest-first."""
+        if limit <= 0:
+            return []
+        with self._lock:
+            if session_id is None:
+                rows = self._conn.execute(
+                    "SELECT * FROM verification_runs ORDER BY id DESC LIMIT ?",
+                    (limit,),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    """
+                    SELECT * FROM verification_runs
+                    WHERE session_id = ?
+                    ORDER BY id DESC
+                    LIMIT ?
+                    """,
+                    (session_id, limit),
+                ).fetchall()
+        return [self._row_to_verification_run(row) for row in rows]
