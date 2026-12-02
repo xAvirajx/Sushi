@@ -1,7 +1,7 @@
 # Project Sushi (`sushi`) — Implementation Progress
 
-**Current Active Phase:** Phase 3 — Generalized 4-Stage Verification Loop & Antigravity Bridge (`[ ]` In Progress — Gate 4A & 4B Complete)
-**Next Action (`NEXT`):** `Phase 3 — Gate 5 (Adversarial Code Review) in a fresh chat`
+**Current Active Phase:** Phase 3 — Generalized 4-Stage Verification Loop & Antigravity Bridge (`[x]` Complete — Gates 0–6)
+**Next Action (`NEXT`):** `Phase 4 — Gate 0 (Context Boot & Recon) → Gate 3 (Plan & Eng Review): Full Security Audit, 72-Hour RAM/Stability Soak Test & Post-Core Polish Execution`
 
 ---
 
@@ -59,7 +59,7 @@
 
 ---
 
-## Phase 3 — Generalized 4-Stage Verification Loop & Antigravity Bridge (`[ ]` In Progress)
+## Phase 3 — Generalized 4-Stage Verification Loop & Antigravity Bridge (`[x]` Complete)
 - [x] Gate 0 — Context Boot & Recon (baseline `138 passed`, `ruff`/`mypy --strict` clean, `agy.exe` CLI discovered on PATH)
 - [x] Gate 1 — Relentless Design Grill (Rounds 1–3 resolved 10 architectural forks across transport, selective verification, strict non-Gemini critic, `SafetyGate` tiers, RSS headroom, nonce evidence sandbox, git dirty-tree guard, and Phase 4 exclusions)
 - [x] Gate 2 — Locked `docs/adr/007-verification-loop-and-antigravity-bridge.md`, `spec.md`, `design.md`, `GLOSSARY.md`, `.env.example`
@@ -72,8 +72,9 @@
   - Slice 4 (`2577ec4`): `src/sushi/bridge/{__init__,models,safety_guard}.py` + `tests/test_antigravity_safety_guard.py` (`DelegationMode`, `DelegationRequest`/`DelegationResult`, structured errors, workspace jail & symlink escape check, protected-path denylist, `git status --porcelain` dirty-tree guard, forbidden `--mode auto`/`--dangerously-skip-permissions` block)
   - Slice 5 (`673580a`): `src/sushi/bridge/antigravity.py` + `tests/test_antigravity_bridge.py` (`AntigravityBackend`/`Transport` Protocol, `AgyCliBackend` `shell=False`, `ANTIGRAVITY_CLI_PATH`/`SUSHI_AGY_BIN` resolution, RSS headroom preflight, single-flight `asyncio.Lock`, timeout/`CancelledError` `kill_proc_tree` cleanup, `SafetyGate` `min_tier` enforcement, `VerificationPipeline` & `server/app.py` `app.state.antigravity_bridge` wiring, `.env.example` doc)
   - Slice 6 (`9a64548`): `scripts/verify_phase3.py` + `tests/test_phase3_verification.py` (offline + `--live` Phase 3 verification gate covering coverage, `ruff`, `mypy --strict`, zero `torch`, `< 50 ms` fast-path p99, adversarial critic/circuit-breaker checks, bridge safety/cleanup, and live server RSS)
-- [ ] Gate 5 (ACR) & Gate 6 (Closure) — Adversarial audit, `< 50 ms` fast-path non-regression, `<= 384 MB` RSS verification, and atomic commit on `main`
-- [x] **NEXT:** `Phase 3 — Gate 5 (Adversarial Code Review)`
+- [x] Gate 5 (ACR) — Hardened `bridge/antigravity.py` & `safety_guard.py` (`a94df9a`: `agy` resolution, flag hygiene, path jail, OOM bounds), `verification/` (`cc0c583`: strict cross-provider critic, nonce evidence fence, verify flow), and `verify_phase2.py`/tests (`2270f0c`: loopback `trust_env=False` proxy bypass, test race & client cleanup); Graphify map refreshed (`6c6036d`).
+- [x] Gate 6 (Closure) — Final baseline verified (`180 passed in 33.41s`, `0.973 ms` fast-path p99 `< 50 ms`, `65.35 MB` live RSS `<= 384 MB`), `implementationprogress.md` & `lessons.md` updated, Graphify map refreshed, and atomic handoff committed on `main`.
+- [x] **NEXT:** `Phase 4 — Gate 0 (Context Boot & Recon) → Gate 3 (Plan & Eng Review): Full Security Audit, 72-Hour RAM/Stability Soak Test & Post-Core Polish Execution`
 
 ---
 

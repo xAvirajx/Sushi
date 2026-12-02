@@ -137,3 +137,11 @@ Do **NOT** configure, fallback to, or test against any of these retired/deprecat
 
 - **Porcelain Status Leading Space Preservation:** Calling `.strip()` on the full `git status --porcelain` string eats the leading space on line 1 (e.g., `" M file.py"` → `"M file.py"`), corrupting `line[3:]` path slicing. Always split lines first (`splitlines()`) without stripping the overall output.
 - **Symlink Tests on Windows Without Developer Mode:** `os.symlink()` raises `OSError` for unprivileged Windows users; keep traversal/outside-path assertions in an always-run test and test symlink escape cleanly with an `OSError` fallback mock on `Path.resolve` so security assertions never skip silently on Windows.
+
+---
+
+## 14. Phase 3 Gate 5 (ACR Hardening & Verification Lessons)
+
+- **Cross-Provider Critic & Evidence Fence Enforcement:** Stage 3 `CrossModelCritic` must strictly enforce non-Gemini provider independence and wrap untrusted stdout/stderr/DOM/Antigravity logs in per-run nonce-delimited `<untrusted_evidence>` tags; never allow same-provider fallback or un-fenced evidence injection.
+- **Bridge `agy` Resolution, Flag Hygiene & OOM Bounds:** Resolve `agy` via sanitized `PATH` (no `cwd` hijack), block forbidden flags (`--mode auto`, `--dangerously-skip-permissions`), enforce workspace path jail + clean-tree guards, and preflight `process_tree_rss_mb` headroom (`SUSHI_AGY_MIN_FREE_MB=150`) with `kill_proc_tree` in `try/finally`.
+- **Loopback `httpx` Proxy Bypass & Test Client Cleanup:** Set `trust_env=False` on loopback `httpx.Client` health checks (and `NO_PROXY=127.0.0.1,localhost` in Windows verification runs) so sandbox `HTTP_PROXY`/`schannel` settings do not intercept `127.0.0.1`, and close async clients/subprocesses deterministically to avoid test races.
