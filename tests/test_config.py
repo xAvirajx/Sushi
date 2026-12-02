@@ -193,3 +193,49 @@ def test_cli_rejects_non_loopback_bind_without_explicit_flag(tmp_path: Path) -> 
     with pytest.raises(SystemExit) as exc_info:
         main(["start", "--host", "0.0.0.0", "--env-file", str(env_path)])
     assert exc_info.value.code != 0
+
+
+def test_bedrock_ergo_disabled_by_default_and_validates_bounds(tmp_path: Path) -> None:
+    """Ergo is opt-in (disabled by default) and enforces region, effort, cap, and token bounds."""
+    cfg_default = load_config(env_file=tmp_path / "missing.env", environ={})
+    assert cfg_default.bedrock_enabled is False
+    assert cfg_default.aws_bearer_token_bedrock == ""
+    assert cfg_default.bedrock_region == "us-west-2"
+    assert cfg_default.ergo_model == "global.amazon.ergo-1.0"
+    assert cfg_default.ergo_reasoning_effort == "low"
+    assert 1 <= cfg_default.ergo_max_tokens <= 32_768
+    assert cfg_default.bedrock_daily_usd_cap >= 0.0
+
+    cfg_india = load_config(
+        env_file=tmp_path / "missing.env",
+        environ={
+            "SUSHI_BEDROCK_ENABLED": "true",
+            "AWS_BEARER_TOKEN_BEDROCK": "tok-123",
+            "SUSHI_BEDROCK_REGION": "ap-south-1",
+            "SUSHI_ERGO_REASONING_EFFORT": "low",
+            "SUSHI_ERGO_MAX_TOKENS": "16384",
+            "SUSHI_BEDROCK_DAILY_USD_CAP": "0.50",
+        },
+    )
+    assert cfg_india.bedrock_enabled is True
+    assert cfg_india.bedrock_region == "ap-south-1"
+    assert cfg_india.ergo_max_tokens == 16_384
+    assert cfg_india.bedrock_daily_usd_cap == pytest.approx(0.50)
+
+    with pytest.raises(ConfigError, match="32768"):
+        load_config(
+            env_file=tmp_path / "missing.env",
+            environ={"SUSHI_ERGO_MAX_TOKENS": "131072"},
+        )
+
+    with pytest.raises(ConfigError, match="SUSHI_BEDROCK_DAILY_USD_CAP"):
+        load_config(
+            env_file=tmp_path / "missing.env",
+            environ={"SUSHI_BEDROCK_DAILY_USD_CAP": "-0.1"},
+        )
+
+    with pytest.raises(ConfigError, match="SUSHI_ERGO_REASONING_EFFORT"):
+        load_config(
+            env_file=tmp_path / "missing.env",
+            environ={"SUSHI_ERGO_REASONING_EFFORT": "extreme"},
+        )

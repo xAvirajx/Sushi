@@ -9,6 +9,7 @@ import random
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Sequence
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any
 
@@ -21,6 +22,34 @@ logger = logging.getLogger(__name__)
 COOLDOWN_SECONDS = 60.0
 FAST_TIMEOUT_SECONDS = 20.0
 REASONING_TIMEOUT_SECONDS = 45.0
+ERGO_INPUT_USD_PER_1K = 0.001
+ERGO_OUTPUT_USD_PER_1K = 0.004
+
+
+@dataclass(frozen=True, slots=True)
+class ProviderCapabilities:
+    """Modalities supported by a provider."""
+
+    supports_vision: bool = False
+    supports_audio: bool = False
+
+
+_PROVIDER_CAPABILITIES: dict[str, ProviderCapabilities] = {
+    "gemini": ProviderCapabilities(supports_vision=True, supports_audio=True),
+    "openrouter": ProviderCapabilities(supports_vision=True, supports_audio=False),
+    "groq": ProviderCapabilities(supports_vision=False, supports_audio=False),
+    "nvidia_nim": ProviderCapabilities(supports_vision=False, supports_audio=False),
+    "cloudflare": ProviderCapabilities(supports_vision=False, supports_audio=False),
+    "bedrock": ProviderCapabilities(supports_vision=False, supports_audio=False),
+}
+
+
+def get_provider_capabilities(provider: str) -> ProviderCapabilities:
+    """Return declared multimodal capabilities for `provider`."""
+    return _PROVIDER_CAPABILITIES.get(
+        provider.strip().lower(),
+        ProviderCapabilities(supports_vision=False, supports_audio=False),
+    )
 
 
 class TaskProfile(StrEnum):
@@ -74,6 +103,8 @@ class ChatMessage:
 
     role: str
     content: str
+    has_image: bool = False
+    has_audio: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -225,6 +256,7 @@ class LLMRouter:
         client: httpx.AsyncClient | None = None,
         clock: Callable[[], float] | None = None,
         sleep_fn: Callable[[float], Awaitable[None]] | None = None,
+        now_fn: Callable[[], datetime] | None = None,
     ) -> None:
         config.validate()
         self._config = config
@@ -232,7 +264,55 @@ class LLMRouter:
         self._client = client or httpx.AsyncClient()
         self._clock = clock or time.monotonic
         self._sleep = sleep_fn or asyncio.sleep
+        self._now = now_fn or (lambda: datetime.now(UTC))
         self._cooldowns: dict[tuple[str, str], float] = {}
+        self._bedrock_day: str = self._current_utc_day()
+        self._bedrock_input_tokens: int = 0
+        self._bedrock_output_tokens: int = 0
+        self._bedrock_spend_usd: float = 0.0
+
+    def _current_utc_day(self) -> str:
+        return self._now().astimezone(UTC).date().isoformat()
+
+    def _reset_bedrock_budget_if_new_day(self) -> None:
+        today = self._current_utc_day()
+        if today != self._bedrock_day:
+            self._bedrock_day = today
+            self._bedrock_input_tokens = 0
+            self._bedrock_output_tokens = 0
+            self._bedrock_spend_usd = 0.0
+
+    def _bedrock_budget_available(self) -> bool:
+        self._reset_bedrock_budget_if_new_day()
+        cfg = self._config
+        if not cfg.bedrock_enabled or not cfg.aws_bearer_token_bedrock:
+            return False
+        if cfg.bedrock_daily_usd_cap <= 0.0:
+            return False
+        return self._bedrock_spend_usd < cfg.bedrock_daily_usd_cap
+
+    def _record_bedrock_usage(self, prompt_tokens: int, completion_tokens: int) -> None:
+        self._reset_bedrock_budget_if_new_day()
+        in_tok = max(0, prompt_tokens)
+        out_tok = max(0, completion_tokens)
+        self._bedrock_input_tokens += in_tok
+        self._bedrock_output_tokens += out_tok
+        self._bedrock_spend_usd += (
+            (in_tok / 1000.0) * ERGO_INPUT_USD_PER_1K
+            + (out_tok / 1000.0) * ERGO_OUTPUT_USD_PER_1K
+        )
+
+    @property
+    def bedrock_usage(self) -> dict[str, Any]:
+        """Return current UTC day Amazon Bedrock Ergo token and USD spend snapshot."""
+        self._reset_bedrock_budget_if_new_day()
+        return {
+            "date": self._bedrock_day,
+            "input_tokens": self._bedrock_input_tokens,
+            "output_tokens": self._bedrock_output_tokens,
+            "spend_usd": round(self._bedrock_spend_usd, 8),
+            "daily_cap_usd": self._config.bedrock_daily_usd_cap,
+        }
 
     async def aclose(self) -> None:
         """Close the owned HTTP client if created internally."""
@@ -259,13 +339,22 @@ class LLMRouter:
         provider_override: str | None = None,
         exclude_providers: Collection[str] | None = None,
         exclude_models: Collection[str] | None = None,
+        requires_vision: bool = False,
+        requires_audio: bool = False,
     ) -> list[_Candidate]:
         cfg = self._config
         excluded_provs = {p.strip().lower() for p in (exclude_providers or ()) if p.strip()}
         excluded_mods = {m.strip().lower() for m in (exclude_models or ()) if m.strip()}
 
         def _is_excluded(provider: str, model: str) -> bool:
-            return provider.lower() in excluded_provs or model.lower() in excluded_mods
+            if provider.lower() in excluded_provs or model.lower() in excluded_mods:
+                return True
+            caps = get_provider_capabilities(provider)
+            if requires_vision and not caps.supports_vision:
+                return True
+            if requires_audio and not caps.supports_audio:
+                return True
+            return bool(provider.lower() == "bedrock" and not self._bedrock_budget_available())
 
         if provider_override is not None:
             prov_val = provider_override.strip().lower()
@@ -295,6 +384,7 @@ class LLMRouter:
                 ("openrouter", cfg.openrouter_model),
                 ("nvidia_nim", cfg.nvidia_nim_model),
                 ("cloudflare", cfg.cloudflare_model),
+                ("bedrock", cfg.ergo_model),
             ]
         elif profile == TaskProfile.REASONING:
             raw_chain = [
@@ -304,6 +394,7 @@ class LLMRouter:
                 ("openrouter", cfg.openrouter_model),
                 ("nvidia_nim", cfg.nvidia_nim_model),
                 ("cloudflare", cfg.cloudflare_model),
+                ("bedrock", cfg.ergo_model),
             ]
         else:  # CRITIC: strictly non-Gemini
             raw_chain = [
@@ -311,6 +402,7 @@ class LLMRouter:
                 ("groq", cfg.groq_fast_model),
                 ("openrouter", cfg.openrouter_model),
                 ("nvidia_nim", cfg.nvidia_nim_model),
+                ("bedrock", cfg.ergo_model),
             ]
 
         candidates: list[_Candidate] = []
@@ -333,6 +425,7 @@ class LLMRouter:
             "openrouter": cfg.openrouter_model,
             "nvidia_nim": cfg.nvidia_nim_model,
             "cloudflare": cfg.cloudflare_model,
+            "bedrock": cfg.ergo_model,
         }
         if provider not in defaults:
             raise RouterError(f"Unsupported provider override '{provider}'.")
@@ -350,12 +443,16 @@ class LLMRouter:
             return "openrouter"
         if model == cfg.cloudflare_model:
             return "cloudflare"
+        if model == cfg.ergo_model:
+            return "bedrock"
 
         low = model.lower()
         if "gemini" in low:
             return "gemini"
         if "openrouter" in low:
             return "openrouter"
+        if "ergo" in low or low.startswith("global.amazon."):
+            return "bedrock"
         if low.startswith("@cf/"):
             return "cloudflare"
         if "nvidia" in low or "qwen2.5" in low:
@@ -379,6 +476,10 @@ class LLMRouter:
         if provider == "cloudflare":
             if cfg.cloudflare_account_id and cfg.cloudflare_api_token:
                 return cfg.cloudflare_api_token, cfg.cloudflare_account_id
+            return "", ""
+        if provider == "bedrock":
+            if cfg.bedrock_enabled and cfg.aws_bearer_token_bedrock:
+                return cfg.aws_bearer_token_bedrock, cfg.bedrock_region.strip().lower()
             return "", ""
         return "", ""
 
@@ -417,6 +518,28 @@ class LLMRouter:
             body = {
                 "messages": [{"role": m.role, "content": m.content} for m in messages],
                 "stream": stream,
+            }
+            return url, headers, body
+
+        if candidate.provider == "bedrock":
+            region = candidate.extra or self._config.bedrock_region.strip().lower()
+            url = f"https://bedrock-runtime.{region}.amazonaws.com/openai/v1/chat/completions"
+            headers = {
+                "Authorization": f"Bearer {candidate.api_key}",
+                "content-type": "application/json",
+            }
+            capped_max = (
+                self._config.ergo_max_tokens
+                if max_tokens is None
+                else min(max_tokens, self._config.ergo_max_tokens)
+            )
+            body = {
+                "model": candidate.model,
+                "messages": [{"role": m.role, "content": m.content} for m in messages],
+                "temperature": temperature,
+                "stream": stream,
+                "reasoning": {"effort": self._config.ergo_reasoning_effort},
+                "max_tokens": capped_max,
             }
             return url, headers, body
 
@@ -502,6 +625,15 @@ class LLMRouter:
             raise _CandidateAttemptError(
                 status_code=response.status_code, reason="Provider returned empty text"
             )
+        if candidate.provider == "bedrock":
+            usage = payload.get("usage")
+            if isinstance(usage, dict):
+                in_tok = int(usage.get("prompt_tokens") or 0)
+                out_tok = int(usage.get("completion_tokens") or 0)
+            else:
+                in_tok = max(1, sum(len(m.content) for m in messages) // 4)
+                out_tok = max(1, len(text) // 4)
+            self._record_bedrock_usage(in_tok, out_tok)
         return text
 
     async def complete(
@@ -515,14 +647,20 @@ class LLMRouter:
         provider_override: str | None = None,
         exclude_providers: Collection[str] | None = None,
         exclude_models: Collection[str] | None = None,
+        requires_vision: bool = False,
+        requires_audio: bool = False,
     ) -> RouterResponse:
         """Execute a non-streaming LLM request across the verified fallback chain."""
+        needs_vision = requires_vision or any(m.has_image for m in messages)
+        needs_audio = requires_audio or any(m.has_audio for m in messages)
         candidates = self._build_candidates(
             profile,
             model_override=model_override,
             provider_override=provider_override,
             exclude_providers=exclude_providers,
             exclude_models=exclude_models,
+            requires_vision=needs_vision,
+            requires_audio=needs_audio,
         )
         timeout = _profile_timeout(profile)
         failures: list[ProviderFailure] = []
@@ -619,12 +757,18 @@ class LLMRouter:
         max_tokens: int | None = None,
         model_override: str | None = None,
         provider_override: str | None = None,
+        requires_vision: bool = False,
+        requires_audio: bool = False,
     ) -> AsyncIterator[StreamChunk]:
         """Stream LLM deltas, allowing failover only before the first emitted token."""
+        needs_vision = requires_vision or any(m.has_image for m in messages)
+        needs_audio = requires_audio or any(m.has_audio for m in messages)
         candidates = self._build_candidates(
             profile,
             model_override=model_override,
             provider_override=provider_override,
+            requires_vision=needs_vision,
+            requires_audio=needs_audio,
         )
         timeout = _profile_timeout(profile)
         failures: list[ProviderFailure] = []
@@ -651,6 +795,7 @@ class LLMRouter:
 
             for attempt in range(2):
                 emitted_any = False
+                streamed_chars = 0
                 try:
                     async with self._client.stream(
                         "POST", url, headers=headers, json=body, timeout=timeout
@@ -675,12 +820,17 @@ class LLMRouter:
                             delta = _extract_sse_delta(candidate.provider, parsed)
                             if delta:
                                 emitted_any = True
+                                streamed_chars += len(delta)
                                 yield StreamChunk(
                                     delta=delta,
                                     provider=candidate.provider,
                                     model=candidate.model,
                                 )
                     if emitted_any:
+                        if candidate.provider == "bedrock":
+                            in_tok = max(1, sum(len(m.content) for m in messages) // 4)
+                            out_tok = max(1, streamed_chars // 4)
+                            self._record_bedrock_usage(in_tok, out_tok)
                         return
                     raise _CandidateAttemptError(
                         status_code=200, reason="Stream ended with zero tokens"

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import math
 import os
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import StrEnum
@@ -37,6 +39,12 @@ DEFAULT_TARGET_RAM_MB = 384
 DEFAULT_MAX_RAM_MB = 500
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8090
+
+ERGO_DEFAULT_MODEL = "global.amazon.ergo-1.0"
+ERGO_DEFAULT_REGION = "us-west-2"
+ERGO_MAX_OUTPUT_TOKENS_CAP = 32_768
+ERGO_DEFAULT_REASONING_EFFORT = "low"
+_AWS_REGION_RE = re.compile(r"^[a-z0-9-]+$")
 
 BANNED_PROVIDERS: tuple[str, ...] = (
     "github",
@@ -108,6 +116,17 @@ def _parse_int(raw: str, *, field_name: str) -> int:
         raise ConfigError(f"Invalid integer value '{raw}' for {field_name}.") from exc
 
 
+def _parse_float(raw: str, *, field_name: str) -> float:
+    """Parse finite float env values with contextual error reporting."""
+    try:
+        val = float(raw.strip())
+    except ValueError as exc:
+        raise ConfigError(f"Invalid float value '{raw}' for {field_name}.") from exc
+    if not math.isfinite(val):
+        raise ConfigError(f"Non-finite float value '{raw}' for {field_name}.")
+    return val
+
+
 @dataclass(frozen=True, slots=True)
 class SushiConfig:
     """Immutable, validated runtime configuration for Project Sushi."""
@@ -141,6 +160,15 @@ class SushiConfig:
     cloudflare_account_id: str = ""
     cloudflare_api_token: str = ""
     cloudflare_model: str = "@cf/meta/llama-3.1-8b-instruct"
+
+    # Optional Opt-In Amazon Bedrock Ergo Tier (disabled by default for ₹0 mode)
+    bedrock_enabled: bool = False
+    aws_bearer_token_bedrock: str = ""
+    bedrock_region: str = ERGO_DEFAULT_REGION
+    ergo_model: str = ERGO_DEFAULT_MODEL
+    ergo_reasoning_effort: str = ERGO_DEFAULT_REASONING_EFFORT
+    ergo_max_tokens: int = 8192
+    bedrock_daily_usd_cap: float = 1.0
 
     # Urgent Alerts (ntfy Priority 5)
     ntfy_server: str = "https://ntfy.sh"
@@ -272,8 +300,29 @@ class SushiConfig:
             self.openrouter_model,
             self.nvidia_nim_model,
             self.cloudflare_model,
+            self.ergo_model,
         ):
             validate_model_allowed(model_value)
+
+        region_norm = self.bedrock_region.strip().lower()
+        if not region_norm or not _AWS_REGION_RE.fullmatch(region_norm):
+            raise ConfigError(
+                f"Invalid SUSHI_BEDROCK_REGION='{self.bedrock_region}'. Expected AWS region slug."
+            )
+        if self.ergo_reasoning_effort.strip().lower() not in {"low", "medium", "high"}:
+            raise ConfigError(
+                f"Invalid SUSHI_ERGO_REASONING_EFFORT='{self.ergo_reasoning_effort}'. "
+                "Expected one of: low, medium, high."
+            )
+        if not (1 <= self.ergo_max_tokens <= ERGO_MAX_OUTPUT_TOKENS_CAP):
+            raise ConfigError(
+                f"SUSHI_ERGO_MAX_TOKENS={self.ergo_max_tokens} must be between 1 and "
+                f"{ERGO_MAX_OUTPUT_TOKENS_CAP}."
+            )
+        if not math.isfinite(self.bedrock_daily_usd_cap) or self.bedrock_daily_usd_cap < 0.0:
+            raise ConfigError(
+                f"SUSHI_BEDROCK_DAILY_USD_CAP={self.bedrock_daily_usd_cap} must be >= 0.0."
+            )
 
 
 def load_config(
@@ -343,6 +392,24 @@ def load_config(
         cloudflare_account_id=get("CLOUDFLARE_ACCOUNT_ID", ""),
         cloudflare_api_token=get("CLOUDFLARE_API_TOKEN", ""),
         cloudflare_model=get("SUSHI_CLOUDFLARE_MODEL", "@cf/meta/llama-3.1-8b-instruct"),
+        bedrock_enabled=_parse_bool(
+            get("SUSHI_BEDROCK_ENABLED", "false"),
+            field_name="SUSHI_BEDROCK_ENABLED",
+        ),
+        aws_bearer_token_bedrock=get("AWS_BEARER_TOKEN_BEDROCK", ""),
+        bedrock_region=get_alias("SUSHI_BEDROCK_REGION", "AWS_REGION", ERGO_DEFAULT_REGION).lower(),
+        ergo_model=get("SUSHI_ERGO_MODEL", ERGO_DEFAULT_MODEL),
+        ergo_reasoning_effort=get(
+            "SUSHI_ERGO_REASONING_EFFORT", ERGO_DEFAULT_REASONING_EFFORT
+        ).lower(),
+        ergo_max_tokens=_parse_int(
+            get("SUSHI_ERGO_MAX_TOKENS", "8192"),
+            field_name="SUSHI_ERGO_MAX_TOKENS",
+        ),
+        bedrock_daily_usd_cap=_parse_float(
+            get("SUSHI_BEDROCK_DAILY_USD_CAP", "1.0"),
+            field_name="SUSHI_BEDROCK_DAILY_USD_CAP",
+        ),
         ntfy_server=get("NTFY_SERVER", "https://ntfy.sh").rstrip("/"),
         ntfy_topic=get("NTFY_TOPIC", ""),
         data_dir=Path(get("SUSHI_DATA_DIR", "data")),

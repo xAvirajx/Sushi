@@ -379,3 +379,192 @@ async def test_null_json_fields_do_not_crash_router() -> None:
     )
     with pytest.raises(RouterExhaustedError):
         await router_complete.complete([ChatMessage(role="user", content="hi")])
+
+
+async def test_ergo_disabled_by_default_preserves_zero_cost_mode() -> None:
+    """Ergo stays inactive unless both opt-in flag and AWS_BEARER_TOKEN_BEDROCK are set."""
+    import sys
+
+    assert "boto3" not in sys.modules
+    seen_urls: list[str] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        seen_urls.append(str(request.url))
+        return httpx.Response(
+            200,
+            json={"candidates": [{"content": {"parts": [{"text": "Free Gemini"}]}}]},
+        )
+
+    # Token present but bedrock_enabled=False (default): must NOT touch bedrock-runtime
+    cfg_token_only = _make_config(aws_bearer_token_bedrock="bedrock-tok")
+    router1 = LLMRouter(
+        cfg_token_only,
+        client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+    )
+    res1 = await router1.complete(
+        [ChatMessage(role="user", content="Plan carefully")],
+        profile=TaskProfile.REASONING,
+    )
+    assert res1.provider == "gemini"
+    assert all("bedrock-runtime" not in u for u in seen_urls)
+
+    # Flag enabled but token absent: must fail cleanly without calling bedrock-runtime
+    cfg_no_token = SushiConfig(bedrock_enabled=True, aws_bearer_token_bedrock="")
+    router2 = LLMRouter(
+        cfg_no_token,
+        client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+    )
+    with pytest.raises(RouterExhaustedError):
+        await router2.complete(
+            [ChatMessage(role="user", content="Hi")],
+            profile=TaskProfile.REASONING,
+        )
+
+
+async def test_ergo_enabled_routes_to_bedrock_openai_v1_with_low_reasoning_and_token_cap() -> None:
+    """Enabled Ergo hits Bedrock OpenAI v1 with reasoning.effort='low' and capped max_tokens."""
+    captured: list[tuple[str, str, dict[str, object]]] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(
+            (
+                str(request.url),
+                request.headers.get("authorization", ""),
+                json.loads(request.content.decode("utf-8")),
+            )
+        )
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"message": {"content": "Ergo reasoned answer"}}],
+                "usage": {"prompt_tokens": 120, "completion_tokens": 45},
+            },
+        )
+
+    cfg = SushiConfig(
+        bedrock_enabled=True,
+        aws_bearer_token_bedrock="ergo-bearer-secret",
+        bedrock_region="ap-south-1",
+        ergo_max_tokens=8192,
+    )
+    router = LLMRouter(cfg, client=httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+
+    res = await router.complete(
+        [ChatMessage(role="user", content="Analyze architecture")],
+        profile=TaskProfile.REASONING,
+        max_tokens=131_072,
+    )
+    assert res.provider == "bedrock"
+    assert res.model == "global.amazon.ergo-1.0"
+    assert res.text == "Ergo reasoned answer"
+
+    url, auth_header, body = captured[0]
+    assert url == "https://bedrock-runtime.ap-south-1.amazonaws.com/openai/v1/chat/completions"
+    assert auth_header == "Bearer ergo-bearer-secret"
+    assert body["model"] == "global.amazon.ergo-1.0"
+    assert body["reasoning"] == {"effort": "low"}
+    assert isinstance(body["max_tokens"], int)
+    assert body["max_tokens"] <= 32_768
+    assert body["max_tokens"] == 8192
+
+
+async def test_ergo_capability_guard_blocks_vision_and_audio_requests() -> None:
+    """Ergo declares supports_vision=False & supports_audio=False and skips multimodal calls."""
+    from sushi.core.router import get_provider_capabilities
+
+    caps = get_provider_capabilities("bedrock")
+    assert caps.supports_vision is False
+    assert caps.supports_audio is False
+
+    seen_urls: list[str] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        seen_urls.append(str(request.url))
+        return httpx.Response(
+            200,
+            json={"candidates": [{"content": {"parts": [{"text": "Vision Gemini"}]}}]},
+        )
+
+    cfg = SushiConfig(
+        gemini_api_key="test-gemini",
+        bedrock_enabled=True,
+        aws_bearer_token_bedrock="ergo-bearer",
+    )
+    router = LLMRouter(cfg, client=httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+
+    # Vision message with explicit bedrock override must still refuse Ergo
+    with pytest.raises(RouterExhaustedError):
+        await router.complete(
+            [ChatMessage(role="user", content="Describe screenshot", has_image=True)],
+            provider_override="bedrock",
+        )
+    assert seen_urls == []
+
+    # Audio message in reasoning profile routes around Ergo to Gemini
+    res_audio = await router.complete(
+        [ChatMessage(role="user", content="Transcribe clip", has_audio=True)],
+        profile=TaskProfile.REASONING,
+    )
+    assert res_audio.provider == "gemini"
+    assert all("bedrock-runtime" not in u for u in seen_urls)
+
+
+async def test_ergo_daily_budget_guard_caps_spend_and_falls_back_cleanly() -> None:
+    """Daily USD spend counter blocks Ergo once cap is reached and falls back cleanly."""
+    from datetime import UTC, datetime
+
+    now_day = [datetime(2026, 12, 2, 10, 0, tzinfo=UTC)]
+    calls: list[str] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        calls.append(url)
+        if "bedrock-runtime" in url:
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [{"message": {"content": "Ergo response"}}],
+                    "usage": {"prompt_tokens": 5000, "completion_tokens": 2000},
+                },
+            )
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"content": "Groq fallback"}}]},
+        )
+
+    cfg = SushiConfig(
+        groq_api_key="test-groq",
+        bedrock_enabled=True,
+        aws_bearer_token_bedrock="ergo-bearer",
+        bedrock_daily_usd_cap=0.005,
+    )
+    router = LLMRouter(
+        cfg,
+        client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+        now_fn=lambda: now_day[0],
+    )
+
+    # First call succeeds via Ergo override and exhausts the $0.005 daily cap
+    res1 = await router.complete(
+        [ChatMessage(role="user", content="First")],
+        provider_override="bedrock",
+    )
+    assert res1.provider == "bedrock"
+    assert router.bedrock_usage["spend_usd"] >= 0.005
+
+    # Second call in REASONING skips Bedrock cleanly and falls back to Groq without crashing
+    calls.clear()
+    res2 = await router.complete(
+        [ChatMessage(role="user", content="Second")],
+        profile=TaskProfile.REASONING,
+    )
+    assert res2.provider == "groq"
+    assert all("bedrock-runtime" not in u for u in calls)
+
+    # Next UTC day resets the daily budget cap
+    now_day[0] = datetime(2026, 12, 3, 0, 5, tzinfo=UTC)
+    res3 = await router.complete(
+        [ChatMessage(role="user", content="Next day")],
+        provider_override="bedrock",
+    )
+    assert res3.provider == "bedrock"
