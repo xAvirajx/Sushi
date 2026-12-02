@@ -5,6 +5,7 @@ from sushi.verification.critic import CrossModelCritic
 from sushi.verification.evidence import (
     capture_evidence,
     compute_file_sha256,
+    compute_paths_sha256,
     evidence_digest,
     render_sandboxed_evidence,
     sanitize_untrusted_text,
@@ -46,6 +47,7 @@ __all__ = [
     "VerificationStatus",
     "capture_evidence",
     "compute_file_sha256",
+    "compute_paths_sha256",
     "evidence_digest",
     "render_sandboxed_evidence",
     "run_deterministic_checks",

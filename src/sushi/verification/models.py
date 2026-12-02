@@ -60,6 +60,7 @@ class VerificationSpec:
     generator_provider: str = "gemini"
     generator_model: str = ""
     require_non_empty_output: bool = True
+    require_workspace_mutations: bool = False
 
     def __post_init__(self) -> None:
         normalized_tier = SafetyTier.normalize(str(self.safety_tier))
@@ -81,6 +82,7 @@ class EvidenceBundle:
     uia_excerpt: str = ""
     git_diff_stat: str = ""
     file_hashes: dict[str, str] = field(default_factory=dict)
+    pre_file_hashes: dict[str, str] = field(default_factory=dict)
     screenshot_ref: str | None = None
     captured_at: str = ""
     soft_denials: tuple[str, ...] = ()

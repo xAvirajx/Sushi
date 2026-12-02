@@ -144,12 +144,27 @@ def run_deterministic_checks(
         failed.append("empty_output")
 
     missing_paths: list[str] = []
+    symlink_paths: list[str] = []
     for expected in spec.expected_paths:
-        if not expected.exists():
+        if expected.is_symlink():
+            failed.append(f"symlink_expected_path:{expected}")
+            symlink_paths.append(str(expected))
+        elif not expected.exists():
             failed.append(f"missing_expected_path:{expected}")
             missing_paths.append(str(expected))
     if missing_paths:
         details["missing_paths"] = missing_paths
+    if symlink_paths:
+        details["symlink_paths"] = symlink_paths
+
+    if (
+        spec.require_workspace_mutations
+        and not evidence.git_diff_stat.strip()
+        and evidence.pre_file_hashes == evidence.file_hashes
+    ):
+        failed.append("no_workspace_mutations")
+        details["pre_file_hashes"] = evidence.pre_file_hashes
+        details["post_file_hashes"] = evidence.file_hashes
 
     if spec.output_schema is not None:
         parsed: Any = None

@@ -6,7 +6,7 @@ import hashlib
 import json
 import re
 import secrets
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -21,9 +21,10 @@ _TRUNC_MARKER = "...[truncated]"
 _HASH_CHUNK_BYTES = 65_536
 
 _UNTRUSTED_TAG_RE = re.compile(
-    r"<\s*(/?)\s*(untrusted_evidence|task_context)\b",
+    r"<\s*(/?)\s*(untrusted_evidence|task_context|system|instructions|assistant|user|developer)\b",
     re.IGNORECASE,
 )
+_CONTROL_TOKEN_RE = re.compile(r"<\|([^|>]+)\|>")
 
 
 def truncate_excerpt(text: str, max_chars: int) -> str:
@@ -51,6 +52,16 @@ def compute_file_sha256(path: Path) -> str | None:
     return digest.hexdigest()
 
 
+def compute_paths_sha256(paths: Sequence[Path]) -> dict[str, str]:
+    """Return SHA-256 hex digests for all existing regular files in `paths`."""
+    hashes: dict[str, str] = {}
+    for target in paths:
+        file_hash = compute_file_sha256(target)
+        if file_hash is not None:
+            hashes[str(target)] = file_hash
+    return hashes
+
+
 def capture_evidence(
     *,
     attempt: int,
@@ -62,16 +73,14 @@ def capture_evidence(
     uia_text: str = "",
     git_diff_stat: str = "",
     paths: Sequence[Path] = (),
+    pre_file_hashes: Mapping[str, str] | None = None,
     screenshot_ref: str | None = None,
     captured_at: str | None = None,
     soft_denials: Sequence[str] = (),
 ) -> EvidenceBundle:
     """Build a bounded `EvidenceBundle` from post-action ground-truth signals."""
-    file_hashes: dict[str, str] = {}
-    for target in paths:
-        file_hash = compute_file_sha256(target)
-        if file_hash is not None:
-            file_hashes[str(target)] = file_hash
+    file_hashes = compute_paths_sha256(paths)
+    pre_hashes = {str(k): str(v) for k, v in (pre_file_hashes or {}).items()}
 
     timestamp = captured_at or datetime.now(UTC).isoformat()
     denials = tuple(
@@ -87,6 +96,7 @@ def capture_evidence(
         uia_excerpt=truncate_excerpt(uia_text, MAX_UIA_CHARS),
         git_diff_stat=truncate_excerpt(git_diff_stat, MAX_DIFF_CHARS),
         file_hashes=file_hashes,
+        pre_file_hashes=pre_hashes,
         screenshot_ref=screenshot_ref,
         captured_at=timestamp,
         soft_denials=denials,
@@ -106,6 +116,7 @@ def evidence_digest(evidence: EvidenceBundle) -> str:
             "uia_excerpt": evidence.uia_excerpt,
             "git_diff_stat": evidence.git_diff_stat,
             "file_hashes": evidence.file_hashes,
+            "pre_file_hashes": evidence.pre_file_hashes,
             "screenshot_ref": evidence.screenshot_ref,
             "captured_at": evidence.captured_at,
             "soft_denials": list(evidence.soft_denials),
@@ -117,11 +128,12 @@ def evidence_digest(evidence: EvidenceBundle) -> str:
 
 
 def sanitize_untrusted_text(text: str) -> str:
-    """Escape embedded `<untrusted_evidence>` / `<task_context>` tags."""
-    return _UNTRUSTED_TAG_RE.sub(
+    """Escape embedded `<untrusted_evidence>`, `<task_context>`, and chat control tokens."""
+    escaped = _UNTRUSTED_TAG_RE.sub(
         lambda m: f"&lt;{m.group(1)}{m.group(2)}",
         text,
     )
+    return _CONTROL_TOKEN_RE.sub(lambda m: f"&lt;|{m.group(1)}|&gt;", escaped)
 
 
 def render_sandboxed_evidence(
@@ -135,6 +147,10 @@ def render_sandboxed_evidence(
         sanitize_untrusted_text(str(path_key)): digest
         for path_key, digest in evidence.file_hashes.items()
     }
+    safe_pre_hashes = {
+        sanitize_untrusted_text(str(path_key)): digest
+        for path_key, digest in evidence.pre_file_hashes.items()
+    }
     payload = {
         "attempt": evidence.attempt,
         "exit_code": evidence.exit_code,
@@ -145,6 +161,7 @@ def render_sandboxed_evidence(
         "uia_excerpt": sanitize_untrusted_text(evidence.uia_excerpt),
         "git_diff_stat": sanitize_untrusted_text(evidence.git_diff_stat),
         "file_hashes": safe_hashes,
+        "pre_file_hashes": safe_pre_hashes,
         "screenshot_ref": (
             sanitize_untrusted_text(evidence.screenshot_ref)
             if evidence.screenshot_ref is not None
