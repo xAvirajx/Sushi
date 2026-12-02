@@ -1,7 +1,7 @@
 # Project Sushi (`sushi`) — Implementation Progress
 
-**Current Active Phase:** Wave 3 — Phase 1A/1B & Phase 2 Retrofit (`[x]` Complete)
-**Next Action (`NEXT`):** `Wave 4: Phase 4 (Hardening, BYO Linux Split Bundle & 72h Soak Test) & Phase 5`
+**Current Active Phase:** Wave 1/2/3 Combined Delta Pass (`[x]` Complete on top of `a59898d`)
+**Next Action (`NEXT`):** `Wave 4: Phase 4 Security Hardening Audit, 72-Hour RAM/Stability Soak Test & Post-Core Polish`
 
 ---
 
@@ -86,10 +86,11 @@
 - [x] Slice 5 (`a8f476a`) — `SafetyGate` reversibility audit (`is_reversible_action()`), `PROTECTED_PATH_PREFIXES` pre-mutation guard, and natural workspace file-delete phrasing routed through `FastPathRouter` + `SafetyGate(SafetyTier.RED)` in `/ws` & `app.py`.
 - [x] Slice 6 — Verified (`235 passed in 33.62s`, `87.03%` coverage `>= 85%`, `ruff` + `mypy --strict` clean, `verify_phase2.py --skip-suite` `p99=0.309 ms` / `118.18 MB` RSS, `verify_phase3.py --live` `p99=0.343 ms` / `65.86 MB` RSS `<= 384 MB`); Graphify map refreshed and committed on `main`.
 - [x] ACR 5A/5B Hardening — Resolved all 12 findings (`F1–F12`) across `memory.py`, `router.py`, `config.py`, `browser_harness.py`, `safety.py`, `os_primitives.py`, `fast_path.py`, and `app.py`: non-prefix `system`/`tool` isolation & deterministic `dynamic_state`/FTS5 tie-breaking; embedded multimodal & pre-flight/concurrent/streaming Ergo quota guards; UTF-8-safe snapshot bounds, `O_EXCL`/symlink/junction checks & `reap_idle()` temp cleanup; collapsed relative `..` protected-path checks, Windows NTFS junction blocks, fail-closed Tier-0 reversibility, ambiguous/extensionless workspace delete routing, and scoped WS `RuntimeError` + redacted error frames (`245 passed in 34.99s`, `87.06%` coverage `>= 85%`, `ruff` + `mypy --strict` + `audit_harness_budget.py` clean, `verify_phase3.py --live` `p99=0.401 ms` / `65.79 MB` RSS `<= 384 MB`).
-- [x] **NEXT:** `Phase 4 — Hardening, BYO Linux Split Bundle & 72h Soak Test`
+- [x] Combined Delta Pass & ACR (`57c02de`, `b0f6822`, `f0123b7`, `67f7a9e`) — Completed Wave 1 harness/hook/budget hardening (`.agents/hooks.json` write-guard + `Stop` hook, `..`-collapsed `block_secrets.py`, `"Don't use..."` negative-trigger enforcement), Wave 2 `AgyCliBackend`/`VerificationPipeline` hardening (`\??\` & junction root checks, concurrent bounded stderr/stdout + plain stdout soft-denials, `usageMetadata` merging, `stdin` timeout & Windows pipe `OSError` isolation, oversized `repair_prompt` `stream-json` retry switch), and Wave 3 deltas (`ERGO_MIN_OUTPUT_TOKENS=8192`, `effort` defensive guard, XML-safe `<dynamic_context>` truncation + trailing assistant retry compaction, polite/vague delete routing) (`295 passed in 73.19s`, `87.50%` coverage `>= 85%`, `ruff` + `mypy --strict` + `audit_harness_budget.py` clean, `verify_phase3.py --live` `p99=1.402 ms < 50 ms` / `65.70 MB` RSS `<= 384 MB`, `agy` `1.5.20`).
+- [x] **NEXT:** `Wave 4: Phase 4 Security Hardening Audit, 72-Hour RAM/Stability Soak Test & Post-Core Polish`
 
 ---
 
-## Phase 4 — Hardening, BYO Linux Split Bundle & 72h Soak Test (`[ ]` Pending)
-- [ ] Author `deploy/byo-linux/` `systemd` units + Tailscale/Cloudflare split-mode guide
-- [ ] Execute 72-hour Windows 11 soak & chaos test (`<= 384 MB` steady / `< 500 MB` peak)
+## Phase 4 — Security Hardening Audit, BYO Linux Split Bundle, 72h Soak & Post-Core Polish (`[ ]` Pending)
+- [ ] Run Phase 4 security hardening audit + author `deploy/byo-linux/` `systemd` units & Tailscale/Cloudflare split-mode guide
+- [ ] Execute 72-hour Windows 11 soak & chaos test (`<= 384 MB` steady / `< 500 MB` peak) + Post-Core PWA/Mic Polish
