@@ -144,15 +144,54 @@ def create_workspace_item(
     return f"Created file '{segment}' in workspace."
 
 
+_PROTECTED_WORKSPACE_PREFIXES = frozenset({"skills", "config", "data", ".git", ".ssh"})
+_PROTECTED_WORKSPACE_ANY_SEGMENTS = frozenset({".git", ".ssh", "skills"})
 _SENSITIVE_WORKSPACE_FILENAMES = frozenset(
-    {".env", ".envrc", "sushi.db", "soul.md", "user.md", "lessons.md"}
+    {
+        ".env",
+        ".envrc",
+        "sushi.db",
+        "sushi.db-wal",
+        "sushi.db-shm",
+        "soul.md",
+        "user.md",
+        "user.md.template",
+        "lessons.md",
+        "id_rsa",
+        "id_ed25519",
+    }
 )
+
+
+def _is_symlink_or_junction(path: Path) -> bool:
+    if path.is_symlink():
+        return True
+    is_junction_fn = getattr(os.path, "isjunction", None)
+    if callable(is_junction_fn):
+        try:
+            return bool(is_junction_fn(path))
+        except OSError:
+            return False
+    return False
+
+
+def _is_protected_workspace_parts(parts: tuple[str, ...]) -> bool:
+    if not parts:
+        return False
+    norm = [p.split(":", 1)[0].rstrip(". ").lower() for p in parts]
+    if any(not p for p in norm):
+        return True
+    if norm[0] in _PROTECTED_WORKSPACE_PREFIXES:
+        return True
+    if any(p in _PROTECTED_WORKSPACE_ANY_SEGMENTS or p.startswith(".env") for p in norm):
+        return True
+    return norm[-1] in _SENSITIVE_WORKSPACE_FILENAMES
 
 
 def delete_workspace_item(path_str: str, *, workspace_dir: Path) -> str:
     """Delete a regular file strictly inside `workspace_dir` (blocks traversal, dirs, symlinks)."""
     raw = path_str.strip()
-    if len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in {"'", '"'}:
+    if len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in {"'", '"', "`"}:
         raw = raw[1:-1].strip()
     if (
         not raw
@@ -164,31 +203,40 @@ def delete_workspace_item(path_str: str, *, workspace_dir: Path) -> str:
             f"Path '{path_str}' must be a relative path inside the workspace.",
         )
 
-    raw_parts = [p for p in raw.replace("\\", "/").split("/") if p != ""]
+    raw_parts = [p for p in raw.replace("\\", "/").split("/") if p not in {"", "."}]
     if not raw_parts:
         raise OSPrimitiveError("INVALID_NAME", "File path cannot be empty.")
 
     parts = tuple(_validate_workspace_segment(seg, "path segment") for seg in raw_parts)
-    if parts[0].lower() in {"skills", "config", "data", ".git", ".ssh"} or any(
-        seg.lower() in _SENSITIVE_WORKSPACE_FILENAMES or seg.lower() in {".git", ".ssh"}
-        for seg in parts
-    ):
+    if _is_protected_workspace_parts(parts):
         raise OSPrimitiveError(
             "SENSITIVE_PATH",
             f"Refusing to delete protected path '{'/'.join(parts)}'.",
         )
 
-    root = workspace_dir.expanduser().resolve()
+    raw_ws = workspace_dir.expanduser()
+    if _is_symlink_or_junction(raw_ws):
+        raise OSPrimitiveError(
+            "WORKSPACE_ESCAPE",
+            f"Refusing to operate through symlink/junction workspace '{raw_ws}'.",
+        )
+    root = raw_ws.resolve()
     cursor = root
     for seg in parts:
         cursor = cursor / seg
-        if cursor.is_symlink():
+        if _is_symlink_or_junction(cursor):
             raise OSPrimitiveError(
                 "WORKSPACE_ESCAPE",
-                f"Refusing to follow symlink '{cursor}' inside workspace.",
+                f"Refusing to follow symlink or junction '{cursor}' inside workspace.",
             )
 
     target = _resolve_workspace_path(workspace_dir, parts)
+    resolved_rel = target.relative_to(root).parts
+    if _is_protected_workspace_parts(resolved_rel):
+        raise OSPrimitiveError(
+            "SENSITIVE_PATH",
+            f"Refusing to delete protected path '{'/'.join(resolved_rel)}'.",
+        )
     if not target.exists():
         raise OSPrimitiveError(
             "FILE_NOT_FOUND",

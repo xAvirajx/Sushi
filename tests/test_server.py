@@ -687,3 +687,45 @@ def test_ws_delete_file_red_approval_card_deny_then_approve_and_pwa_contract(
                 assert not draft.exists()
     finally:
         memory.close()
+
+
+def test_ws_turn_execution_error_redacts_internal_exception_details(
+    tmp_path: Path, monkeypatch: object
+) -> None:
+    """Unexpected internal exceptions (including RuntimeError) emit redacted WS error frames."""
+    import time
+
+    client, memory = _make_test_app(tmp_path)
+    try:
+        assert (
+            client.post("/api/auth/login", json={"secret": "super-secret-pin-123"}).status_code
+            == 200
+        )
+
+        exc_box: list[Exception] = [RuntimeError("sqlite3 error at C:\\secret\\sushi.db")]
+
+        def _boom(*_a: object, **_kw: object) -> object:
+            raise exc_box[0]
+
+        monkeypatch.setattr(memory, "build_prompt_context", _boom)  # type: ignore[attr-defined]
+
+        with client.websocket_connect("/ws") as ws:
+            for exc in (
+                RuntimeError("sqlite3 error at C:\\secret\\sushi.db"),
+                ValueError("internal path D:\\private\\tokens.json"),
+            ):
+                exc_box[0] = exc
+                ws.send_json({"type": "user_message", "session_id": "err1", "text": "hello there"})
+                time.sleep(0.05)
+                ws.send_json({"type": "ping"})
+                msg = ws.receive_json()
+                assert msg["type"] == "error"
+                assert msg["code"] == "turn_execution_error"
+                assert "C:\\secret\\sushi.db" not in msg["message"]
+                assert "D:\\private\\tokens.json" not in msg["message"]
+                assert "sqlite3" not in msg["message"].lower()
+                pong = ws.receive_json()
+                assert pong == {"type": "pong"}
+    finally:
+        memory.close()
+

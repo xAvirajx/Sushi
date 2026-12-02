@@ -90,23 +90,25 @@ _FOCUS_WINDOW_RE = re.compile(
     re.IGNORECASE,
 )
 _DELETE_FILE_EXPLICIT_RE = re.compile(
-    r"^(?:(?:please|can you|could you)\s+)?"
+    r"^(?:(?:please|can you|could you|would you)\s+)?"
     r"(?:delete|remove|erase|rm)\s+"
-    r"(?:(?:the|my)\s+)?(?:workspace\s+)?file(?:\s+(?:named|called))?\s+"
-    r"(.+?)(?:\s+(?:from|in)\s+(?:(?:the|my)\s+)?workspace)?$",
+    r"(?:(?:the|my|this|that|a)\s+)?(?:workspace\s+)?file(?::|\s+(?:named|called|at))?\s+"
+    r"(.+?)(?:\s+(?:from|in)\s+(?:(?:the|my|this)\s+)?workspace)?(?:\s+please)?$",
     re.IGNORECASE,
 )
 _DELETE_PATH_RE = re.compile(
-    r"^(?:(?:please|can you|could you)\s+)?"
+    r"^(?:(?:please|can you|could you|would you)\s+)?"
     r"(?:delete|remove|erase|rm)\s+"
-    r"(?:the\s+)?(?:\"([^\"]+)\"|'([^']+)'|(\S+))"
-    r"(?:\s+(?:from|in)\s+(?:(?:the|my)\s+)?workspace)?$",
+    r"(?:(?:the|my|this|that)\s+)?(?:\"([^\"]+)\"|'([^']+)'|`([^`]+)`|(\S+))"
+    r"(\s+(?:from|in)\s+(?:(?:the|my|this)\s+)?workspace)?(?:\s+please)?$",
     re.IGNORECASE,
 )
 _RUN_SHELL_RE = re.compile(
-    r"^(?:run|execute)\s+(?:a\s+)?(shell|powershell|pwsh|cmd)(?:\s+command)?\s+(.+)$",
+    r"^(?:(?:please|can you|could you|would you)\s+)?"
+    r"(?:run|execute)\s+(?:a\s+)?(shell|powershell|pwsh|cmd)(?:\s+command)?\s+(.+)$",
     re.IGNORECASE,
 )
+_VAGUE_DELETE_NOUNS = frozenset({"files", "items", "all", "everything", "that", "this", "it"})
 _COMPOUND_AND_RE = re.compile(r"\band\b", re.IGNORECASE)
 
 
@@ -636,7 +638,7 @@ class FastPathRouter:
             if (
                 len(candidate_target) >= 2
                 and candidate_target[0] == candidate_target[-1]
-                and candidate_target[0] in {"'", '"'}
+                and candidate_target[0] in {"'", '"', "`"}
             ):
                 candidate_target = candidate_target[1:-1].strip()
             if candidate_target and not _COMPOUND_AND_RE.search(candidate_target):
@@ -644,12 +646,20 @@ class FastPathRouter:
         else:
             del_path = _DELETE_PATH_RE.fullmatch(normalized)
             if del_path:
-                quoted = del_path.group(1) or del_path.group(2)
-                bare = del_path.group(3)
+                quoted = del_path.group(1) or del_path.group(2) or del_path.group(3)
+                bare = del_path.group(4)
+                workspace_scoped = bool(del_path.group(5))
                 if quoted:
                     delete_target = quoted.strip()
-                elif bare and ("." in bare or "/" in bare or "\\" in bare):
-                    delete_target = bare.strip()
+                elif bare:
+                    bare_clean = bare.strip()
+                    if (
+                        "." in bare_clean
+                        or "/" in bare_clean
+                        or "\\" in bare_clean
+                        or (workspace_scoped and bare_clean.lower() not in _VAGUE_DELETE_NOUNS)
+                    ):
+                        delete_target = bare_clean
 
         if delete_target:
             delete_fn = self._handlers.delete_file_fn or (

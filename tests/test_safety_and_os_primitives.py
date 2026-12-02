@@ -881,3 +881,119 @@ async def test_safety_gate_reversibility_audit_and_protected_path_prefixes(tmp_p
         assert res.evidence["reversible"] is False
     finally:
         mem.close()
+
+
+async def test_safety_gate_blocks_relative_traversal_protected_paths_and_unknown_tier0(
+    tmp_path: Path,
+) -> None:
+    """Relative '..' collapses to catch protected dirs; unknown Tier-0 is irreversible."""
+    from sushi.body.safety import (
+        ExecutionRequest,
+        SafetyError,
+        SafetyGate,
+        SafetyTier,
+        is_reversible_action,
+    )
+
+    assert is_reversible_action(ExecutionRequest("rm", 0, {"path": "x.txt"})) is False
+    assert is_reversible_action(ExecutionRequest("unlink", 0, {"path": "x.txt"})) is False
+
+    mem = _make_memory(tmp_path)
+    try:
+        cards: list[dict[str, Any]] = []
+
+        async def _on_req(card: dict[str, Any]) -> None:
+            cards.append(card)
+
+        gate = SafetyGate(mem, on_approval_request=_on_req)
+        mutated = False
+
+        def _never() -> str:
+            nonlocal mutated
+            mutated = True
+            return "mutated"
+
+        for tool_name in ("delete_file", "create_folder", "create_new_file"):
+            for bad_path in (
+                "notes/../config/app.yaml",
+                "a/b/../../data/notes.txt",
+                "D:/Sushi V2/config/app.yaml",
+                "/data/notes.txt",
+            ):
+                with pytest.raises(SafetyError) as exc_info:
+                    await gate.gate_and_execute(
+                        ExecutionRequest(tool_name, 0, {"path": bad_path}),
+                        _never,
+                        ttl_seconds=0.5,
+                    )
+                assert exc_info.value.error_code == "PROTECTED_PATH_BLOCKED"
+        assert mutated is False
+        assert cards == []
+
+        # Leading '..' traversal (../outside.txt) still requires Red approval and leaves jail to OS
+        assert (
+            gate.classify(ExecutionRequest("delete_file", 0, {"path": "../outside.txt"}))
+            == SafetyTier.RED
+        )
+    finally:
+        mem.close()
+
+
+def test_os_primitives_blocks_ntfs_junction_and_expanded_sensitive_paths(tmp_path: Path) -> None:
+    """delete_workspace_item rejects NTFS junctions/symlinks and all protected filenames."""
+    import os
+    import sys
+
+    from sushi.body.os_primitives import OSPrimitiveError, delete_workspace_item
+
+    workspace = tmp_path / "workspace"
+    (workspace / "skills").mkdir(parents=True)
+    (workspace / "skills" / "custom.py").write_text("print(1)", encoding="utf-8")
+    (workspace / "sub" / "skills").mkdir(parents=True)
+    (workspace / "sub" / "skills" / "x.py").write_text("print(2)", encoding="utf-8")
+    (workspace / "sub" / ".env.local").write_text("SECRET=1", encoding="utf-8")
+    (workspace / "sub" / "id_rsa").write_text("KEY", encoding="utf-8")
+    (workspace / "sub" / "user.md.template").write_text("T", encoding="utf-8")
+    (workspace / "sub" / "sushi.db-wal").write_text("WAL", encoding="utf-8")
+
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "keep.txt").write_text("keep", encoding="utf-8")
+
+    for bad in (
+        "sub/.env.local",
+        "sub/id_rsa",
+        "sub/skills/x.py",
+        "sub/user.md.template",
+        "sub/sushi.db-wal",
+    ):
+        with pytest.raises(OSPrimitiveError, match="protected"):
+            delete_workspace_item(bad, workspace_dir=workspace)
+
+    # Junction / symlink pointing to workspace/skills AND outside directory MUST fail
+    junc_skills = workspace / "junc_skills"
+    junc_out = workspace / "junc_out"
+    if sys.platform == "win32":
+        import _winapi
+
+        _winapi.CreateJunction(str(workspace / "skills"), str(junc_skills))
+        _winapi.CreateJunction(str(outside), str(junc_out))
+    else:
+        os.symlink(workspace / "skills", junc_skills)
+        os.symlink(outside, junc_out)
+
+    try:
+        with pytest.raises(OSPrimitiveError):
+            delete_workspace_item("junc_skills/custom.py", workspace_dir=workspace)
+        with pytest.raises(OSPrimitiveError):
+            delete_workspace_item("junc_out/keep.txt", workspace_dir=workspace)
+        assert (workspace / "skills" / "custom.py").is_file()
+        assert (outside / "keep.txt").is_file()
+    finally:
+        if sys.platform == "win32":
+            os.rmdir(junc_skills)
+            os.rmdir(junc_out)
+        else:
+            junc_skills.unlink(missing_ok=True)
+            junc_out.unlink(missing_ok=True)
+

@@ -238,7 +238,18 @@ PROTECTED_PATH_PREFIXES: tuple[str, ...] = ("skills", "config", "data", ".git", 
 _PROTECTED_PREFIX_SEGMENTS = frozenset(PROTECTED_PATH_PREFIXES)
 _PROTECTED_ANY_SEGMENTS = frozenset({".git", ".ssh", "skills"})
 _TIER0_FILE_MUTATION_TOOLS = frozenset(
-    {"delete_file", "overwrite_file", "move_file", "create_workspace_item"}
+    {
+        "delete_file",
+        "overwrite_file",
+        "move_file",
+        "create_workspace_item",
+        "create_folder",
+        "create_new_file",
+        "edit_env",
+        "edit_credentials",
+        "edit_settings",
+        "tier3_markdown_write",
+    }
 )
 _TIER0_IRREVERSIBLE_TOOLS = frozenset(
     {
@@ -300,13 +311,44 @@ def is_protected_relative_path(raw_path: str) -> bool:
     return _check_protected_parts(raw_parts)
 
 
+def _collapse_posix_segments(normalized: str) -> tuple[bool, list[str]]:
+    is_abs = normalized.startswith(("/", "~")) or (
+        len(normalized) >= 2 and normalized[1] == ":" and normalized[0].isalpha()
+    )
+    body = normalized
+    if len(body) >= 2 and body[1] == ":" and body[0].isalpha():
+        body = body[2:]
+    resolved: list[str] = []
+    for part in body.split("/"):
+        if not part or part == ".":
+            continue
+        if part == "..":
+            if resolved and resolved[-1] != "..":
+                resolved.pop()
+            elif not is_abs:
+                resolved.append("..")
+        else:
+            resolved.append(part)
+    return is_abs, resolved
+
+
 def _targets_protected_prefix_or_file(raw_path: str) -> bool:
-    """Check `PROTECTED_PATH_PREFIXES` and protected filenames (leaving `..` to workspace jail)."""
+    """Check `PROTECTED_PATH_PREFIXES` and protected filenames after normalizing `.`/`..`."""
     normalized = raw_path.strip().replace("\\", "/")
     if not normalized:
         return False
-    raw_parts = [p for p in normalized.split("/") if p and p not in {".", ".."}]
-    return _check_protected_parts(raw_parts)
+    is_abs, collapsed = _collapse_posix_segments(normalized)
+    if not collapsed:
+        return is_abs
+    if is_abs:
+        norm_parts = [_normalize_win_segment(p) for p in collapsed]
+        if any(p in _PROTECTED_PREFIX_SEGMENTS for p in norm_parts):
+            return True
+        return _check_protected_parts(collapsed)
+
+    while collapsed and collapsed[0] == "..":
+        collapsed.pop(0)
+    return _check_protected_parts(collapsed)
 
 
 def is_reversible_action(request: ExecutionRequest) -> bool:
@@ -316,9 +358,40 @@ def is_reversible_action(request: ExecutionRequest) -> bool:
     args = request.args
 
     if tier == 0:
-        if tool in _TIER0_IRREVERSIBLE_TOOLS:
-            return False
-        return not (tool == "create_workspace_item" and bool(args.get("overwrite")))
+        if tool in _TIER0_GREEN:
+            return True
+        if tool == "antigravity_plan":
+            return not (
+                bool(args.get("protected_path"))
+                or bool(args.get("force_red"))
+                or any(
+                    _SENSITIVE_PATH_RE.search(s) or is_protected_relative_path(s)
+                    for s in _all_arg_strings(args.get("target_paths", []))
+                )
+            )
+        if tool == "antigravity_accept_edits":
+            return not (
+                bool(args.get("protected_path"))
+                or bool(args.get("dirty_git"))
+                or bool(args.get("force_red"))
+                or any(
+                    _SENSITIVE_PATH_RE.search(s) or is_protected_relative_path(s)
+                    for s in _all_arg_strings(args.get("target_paths", []))
+                )
+            )
+        if tool in _TIER0_YELLOW:
+            if bool(args.get("overwrite")):
+                return False
+            all_strings = _all_arg_strings(args)
+            return not any(
+                _SENSITIVE_PATH_RE.search(s)
+                or _matches_red_pattern(_TIER0_SENSITIVE_TARGET_RE, s)
+                for s in all_strings
+            )
+        if tool == "launch_app":
+            app = str(args.get("app") or args.get("app_alias") or "").strip().lower()
+            return app in APP_ALLOWLIST
+        return False
     if tier == 1:
         if tool in _TIER1_RED:
             return False

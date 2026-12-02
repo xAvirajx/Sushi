@@ -409,3 +409,72 @@ async def test_fast_path_natural_workspace_delete_phrases_route_to_red_gate(
             assert not (workspace / fname).exists()
     finally:
         mem.close()
+
+
+async def test_fast_path_ambiguous_natural_delete_and_extensionless_workspace_targets(
+    tmp_path: Path,
+) -> None:
+    """Ambiguous natural delete phrasings and workspace-scoped extensionless files hit RED gate."""
+    from sushi.body.fast_path import FastPathRouter, OSHandlers
+    from sushi.body.os_primitives import create_workspace_item
+
+    mem = _make_memory(tmp_path)
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+
+    try:
+        pushed_cards: list[dict[str, Any]] = []
+
+        async def _on_req(card: dict[str, Any]) -> None:
+            pushed_cards.append(card)
+
+        gate = SafetyGate(mem, on_approval_request=_on_req)
+        router = FastPathRouter(
+            safety_gate=gate,
+            handlers=OSHandlers(workspace_dir=workspace),
+        )
+        create_workspace_item("notes", kind="folder", workspace_dir=workspace)
+
+        phrases = [
+            ("delete my draft.txt", "draft.txt"),
+            ("remove this file beta.txt", "beta.txt"),
+            ("can you delete that notes/gamma.txt", "notes/gamma.txt"),
+            ("delete `delta.txt`", "delta.txt"),
+            ("delete README from workspace", "README"),
+            ("delete file: epsilon.txt please", "epsilon.txt"),
+            ("delete ./zeta.txt", "zeta.txt"),
+        ]
+        for idx, (phrase, fname) in enumerate(phrases):
+            clean = fname.removeprefix("./")
+            if "/" in clean:
+                folder, leaf = clean.split("/", 1)
+                create_workspace_item(leaf, kind="file", workspace_dir=workspace, folder=folder)
+            else:
+                create_workspace_item(clean, kind="file", workspace_dir=workspace)
+
+            async def _approve(target_len: int = idx + 1) -> None:
+                while len(pushed_cards) < target_len:
+                    await asyncio.sleep(0.005)
+                mem.resolve_approval(pushed_cards[-1]["request_id"], decision="approve")
+
+            task = asyncio.create_task(_approve())
+            try:
+                res = await asyncio.wait_for(
+                    router.handle(phrase, session_id="fp-amb"), timeout=1.0
+                )
+                assert res.matched is True, f"Expected fast-path match for: {phrase}"
+                await asyncio.wait_for(task, timeout=1.0)
+            finally:
+                if not task.done():
+                    task.cancel()
+            assert res.tier == SafetyTier.RED
+            assert res.intent == "delete_file"
+            assert not (workspace / clean).exists()
+
+        # Open-ended non-file delete phrases must STILL fall through
+        for non_fast in ("delete my old files", "open notepad and delete secrets"):
+            miss = await router.handle(non_fast)
+            assert miss.matched is False, f"Expected miss for: {non_fast}"
+    finally:
+        mem.close()
+

@@ -840,10 +840,14 @@ def create_app(
                         verify=verify,
                         critical=critical,
                     ):
-                        await _send_ws_json(websocket, ev)
-                except (WebSocketDisconnect, RuntimeError):
-                    logger.debug("ws.turn_send_closed session_id=%s", sid)
-                except Exception as exc:
+                        try:
+                            await _send_ws_json(websocket, ev)
+                        except (WebSocketDisconnect, RuntimeError):
+                            logger.debug("ws.turn_send_closed session_id=%s", sid)
+                            return
+                except WebSocketDisconnect:
+                    logger.debug("ws.turn_disconnected session_id=%s", sid)
+                except Exception:
                     logger.exception("ws.turn_failed session_id=%s", sid)
                     with contextlib.suppress(WebSocketDisconnect, RuntimeError):
                         await _send_ws_json(
@@ -851,7 +855,7 @@ def create_app(
                             {
                                 "type": "error",
                                 "code": "turn_execution_error",
-                                "message": str(exc),
+                                "message": "Internal turn execution error.",
                                 "details": {"session_id": sid},
                             },
                         )
