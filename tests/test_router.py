@@ -568,3 +568,234 @@ async def test_ergo_daily_budget_guard_caps_spend_and_falls_back_cleanly() -> No
         provider_override="bedrock",
     )
     assert res3.provider == "bedrock"
+
+
+async def test_gemini_body_only_hoists_leading_system_prefix() -> None:
+    """Only leading system messages go to Gemini systemInstruction; stray system turns stay user."""
+    from sushi.core.router import _build_gemini_body
+
+    body = _build_gemini_body(
+        [
+            ChatMessage(role="system", content="STATIC_PREFIX"),
+            ChatMessage(role="user", content="hello"),
+            ChatMessage(role="system", content="INJECTED_LATER"),
+            ChatMessage(role="user", content="final"),
+        ]
+    )
+    sys_texts = [p["text"] for p in body["systemInstruction"]["parts"]]
+    assert sys_texts == ["STATIC_PREFIX"]
+    assert all(
+        "INJECTED_LATER" not in p["text"]
+        for p in body["systemInstruction"]["parts"]
+    )
+
+
+async def test_ergo_blocks_embedded_multimodal_payloads_and_guards_build_request() -> None:
+    """Embedded multimodal parts/data-URIs without boolean flags still cannot reach Ergo."""
+    from sushi.core.router import RouterError, _Candidate
+
+    seen_urls: list[str] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        seen_urls.append(str(request.url))
+        return httpx.Response(
+            200,
+            json={"candidates": [{"content": {"parts": [{"text": "Gemini Multimodal"}]}}]},
+        )
+
+    cfg = SushiConfig(
+        gemini_api_key="test-gemini",
+        bedrock_enabled=True,
+        aws_bearer_token_bedrock="ergo-bearer",
+    )
+    router = LLMRouter(cfg, client=httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+
+    # 1. OpenAI-style multimodal content list without has_image=True
+    mm_msg = ChatMessage(
+        role="user",
+        content=[{"type": "image_url", "image_url": {"url": "https://example.com/a.png"}}],  # type: ignore[arg-type]
+    )
+    with pytest.raises(RouterExhaustedError):
+        await router.complete([mm_msg], provider_override="bedrock")
+    assert seen_urls == []
+
+    # 2. Inline data:image/... URI without has_image=True
+    data_uri_msg = ChatMessage(
+        role="user",
+        content="Inspect data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB",
+    )
+    with pytest.raises(RouterExhaustedError):
+        await router.complete([data_uri_msg], provider_override="bedrock")
+    assert seen_urls == []
+
+    # 3. Embedded input_audio part routes to Gemini, never Bedrock
+    audio_msg = ChatMessage(
+        role="user",
+        content=[{"type": "input_audio", "input_audio": {"data": "AAAA", "format": "wav"}}],  # type: ignore[arg-type]
+    )
+    res = await router.complete([audio_msg], profile=TaskProfile.REASONING)
+    assert res.provider == "gemini"
+    assert all("bedrock-runtime" not in u for u in seen_urls)
+
+    # 4. Defense-in-depth inside _build_request itself
+    with pytest.raises(RouterError):
+        router._build_request(
+            _Candidate("bedrock", "global.amazon.ergo-1.0", "tok", "us-west-2"),
+            [ChatMessage(role="user", content="img", has_image=True)],
+            stream=False,
+            temperature=0.0,
+            max_tokens=100,
+        )
+
+
+async def test_ergo_quota_guards_large_prompt_concurrent_burst_usage_and_stream_abort() -> None:
+    """Ergo enforces input cap, concurrency reserve, usage fallback, and stream abort tracking."""
+    import asyncio
+
+    # 1. Prompt whose input tokens alone exceed cap=0.002 ($0.003 > $0.002) is blocked preflight
+    seen_urls: list[str] = []
+
+    async def fail_if_bedrock(request: httpx.Request) -> httpx.Response:
+        seen_urls.append(str(request.url))
+        if "bedrock-runtime" in str(request.url):
+            raise AssertionError("Over-quota input must not reach bedrock-runtime")
+        return httpx.Response(429, json={"error": "rate limited"})
+
+    cfg_small = SushiConfig(
+        groq_api_key="test-groq",
+        bedrock_enabled=True,
+        aws_bearer_token_bedrock="ergo-tok",
+        bedrock_daily_usd_cap=0.002,
+    )
+    router_small = LLMRouter(
+        cfg_small, client=httpx.AsyncClient(transport=httpx.MockTransport(fail_if_bedrock))
+    )
+    with pytest.raises(RouterExhaustedError):
+        await router_small.complete(
+            [ChatMessage(role="user", content="x" * 12_000)],
+            profile=TaskProfile.REASONING,
+        )
+    assert all("bedrock-runtime" not in u for u in seen_urls)
+
+    # 2. Concurrent burst cannot stampede past daily cap while Call 1 is in flight
+    bedrock_calls = 0
+
+    async def slow_burst_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal bedrock_calls
+        if "bedrock-runtime" in str(request.url):
+            bedrock_calls += 1
+            await asyncio.sleep(0.03)
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [{"message": {"content": "Ergo burst"}}],
+                    "usage": {"prompt_tokens": 2000, "completion_tokens": 1000},
+                },
+            )
+        return httpx.Response(200, json={"choices": [{"message": {"content": "Groq burst"}}]})
+
+    cfg_burst = SushiConfig(
+        groq_api_key="test-groq",
+        bedrock_enabled=True,
+        aws_bearer_token_bedrock="ergo-tok",
+        bedrock_daily_usd_cap=0.005,
+        ergo_reasoning_effort="LOW",
+    )
+    router_burst = LLMRouter(
+        cfg_burst, client=httpx.AsyncClient(transport=httpx.MockTransport(slow_burst_handler))
+    )
+    results = await asyncio.gather(
+        *(
+            router_burst.complete(
+                [ChatMessage(role="user", content="burst")],
+                provider_override="bedrock",
+            )
+            for _ in range(4)
+        ),
+        return_exceptions=True,
+    )
+    assert bedrock_calls == 1
+    assert sum(1 for r in results if not isinstance(r, BaseException)) == 1
+    assert sum(1 for r in results if isinstance(r, RouterExhaustedError)) == 3
+
+    # 3. Empty/zero/bad usage dict still records non-zero heuristic spend and clamps max_tokens >= 1
+    captured_bodies: list[dict[str, object]] = []
+
+    async def empty_usage_handler(request: httpx.Request) -> httpx.Response:
+        captured_bodies.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"message": {"content": "Reply with unparseable usage"}}],
+                "usage": {"prompt_tokens": "bad", "completion_tokens": 0},
+            },
+        )
+
+    router_usage = LLMRouter(
+        cfg_burst, client=httpx.AsyncClient(transport=httpx.MockTransport(empty_usage_handler))
+    )
+    await router_usage.complete(
+        [ChatMessage(role="user", content="Hello world test")],
+        provider_override="bedrock",
+        max_tokens=0,
+    )
+    assert captured_bodies[0]["max_tokens"] == 1
+    assert captured_bodies[0]["reasoning"] == {"effort": "low"}
+    assert router_usage.bedrock_usage["spend_usd"] > 0.0
+
+    # 4. Early stream close (aclose) & MidStreamError still record Bedrock token usage
+    class _AbortStream(httpx.AsyncByteStream):
+        async def __aiter__(self):  # type: ignore[no-untyped-def]
+            yield (
+                "data: " + json.dumps({"choices": [{"delta": {"content": "Chunk1"}}]}) + "\n\n"
+            ).encode()
+            yield (
+                "data: " + json.dumps({"choices": [{"delta": {"content": "Chunk2"}}]}) + "\n\n"
+            ).encode()
+
+        async def aclose(self) -> None:
+            return None
+
+    async def stream_handler(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200, headers={"content-type": "text/event-stream"}, stream=_AbortStream()
+        )
+
+    router_stream = LLMRouter(
+        cfg_burst, client=httpx.AsyncClient(transport=httpx.MockTransport(stream_handler))
+    )
+    gen = router_stream.stream(
+        [ChatMessage(role="user", content="Stream early break test")],
+        provider_override="bedrock",
+    )
+    first = await anext(gen)
+    assert first.delta == "Chunk1"
+    await gen.aclose()
+    assert router_stream.bedrock_usage["spend_usd"] > 0.0
+
+    class _MidDropStream(httpx.AsyncByteStream):
+        async def __aiter__(self):  # type: ignore[no-untyped-def]
+            yield (
+                "data: " + json.dumps({"choices": [{"delta": {"content": "Partial"}}]}) + "\n\n"
+            ).encode()
+            raise httpx.ReadTimeout("stream dropped mid-response")
+
+        async def aclose(self) -> None:
+            return None
+
+    async def drop_stream_handler(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200, headers={"content-type": "text/event-stream"}, stream=_MidDropStream()
+        )
+
+    router_drop = LLMRouter(
+        cfg_burst, client=httpx.AsyncClient(transport=httpx.MockTransport(drop_stream_handler))
+    )
+    with pytest.raises(MidStreamError):
+        async for _chunk in router_drop.stream(
+            [ChatMessage(role="user", content="Stream mid drop")],
+            provider_override="bedrock",
+        ):
+            pass
+    assert router_drop.bedrock_usage["spend_usd"] > 0.0
+

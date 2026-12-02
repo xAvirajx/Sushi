@@ -5,7 +5,10 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import random
+import re
+import threading
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Sequence
 from dataclasses import dataclass
@@ -24,6 +27,82 @@ FAST_TIMEOUT_SECONDS = 20.0
 REASONING_TIMEOUT_SECONDS = 45.0
 ERGO_INPUT_USD_PER_1K = 0.001
 ERGO_OUTPUT_USD_PER_1K = 0.004
+_DATA_IMAGE_URI_RE = re.compile(r"data:image/[a-z0-9.+-]+;base64,", re.IGNORECASE)
+_DATA_AUDIO_URI_RE = re.compile(r"data:audio/[a-z0-9.+-]+;base64,", re.IGNORECASE)
+
+
+def _content_char_len(content: Any) -> int:
+    if isinstance(content, str):
+        return len(content)
+    return len(json.dumps(content, ensure_ascii=False, default=str))
+
+
+def _detect_modalities(
+    messages: Sequence[ChatMessage],
+    *,
+    requires_vision: bool = False,
+    requires_audio: bool = False,
+) -> tuple[bool, bool]:
+    needs_vision = requires_vision
+    needs_audio = requires_audio
+    for msg in messages:
+        if msg.has_image:
+            needs_vision = True
+        if msg.has_audio:
+            needs_audio = True
+        raw: Any = msg.content
+        if isinstance(raw, str):
+            if _DATA_IMAGE_URI_RE.search(raw):
+                needs_vision = True
+            if _DATA_AUDIO_URI_RE.search(raw):
+                needs_audio = True
+        elif isinstance(raw, Sequence):
+            for part in raw:
+                if isinstance(part, dict):
+                    ptype = str(part.get("type", "")).strip().lower()
+                    if ptype in {"image", "image_url", "input_image"} or "image_url" in part:
+                        needs_vision = True
+                    if ptype in {"audio", "input_audio"} or "input_audio" in part:
+                        needs_audio = True
+                    text_part = part.get("text")
+                    if isinstance(text_part, str):
+                        if _DATA_IMAGE_URI_RE.search(text_part):
+                            needs_vision = True
+                        if _DATA_AUDIO_URI_RE.search(text_part):
+                            needs_audio = True
+    return needs_vision, needs_audio
+
+
+def _safe_nonneg_int(val: Any) -> int:
+    if isinstance(val, bool):
+        return 0
+    if isinstance(val, (int, float)):
+        return int(val) if math.isfinite(val) and val > 0 else 0
+    if isinstance(val, str):
+        try:
+            parsed = int(val.strip())
+        except ValueError:
+            return 0
+        return parsed if parsed > 0 else 0
+    return 0
+
+
+def _extract_bedrock_tokens(
+    usage: Any, messages: Sequence[ChatMessage], output_text: str, *, streamed_chars: int = 0
+) -> tuple[int, int]:
+    est_in = max(1, sum(_content_char_len(m.content) for m in messages) // 4)
+    char_count = len(output_text) if output_text else streamed_chars
+    est_out = max(1, char_count // 4) if char_count > 0 else 0
+    in_tok = 0
+    out_tok = 0
+    if isinstance(usage, dict):
+        in_tok = _safe_nonneg_int(usage.get("prompt_tokens")) or _safe_nonneg_int(
+            usage.get("input_tokens")
+        )
+        out_tok = _safe_nonneg_int(usage.get("completion_tokens")) or _safe_nonneg_int(
+            usage.get("output_tokens")
+        )
+    return (in_tok if in_tok > 0 else est_in, out_tok if out_tok > 0 else est_out)
 
 
 @dataclass(frozen=True, slots=True)
@@ -234,10 +313,12 @@ def _extract_sse_delta(provider: str, data: dict[str, Any]) -> str:
 def _build_gemini_body(messages: Sequence[ChatMessage]) -> dict[str, Any]:
     system_parts: list[dict[str, str]] = []
     contents: list[dict[str, Any]] = []
+    seen_non_system = False
     for msg in messages:
-        if msg.role == "system":
+        if msg.role == "system" and not seen_non_system:
             system_parts.append({"text": msg.content})
         else:
+            seen_non_system = True
             gemini_role = "model" if msg.role == "assistant" else "user"
             contents.append({"role": gemini_role, "parts": [{"text": msg.content}]})
     body: dict[str, Any] = {"contents": contents or [{"role": "user", "parts": [{"text": ""}]}]}
@@ -266,53 +347,100 @@ class LLMRouter:
         self._sleep = sleep_fn or asyncio.sleep
         self._now = now_fn or (lambda: datetime.now(UTC))
         self._cooldowns: dict[tuple[str, str], float] = {}
+        self._budget_lock = threading.Lock()
         self._bedrock_day: str = self._current_utc_day()
         self._bedrock_input_tokens: int = 0
         self._bedrock_output_tokens: int = 0
         self._bedrock_spend_usd: float = 0.0
+        self._bedrock_inflight_usd: float = 0.0
 
     def _current_utc_day(self) -> str:
         return self._now().astimezone(UTC).date().isoformat()
 
-    def _reset_bedrock_budget_if_new_day(self) -> None:
+    def _reset_bedrock_budget_if_new_day_unlocked(self) -> None:
         today = self._current_utc_day()
         if today != self._bedrock_day:
             self._bedrock_day = today
             self._bedrock_input_tokens = 0
             self._bedrock_output_tokens = 0
             self._bedrock_spend_usd = 0.0
+            self._bedrock_inflight_usd = 0.0
 
-    def _bedrock_budget_available(self) -> bool:
-        self._reset_bedrock_budget_if_new_day()
-        cfg = self._config
-        if not cfg.bedrock_enabled or not cfg.aws_bearer_token_bedrock:
-            return False
-        if cfg.bedrock_daily_usd_cap <= 0.0:
-            return False
-        return self._bedrock_spend_usd < cfg.bedrock_daily_usd_cap
+    def _estimate_bedrock_input_cost(self, messages: Sequence[ChatMessage]) -> float:
+        if not messages:
+            return 0.0
+        est_in = max(1, sum(_content_char_len(m.content) for m in messages) // 4)
+        return (est_in / 1000.0) * ERGO_INPUT_USD_PER_1K
+
+    def _bedrock_budget_available(self, messages: Sequence[ChatMessage] = ()) -> bool:
+        with self._budget_lock:
+            self._reset_bedrock_budget_if_new_day_unlocked()
+            cfg = self._config
+            if not cfg.bedrock_enabled or not cfg.aws_bearer_token_bedrock:
+                return False
+            if cfg.bedrock_daily_usd_cap <= 0.0:
+                return False
+            est_in = self._estimate_bedrock_input_cost(messages)
+            return (
+                self._bedrock_spend_usd + self._bedrock_inflight_usd + est_in
+            ) < cfg.bedrock_daily_usd_cap
+
+    def _reserve_bedrock_budget(
+        self, messages: Sequence[ChatMessage], max_tokens: int | None
+    ) -> float | None:
+        with self._budget_lock:
+            self._reset_bedrock_budget_if_new_day_unlocked()
+            cfg = self._config
+            if (
+                not cfg.bedrock_enabled
+                or not cfg.aws_bearer_token_bedrock
+                or cfg.bedrock_daily_usd_cap <= 0.0
+            ):
+                return None
+            est_in_cost = self._estimate_bedrock_input_cost(messages)
+            remaining = cfg.bedrock_daily_usd_cap - (
+                self._bedrock_spend_usd + self._bedrock_inflight_usd
+            )
+            if remaining <= 0.0 or est_in_cost >= remaining:
+                return None
+            eff_max = (
+                max(1, cfg.ergo_max_tokens)
+                if max_tokens is None
+                else max(1, min(max_tokens, cfg.ergo_max_tokens))
+            )
+            worst_case = est_in_cost + (eff_max / 1000.0) * ERGO_OUTPUT_USD_PER_1K
+            reserved = min(remaining, worst_case)
+            self._bedrock_inflight_usd += reserved
+            return reserved
+
+    def _release_bedrock_reservation(self, reserved: float) -> None:
+        with self._budget_lock:
+            self._bedrock_inflight_usd = max(0.0, self._bedrock_inflight_usd - reserved)
 
     def _record_bedrock_usage(self, prompt_tokens: int, completion_tokens: int) -> None:
-        self._reset_bedrock_budget_if_new_day()
-        in_tok = max(0, prompt_tokens)
-        out_tok = max(0, completion_tokens)
-        self._bedrock_input_tokens += in_tok
-        self._bedrock_output_tokens += out_tok
-        self._bedrock_spend_usd += (
-            (in_tok / 1000.0) * ERGO_INPUT_USD_PER_1K
-            + (out_tok / 1000.0) * ERGO_OUTPUT_USD_PER_1K
-        )
+        with self._budget_lock:
+            self._reset_bedrock_budget_if_new_day_unlocked()
+            in_tok = max(0, prompt_tokens)
+            out_tok = max(0, completion_tokens)
+            self._bedrock_input_tokens += in_tok
+            self._bedrock_output_tokens += out_tok
+            self._bedrock_spend_usd += (
+                (in_tok / 1000.0) * ERGO_INPUT_USD_PER_1K
+                + (out_tok / 1000.0) * ERGO_OUTPUT_USD_PER_1K
+            )
 
     @property
     def bedrock_usage(self) -> dict[str, Any]:
         """Return current UTC day Amazon Bedrock Ergo token and USD spend snapshot."""
-        self._reset_bedrock_budget_if_new_day()
-        return {
-            "date": self._bedrock_day,
-            "input_tokens": self._bedrock_input_tokens,
-            "output_tokens": self._bedrock_output_tokens,
-            "spend_usd": round(self._bedrock_spend_usd, 8),
-            "daily_cap_usd": self._config.bedrock_daily_usd_cap,
-        }
+        with self._budget_lock:
+            self._reset_bedrock_budget_if_new_day_unlocked()
+            return {
+                "date": self._bedrock_day,
+                "input_tokens": self._bedrock_input_tokens,
+                "output_tokens": self._bedrock_output_tokens,
+                "spend_usd": round(self._bedrock_spend_usd, 8),
+                "daily_cap_usd": self._config.bedrock_daily_usd_cap,
+            }
 
     async def aclose(self) -> None:
         """Close the owned HTTP client if created internally."""
@@ -341,6 +469,7 @@ class LLMRouter:
         exclude_models: Collection[str] | None = None,
         requires_vision: bool = False,
         requires_audio: bool = False,
+        messages: Sequence[ChatMessage] = (),
     ) -> list[_Candidate]:
         cfg = self._config
         excluded_provs = {p.strip().lower() for p in (exclude_providers or ()) if p.strip()}
@@ -354,7 +483,9 @@ class LLMRouter:
                 return True
             if requires_audio and not caps.supports_audio:
                 return True
-            return bool(provider.lower() == "bedrock" and not self._bedrock_budget_available())
+            return bool(
+                provider.lower() == "bedrock" and not self._bedrock_budget_available(messages)
+            )
 
         if provider_override is not None:
             prov_val = provider_override.strip().lower()
@@ -492,6 +623,15 @@ class LLMRouter:
         temperature: float,
         max_tokens: int | None,
     ) -> tuple[str, dict[str, str], dict[str, Any]]:
+        needs_vision, needs_audio = _detect_modalities(messages)
+        caps = get_provider_capabilities(candidate.provider)
+        if (needs_vision and not caps.supports_vision) or (
+            needs_audio and not caps.supports_audio
+        ):
+            raise RouterError(
+                f"Provider '{candidate.provider}' does not support requested multimodal modality."
+            )
+
         if candidate.provider == "gemini":
             action = "streamGenerateContent?alt=sse" if stream else "generateContent"
             url = (
@@ -529,16 +669,16 @@ class LLMRouter:
                 "content-type": "application/json",
             }
             capped_max = (
-                self._config.ergo_max_tokens
+                max(1, self._config.ergo_max_tokens)
                 if max_tokens is None
-                else min(max_tokens, self._config.ergo_max_tokens)
+                else max(1, min(max_tokens, self._config.ergo_max_tokens))
             )
             body = {
                 "model": candidate.model,
                 "messages": [{"role": m.role, "content": m.content} for m in messages],
                 "temperature": temperature,
                 "stream": stream,
-                "reasoning": {"effort": self._config.ergo_reasoning_effort},
+                "reasoning": {"effort": self._config.ergo_reasoning_effort.strip().lower()},
                 "max_tokens": capped_max,
             }
             return url, headers, body
@@ -626,13 +766,7 @@ class LLMRouter:
                 status_code=response.status_code, reason="Provider returned empty text"
             )
         if candidate.provider == "bedrock":
-            usage = payload.get("usage")
-            if isinstance(usage, dict):
-                in_tok = int(usage.get("prompt_tokens") or 0)
-                out_tok = int(usage.get("completion_tokens") or 0)
-            else:
-                in_tok = max(1, sum(len(m.content) for m in messages) // 4)
-                out_tok = max(1, len(text) // 4)
+            in_tok, out_tok = _extract_bedrock_tokens(payload.get("usage"), messages, text)
             self._record_bedrock_usage(in_tok, out_tok)
         return text
 
@@ -651,8 +785,9 @@ class LLMRouter:
         requires_audio: bool = False,
     ) -> RouterResponse:
         """Execute a non-streaming LLM request across the verified fallback chain."""
-        needs_vision = requires_vision or any(m.has_image for m in messages)
-        needs_audio = requires_audio or any(m.has_audio for m in messages)
+        needs_vision, needs_audio = _detect_modalities(
+            messages, requires_vision=requires_vision, requires_audio=requires_audio
+        )
         candidates = self._build_candidates(
             profile,
             model_override=model_override,
@@ -661,6 +796,7 @@ class LLMRouter:
             exclude_models=exclude_models,
             requires_vision=needs_vision,
             requires_audio=needs_audio,
+            messages=messages,
         )
         timeout = _profile_timeout(profile)
         failures: list[ProviderFailure] = []
@@ -677,30 +813,65 @@ class LLMRouter:
                 )
                 continue
 
-            for attempt in range(2):
-                started = self._clock()
-                try:
-                    text = await self._call_once(
-                        candidate,
-                        messages,
-                        timeout=timeout,
-                        temperature=temperature,
-                        max_tokens=max_tokens,
+            reserved_budget: float | None = None
+            if candidate.provider == "bedrock":
+                reserved_budget = self._reserve_bedrock_budget(messages, max_tokens)
+                if reserved_budget is None:
+                    failures.append(
+                        ProviderFailure(
+                            provider=candidate.provider,
+                            model=candidate.model,
+                            status_code=429,
+                            reason="Skipped: daily Amazon Bedrock USD cap reached or reserved",
+                        )
                     )
-                    latency_ms = max(0.0, (self._clock() - started) * 1000.0)
-                    return RouterResponse(
-                        text=text,
-                        provider=candidate.provider,
-                        model=candidate.model,
-                        latency_ms=latency_ms,
-                    )
-                except _CandidateAttemptError as err:
-                    if err.rate_limited:
-                        self._mark_cooldown(candidate.provider, candidate.model)
+                    continue
+
+            try:
+                for attempt in range(2):
+                    started = self._clock()
+                    try:
+                        text = await self._call_once(
+                            candidate,
+                            messages,
+                            timeout=timeout,
+                            temperature=temperature,
+                            max_tokens=max_tokens,
+                        )
+                        latency_ms = max(0.0, (self._clock() - started) * 1000.0)
+                        return RouterResponse(
+                            text=text,
+                            provider=candidate.provider,
+                            model=candidate.model,
+                            latency_ms=latency_ms,
+                        )
+                    except _CandidateAttemptError as err:
+                        if err.rate_limited:
+                            self._mark_cooldown(candidate.provider, candidate.model)
+                            logger.warning(
+                                "router.rate_limited provider=%s model=%s",
+                                candidate.provider,
+                                candidate.model,
+                            )
+                            failures.append(
+                                ProviderFailure(
+                                    provider=candidate.provider,
+                                    model=candidate.model,
+                                    status_code=err.status_code,
+                                    reason=err.reason,
+                                )
+                            )
+                            break
+                        if err.retryable_transient and attempt == 0:
+                            jitter = random.uniform(0.75, 1.25)
+                            await self._sleep(jitter)
+                            continue
                         logger.warning(
-                            "router.rate_limited provider=%s model=%s",
+                            "router.provider_failed provider=%s model=%s status=%s reason=%s",
                             candidate.provider,
                             candidate.model,
+                            err.status_code,
+                            err.reason,
                         )
                         failures.append(
                             ProviderFailure(
@@ -711,26 +882,9 @@ class LLMRouter:
                             )
                         )
                         break
-                    if err.retryable_transient and attempt == 0:
-                        jitter = random.uniform(0.75, 1.25)
-                        await self._sleep(jitter)
-                        continue
-                    logger.warning(
-                        "router.provider_failed provider=%s model=%s status=%s reason=%s",
-                        candidate.provider,
-                        candidate.model,
-                        err.status_code,
-                        err.reason,
-                    )
-                    failures.append(
-                        ProviderFailure(
-                            provider=candidate.provider,
-                            model=candidate.model,
-                            status_code=err.status_code,
-                            reason=err.reason,
-                        )
-                    )
-                    break
+            finally:
+                if reserved_budget is not None:
+                    self._release_bedrock_reservation(reserved_budget)
 
         if not failures:
             reason = (
@@ -761,14 +915,16 @@ class LLMRouter:
         requires_audio: bool = False,
     ) -> AsyncIterator[StreamChunk]:
         """Stream LLM deltas, allowing failover only before the first emitted token."""
-        needs_vision = requires_vision or any(m.has_image for m in messages)
-        needs_audio = requires_audio or any(m.has_audio for m in messages)
+        needs_vision, needs_audio = _detect_modalities(
+            messages, requires_vision=requires_vision, requires_audio=requires_audio
+        )
         candidates = self._build_candidates(
             profile,
             model_override=model_override,
             provider_override=provider_override,
             requires_vision=needs_vision,
             requires_audio=needs_audio,
+            messages=messages,
         )
         timeout = _profile_timeout(profile)
         failures: list[ProviderFailure] = []
@@ -785,6 +941,20 @@ class LLMRouter:
                 )
                 continue
 
+            reserved_budget: float | None = None
+            if candidate.provider == "bedrock":
+                reserved_budget = self._reserve_bedrock_budget(messages, max_tokens)
+                if reserved_budget is None:
+                    failures.append(
+                        ProviderFailure(
+                            provider=candidate.provider,
+                            model=candidate.model,
+                            status_code=429,
+                            reason="Skipped: daily Amazon Bedrock USD cap reached or reserved",
+                        )
+                    )
+                    continue
+
             url, headers, body = self._build_request(
                 candidate,
                 messages,
@@ -793,51 +963,73 @@ class LLMRouter:
                 max_tokens=max_tokens,
             )
 
-            for attempt in range(2):
-                emitted_any = False
-                streamed_chars = 0
-                try:
-                    async with self._client.stream(
-                        "POST", url, headers=headers, json=body, timeout=timeout
-                    ) as response:
-                        if response.status_code >= 400:
-                            await response.aread()
-                            raise self._classify_http_error(response)
+            try:
+                for attempt in range(2):
+                    emitted_any = False
+                    saw_http_200 = False
+                    aborted_after_200 = False
+                    streamed_chars = 0
+                    reported_usage: Any = None
+                    usage_recorded = False
+                    try:
+                        async with self._client.stream(
+                            "POST", url, headers=headers, json=body, timeout=timeout
+                        ) as response:
+                            if response.status_code >= 400:
+                                await response.aread()
+                                raise self._classify_http_error(response)
+                            saw_http_200 = True
 
-                        async for line in response.aiter_lines():
-                            stripped = line.strip()
-                            if not stripped or not stripped.startswith("data:"):
-                                continue
-                            raw_data = stripped[5:].strip()
-                            if raw_data == "[DONE]":
-                                break
-                            try:
-                                parsed = json.loads(raw_data)
-                            except ValueError:
-                                continue
-                            if not isinstance(parsed, dict):
-                                continue
-                            delta = _extract_sse_delta(candidate.provider, parsed)
-                            if delta:
-                                emitted_any = True
-                                streamed_chars += len(delta)
-                                yield StreamChunk(
-                                    delta=delta,
+                            async for line in response.aiter_lines():
+                                stripped = line.strip()
+                                if not stripped or not stripped.startswith("data:"):
+                                    continue
+                                raw_data = stripped[5:].strip()
+                                if raw_data == "[DONE]":
+                                    break
+                                try:
+                                    parsed = json.loads(raw_data)
+                                except ValueError:
+                                    continue
+                                if not isinstance(parsed, dict):
+                                    continue
+                                if isinstance(parsed.get("usage"), dict):
+                                    reported_usage = parsed["usage"]
+                                delta = _extract_sse_delta(candidate.provider, parsed)
+                                if delta:
+                                    emitted_any = True
+                                    streamed_chars += len(delta)
+                                    yield StreamChunk(
+                                        delta=delta,
+                                        provider=candidate.provider,
+                                        model=candidate.model,
+                                    )
+                        if emitted_any:
+                            if candidate.provider == "bedrock":
+                                in_tok, out_tok = _extract_bedrock_tokens(
+                                    reported_usage, messages, "", streamed_chars=streamed_chars
+                                )
+                                self._record_bedrock_usage(in_tok, out_tok)
+                                usage_recorded = True
+                            return
+                        raise _CandidateAttemptError(
+                            status_code=200, reason="Stream ended with zero tokens"
+                        )
+                    except _CandidateAttemptError as err:
+                        if err.rate_limited:
+                            self._mark_cooldown(candidate.provider, candidate.model)
+                            failures.append(
+                                ProviderFailure(
                                     provider=candidate.provider,
                                     model=candidate.model,
+                                    status_code=err.status_code,
+                                    reason=err.reason,
                                 )
-                    if emitted_any:
-                        if candidate.provider == "bedrock":
-                            in_tok = max(1, sum(len(m.content) for m in messages) // 4)
-                            out_tok = max(1, streamed_chars // 4)
-                            self._record_bedrock_usage(in_tok, out_tok)
-                        return
-                    raise _CandidateAttemptError(
-                        status_code=200, reason="Stream ended with zero tokens"
-                    )
-                except _CandidateAttemptError as err:
-                    if err.rate_limited:
-                        self._mark_cooldown(candidate.provider, candidate.model)
+                            )
+                            break
+                        if err.retryable_transient and attempt == 0:
+                            await self._sleep(random.uniform(0.75, 1.25))
+                            continue
                         failures.append(
                             ProviderFailure(
                                 provider=candidate.provider,
@@ -847,34 +1039,43 @@ class LLMRouter:
                             )
                         )
                         break
-                    if err.retryable_transient and attempt == 0:
-                        await self._sleep(random.uniform(0.75, 1.25))
-                        continue
-                    failures.append(
-                        ProviderFailure(
-                            provider=candidate.provider,
-                            model=candidate.model,
-                            status_code=err.status_code,
-                            reason=err.reason,
+                    except (httpx.TimeoutException, httpx.TransportError) as exc:
+                        reason = f"{type(exc).__name__}: {exc}"
+                        if emitted_any:
+                            aborted_after_200 = True
+                            raise MidStreamError(
+                                candidate.provider, candidate.model, reason
+                            ) from exc
+                        if attempt == 0:
+                            await self._sleep(random.uniform(0.75, 1.25))
+                            continue
+                        failures.append(
+                            ProviderFailure(
+                                provider=candidate.provider,
+                                model=candidate.model,
+                                status_code=None,
+                                reason=reason,
+                            )
                         )
-                    )
-                    break
-                except (httpx.TimeoutException, httpx.TransportError) as exc:
-                    reason = f"{type(exc).__name__}: {exc}"
-                    if emitted_any:
-                        raise MidStreamError(candidate.provider, candidate.model, reason) from exc
-                    if attempt == 0:
-                        await self._sleep(random.uniform(0.75, 1.25))
-                        continue
-                    failures.append(
-                        ProviderFailure(
-                            provider=candidate.provider,
-                            model=candidate.model,
-                            status_code=None,
-                            reason=reason,
-                        )
-                    )
-                    break
+                        break
+                    except BaseException:
+                        if saw_http_200:
+                            aborted_after_200 = True
+                        raise
+                    finally:
+                        if (
+                            candidate.provider == "bedrock"
+                            and not usage_recorded
+                            and (emitted_any or aborted_after_200)
+                        ):
+                            in_tok, out_tok = _extract_bedrock_tokens(
+                                reported_usage, messages, "", streamed_chars=streamed_chars
+                            )
+                            self._record_bedrock_usage(in_tok, out_tok)
+                            usage_recorded = True
+            finally:
+                if reserved_budget is not None:
+                    self._release_bedrock_reservation(reserved_budget)
 
         if not failures:
             failures.append(

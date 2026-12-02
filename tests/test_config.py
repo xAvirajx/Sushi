@@ -239,3 +239,7 @@ def test_bedrock_ergo_disabled_by_default_and_validates_bounds(tmp_path: Path) -
             env_file=tmp_path / "missing.env",
             environ={"SUSHI_ERGO_REASONING_EFFORT": "extreme"},
         )
+
+    with pytest.raises(ConfigError, match="ergo_model"):
+        SushiConfig(ergo_model="   ").validate()
+

@@ -291,17 +291,19 @@ class SushiConfig:
                 "(127.0.0.1, localhost, or ::1)."
             )
 
-        for model_value in (
-            self.primary_model,
-            self.reasoning_model,
-            self.groq_fast_model,
-            self.groq_critic_model,
-            self.groq_stt_model,
-            self.openrouter_model,
-            self.nvidia_nim_model,
-            self.cloudflare_model,
-            self.ergo_model,
+        for field_name, model_value in (
+            ("primary_model", self.primary_model),
+            ("reasoning_model", self.reasoning_model),
+            ("groq_fast_model", self.groq_fast_model),
+            ("groq_critic_model", self.groq_critic_model),
+            ("groq_stt_model", self.groq_stt_model),
+            ("openrouter_model", self.openrouter_model),
+            ("nvidia_nim_model", self.nvidia_nim_model),
+            ("cloudflare_model", self.cloudflare_model),
+            ("ergo_model", self.ergo_model),
         ):
+            if not model_value.strip():
+                raise ConfigError(f"Configured {field_name} cannot be empty.")
             validate_model_allowed(model_value)
 
         region_norm = self.bedrock_region.strip().lower()
