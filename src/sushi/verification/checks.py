@@ -33,6 +33,18 @@ def _matches_json_type(value: Any, expected_type: str) -> bool:
     return isinstance(value, types)
 
 
+def _matches_expected_type(value: Any, expected_type: Any) -> bool:
+    if isinstance(expected_type, str):
+        return _matches_json_type(value, expected_type)
+    if isinstance(expected_type, list):
+        return any(
+            _matches_json_type(value, str(t))
+            for t in expected_type
+            if isinstance(t, str)
+        )
+    return True
+
+
 def _validate_schema(
     value: Any,
     schema: dict[str, Any],
@@ -41,7 +53,7 @@ def _validate_schema(
 ) -> list[str]:
     errors: list[str] = []
     expected_type = schema.get("type")
-    if isinstance(expected_type, str) and not _matches_json_type(value, expected_type):
+    if expected_type is not None and not _matches_expected_type(value, expected_type):
         errors.append(f"{path}: expected type '{expected_type}', got {type(value).__name__}")
         return errors
 
@@ -52,6 +64,20 @@ def _validate_schema(
     min_len = schema.get("minLength", schema.get("min_length"))
     if isinstance(min_len, int) and isinstance(value, (str, list, dict)) and len(value) < min_len:
         errors.append(f"{path}: length {len(value)} < minLength {min_len}")
+
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        minimum = schema.get("minimum")
+        if isinstance(minimum, (int, float)) and not isinstance(minimum, bool) and value < minimum:
+            errors.append(f"{path}: value {value} < minimum {minimum}")
+        maximum = schema.get("maximum")
+        if isinstance(maximum, (int, float)) and not isinstance(maximum, bool) and value > maximum:
+            errors.append(f"{path}: value {value} > maximum {maximum}")
+
+    if isinstance(value, list):
+        items_schema = schema.get("items")
+        if isinstance(items_schema, dict):
+            for idx, item in enumerate(value):
+                errors.extend(_validate_schema(item, items_schema, path=f"{path}[{idx}]"))
 
     if isinstance(value, dict):
         required = schema.get("required")
@@ -139,6 +165,8 @@ def run_deterministic_checks(
             except ValueError as exc:
                 failed.append("invalid_json_output")
                 details["json_error"] = str(exc)
+                if output_payload is None and evidence.stdout_excerpt.endswith("...[truncated]"):
+                    details["truncated"] = True
 
         if json_ok:
             schema_errors = _validate_schema(parsed, spec.output_schema)

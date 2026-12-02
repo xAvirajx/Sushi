@@ -5,7 +5,7 @@ from __future__ import annotations
 import inspect
 import logging
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 from sushi.body.safety import SafetyTier
@@ -51,6 +51,8 @@ class AttemptOutcome:
 
     evidence: EvidenceBundle
     output_payload: Any = None
+    generator_provider: str | None = None
+    generator_model: str | None = None
 
 
 ActionCallback = Callable[
@@ -136,8 +138,13 @@ class VerificationPipeline:
             attempts_used = attempt
             outcome = await _invoke_action(action_fn, attempt, feedback)
             last_evidence = outcome.evidence
-            last_det = run_deterministic_checks(
+            attempt_spec = replace(
                 spec,
+                generator_provider=outcome.generator_provider or spec.generator_provider,
+                generator_model=outcome.generator_model or spec.generator_model,
+            )
+            last_det = run_deterministic_checks(
+                attempt_spec,
                 last_evidence,
                 output_payload=outcome.output_payload,
             )
@@ -158,19 +165,13 @@ class VerificationPipeline:
                 continue
 
             try:
-                last_critic = await self._critic.evaluate(spec, last_evidence)
+                last_critic = await self._critic.evaluate(attempt_spec, last_evidence)
                 critic_unavailable = False
             except CriticUnavailableError as exc:
                 last_critic = None
                 critic_unavailable = True
                 last_discrepancies = (str(exc),)
-                feedback = AttemptFeedback(
-                    attempt=attempt,
-                    discrepancies=last_discrepancies,
-                    retry_hint="Non-Gemini ACR critic unavailable; retry when critic recovers.",
-                    failed_checks=(),
-                )
-                continue
+                break
 
             if last_critic.verdict == "pass":
                 audit_row = self._memory.record_verification_run(

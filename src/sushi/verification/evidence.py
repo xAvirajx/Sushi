@@ -20,7 +20,10 @@ MAX_DIFF_CHARS = 3000
 _TRUNC_MARKER = "...[truncated]"
 _HASH_CHUNK_BYTES = 65_536
 
-_UNTRUSTED_TAG_RE = re.compile(r"<\s*(/?)\s*untrusted_evidence\b", re.IGNORECASE)
+_UNTRUSTED_TAG_RE = re.compile(
+    r"<\s*(/?)\s*(untrusted_evidence|task_context)\b",
+    re.IGNORECASE,
+)
 
 
 def truncate_excerpt(text: str, max_chars: int) -> str:
@@ -108,9 +111,9 @@ def evidence_digest(evidence: EvidenceBundle) -> str:
 
 
 def sanitize_untrusted_text(text: str) -> str:
-    """Escape embedded `<untrusted_evidence>` / `</untrusted_evidence>` tags."""
+    """Escape embedded `<untrusted_evidence>` / `<task_context>` tags."""
     return _UNTRUSTED_TAG_RE.sub(
-        lambda m: f"&lt;{m.group(1)}untrusted_evidence",
+        lambda m: f"&lt;{m.group(1)}{m.group(2)}",
         text,
     )
 
@@ -122,6 +125,10 @@ def render_sandboxed_evidence(
 ) -> str:
     """Serialize evidence inside per-run nonce-tagged XML delimiters for Stage 3 Critic."""
     active_nonce = nonce or secrets.token_hex(8)
+    safe_hashes = {
+        sanitize_untrusted_text(str(path_key)): digest
+        for path_key, digest in evidence.file_hashes.items()
+    }
     payload = {
         "attempt": evidence.attempt,
         "exit_code": evidence.exit_code,
@@ -131,13 +138,13 @@ def render_sandboxed_evidence(
         "dom_excerpt": sanitize_untrusted_text(evidence.dom_excerpt),
         "uia_excerpt": sanitize_untrusted_text(evidence.uia_excerpt),
         "git_diff_stat": sanitize_untrusted_text(evidence.git_diff_stat),
-        "file_hashes": evidence.file_hashes,
+        "file_hashes": safe_hashes,
         "screenshot_ref": (
             sanitize_untrusted_text(evidence.screenshot_ref)
             if evidence.screenshot_ref is not None
             else None
         ),
-        "captured_at": evidence.captured_at,
+        "captured_at": sanitize_untrusted_text(evidence.captured_at),
     }
     serialized = json.dumps(payload, indent=2, ensure_ascii=False)
     return (

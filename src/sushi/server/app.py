@@ -61,6 +61,7 @@ from sushi.server.auth import (
 )
 from sushi.verification import (
     AttemptFeedback,
+    AttemptOutcome,
     VerificationPipeline,
     VerificationSpec,
     capture_evidence,
@@ -401,16 +402,22 @@ def create_app(
         last_provider = "unknown"
         last_model = ""
         try:
-            async for chunk in llm_router.stream(prompt_messages, profile=profile):
-                parts.append(chunk.delta)
-                last_provider = chunk.provider
-                last_model = chunk.model
-                yield {
-                    "type": "assistant_chunk",
-                    "message_id": message_id,
-                    "delta": chunk.delta,
-                    "provider": chunk.provider,
-                }
+            if not verify:
+                async for chunk in llm_router.stream(prompt_messages, profile=profile):
+                    parts.append(chunk.delta)
+                    last_provider = chunk.provider
+                    last_model = chunk.model
+                    yield {
+                        "type": "assistant_chunk",
+                        "message_id": message_id,
+                        "delta": chunk.delta,
+                        "provider": chunk.provider,
+                    }
+            else:
+                initial = await llm_router.complete(prompt_messages, profile=profile)
+                parts.append(initial.text)
+                last_provider = initial.provider
+                last_model = initial.model
         except (RouterExhaustedError, MidStreamError, BannedModelError) as exc:
             logger.warning("chat.llm_error code=%s err=%s", type(exc).__name__, exc)
             yield {
@@ -434,7 +441,7 @@ def create_app(
 
         latest_reply = full_text
 
-        async def _verify_action(attempt: int, feedback: AttemptFeedback | None) -> Any:
+        async def _verify_action(attempt: int, feedback: AttemptFeedback | None) -> AttemptOutcome:
             nonlocal latest_reply, last_provider, last_model
             if attempt > 1 and feedback is not None:
                 repair_prompt = list(prompt_messages) + [
@@ -454,15 +461,24 @@ def create_app(
                     last_provider = repaired.provider
                     last_model = repaired.model
                 except (RouterExhaustedError, BannedModelError) as exc:
-                    return capture_evidence(
-                        attempt=attempt,
-                        exit_code=1,
-                        stderr=str(exc),
+                    return AttemptOutcome(
+                        evidence=capture_evidence(
+                            attempt=attempt,
+                            exit_code=1,
+                            stderr=str(exc),
+                        ),
+                        generator_provider=last_provider,
+                        generator_model=last_model,
                     )
-            return capture_evidence(
-                attempt=attempt,
-                exit_code=0,
-                stdout=latest_reply,
+            return AttemptOutcome(
+                evidence=capture_evidence(
+                    attempt=attempt,
+                    exit_code=0,
+                    stdout=latest_reply,
+                ),
+                output_payload=latest_reply,
+                generator_provider=last_provider,
+                generator_model=last_model,
             )
 
         spec = VerificationSpec(
@@ -496,6 +512,12 @@ def create_app(
             return
 
         memory_store.add_message(session_id, "assistant", latest_reply)
+        yield {
+            "type": "assistant_chunk",
+            "message_id": message_id,
+            "delta": latest_reply,
+            "provider": last_provider,
+        }
         yield {
             "type": "assistant_done",
             "message_id": message_id,

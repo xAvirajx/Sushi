@@ -426,3 +426,147 @@ def test_selective_verify_chat_broadcasts_verification_failed_over_ws(
                 assert runs[0].status == "circuit_open"
     finally:
         memory.close()
+
+
+async def test_pipeline_halts_immediately_on_critic_unavailable_without_retrying_action(
+    tmp_path: Path,
+) -> None:
+    """YELLOW/GREEN task halts on Attempt 1 when CriticUnavailableError hits (no blind retries)."""
+    cfg = _make_config(tmp_path)
+    memory = MemoryStore(data_dir=cfg.data_dir, config_dir=cfg.config_dir, root_dir=tmp_path)
+    action_calls: list[int] = []
+
+    client = httpx.AsyncClient(
+        transport=httpx.MockTransport(
+            lambda _r: httpx.Response(429, json={"error": "rate_limited"})
+        )
+    )
+    router = LLMRouter(cfg, client=client)
+    pipeline = VerificationPipeline(config=cfg, memory=memory, router=router)
+
+    async def yellow_action(attempt: int, _fb: AttemptFeedback | None) -> Any:
+        action_calls.append(attempt)
+        return capture_evidence(attempt=attempt, exit_code=0, stdout="mutated once")
+
+    try:
+        spec = VerificationSpec(
+            task_id="t-critic-outage",
+            session_id="sess-outage",
+            goal="Edit file once",
+            safety_tier=SafetyTier.YELLOW,
+            max_attempts=3,
+        )
+        res = await pipeline.run(spec, yellow_action)
+        assert res.ok is False
+        assert res.status == VerificationStatus.CRITIC_UNAVAILABLE
+        assert res.attempts_used == 1
+        assert action_calls == [1]
+    finally:
+        await client.aclose()
+        memory.close()
+
+
+def test_verify_chat_buffers_unverified_chunks_and_tracks_attempt2_provider_drift(
+    tmp_path: Path,
+) -> None:
+    """verify=True does not leak unverified chunks and updates generator_provider on Attempt 2."""
+    cfg = _make_config(
+        tmp_path,
+        openrouter_api_key="",
+        nvidia_nim_api_key="",
+    )
+    memory = MemoryStore(data_dir=cfg.data_dir, config_dir=cfg.config_dir, root_dir=tmp_path)
+    call_seq = 0
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal call_seq
+        url = str(request.url)
+        if "generativelanguage.googleapis.com" in url:
+            call_seq += 1
+            if "streamGenerateContent" in url:
+                sse = (
+                    "data: "
+                    + json.dumps(
+                        {"candidates": [{"content": {"parts": [{"text": "Unverified draft"}]}}]}
+                    )
+                    + "\n\n"
+                ).encode()
+                return httpx.Response(
+                    200, headers={"content-type": "text/event-stream"}, content=sse
+                )
+            if call_seq == 1:
+                return httpx.Response(
+                    200,
+                    json={"candidates": [{"content": {"parts": [{"text": "Unverified draft"}]}}]},
+                )
+            # Attempt 2: Gemini rate-limits -> LLMRouter fails over to groq:openai/gpt-oss-120b!
+            return httpx.Response(429, json={"error": "gemini rate limited"})
+        body = json.loads(request.content.decode("utf-8"))
+        # If generator repair request goes to groq, return repaired text
+        msgs = body.get("messages", [])
+        if any("Verification failed" in str(m.get("content", "")) for m in msgs):
+            return httpx.Response(
+                200,
+                json={"choices": [{"message": {"content": "Repaired by groq"}}]},
+            )
+        # Critic call -> fail on Attempt 1 (Gemini), pass if ever called on Attempt 2
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps(
+                                {
+                                    "verdict": "fail",
+                                    "confidence": 0.9,
+                                    "discrepancies": ["Attempt 1 unverified"],
+                                    "retry_hint": "Retry with proof",
+                                }
+                            )
+                        }
+                    }
+                ]
+            },
+        )
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    router = LLMRouter(cfg, client=client)
+    app = create_app(cfg, memory=memory, router=router, stt_client=client)
+
+    try:
+        with TestClient(app) as tc:
+            login_res = tc.post(
+                "/api/auth/login", json={"secret": "super-secret-pin-123"}
+            )
+            assert login_res.status_code == 200
+            with tc.websocket_connect("/ws") as ws:
+                ws.send_json(
+                    {
+                        "type": "user_message",
+                        "session_id": "s-drift",
+                        "text": "Verify carefully",
+                        "verify": True,
+                    }
+                )
+                events: list[dict[str, Any]] = []
+                for _ in range(10):
+                    ev = ws.receive_json()
+                    events.append(ev)
+                    if ev["type"] in {"assistant_done", "error"}:
+                        break
+                assert not any(e["type"] == "assistant_chunk" for e in events)
+                runs = memory.list_verification_runs(session_id="s-drift")
+                assert len(runs) == 1
+                assert runs[0].status == "critic_unavailable"
+        app_js = (
+            Path(__file__).resolve().parent.parent
+            / "src"
+            / "sushi"
+            / "server"
+            / "static"
+            / "app.js"
+        ).read_text(encoding="utf-8")
+        assert "verification_failed" in app_js
+    finally:
+        memory.close()

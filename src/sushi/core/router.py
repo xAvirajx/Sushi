@@ -7,7 +7,7 @@ import json
 import logging
 import random
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any
@@ -257,15 +257,23 @@ class LLMRouter:
         *,
         model_override: str | None = None,
         provider_override: str | None = None,
+        exclude_providers: Collection[str] | None = None,
+        exclude_models: Collection[str] | None = None,
     ) -> list[_Candidate]:
         cfg = self._config
+        excluded_provs = {p.strip().lower() for p in (exclude_providers or ()) if p.strip()}
+        excluded_mods = {m.strip().lower() for m in (exclude_models or ()) if m.strip()}
+
+        def _is_excluded(provider: str, model: str) -> bool:
+            return provider.lower() in excluded_provs or model.lower() in excluded_mods
+
         if provider_override is not None:
             prov_val = provider_override.strip().lower()
             validate_model_allowed(model_override or "", provider=prov_val)
             model_val = model_override or self._default_model_for_provider(prov_val)
             validate_model_allowed(model_val, provider=prov_val)
             key, extra = self._credentials_for(prov_val)
-            if not key:
+            if not key or _is_excluded(prov_val, model_val):
                 return []
             return [_Candidate(provider=prov_val, model=model_val, api_key=key, extra=extra)]
 
@@ -274,7 +282,7 @@ class LLMRouter:
             prov_val = self._infer_provider(model_override)
             validate_model_allowed(model_override, provider=prov_val)
             key, extra = self._credentials_for(prov_val)
-            if not key:
+            if not key or _is_excluded(prov_val, model_override):
                 return []
             return [_Candidate(provider=prov_val, model=model_override, api_key=key, extra=extra)]
 
@@ -308,6 +316,8 @@ class LLMRouter:
         candidates: list[_Candidate] = []
         for provider, model in raw_chain:
             validate_model_allowed(model, provider=provider)
+            if _is_excluded(provider, model):
+                continue
             key, extra = self._credentials_for(provider)
             if key:
                 candidates.append(
@@ -503,12 +513,16 @@ class LLMRouter:
         max_tokens: int | None = None,
         model_override: str | None = None,
         provider_override: str | None = None,
+        exclude_providers: Collection[str] | None = None,
+        exclude_models: Collection[str] | None = None,
     ) -> RouterResponse:
         """Execute a non-streaming LLM request across the verified fallback chain."""
         candidates = self._build_candidates(
             profile,
             model_override=model_override,
             provider_override=provider_override,
+            exclude_providers=exclude_providers,
+            exclude_models=exclude_models,
         )
         timeout = _profile_timeout(profile)
         failures: list[ProviderFailure] = []
@@ -581,12 +595,17 @@ class LLMRouter:
                     break
 
         if not failures:
+            reason = (
+                "All configured providers excluded by policy (self-grading guard)"
+                if exclude_providers or exclude_models
+                else "No API keys configured for any allowed provider"
+            )
             failures.append(
                 ProviderFailure(
                     provider="none",
                     model="none",
                     status_code=None,
-                    reason="No API keys configured for any allowed provider",
+                    reason=reason,
                 )
             )
         raise RouterExhaustedError(profile, failures)

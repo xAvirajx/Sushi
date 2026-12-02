@@ -261,6 +261,13 @@ function connectWebSocket() {
         card.remove();
       }
       appendMessage("assistant", `Action ${data.status}: ${data.request_id}`, "Audit");
+    } else if (data.type === "verification_failed") {
+      const reasons = Array.isArray(data.discrepancies) ? data.discrepancies.join("; ") : "";
+      appendMessage(
+        "error",
+        `Verification ${data.status || "failed"} (${data.attempts_used || 1} attempt(s)): ${reasons || data.task_id}`,
+        "Verification"
+      );
     } else if (data.type === "error") {
       appendMessage("error", data.message || "Request error", "Error");
     }
