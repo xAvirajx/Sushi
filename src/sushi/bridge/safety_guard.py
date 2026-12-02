@@ -309,7 +309,7 @@ def validate_delegation_flags(extra_args: Sequence[str]) -> tuple[str, ...]:
 
 def _is_unc_or_device_path(raw: str) -> bool:
     norm = raw.strip().replace("\\", "/")
-    if norm.startswith("//"):
+    if norm.startswith("//") or norm.startswith("/??/"):
         return True
     drive = Path(raw).drive
     return drive.startswith("\\\\")
@@ -331,13 +331,15 @@ def _reject_symlink_or_junction_components(
     if raw_path.is_absolute():
         cursor = raw_path.expanduser()
         while True:
-            if cursor == workspace_root or cursor.resolve(strict=False) == root:
+            if cursor in (workspace_root, root):
                 break
             if cursor.is_symlink() or _is_junction(cursor):
                 raise BridgeSafetyError(
                     f"Symlink or junction component '{cursor}' escapes or bypasses "
                     f"workspace '{root}'."
                 )
+            if cursor.resolve(strict=False) == root:
+                break
             parent = cursor.parent
             if parent == cursor:
                 break
@@ -402,7 +404,13 @@ def validate_workspace_paths(
             f"Workspace root '{workspace_root}' cannot be a UNC or Win32 device path."
         )
 
-    root = workspace_root.expanduser().resolve(strict=False)
+    raw_ws = workspace_root.expanduser()
+    if raw_ws.is_symlink() or _is_junction(raw_ws):
+        raise BridgeSafetyError(
+            f"Workspace root '{workspace_root}' cannot be a symlink or NTFS junction."
+        )
+
+    root = raw_ws.resolve(strict=False)
     resolved_targets: list[Path] = []
     for raw_target in target_paths:
         raw_str = str(raw_target)

@@ -100,10 +100,13 @@ _SOFT_DENIAL_RE = re.compile(
     r"(?:"
     r"permission[ _-]?denied"
     r"|permission[ _-]?denial"
-    r"|tool\b.*\b(?:blocked|denied)"
+    r"|access[ _-]?denied"
+    r"|operation not permitted"
+    r"|(?:tool|action|command)\b[^\n]{0,160}\b(?:blocked|denied|declined|rejected)"
     r"|blocked by (?:sandbox|permissions?|policy)"
     r"|requires (?:user |explicit )?approval"
-    r"|cannot (?:execute|run|modify|write)\b.*\bwithout (?:approval|permission)"
+    r"|interactive (?:approval|confirmation) required"
+    r"|cannot (?:execute|run|modify|write)\b[^\n]{0,160}\bwithout (?:approval|permission)"
     r"|auto-?approve(?:d)? (?:is )?disabled"
     r"|not permitted in (?:plan|sandbox) mode"
     r"|soft[- ]denial"
@@ -226,6 +229,18 @@ def _redact_secret(text: str, secret: str) -> str:
     return text.replace(secret, "[REDACTED]")
 
 
+def _redact_value(value: Any, secret: str) -> Any:
+    if not secret:
+        return value
+    if isinstance(value, str):
+        return value.replace(secret, "[REDACTED]")
+    if isinstance(value, dict):
+        return {k: _redact_value(v, secret) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_redact_value(item, secret) for item in value]
+    return value
+
+
 def _bound_event_value(value: Any, *, max_chars: int = MAX_EVENT_SUMMARY_CHARS) -> Any:
     if isinstance(value, str):
         return truncate_excerpt(value, max_chars) if len(value) > max_chars else value
@@ -250,7 +265,11 @@ def _extract_event_denials(parsed: dict[str, Any]) -> list[str]:
                     denials.append(str(item).strip())
         elif raw:
             denials.append(str(raw).strip())
-    if parsed.get("permission_denied") is True or str(parsed.get("status", "")).lower() == "denied":
+    if parsed.get("permission_denied") is True or str(parsed.get("status", "")).lower() in {
+        "denied",
+        "permission_denied",
+        "blocked",
+    }:
         denials.append(str(parsed.get("message") or parsed.get("error") or "permission denied"))
     if parsed.get("is_error") is True or str(parsed.get("type", "")).lower() == "error":
         msg = str(parsed.get("result") or parsed.get("message") or parsed.get("error") or "")
@@ -300,21 +319,42 @@ def _as_nonneg_int(val: Any) -> int:
 def _extract_token_usage(parsed: dict[str, Any]) -> TokenUsage | None:
     usage = parsed.get("usage")
     if not isinstance(usage, dict):
+        usage = parsed.get("usageMetadata") or parsed.get("usage_metadata")
+    if not isinstance(usage, dict):
         msg = parsed.get("message")
-        usage = msg.get("usage") if isinstance(msg, dict) else None
+        if isinstance(msg, dict):
+            usage = msg.get("usage") or msg.get("usageMetadata") or msg.get("usage_metadata")
     if not isinstance(usage, dict):
         return None
-    inp = _as_nonneg_int(usage.get("input_tokens") or usage.get("prompt_token_count"))
-    out = _as_nonneg_int(usage.get("output_tokens") or usage.get("candidates_token_count"))
+
+    details = usage.get("prompt_tokens_details")
+    cached_detail = (
+        details.get("cached_tokens") if isinstance(details, dict) else None
+    )
+    inp = _as_nonneg_int(
+        usage.get("input_tokens")
+        or usage.get("prompt_token_count")
+        or usage.get("prompt_tokens")
+        or usage.get("promptTokenCount")
+    )
+    out = _as_nonneg_int(
+        usage.get("output_tokens")
+        or usage.get("candidates_token_count")
+        or usage.get("completion_tokens")
+        or usage.get("candidatesTokenCount")
+    )
     think = _as_nonneg_int(
         usage.get("thinking_tokens")
         or usage.get("thoughts_token_count")
         or usage.get("reasoning_tokens")
+        or usage.get("thoughtsTokenCount")
     )
     cache_read = _as_nonneg_int(
         usage.get("cache_read_tokens")
         or usage.get("cache_read_input_tokens")
         or usage.get("cached_content_token_count")
+        or usage.get("cachedContentTokenCount")
+        or cached_detail
     )
     if inp == 0 and out == 0 and think == 0 and cache_read == 0:
         return None
@@ -323,6 +363,19 @@ def _extract_token_usage(parsed: dict[str, Any]) -> TokenUsage | None:
         output_tokens=out,
         thinking_tokens=think,
         cache_read_tokens=cache_read,
+    )
+
+
+def _merge_token_usage(prev: TokenUsage | None, nxt: TokenUsage | None) -> TokenUsage | None:
+    if nxt is None:
+        return prev
+    if prev is None:
+        return nxt
+    return TokenUsage(
+        input_tokens=nxt.input_tokens or prev.input_tokens,
+        output_tokens=nxt.output_tokens or prev.output_tokens,
+        thinking_tokens=nxt.thinking_tokens or prev.thinking_tokens,
+        cache_read_tokens=nxt.cache_read_tokens or prev.cache_read_tokens,
     )
 
 
@@ -415,7 +468,9 @@ def parse_json_output(
     for ev in events:
         denials_list.extend(_extract_event_denials(ev))
         fallback_conv_id = _extract_conversation_id(ev) or fallback_conv_id
-        fallback_usage = _extract_token_usage(ev) or fallback_usage
+        fallback_usage = _merge_token_usage(fallback_usage, _extract_token_usage(ev))
+    if not events and stdout_text.strip():
+        denials_list.extend(_scan_soft_denials_in_text(stdout_text))
     return events, summary, tuple(dict.fromkeys(denials_list))[:8], fallback_conv_id, fallback_usage
 
 
@@ -446,6 +501,11 @@ class AgyCliBackend:
 
     def _build_child_env(self) -> tuple[dict[str, str], str]:
         auth_mode = self._config.agy_auth_mode.strip().lower()
+        if auth_mode not in {"api_key", "consumer_override"}:
+            raise BridgeAuthError(
+                f"Invalid SUSHI_AGY_AUTH_MODE='{self._config.agy_auth_mode}'. "
+                "Expected 'api_key' or 'consumer_override'."
+            )
         api_key = self._config.gemini_api_key.strip()
         if auth_mode == "api_key" and not api_key:
             raise BridgeAuthError(
@@ -543,9 +603,7 @@ class AgyCliBackend:
             try:
                 await asyncio.shield(asyncio.to_thread(self._kill_fn, pid))
             except asyncio.CancelledError:
-                if getattr(proc, "returncode", None) is None and hasattr(proc, "kill"):
-                    with contextlib.suppress(ProcessLookupError, OSError):
-                        proc.kill()
+                self._terminate_proc(proc)
                 raise
         if getattr(proc, "returncode", None) is None and hasattr(proc, "kill"):
             with contextlib.suppress(ProcessLookupError, OSError):
@@ -565,6 +623,7 @@ class AgyCliBackend:
         proc: Any,
         *,
         output_format: str = "stream-json",
+        stdin_payload: bytes | None = None,
     ) -> tuple[
         tuple[dict[str, Any], ...],
         str,
@@ -602,6 +661,8 @@ class AgyCliBackend:
             try:
                 parsed = json.loads(line)
             except ValueError:
+                if _SOFT_DENIAL_RE.search(line):
+                    _record_denial(line)
                 if text_chars < _MAX_STREAM_STDOUT_CHARS:
                     text_lines.append(line)
                     text_chars += len(line) + 1
@@ -610,7 +671,7 @@ class AgyCliBackend:
                 bounded = _bound_event_value(parsed)
                 events.append(bounded)
                 conversation_id = _extract_conversation_id(bounded) or conversation_id
-                token_usage = _extract_token_usage(bounded) or token_usage
+                token_usage = _merge_token_usage(token_usage, _extract_token_usage(bounded))
                 for denial in _extract_event_denials(bounded):
                     _record_denial(denial)
                 is_res, cand = _extract_event_summary(bounded)
@@ -619,9 +680,12 @@ class AgyCliBackend:
                         result_summary = cand
                     else:
                         fallback_summary = cand
-            elif text_chars < _MAX_STREAM_STDOUT_CHARS:
-                text_lines.append(line)
-                text_chars += len(line) + 1
+            else:
+                if _SOFT_DENIAL_RE.search(line):
+                    _record_denial(line)
+                if text_chars < _MAX_STREAM_STDOUT_CHARS:
+                    text_lines.append(line)
+                    text_chars += len(line) + 1
 
         async def _pump_stdout() -> None:
             nonlocal total_bytes, stdout_head_len
@@ -696,8 +760,17 @@ class AgyCliBackend:
             if err_buf and _SOFT_DENIAL_RE.search(err_buf):
                 _record_denial(err_buf)
 
+        async def _feed_stdin() -> None:
+            if stdin_payload is None or getattr(proc, "stdin", None) is None:
+                return
+            with contextlib.suppress(BrokenPipeError, ConnectionResetError):
+                proc.stdin.write(stdin_payload)
+                await proc.stdin.drain()
+                proc.stdin.close()
+
         try:
             async with asyncio.TaskGroup() as tg:
+                tg.create_task(_feed_stdin())
                 tg.create_task(_pump_stdout())
                 tg.create_task(_pump_stderr())
         except* _StreamOverflowError as eg:
@@ -716,7 +789,7 @@ class AgyCliBackend:
                 _record_denial(d)
             out_events = parsed_events
             conversation_id = json_conv_id or conversation_id
-            token_usage = json_usage or token_usage
+            token_usage = _merge_token_usage(token_usage, json_usage)
         else:
             out_events = tuple(events)
             summary = truncate_excerpt(
@@ -845,10 +918,6 @@ class AgyCliBackend:
             cleaned_async = False
             try:
                 if has_streams:
-                    if stdin_payload is not None and getattr(proc, "stdin", None) is not None:
-                        proc.stdin.write(stdin_payload)
-                        await proc.stdin.drain()
-                        proc.stdin.close()
                     (
                         events,
                         summary,
@@ -858,7 +927,11 @@ class AgyCliBackend:
                         conv_id,
                         token_usage,
                     ) = await asyncio.wait_for(
-                        self._read_streamed_output(proc, output_format=request.output_format),
+                        self._read_streamed_output(
+                            proc,
+                            output_format=request.output_format,
+                            stdin_payload=stdin_payload,
+                        ),
                         timeout=effective_timeout,
                     )
                 else:
@@ -892,7 +965,11 @@ class AgyCliBackend:
                         for ev in events:
                             denial_hits.extend(_extract_event_denials(ev))
                             conv_id = _extract_conversation_id(ev) or conv_id
-                            token_usage = _extract_token_usage(ev) or token_usage
+                            token_usage = _merge_token_usage(
+                                token_usage, _extract_token_usage(ev)
+                            )
+                        if not events and stdout_text.strip():
+                            denial_hits.extend(_scan_soft_denials_in_text(stdout_text))
                     denial_hits.extend(_scan_soft_denials_in_text(stderr_text))
                     soft_denials = tuple(dict.fromkeys(denial_hits))[:8]
                     stdout_excerpt = truncate_excerpt(stdout_text, _MAX_STREAM_STDOUT_CHARS)
@@ -932,6 +1009,7 @@ class AgyCliBackend:
         summary = _redact_secret(summary, api_key)
         stdout_excerpt = _redact_secret(stdout_excerpt, api_key)
         stderr_excerpt = _redact_secret(stderr_excerpt, api_key)
+        redacted_events = tuple(_redact_value(ev, api_key) for ev in events)
         redacted_denials = tuple(_redact_secret(d, api_key) for d in soft_denials)
         if not summary:
             summary = stderr_excerpt if exit_code != 0 else stdout_excerpt
@@ -948,7 +1026,7 @@ class AgyCliBackend:
             ok=ok,
             exit_code=exit_code,
             summary=summary,
-            events=events,
+            events=redacted_events,
             stdout_excerpt=stdout_excerpt,
             stderr_excerpt=stderr_excerpt,
             error_code=error_code,

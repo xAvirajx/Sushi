@@ -499,3 +499,83 @@ def test_resolve_agy_honors_custom_environ_path_and_protects_sushi_db_anywhere(
 
     normalized = validate_delegation_flags((" --model ", " gemini-3.8-flash "))
     assert normalized == ("--model", "gemini-3.8-flash")
+
+
+def test_case_insensitive_protected_paths_nt_prefix_and_symlink_workspace_root(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Case-insensitive protected prefixes, NT \\??\\ paths, and symlink workspace_root fail."""
+    from sushi.bridge.safety_guard import is_protected_path, validate_delegation_flags
+
+    workspace = tmp_path / "repo"
+    (workspace / "src").mkdir(parents=True)
+    clean_git = GitState(is_git_repo=True, porcelain="", dirty_paths=())
+
+    for variant in (
+        Path(".ENV"),
+        Path(".Env.Local"),
+        Path(".GIT/HEAD"),
+        Path(".Git/config"),
+        Path("SKILLS/custom/SKILL.md"),
+        Path("Config/SOUL.md"),
+        Path("DATA/USER.md"),
+        Path("LESSONS.MD"),
+        Path(".SSH/id_rsa"),
+    ):
+        assert is_protected_path(variant) is True, f"Missed case variant {variant}"
+        req = DelegationRequest(
+            prompt="Edit path",
+            workspace_root=workspace,
+            mode=DelegationMode.ACCEPT_EDITS,
+            target_paths=(variant,),
+        )
+        assert classify_delegation_tier(req, git_state=clean_git) == SafetyTier.RED
+
+    for bad_nt in (Path(r"\??\C:\repo"), r"\??\C:\Windows\win.ini"):
+        with pytest.raises(BridgeSafetyError):
+            validate_workspace_paths(
+                bad_nt if isinstance(bad_nt, Path) else workspace,
+                ("src/app.py",) if isinstance(bad_nt, Path) else (bad_nt,),
+            )
+
+    for bad_flags in (
+        ("--",),
+        ("--mode=plan",),
+        ("--MODE=auto",),
+        ("-p=hijack",),
+        ("--print-timeout=0s",),
+        ("--conversation", "conv-1"),
+    ):
+        with pytest.raises(BridgeSafetyError):
+            validate_delegation_flags(bad_flags)
+
+    # Workspace root itself being a symlink/junction MUST be rejected
+    monkeypatch.setattr(
+        os.path,
+        "isjunction",
+        lambda p: Path(p) == workspace,
+        raising=False,
+    )
+    with pytest.raises(BridgeSafetyError, match="symlink|junction"):
+        validate_workspace_paths(workspace, ("src/app.py",))
+
+    # Junction inside workspace pointing back to workspace_root MUST still be rejected
+    alias_dir = workspace / "self_alias"
+    alias_dir.mkdir()
+    monkeypatch.setattr(
+        os.path,
+        "isjunction",
+        lambda p: Path(p) == alias_dir,
+        raising=False,
+    )
+    orig_resolve = Path.resolve
+
+    def fake_resolve(self: Path, strict: bool = False) -> Path:
+        if self == alias_dir:
+            return workspace.resolve()
+        return orig_resolve(self, strict=strict)
+
+    monkeypatch.setattr(Path, "resolve", fake_resolve)
+    with pytest.raises(BridgeSafetyError, match="symlink|junction"):
+        validate_workspace_paths(workspace, (alias_dir / "file.py",))

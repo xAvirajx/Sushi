@@ -1542,3 +1542,213 @@ async def test_antigravity_backend_protocol_supports_sdk_dropin_and_no_runtime_a
 
     safety.close()
     memory.close()
+
+
+async def test_agy_cli_backend_rejects_invalid_auth_mode_and_redacts_events(
+    tmp_path: Path,
+) -> None:
+    """Invalid SUSHI_AGY_AUTH_MODE fails closed; GEMINI_API_KEY is redacted in events."""
+    from sushi.bridge import BridgeAuthError
+
+    workspace = tmp_path / "repo"
+    workspace.mkdir()
+    secret_key = "gem-secret-event-987654"
+
+    bad_cfg = _make_config(tmp_path, agy_auth_mode="oauth", gemini_api_key=secret_key)
+
+    async def fail_if_spawned(*_cmd: str, **_kw: Any) -> _FakeProcess:
+        raise AssertionError("Must fail closed before spawning subprocess")
+
+    bad_backend = AgyCliBackend(
+        config=bad_cfg,
+        which_fn=lambda _n: "/usr/bin/agy",
+        subprocess_exec=fail_if_spawned,
+        rss_fn=lambda _pid: 100.0,
+    )
+    with pytest.raises(BridgeAuthError):
+        await bad_backend.execute(
+            DelegationRequest(prompt="Plan", workspace_root=workspace),
+            resolved_root=workspace.resolve(),
+            timeout_s=5.0,
+        )
+
+    ndjson = (
+        json.dumps(
+            {
+                "type": "result",
+                "summary": f"Used key {secret_key}",
+                "meta": {"nested": [f"Bearer {secret_key}"]},
+            }
+        ).encode("utf-8")
+        + b"\n"
+    )
+
+    async def leak_exec(*_cmd: str, **_kw: Any) -> _FakeProcess:
+        return _FakeProcess(returncode=0, stdout=ndjson, stderr=b"")
+
+    good_cfg = _make_config(tmp_path, gemini_api_key=secret_key)
+    backend = AgyCliBackend(
+        config=good_cfg,
+        which_fn=lambda _n: "/usr/bin/agy",
+        subprocess_exec=leak_exec,
+        rss_fn=lambda _pid: 100.0,
+    )
+    res = await backend.execute(
+        DelegationRequest(prompt="Plan", workspace_root=workspace),
+        resolved_root=workspace.resolve(),
+        timeout_s=5.0,
+    )
+    assert secret_key not in res.summary
+    assert secret_key not in json.dumps(res.events)
+    assert "[REDACTED]" in json.dumps(res.events)
+
+
+async def test_agy_cli_backend_plain_stdout_denial_usage_metadata_and_wedged_stdin_timeout(
+    tmp_path: Path,
+) -> None:
+    """Catches plain stdout soft-denials, merges usageMetadata, and bounds stdin.drain()."""
+    from sushi.bridge import TokenUsage
+
+    workspace = tmp_path / "repo"
+    workspace.mkdir()
+    cfg = _make_config(tmp_path)
+
+    # 1. Plain-text stdout soft-denial on exit_code=0 (streamed and non-streamed)
+    class _StreamReaderFake:
+        def __init__(self, chunks: list[bytes]) -> None:
+            self._chunks = list(chunks)
+            self._idx = 0
+
+        async def read(self, _n: int = 65536) -> bytes:
+            if self._idx >= len(self._chunks):
+                return b""
+            c = self._chunks[self._idx]
+            self._idx += 1
+            return c
+
+    class _StreamProc:
+        def __init__(self, out: bytes, err: bytes = b"") -> None:
+            self.pid = 3131
+            self.returncode: int | None = None
+            self.stdout = _StreamReaderFake([out])
+            self.stderr = _StreamReaderFake([err])
+
+        async def wait(self) -> int:
+            self.returncode = 0
+            return 0
+
+        def kill(self) -> None:
+            self.returncode = -9
+
+    async def plain_denial_exec(*_c: str, **_kw: Any) -> _StreamProc:
+        return _StreamProc(b"Permission denied: tool edit_file blocked\n")
+
+    denial_backend = AgyCliBackend(
+        config=cfg,
+        which_fn=lambda _n: "/usr/bin/agy",
+        subprocess_exec=plain_denial_exec,
+        rss_fn=lambda _pid: 100.0,
+    )
+    res_plain = await denial_backend.execute(
+        DelegationRequest(prompt="Edit", workspace_root=workspace),
+        resolved_root=workspace.resolve(),
+        timeout_s=5.0,
+    )
+    assert res_plain.ok is False
+    assert res_plain.error_code == "BRIDGE_SOFT_DENIAL"
+
+    # 1b. Structured status="permission_denied" event on exit_code=0 -> BRIDGE_SOFT_DENIAL
+    async def status_denial_exec(*_c: str, **_kw: Any) -> _FakeProcess:
+        payload = json.dumps({"status": "permission_denied", "message": "Access denied"}).encode()
+        return _FakeProcess(returncode=0, stdout=payload + b"\n")
+
+    status_backend = AgyCliBackend(
+        config=cfg,
+        which_fn=lambda _n: "/usr/bin/agy",
+        subprocess_exec=status_denial_exec,
+        rss_fn=lambda _pid: 100.0,
+    )
+    res_status = await status_backend.execute(
+        DelegationRequest(prompt="Edit", workspace_root=workspace),
+        resolved_root=workspace.resolve(),
+        timeout_s=5.0,
+    )
+    assert res_status.ok is False
+    assert res_status.error_code == "BRIDGE_SOFT_DENIAL"
+
+    # 2. Gemini usageMetadata (camelCase) + multi-event merge
+    ev1 = json.dumps(
+        {
+            "type": "message_start",
+            "usageMetadata": {"promptTokenCount": 400, "cachedContentTokenCount": 250},
+        }
+    )
+    ev2 = json.dumps(
+        {
+            "type": "result",
+            "summary": "Done",
+            "usageMetadata": {"candidatesTokenCount": 75, "thoughtsTokenCount": 40},
+        }
+    )
+    multi_out = f"{ev1}\n{ev2}\n".encode()
+
+    async def usage_exec(*_c: str, **_kw: Any) -> _FakeProcess:
+        return _FakeProcess(returncode=0, stdout=multi_out)
+
+    usage_backend = AgyCliBackend(
+        config=cfg,
+        which_fn=lambda _n: "/usr/bin/agy",
+        subprocess_exec=usage_exec,
+        rss_fn=lambda _pid: 100.0,
+    )
+    res_usage = await usage_backend.execute(
+        DelegationRequest(prompt="Plan", workspace_root=workspace),
+        resolved_root=workspace.resolve(),
+        timeout_s=5.0,
+    )
+    assert res_usage.token_usage == TokenUsage(
+        input_tokens=400,
+        output_tokens=75,
+        thinking_tokens=40,
+        cache_read_tokens=250,
+    )
+
+    # 3. Large >20KB prompt where stdin.drain() wedges MUST timeout and kill_proc_tree
+    killed: list[int] = []
+
+    class _WedgedStdin:
+        def write(self, _data: bytes) -> None:
+            return None
+
+        async def drain(self) -> None:
+            await asyncio.sleep(5.0)
+
+        def close(self) -> None:
+            return None
+
+    class _WedgedProc(_StreamProc):
+        def __init__(self) -> None:
+            super().__init__(b"")
+            self.pid = 4545
+            self.stdin = _WedgedStdin()
+
+        async def wait(self) -> int:
+            return -9 if self.returncode == -9 else 0
+
+    async def wedged_exec(*_c: str, **_kw: Any) -> _WedgedProc:
+        return _WedgedProc()
+
+    wedged_backend = AgyCliBackend(
+        config=cfg,
+        which_fn=lambda _n: "/usr/bin/agy",
+        subprocess_exec=wedged_exec,
+        rss_fn=lambda _pid: 100.0,
+        kill_fn=lambda pid: killed.append(pid) or True,
+    )
+    with pytest.raises(BridgeTimeoutError):
+        await wedged_backend.execute(
+            DelegationRequest(prompt="X" * 25_000, workspace_root=workspace, timeout_s=0.05),
+            resolved_root=workspace.resolve(),
+            timeout_s=0.05,
+        )
+    assert 4545 in killed
