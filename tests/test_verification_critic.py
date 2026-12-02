@@ -83,6 +83,7 @@ async def test_critic_invokes_non_gemini_profile_and_parses_pass_verdict(
     )
 
     verdict = await critic.evaluate(spec, evidence)
+    await client.aclose()
     assert isinstance(verdict, CriticVerdict)
     assert verdict.verdict == "pass"
     assert verdict.confidence == pytest.approx(0.94)
@@ -146,6 +147,7 @@ async def test_critic_rejects_fabricated_success_and_neutralizes_prompt_injectio
     )
 
     verdict = await critic.evaluate(spec, evidence)
+    await client.aclose()
     assert verdict.verdict == "fail"
     assert len(verdict.discrepancies) == 2
     assert verdict.retry_hint
@@ -185,6 +187,7 @@ async def test_critic_malformed_non_json_fails_closed() -> None:
     evidence = capture_evidence(attempt=1, exit_code=0, stdout="ok")
 
     verdict = await critic.evaluate(spec, evidence)
+    await client.aclose()
     assert verdict.verdict == "fail"
     assert verdict.confidence == 0.0
     assert any("Malformed" in d or "JSON" in d for d in verdict.discrepancies)
@@ -218,8 +221,11 @@ async def test_critic_router_exhausted_429_fails_closed_never_uses_gemini() -> N
     )
     evidence = capture_evidence(attempt=1, exit_code=0, stdout="ok")
 
-    with pytest.raises(CriticUnavailableError):
-        await critic.evaluate(spec, evidence)
+    try:
+        with pytest.raises(CriticUnavailableError):
+            await critic.evaluate(spec, evidence)
+    finally:
+        await client.aclose()
 
     assert seen_urls
     assert all("generativelanguage.googleapis.com" not in u for u in seen_urls)
@@ -269,20 +275,23 @@ async def test_critic_blocks_banned_models_and_identical_generator_self_grading(
         generator_model="qwen/qwen3.8-27b",
     )
     evidence = capture_evidence(attempt=1, exit_code=0, stdout="ok")
-    with pytest.raises(CriticUnavailableError, match="Self-grading"):
-        await groq_only_critic.evaluate(same_spec, evidence)
+    try:
+        with pytest.raises(CriticUnavailableError, match="Self-grading"):
+            await groq_only_critic.evaluate(same_spec, evidence)
 
-    # Banned generator model must raise BannedModelError
-    banned_spec = VerificationSpec(
-        task_id="t-banned",
-        session_id="s1",
-        goal="Banned model guard",
-        safety_tier=SafetyTier.GREEN,
-        generator_provider="groq",
-        generator_model="llama-3.3-70b-versatile",
-    )
-    with pytest.raises(BannedModelError):
-        await critic.evaluate(banned_spec, evidence)
+        # Banned generator model must raise BannedModelError
+        banned_spec = VerificationSpec(
+            task_id="t-banned",
+            session_id="s1",
+            goal="Banned model guard",
+            safety_tier=SafetyTier.GREEN,
+            generator_provider="groq",
+            generator_model="llama-3.3-70b-versatile",
+        )
+        with pytest.raises(BannedModelError):
+            await critic.evaluate(banned_spec, evidence)
+    finally:
+        await client.aclose()
 
 
 async def test_critic_fences_goal_and_rejects_contradictory_or_low_confidence_pass() -> None:

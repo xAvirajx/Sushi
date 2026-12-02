@@ -229,10 +229,27 @@ async def test_agy_cli_backend_timeout_and_cancellation_kill_process_tree(
     assert 7788 in killed_pids
 
     killed_pids.clear()
-    task = asyncio.create_task(
-        backend.execute(req, resolved_root=workspace.resolve(), timeout_s=5.0)
+    cancel_entered = asyncio.Event()
+
+    class _CancellableFakeProcess(_FakeProcess):
+        async def communicate(self) -> tuple[bytes, bytes]:
+            cancel_entered.set()
+            return await super().communicate()
+
+    async def cancellable_exec(*_cmd: str, **_kwargs: Any) -> _CancellableFakeProcess:
+        return _CancellableFakeProcess(pid=7788, delay_s=5.0)
+
+    cancel_backend = AgyCliBackend(
+        config=cfg,
+        which_fn=lambda _name: "/usr/bin/agy",
+        subprocess_exec=cancellable_exec,
+        rss_fn=lambda _pid: 100.0,
+        kill_fn=fake_kill,
     )
-    await asyncio.sleep(0.03)
+    task = asyncio.create_task(
+        cancel_backend.execute(req, resolved_root=workspace.resolve(), timeout_s=5.0)
+    )
+    await asyncio.wait_for(cancel_entered.wait(), timeout=2.0)
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
@@ -278,6 +295,8 @@ async def test_antigravity_bridge_single_flight_safety_gate_and_verification_pip
     class _SlowMockBackend:
         def __init__(self) -> None:
             self.calls = 0
+            self.slow_started = asyncio.Event()
+            self.slow_release = asyncio.Event()
 
         async def execute(
             self,
@@ -290,7 +309,8 @@ async def test_antigravity_bridge_single_flight_safety_gate_and_verification_pip
 
             self.calls += 1
             if "slow" in request.prompt:
-                await asyncio.sleep(0.25)
+                self.slow_started.set()
+                await self.slow_release.wait()
             return BackendExecutionResult(
                 ok=True,
                 exit_code=0,
@@ -331,9 +351,12 @@ async def test_antigravity_bridge_single_flight_safety_gate_and_verification_pip
         verify=False,
     )
     t1 = asyncio.create_task(bridge.delegate(slow_req))
-    await asyncio.sleep(0.02)
-    with pytest.raises(BridgeBusyError):
-        await bridge.delegate(concurrent_req)
+    await asyncio.wait_for(backend.slow_started.wait(), timeout=2.0)
+    try:
+        with pytest.raises(BridgeBusyError):
+            await bridge.delegate(concurrent_req)
+    finally:
+        backend.slow_release.set()
     res1 = await t1
     assert res1.ok is True
 

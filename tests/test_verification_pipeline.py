@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import time
 from datetime import UTC, datetime
@@ -123,6 +124,7 @@ async def test_pipeline_bounded_repair_succeeds_on_attempt_2(tmp_path: Path) -> 
         assert len(runs) == 1
         assert runs[0].status == "passed"
     finally:
+        await client.aclose()
         memory.close()
 
 
@@ -211,6 +213,7 @@ async def test_pipeline_circuit_breaker_trips_attempt_3_and_selective_ntfy(
         assert ws_events[1]["escalated_ntfy"] is True
         assert len(alert_calls) == 1
     finally:
+        await client.aclose()
         memory.close()
 
 
@@ -282,6 +285,7 @@ async def test_pipeline_red_tier_halts_on_attempt_1_without_retry(tmp_path: Path
         assert ws_events[0]["safety_tier"] == "red"
         assert ws_events[0]["escalated_ntfy"] is True
     finally:
+        await client.aclose()
         memory.close()
 
 
@@ -346,6 +350,7 @@ async def test_fast_path_bypasses_verification_and_p99_stays_under_50ms(
                 assert llm_calls == []
                 assert memory.list_verification_runs(session_id="s1") == []
     finally:
+        await client.aclose()
         gate.close()
         memory.close()
 
@@ -425,6 +430,7 @@ def test_selective_verify_chat_broadcasts_verification_failed_over_ws(
                 assert len(runs) == 1
                 assert runs[0].status == "circuit_open"
     finally:
+        asyncio.run(client.aclose())
         memory.close()
 
 
@@ -569,4 +575,5 @@ def test_verify_chat_buffers_unverified_chunks_and_tracks_attempt2_provider_drif
         ).read_text(encoding="utf-8")
         assert "verification_failed" in app_js
     finally:
+        asyncio.run(client.aclose())
         memory.close()
