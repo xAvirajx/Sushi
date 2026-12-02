@@ -8,6 +8,7 @@ import contextlib
 import json
 import logging
 import os
+import re
 import sys
 import time
 import uuid
@@ -21,12 +22,12 @@ from sushi.body.os_primitives import resolve_safe_executable
 from sushi.body.safety import ExecutionRequest, SafetyError, SafetyGate, SafetyTier
 from sushi.body.watchdog import kill_proc_tree, process_tree_rss_mb
 from sushi.bridge.models import (
+    BridgeAuthError,
     BridgeBusyError,
     BridgeMemoryBudgetError,
     BridgeSafetyError,
     BridgeTimeoutError,
     BridgeUnavailableError,
-    DelegationMode,
     DelegationRequest,
     DelegationResult,
 )
@@ -35,9 +36,10 @@ from sushi.bridge.safety_guard import (
     capture_git_diff_stat,
     classify_delegation_tier,
     inspect_git_state,
+    validate_delegation_flags,
     validate_workspace_paths,
 )
-from sushi.core.config import SushiConfig
+from sushi.core.config import SushiConfig, validate_model_allowed
 from sushi.verification import (
     AttemptFeedback,
     VerificationPipeline,
@@ -53,11 +55,53 @@ _IS_WIN = sys.platform == "win32"
 _CREATE_NO_WINDOW = 0x08000000 if _IS_WIN else 0
 _MAX_STREAM_STDOUT_CHARS = 4000
 _MAX_STREAM_STDERR_CHARS = 2000
+MAX_EVENT_SUMMARY_CHARS = 262_144
 MAX_PROCESS_OUTPUT_BYTES = 4 * 1024 * 1024
 MAX_STREAM_EVENTS = 256
+_MAX_CLI_PROMPT_CHARS = 20_000
 _READ_CHUNK_BYTES = 65_536
 _DANGEROUS_BIN_EXTENSIONS = frozenset(
     {".cmd", ".bat", ".ps1", ".vbs", ".vbe", ".js", ".jse", ".wsf", ".wsh", ".hta"}
+)
+_SAFE_CHILD_ENV_KEYS = frozenset(
+    {
+        "PATH",
+        "PATHEXT",
+        "SYSTEMROOT",
+        "WINDIR",
+        "COMSPEC",
+        "TEMP",
+        "TMP",
+        "TMPDIR",
+        "HOME",
+        "USERPROFILE",
+        "HOMEDRIVE",
+        "HOMEPATH",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "PROGRAMDATA",
+        "LANG",
+        "LC_ALL",
+        "LC_CTYPE",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "NO_PROXY",
+        "no_proxy",
+    }
+)
+_SOFT_DENIAL_RE = re.compile(
+    r"(?:"
+    r"permission[ _-]?denied"
+    r"|permission[ _-]?denial"
+    r"|tool\b.*\b(?:blocked|denied)"
+    r"|blocked by (?:sandbox|permissions?|policy)"
+    r"|requires (?:user |explicit )?approval"
+    r"|cannot (?:execute|run|modify|write)\b.*\bwithout (?:approval|permission)"
+    r"|auto-?approve(?:d)? (?:is )?disabled"
+    r"|not permitted in (?:plan|sandbox) mode"
+    r"|soft[- ]denial"
+    r")",
+    re.IGNORECASE,
 )
 _TIER_RANK: dict[SafetyTier, int] = {
     SafetyTier.GREEN: 0,
@@ -80,6 +124,8 @@ class BackendExecutionResult:
     events: tuple[dict[str, Any], ...] = ()
     stdout_excerpt: str = ""
     stderr_excerpt: str = ""
+    error_code: str | None = None
+    soft_denials: tuple[str, ...] = ()
 
 
 class AntigravityBackend(Protocol):
@@ -159,6 +205,56 @@ def resolve_agy_executable(
     return resolved
 
 
+def _redact_secret(text: str, secret: str) -> str:
+    if not secret or not text:
+        return text
+    return text.replace(secret, "[REDACTED]")
+
+
+def _bound_event_value(value: Any, *, max_chars: int = MAX_EVENT_SUMMARY_CHARS) -> Any:
+    if isinstance(value, str):
+        return truncate_excerpt(value, max_chars) if len(value) > max_chars else value
+    if isinstance(value, dict):
+        return {k: _bound_event_value(v, max_chars=max_chars) for k, v in list(value.items())[:64]}
+    if isinstance(value, list):
+        return [_bound_event_value(item, max_chars=max_chars) for item in value[:64]]
+    return value
+
+
+def _extract_event_denials(parsed: dict[str, Any]) -> list[str]:
+    denials: list[str] = []
+    for key in ("permission_denials", "denied_tools"):
+        raw = parsed.get(key)
+        if isinstance(raw, list):
+            for item in raw:
+                if isinstance(item, dict):
+                    tool = str(item.get("tool") or item.get("name") or "tool")
+                    reason = str(item.get("reason") or item.get("message") or "permission denied")
+                    denials.append(f"{tool}: {reason}")
+                elif item is not None and str(item).strip():
+                    denials.append(str(item).strip())
+        elif raw:
+            denials.append(str(raw).strip())
+    if parsed.get("permission_denied") is True or str(parsed.get("status", "")).lower() == "denied":
+        denials.append(str(parsed.get("message") or parsed.get("error") or "permission denied"))
+    if parsed.get("is_error") is True or str(parsed.get("type", "")).lower() == "error":
+        msg = str(parsed.get("result") or parsed.get("message") or parsed.get("error") or "")
+        if msg and _SOFT_DENIAL_RE.search(msg):
+            denials.append(msg.strip())
+    return denials
+
+
+def _scan_soft_denials_in_text(text: str) -> list[str]:
+    hits: list[str] = []
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if line and _SOFT_DENIAL_RE.search(line):
+            hits.append(truncate_excerpt(line, 300))
+            if len(hits) >= 8:
+                break
+    return hits
+
+
 def _extract_event_summary(parsed: dict[str, Any]) -> tuple[bool, str]:
     ev_type = str(parsed.get("type") or parsed.get("event") or "").strip().lower()
     keys: tuple[str, ...] = ("summary", "result", "text", "message")
@@ -167,7 +263,18 @@ def _extract_event_summary(parsed: dict[str, Any]) -> tuple[bool, str]:
     for key in keys:
         val = parsed.get(key)
         if val is not None and str(val).strip():
-            return (ev_type == "result", str(val).strip())
+            return (
+                ev_type == "result",
+                truncate_excerpt(str(val).strip(), MAX_EVENT_SUMMARY_CHARS),
+            )
+    structured = parsed.get("structured_output")
+    if structured is not None:
+        return (
+            True,
+            truncate_excerpt(
+                json.dumps(structured, ensure_ascii=False), MAX_EVENT_SUMMARY_CHARS
+            ),
+        )
     return (False, "")
 
 
@@ -191,8 +298,9 @@ def parse_stream_json_events(stdout_text: str) -> tuple[tuple[dict[str, Any], ..
                 text_chars += len(line) + 1
             continue
         if isinstance(parsed, dict):
-            events.append(parsed)
-            is_res, cand = _extract_event_summary(parsed)
+            bounded = _bound_event_value(parsed)
+            events.append(bounded)
+            is_res, cand = _extract_event_summary(bounded)
             if cand:
                 if is_res:
                     result_summary = cand
@@ -206,7 +314,28 @@ def parse_stream_json_events(stdout_text: str) -> tuple[tuple[dict[str, Any], ..
     if not summary and text_lines:
         summary = "\n".join(text_lines)
 
-    return tuple(events), summary
+    return tuple(events), truncate_excerpt(summary, MAX_EVENT_SUMMARY_CHARS)
+
+
+def parse_json_output(stdout_text: str) -> tuple[tuple[dict[str, Any], ...], str, tuple[str, ...]]:
+    """Parse `--output-format json` payload (or fall back cleanly to stream-json)."""
+    stripped = stdout_text.strip()
+    if stripped:
+        try:
+            parsed = json.loads(stripped)
+        except ValueError:
+            parsed = None
+        if isinstance(parsed, dict):
+            bounded = _bound_event_value(parsed)
+            _, summary = _extract_event_summary(bounded)
+            denials = tuple(_extract_event_denials(bounded)[:8])
+            final_summary = summary or truncate_excerpt(stripped, MAX_EVENT_SUMMARY_CHARS)
+            return (bounded,), final_summary, denials
+    events, summary = parse_stream_json_events(stdout_text)
+    denials_list: list[str] = []
+    for ev in events:
+        denials_list.extend(_extract_event_denials(ev))
+    return events, summary, tuple(dict.fromkeys(denials_list))[:8]
 
 
 class AgyCliBackend:
@@ -218,6 +347,7 @@ class AgyCliBackend:
         *,
         which_fn: Callable[[str], str | None] | None = None,
         subprocess_exec: Callable[..., Any] | None = None,
+        version_exec: Callable[..., Any] | None = None,
         rss_fn: Callable[[int], float] | None = None,
         kill_fn: Callable[[int], bool] | None = None,
         environ: Mapping[str, str] | None = None,
@@ -225,10 +355,87 @@ class AgyCliBackend:
         self._config = config
         self._which_fn = which_fn
         self._subprocess_exec = subprocess_exec or asyncio.create_subprocess_exec
+        self._version_exec = version_exec
         self._rss_fn = rss_fn or process_tree_rss_mb
         self._kill_fn = kill_fn or kill_proc_tree
         self._environ = environ
         self._active_procs: set[Any] = set()
+        self._spawn_lock = asyncio.Lock()
+        self._version_cache: dict[str, str] = {}
+
+    def _build_child_env(self) -> tuple[dict[str, str], str]:
+        auth_mode = self._config.agy_auth_mode.strip().lower()
+        api_key = self._config.gemini_api_key.strip()
+        if auth_mode == "api_key" and not api_key:
+            raise BridgeAuthError(
+                "GEMINI_API_KEY is required when SUSHI_AGY_AUTH_MODE=api_key "
+                "(consumer-plan agy login wrapping is disabled)."
+            )
+        source = os.environ if self._environ is None else self._environ
+        scrubbed = {
+            k: v for k, v in source.items() if k in _SAFE_CHILD_ENV_KEYS and "\x00" not in v
+        }
+        if auth_mode == "api_key":
+            scrubbed["GEMINI_API_KEY"] = api_key
+        return scrubbed, api_key
+
+    async def _ensure_version_preflight(
+        self, exe_path: str, child_env: dict[str, str], api_key: str
+    ) -> str | None:
+        cached = self._version_cache.get(exe_path)
+        if cached is not None:
+            return cached
+        # Preserve single-call mocks when tests inject subprocess_exec without version_exec
+        if (
+            self._version_exec is None
+            and self._subprocess_exec is not asyncio.create_subprocess_exec
+        ):
+            return None
+
+        runner = self._version_exec or asyncio.create_subprocess_exec
+        spawn_kwargs: dict[str, Any] = {
+            "stdin": asyncio.subprocess.DEVNULL,
+            "stdout": asyncio.subprocess.PIPE,
+            "stderr": asyncio.subprocess.PIPE,
+            "env": child_env,
+        }
+        if _IS_WIN:
+            spawn_kwargs["creationflags"] = _CREATE_NO_WINDOW
+
+        proc: Any = None
+        try:
+            proc = await runner(exe_path, "--version", **spawn_kwargs)
+            self._active_procs.add(proc)
+            raw_out, raw_err = await asyncio.wait_for(proc.communicate(), timeout=5.0)
+        except TimeoutError as exc:
+            if proc is not None:
+                await self._terminate_proc_async(proc)
+            raise BridgeUnavailableError(
+                f"Antigravity CLI '{exe_path} --version' preflight timed out."
+            ) from exc
+        except OSError as exc:
+            raise BridgeUnavailableError(
+                f"Antigravity CLI '{exe_path} --version' preflight failed: {exc}"
+            ) from exc
+        finally:
+            if proc is not None:
+                self._active_procs.discard(proc)
+
+        rc = int(proc.returncode if proc.returncode is not None else 1)
+        out_str = _redact_secret(
+            (raw_out or b"").decode("utf-8", errors="replace").strip(), api_key
+        )
+        err_str = _redact_secret(
+            (raw_err or b"").decode("utf-8", errors="replace").strip(), api_key
+        )
+        if rc != 0:
+            raise BridgeUnavailableError(
+                f"Antigravity CLI '{exe_path} --version' failed (exit {rc}): {err_str or out_str}"
+            )
+        version = (out_str.splitlines()[0] if out_str else "unknown").strip()
+        self._version_cache[exe_path] = version
+        logger.info("bridge.agy_version exe=%s version=%s", exe_path, version)
+        return version
 
     def _check_rss_headroom(self) -> None:
         current_rss = float(self._rss_fn(os.getpid()))
@@ -253,9 +460,11 @@ class AgyCliBackend:
         pid = getattr(proc, "pid", None)
         if isinstance(pid, int) and pid > 0:
             try:
-                await asyncio.to_thread(self._kill_fn, pid)
-            except BaseException:
-                self._kill_fn(pid)
+                await asyncio.shield(asyncio.to_thread(self._kill_fn, pid))
+            except asyncio.CancelledError:
+                if getattr(proc, "returncode", None) is None and hasattr(proc, "kill"):
+                    with contextlib.suppress(ProcessLookupError, OSError):
+                        proc.kill()
                 raise
         if getattr(proc, "returncode", None) is None and hasattr(proc, "kill"):
             with contextlib.suppress(ProcessLookupError, OSError):
@@ -265,20 +474,34 @@ class AgyCliBackend:
         """Terminate any in-flight subprocesses cleanly during server shutdown."""
         for proc in list(self._active_procs):
             await self._terminate_proc_async(proc)
+            if hasattr(proc, "wait"):
+                with contextlib.suppress(Exception):
+                    await asyncio.wait_for(proc.wait(), timeout=2.0)
+            self._active_procs.discard(proc)
 
     async def _read_streamed_output(
-        self, proc: Any
-    ) -> tuple[tuple[dict[str, Any], ...], str, str, str]:
+        self,
+        proc: Any,
+        *,
+        output_format: str = "stream-json",
+    ) -> tuple[tuple[dict[str, Any], ...], str, str, str, tuple[str, ...]]:
         total_bytes = 0
         stdout_head: list[str] = []
         stdout_head_len = 0
         stderr_head: list[str] = []
         stderr_head_len = 0
+        json_chunks: list[str] = []
         events: deque[dict[str, Any]] = deque(maxlen=MAX_STREAM_EVENTS)
         text_lines: list[str] = []
         text_chars = 0
         result_summary = ""
         fallback_summary = ""
+        soft_denials: list[str] = []
+
+        def _record_denial(msg: str) -> None:
+            cleaned = truncate_excerpt(msg.strip(), 300)
+            if cleaned and cleaned not in soft_denials and len(soft_denials) < 8:
+                soft_denials.append(cleaned)
 
         def _consume_line(raw_line: str) -> None:
             nonlocal text_chars, result_summary, fallback_summary
@@ -293,8 +516,11 @@ class AgyCliBackend:
                     text_chars += len(line) + 1
                 return
             if isinstance(parsed, dict):
-                events.append(parsed)
-                is_res, cand = _extract_event_summary(parsed)
+                bounded = _bound_event_value(parsed)
+                events.append(bounded)
+                for denial in _extract_event_denials(bounded):
+                    _record_denial(denial)
+                is_res, cand = _extract_event_summary(bounded)
                 if cand:
                     if is_res:
                         result_summary = cand
@@ -321,6 +547,9 @@ class AgyCliBackend:
                         take = _MAX_STREAM_STDOUT_CHARS + 1 - stdout_head_len
                         stdout_head.append(decoded[:take])
                         stdout_head_len += min(len(decoded), take)
+                    if output_format == "json":
+                        json_chunks.append(decoded)
+                        continue
                     line_buf += decoded
                     if "\n" in line_buf:
                         parts = line_buf.splitlines()
@@ -334,13 +563,17 @@ class AgyCliBackend:
                 if stdout_head_len <= _MAX_STREAM_STDOUT_CHARS:
                     take = _MAX_STREAM_STDOUT_CHARS + 1 - stdout_head_len
                     stdout_head.append(tail[:take])
-                line_buf += tail
-            if line_buf:
+                if output_format == "json":
+                    json_chunks.append(tail)
+                else:
+                    line_buf += tail
+            if line_buf and output_format != "json":
                 _consume_line(line_buf)
 
         async def _pump_stderr() -> None:
             nonlocal total_bytes, stderr_head_len
             decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+            err_buf = ""
             while True:
                 chunk = await proc.stderr.read(_READ_CHUNK_BYTES)
                 if not chunk:
@@ -349,21 +582,49 @@ class AgyCliBackend:
                 if total_bytes > MAX_PROCESS_OUTPUT_BYTES:
                     raise _StreamOverflowError("Subprocess stdout/stderr exceeded RAM safety cap.")
                 decoded = decoder.decode(chunk, final=False)
-                if decoded and stderr_head_len <= _MAX_STREAM_STDERR_CHARS:
-                    take = _MAX_STREAM_STDERR_CHARS + 1 - stderr_head_len
-                    stderr_head.append(decoded[:take])
-                    stderr_head_len += min(len(decoded), take)
+                if decoded:
+                    if stderr_head_len <= _MAX_STREAM_STDERR_CHARS:
+                        take = _MAX_STREAM_STDERR_CHARS + 1 - stderr_head_len
+                        stderr_head.append(decoded[:take])
+                        stderr_head_len += min(len(decoded), take)
+                    err_buf += decoded
+                    if "\n" in err_buf:
+                        parts = err_buf.splitlines()
+                        err_buf = parts.pop() if not err_buf.endswith(("\n", "\r")) else ""
+                        for part in parts:
+                            if _SOFT_DENIAL_RE.search(part):
+                                _record_denial(part)
             tail = decoder.decode(b"", final=True)
-            if tail and stderr_head_len <= _MAX_STREAM_STDERR_CHARS:
-                take = _MAX_STREAM_STDERR_CHARS + 1 - stderr_head_len
-                stderr_head.append(tail[:take])
+            if tail:
+                if stderr_head_len <= _MAX_STREAM_STDERR_CHARS:
+                    take = _MAX_STREAM_STDERR_CHARS + 1 - stderr_head_len
+                    stderr_head.append(tail[:take])
+                err_buf += tail
+            if err_buf and _SOFT_DENIAL_RE.search(err_buf):
+                _record_denial(err_buf)
 
-        await asyncio.gather(_pump_stdout(), _pump_stderr())
+        try:
+            async with asyncio.TaskGroup() as tg:
+                tg.create_task(_pump_stdout())
+                tg.create_task(_pump_stderr())
+        except* _StreamOverflowError as eg:
+            raise eg.exceptions[0] from eg
+
         await proc.wait()
-        summary = result_summary or fallback_summary or "\n".join(text_lines)
+        if output_format == "json":
+            parsed_events, summary, json_denials = parse_json_output("".join(json_chunks))
+            for d in json_denials:
+                _record_denial(d)
+            out_events = parsed_events
+        else:
+            out_events = tuple(events)
+            summary = truncate_excerpt(
+                result_summary or fallback_summary or "\n".join(text_lines),
+                MAX_EVENT_SUMMARY_CHARS,
+            )
         stdout_excerpt = truncate_excerpt("".join(stdout_head), _MAX_STREAM_STDOUT_CHARS)
         stderr_excerpt = truncate_excerpt("".join(stderr_head), _MAX_STREAM_STDERR_CHARS)
-        return tuple(events), summary, stdout_excerpt, stderr_excerpt
+        return out_events, summary, stdout_excerpt, stderr_excerpt, tuple(soft_denials)
 
     async def execute(
         self,
@@ -375,111 +636,201 @@ class AgyCliBackend:
         """Spawn `agy` cleanly (`shell=False`), stream-parse NDJSON, and reap on exit/cancel."""
         if "\x00" in request.prompt:
             raise BridgeSafetyError("Delegation prompt contains disallowed NUL byte.")
+        if request.output_format not in {"stream-json", "json"}:
+            raise BridgeSafetyError(
+                f"Unsupported Antigravity output_format '{request.output_format}'."
+            )
 
+        normalized_extra = validate_delegation_flags(request.extra_args)
+        resolved_schema: Path | None = None
+        if request.json_schema_path is not None:
+            _, schema_targets = validate_workspace_paths(
+                resolved_root, (request.json_schema_path,)
+            )
+            resolved_schema = schema_targets[0]
+
+        has_model_override = any(
+            arg == "--model" or arg.startswith("--model=") for arg in normalized_extra
+        )
+        pinned_model = (self._config.agy_model or self._config.primary_model).strip()
+        validate_model_allowed(pinned_model)
+
+        child_env, api_key = self._build_child_env()
         exe_path = resolve_agy_executable(
             self._config.agy_bin,
             which_fn=self._which_fn,
             environ=self._environ,
         )
-        self._check_rss_headroom()
+
+        use_stdin_prompt = len(request.prompt) > _MAX_CLI_PROMPT_CHARS
+        if use_stdin_prompt and request.output_format != "stream-json":
+            raise BridgeSafetyError(
+                "Prompt exceeds safe Windows CLI length limit for --output-format json."
+            )
 
         effective_timeout = max(0.01, float(timeout_s))
         print_timeout = max(1, int(effective_timeout))
-        argv = [
-            exe_path,
-            f"-p={request.prompt}",
-            "--output-format",
-            "stream-json",
-            "--sandbox",
-            "--mode",
-            request.mode.cli_flag_value,
-            "--add-dir",
-            str(resolved_root),
-            "--print-timeout",
-            f"{print_timeout}s",
-            *request.extra_args,
-        ]
+        argv: list[str] = [exe_path]
+        stdin_payload: bytes | None = None
+        if use_stdin_prompt:
+            argv.extend(["-p", "--input-format", "stream-json"])
+            stdin_payload = (
+                json.dumps(
+                    {
+                        "type": "user",
+                        "message": {"role": "user", "content": request.prompt},
+                    },
+                    ensure_ascii=False,
+                ).encode("utf-8")
+                + b"\n"
+            )
+        else:
+            argv.append(f"-p={request.prompt}")
+
+        argv.extend(["--output-format", request.output_format])
+        if resolved_schema is not None:
+            argv.extend(["--json-schema", str(resolved_schema)])
+        if self._config.agy_sandbox:
+            argv.append("--sandbox")
+        argv.extend(["--mode", request.mode.cli_flag_value])
+        if not has_model_override:
+            argv.extend(["--model", pinned_model])
+        argv.extend(["--add-dir", str(resolved_root), "--print-timeout", f"{print_timeout}s"])
+        argv.extend(normalized_extra)
 
         spawn_kwargs: dict[str, Any] = {
             "cwd": str(resolved_root),
-            "stdin": asyncio.subprocess.DEVNULL,
+            "stdin": asyncio.subprocess.PIPE if use_stdin_prompt else asyncio.subprocess.DEVNULL,
             "stdout": asyncio.subprocess.PIPE,
             "stderr": asyncio.subprocess.PIPE,
+            "env": child_env,
         }
         if _IS_WIN:
             spawn_kwargs["creationflags"] = _CREATE_NO_WINDOW
 
-        proc: Any = None
-        try:
-            proc = await self._subprocess_exec(*argv, **spawn_kwargs)
-        except FileNotFoundError as exc:
-            raise BridgeUnavailableError(
-                f"Antigravity CLI '{exe_path}' could not be executed: {exc}"
-            ) from exc
-        except OSError as exc:
-            raise BridgeUnavailableError(
-                f"Failed to launch Antigravity CLI '{exe_path}': {exc}"
-            ) from exc
+        async with self._spawn_lock:
+            self._check_rss_headroom()
+            await self._ensure_version_preflight(exe_path, child_env, api_key)
 
-        self._active_procs.add(proc)
-        has_streams = hasattr(getattr(proc, "stdout", None), "read") and hasattr(
-            getattr(proc, "stderr", None), "read"
-        )
-        try:
-            if has_streams:
-                events, summary, stdout_excerpt, stderr_excerpt = await asyncio.wait_for(
-                    self._read_streamed_output(proc),
-                    timeout=effective_timeout,
-                )
-            else:
-                raw_stdout, raw_stderr = await asyncio.wait_for(
-                    proc.communicate(),
-                    timeout=effective_timeout,
-                )
-                out_bytes = raw_stdout or b""
-                err_bytes = raw_stderr or b""
-                if len(out_bytes) + len(err_bytes) > MAX_PROCESS_OUTPUT_BYTES:
-                    raise _StreamOverflowError("Subprocess stdout/stderr exceeded RAM safety cap.")
-                stdout_text = out_bytes.decode("utf-8", errors="replace")
-                stderr_text = err_bytes.decode("utf-8", errors="replace")
-                events, summary = parse_stream_json_events(stdout_text)
-                stdout_excerpt = truncate_excerpt(stdout_text, _MAX_STREAM_STDOUT_CHARS)
-                stderr_excerpt = truncate_excerpt(stderr_text, _MAX_STREAM_STDERR_CHARS)
-        except _StreamOverflowError as exc:
-            await self._terminate_proc_async(proc)
-            with contextlib.suppress(Exception):
-                await asyncio.wait_for(proc.wait(), timeout=2.0)
-            raise BridgeMemoryBudgetError(
-                "Antigravity CLI output exceeded 4 MiB RAM safety cap (tree killed)."
-            ) from exc
-        except TimeoutError as exc:
-            await self._terminate_proc_async(proc)
-            with contextlib.suppress(Exception):
-                await asyncio.wait_for(proc.wait(), timeout=2.0)
-            raise BridgeTimeoutError(
-                f"Antigravity CLI timed out after {effective_timeout:.2f}s (tree killed)."
-            ) from exc
-        except asyncio.CancelledError:
-            await self._terminate_proc_async(proc)
-            with contextlib.suppress(Exception):
-                await asyncio.wait_for(proc.wait(), timeout=2.0)
-            raise
-        finally:
-            self._active_procs.discard(proc)
-            if proc is not None and getattr(proc, "returncode", None) is None:
-                self._terminate_proc(proc)
+            proc: Any = None
+            try:
+                proc = await self._subprocess_exec(*argv, **spawn_kwargs)
+            except FileNotFoundError as exc:
+                raise BridgeUnavailableError(
+                    f"Antigravity CLI '{exe_path}' could not be executed: {exc}"
+                ) from exc
+            except OSError as exc:
+                raise BridgeUnavailableError(
+                    f"Failed to launch Antigravity CLI '{exe_path}': {exc}"
+                ) from exc
+
+            self._active_procs.add(proc)
+            has_streams = hasattr(getattr(proc, "stdout", None), "read") and hasattr(
+                getattr(proc, "stderr", None), "read"
+            )
+            cleaned_async = False
+            try:
+                if has_streams:
+                    if stdin_payload is not None and getattr(proc, "stdin", None) is not None:
+                        proc.stdin.write(stdin_payload)
+                        await proc.stdin.drain()
+                        proc.stdin.close()
+                    (
+                        events,
+                        summary,
+                        stdout_excerpt,
+                        stderr_excerpt,
+                        soft_denials,
+                    ) = await asyncio.wait_for(
+                        self._read_streamed_output(proc, output_format=request.output_format),
+                        timeout=effective_timeout,
+                    )
+                else:
+                    comm_coro = (
+                        proc.communicate(input=stdin_payload)
+                        if stdin_payload is not None
+                        else proc.communicate()
+                    )
+                    raw_stdout, raw_stderr = await asyncio.wait_for(
+                        comm_coro,
+                        timeout=effective_timeout,
+                    )
+                    out_bytes = raw_stdout or b""
+                    err_bytes = raw_stderr or b""
+                    if len(out_bytes) + len(err_bytes) > MAX_PROCESS_OUTPUT_BYTES:
+                        raise _StreamOverflowError(
+                            "Subprocess stdout/stderr exceeded RAM safety cap."
+                        )
+                    stdout_text = out_bytes.decode("utf-8", errors="replace")
+                    stderr_text = err_bytes.decode("utf-8", errors="replace")
+                    if request.output_format == "json":
+                        events, summary, json_denials = parse_json_output(stdout_text)
+                        denial_hits = list(json_denials)
+                    else:
+                        events, summary = parse_stream_json_events(stdout_text)
+                        denial_hits = []
+                        for ev in events:
+                            denial_hits.extend(_extract_event_denials(ev))
+                    denial_hits.extend(_scan_soft_denials_in_text(stderr_text))
+                    soft_denials = tuple(dict.fromkeys(denial_hits))[:8]
+                    stdout_excerpt = truncate_excerpt(stdout_text, _MAX_STREAM_STDOUT_CHARS)
+                    stderr_excerpt = truncate_excerpt(stderr_text, _MAX_STREAM_STDERR_CHARS)
+            except _StreamOverflowError as exc:
+                await self._terminate_proc_async(proc)
+                with contextlib.suppress(Exception):
+                    await asyncio.wait_for(proc.wait(), timeout=2.0)
+                cleaned_async = True
+                raise BridgeMemoryBudgetError(
+                    "Antigravity CLI output exceeded 4 MiB RAM safety cap (tree killed)."
+                ) from exc
+            except TimeoutError as exc:
+                await self._terminate_proc_async(proc)
+                with contextlib.suppress(Exception):
+                    await asyncio.wait_for(proc.wait(), timeout=2.0)
+                cleaned_async = True
+                raise BridgeTimeoutError(
+                    f"Antigravity CLI timed out after {effective_timeout:.2f}s (tree killed)."
+                ) from exc
+            except asyncio.CancelledError:
+                await self._terminate_proc_async(proc)
+                with contextlib.suppress(Exception):
+                    await asyncio.wait_for(proc.wait(), timeout=2.0)
+                cleaned_async = True
+                raise
+            finally:
+                self._active_procs.discard(proc)
+                if (
+                    not cleaned_async
+                    and proc is not None
+                    and getattr(proc, "returncode", None) is None
+                ):
+                    self._terminate_proc(proc)
 
         exit_code = int(proc.returncode if proc.returncode is not None else 1)
+        summary = _redact_secret(summary, api_key)
+        stdout_excerpt = _redact_secret(stdout_excerpt, api_key)
+        stderr_excerpt = _redact_secret(stderr_excerpt, api_key)
+        redacted_denials = tuple(_redact_secret(d, api_key) for d in soft_denials)
         if not summary:
             summary = stderr_excerpt if exit_code != 0 else stdout_excerpt
 
+        has_soft_denial = bool(redacted_denials)
+        ok = (exit_code == 0) and not has_soft_denial
+        error_code: str | None = None
+        if has_soft_denial:
+            error_code = "BRIDGE_SOFT_DENIAL"
+        elif exit_code != 0:
+            error_code = "BRIDGE_EXECUTION_FAILED"
+
         return BackendExecutionResult(
-            ok=exit_code == 0,
+            ok=ok,
             exit_code=exit_code,
             summary=summary,
             events=events,
             stdout_excerpt=stdout_excerpt,
             stderr_excerpt=stderr_excerpt,
+            error_code=error_code,
+            soft_denials=redacted_denials,
         )
 
 
@@ -504,19 +855,21 @@ class AntigravityBridge:
         self._lock_timeout_s = max(0.01, float(lock_timeout_s))
         self._lock = asyncio.Lock()
         self._active_tasks: set[asyncio.Task[Any]] = set()
+        self._closed = False
 
     async def aclose(self) -> None:
         """Abort active delegations and terminate any live backend child trees."""
-        aclose_fn = getattr(self._backend, "aclose", None)
-        if callable(aclose_fn):
-            res = aclose_fn()
-            if asyncio.iscoroutine(res):
-                await res
+        self._closed = True
         for task in list(self._active_tasks):
             if not task.done():
                 task.cancel()
         if self._active_tasks:
             await asyncio.gather(*list(self._active_tasks), return_exceptions=True)
+        aclose_fn = getattr(self._backend, "aclose", None)
+        if callable(aclose_fn):
+            res = aclose_fn()
+            if asyncio.iscoroutine(res):
+                await res
 
     async def delegate(
         self,
@@ -525,6 +878,8 @@ class AntigravityBridge:
         approval_ttl_s: float = 120.0,
     ) -> DelegationResult:
         """Validate workspace & git state, enforce SafetyGate, run Transport, and verify."""
+        if self._closed:
+            raise BridgeUnavailableError("Antigravity bridge is closed.")
         current_task = asyncio.current_task()
         if current_task is not None:
             self._active_tasks.add(current_task)
@@ -570,8 +925,13 @@ class AntigravityBridge:
             started = time.perf_counter()
 
             async def _guarded_exec() -> DelegationResult:
+                if self._closed:
+                    raise BridgeUnavailableError("Antigravity bridge is closed.")
+                acquired = False
                 try:
-                    await asyncio.wait_for(self._lock.acquire(), timeout=self._lock_timeout_s)
+                    async with asyncio.timeout(self._lock_timeout_s):
+                        await self._lock.acquire()
+                        acquired = True
                 except TimeoutError as exc:
                     raise BridgeBusyError(
                         "Another Antigravity bridge task is already running (single-flight lock)."
@@ -586,10 +946,7 @@ class AntigravityBridge:
                     locked_git_state = await asyncio.to_thread(
                         inspect_git_state, revalidated_root, runner=self._git_runner
                     )
-                    if (
-                        effective_tier != SafetyTier.RED
-                        and request.mode is DelegationMode.ACCEPT_EDITS
-                    ):
+                    if effective_tier != SafetyTier.RED:
                         locked_tier = classify_delegation_tier(
                             request,
                             git_state=locked_git_state,
@@ -610,7 +967,8 @@ class AntigravityBridge:
                         started=started,
                     )
                 finally:
-                    self._lock.release()
+                    if acquired:
+                        self._lock.release()
 
             try:
                 gate_res = await self._safety_gate.gate_and_execute(
@@ -660,9 +1018,14 @@ class AntigravityBridge:
                 pre_git_status=pre_git_status,
                 post_git_diff_stat=post_diff,
                 latency_ms=latency_ms,
-                error_code=None if backend_res.ok else "BRIDGE_EXECUTION_FAILED",
+                error_code=(
+                    None
+                    if backend_res.ok
+                    else (backend_res.error_code or "BRIDGE_EXECUTION_FAILED")
+                ),
                 stdout_excerpt=backend_res.stdout_excerpt,
                 stderr_excerpt=backend_res.stderr_excerpt,
+                soft_denials=backend_res.soft_denials,
                 verification=None,
             )
 
@@ -710,6 +1073,7 @@ class AntigravityBridge:
                 stderr=last_backend.stderr_excerpt,
                 git_diff_stat=last_post_diff,
                 paths=post_targets or check_targets,
+                soft_denials=last_backend.soft_denials,
             )
 
         spec = VerificationSpec(
@@ -730,11 +1094,10 @@ class AntigravityBridge:
         ok = last_backend.ok and v_res.ok
         err_code: str | None = None
         if not ok:
-            err_code = (
-                "BRIDGE_EXECUTION_FAILED"
-                if not last_backend.ok
-                else f"VERIFICATION_{v_res.status.value.upper()}"
-            )
+            if not last_backend.ok:
+                err_code = last_backend.error_code or "BRIDGE_EXECUTION_FAILED"
+            else:
+                err_code = f"VERIFICATION_{v_res.status.value.upper()}"
 
         return DelegationResult(
             ok=ok,
@@ -749,5 +1112,6 @@ class AntigravityBridge:
             error_code=err_code,
             stdout_excerpt=last_backend.stdout_excerpt,
             stderr_excerpt=last_backend.stderr_excerpt,
+            soft_denials=last_backend.soft_denials,
             verification=v_res,
         )

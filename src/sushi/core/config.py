@@ -174,6 +174,9 @@ class SushiConfig:
     agy_bin: str = "agy"
     agy_timeout_s: int = 120
     agy_min_free_mb: int = 150
+    agy_auth_mode: str = "api_key"
+    agy_model: str = ""
+    agy_sandbox: bool = True
 
     @property
     def watchdog_soft_mb(self) -> int:
@@ -234,6 +237,13 @@ class SushiConfig:
             raise ConfigError("SUSHI_AGY_TIMEOUT_S must be >= 1.")
         if self.agy_min_free_mb < 1:
             raise ConfigError("SUSHI_AGY_MIN_FREE_MB must be >= 1.")
+        if self.agy_auth_mode.strip().lower() not in {"api_key", "consumer_override"}:
+            raise ConfigError(
+                f"Invalid SUSHI_AGY_AUTH_MODE='{self.agy_auth_mode}'. "
+                "Expected one of: api_key, consumer_override."
+            )
+        if self.agy_model.strip():
+            validate_model_allowed(self.agy_model)
         if self.voice_backend.strip().lower() not in {"wispr", "groq", "handy"}:
             raise ConfigError(
                 f"Invalid VOICE_BACKEND='{self.voice_backend}'. "
@@ -379,6 +389,12 @@ def load_config(
         agy_min_free_mb=_parse_int(
             get("SUSHI_AGY_MIN_FREE_MB", "150"),
             field_name="SUSHI_AGY_MIN_FREE_MB",
+        ),
+        agy_auth_mode=get("SUSHI_AGY_AUTH_MODE", "api_key").lower(),
+        agy_model=get("SUSHI_AGY_MODEL", ""),
+        agy_sandbox=_parse_bool(
+            get("SUSHI_AGY_SANDBOX", "true"),
+            field_name="SUSHI_AGY_SANDBOX",
         ),
     )
     cfg.validate()

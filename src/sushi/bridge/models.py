@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from sushi.body.safety import SafetyTier
 
@@ -71,6 +71,13 @@ class BridgeTimeoutError(BridgeError):
         super().__init__("BRIDGE_TIMEOUT", message)
 
 
+class BridgeAuthError(BridgeError):
+    """Raised fail-closed when explicit GEMINI_API_KEY auth is missing for `agy`."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__("BRIDGE_AUTH_REQUIRED", message)
+
+
 @dataclass(frozen=True, slots=True)
 class BridgeEvent:
     """Single parsed stream-json event emitted by the Antigravity CLI."""
@@ -94,6 +101,8 @@ class DelegationRequest:
     extra_args: tuple[str, ...] = ()
     verify: bool = True
     goal: str = ""
+    output_format: Literal["stream-json", "json"] = "stream-json"
+    json_schema_path: Path | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -112,4 +121,5 @@ class DelegationResult:
     error_code: str | None = None
     stdout_excerpt: str = ""
     stderr_excerpt: str = ""
+    soft_denials: tuple[str, ...] = ()
     verification: VerificationResult | None = None

@@ -10,6 +10,7 @@ from sushi.bridge.antigravity import (
     resolve_agy_executable,
 )
 from sushi.bridge.models import (
+    BridgeAuthError,
     BridgeBusyError,
     BridgeError,
     BridgeEvent,
@@ -38,6 +39,7 @@ __all__ = [
     "AntigravityBackend",
     "AntigravityBridge",
     "BackendExecutionResult",
+    "BridgeAuthError",
     "BridgeBusyError",
     "BridgeError",
     "BridgeEvent",

@@ -64,6 +64,7 @@ def capture_evidence(
     paths: Sequence[Path] = (),
     screenshot_ref: str | None = None,
     captured_at: str | None = None,
+    soft_denials: Sequence[str] = (),
 ) -> EvidenceBundle:
     """Build a bounded `EvidenceBundle` from post-action ground-truth signals."""
     file_hashes: dict[str, str] = {}
@@ -73,6 +74,9 @@ def capture_evidence(
             file_hashes[str(target)] = file_hash
 
     timestamp = captured_at or datetime.now(UTC).isoformat()
+    denials = tuple(
+        truncate_excerpt(str(d).strip(), 300) for d in soft_denials if str(d).strip()
+    )[:8]
     return EvidenceBundle(
         attempt=attempt,
         exit_code=exit_code,
@@ -85,6 +89,7 @@ def capture_evidence(
         file_hashes=file_hashes,
         screenshot_ref=screenshot_ref,
         captured_at=timestamp,
+        soft_denials=denials,
     )
 
 
@@ -103,6 +108,7 @@ def evidence_digest(evidence: EvidenceBundle) -> str:
             "file_hashes": evidence.file_hashes,
             "screenshot_ref": evidence.screenshot_ref,
             "captured_at": evidence.captured_at,
+            "soft_denials": list(evidence.soft_denials),
         },
         sort_keys=True,
         separators=(",", ":"),
@@ -145,6 +151,7 @@ def render_sandboxed_evidence(
             else None
         ),
         "captured_at": sanitize_untrusted_text(evidence.captured_at),
+        "soft_denials": [sanitize_untrusted_text(d) for d in evidence.soft_denials],
     }
     serialized = json.dumps(payload, indent=2, ensure_ascii=False)
     return (

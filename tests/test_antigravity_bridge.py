@@ -781,3 +781,527 @@ async def test_antigravity_bridge_effective_tier_and_safe_generator_model_name(
     await client.aclose()
     safety.close()
     memory.close()
+
+
+async def test_agy_cli_backend_enforces_api_key_auth_and_scrubs_subprocess_env(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Enforces GEMINI_API_KEY under api_key auth mode and scrubs child env."""
+    from sushi.bridge import BridgeAuthError
+
+    workspace = tmp_path / "repo"
+    workspace.mkdir()
+    monkeypatch.setenv("SUSHI_APP_SECRET", "leak-app-secret")
+    monkeypatch.setenv("SUSHI_RELAY_SECRET", "leak-relay-secret")
+    monkeypatch.setenv("GROQ_API_KEY", "leak-groq-key")
+    monkeypatch.setenv("NODE_OPTIONS", "--require=/evil.js")
+    monkeypatch.setenv("PYTHONPATH", "/evil/python")
+
+    # 1. Missing GEMINI_API_KEY under default api_key mode fails closed without spawning
+    spawn_called = False
+
+    async def fail_if_spawned(*_cmd: str, **_kwargs: Any) -> _FakeProcess:
+        nonlocal spawn_called
+        spawn_called = True
+        return _FakeProcess()
+
+    no_key_cfg = _make_config(tmp_path, gemini_api_key="")
+    assert no_key_cfg.agy_auth_mode == "api_key"
+    blocked_backend = AgyCliBackend(
+        config=no_key_cfg,
+        which_fn=lambda _n: "/usr/bin/agy",
+        subprocess_exec=fail_if_spawned,
+        rss_fn=lambda _pid: 100.0,
+    )
+    req = DelegationRequest(prompt="Plan repo", workspace_root=workspace)
+    with pytest.raises(BridgeAuthError) as exc_info:
+        await blocked_backend.execute(req, resolved_root=workspace.resolve(), timeout_s=10.0)
+    assert exc_info.value.error_code == "BRIDGE_AUTH_REQUIRED"
+    assert spawn_called is False
+
+    # 2. Explicit consumer_override allows spawn without GEMINI_API_KEY
+    captured_envs: list[dict[str, str]] = []
+
+    async def capture_exec(*_cmd: str, **kwargs: Any) -> _FakeProcess:
+        captured_envs.append(dict(kwargs.get("env") or {}))
+        return _FakeProcess(stdout=b'{"type":"result","summary":"ok"}\n')
+
+    override_cfg = load_config(
+        env_file=tmp_path / "missing.env",
+        environ={"SUSHI_AGY_AUTH_MODE": "consumer_override", "GEMINI_API_KEY": ""},
+    )
+    override_backend = AgyCliBackend(
+        config=override_cfg,
+        which_fn=lambda _n: "/usr/bin/agy",
+        subprocess_exec=capture_exec,
+        rss_fn=lambda _pid: 100.0,
+    )
+    await override_backend.execute(req, resolved_root=workspace.resolve(), timeout_s=10.0)
+    assert len(captured_envs) == 1
+    assert "SUSHI_APP_SECRET" not in captured_envs[0]
+
+    # 3. Default api_key mode passes GEMINI_API_KEY in minimal scrubbed env without Sushi secrets
+    captured_envs.clear()
+    secret_gemini = "gem-super-secret-xyz-999"
+    keyed_cfg = _make_config(tmp_path, gemini_api_key=secret_gemini)
+    keyed_backend = AgyCliBackend(
+        config=keyed_cfg,
+        which_fn=lambda _n: "/usr/bin/agy",
+        subprocess_exec=capture_exec,
+        rss_fn=lambda _pid: 100.0,
+    )
+    await keyed_backend.execute(req, resolved_root=workspace.resolve(), timeout_s=10.0)
+    env_passed = captured_envs[0]
+    assert env_passed.get("GEMINI_API_KEY") == secret_gemini
+    for forbidden_var in (
+        "SUSHI_APP_SECRET",
+        "SUSHI_RELAY_SECRET",
+        "GROQ_API_KEY",
+        "NODE_OPTIONS",
+        "PYTHONPATH",
+    ):
+        assert forbidden_var not in env_passed
+
+
+async def test_agy_cli_backend_detects_headless_soft_denial_on_exit_zero(
+    tmp_path: Path,
+) -> None:
+    """Headless stderr soft-denial or permission_denials with exit_code=0 fails Verification."""
+    workspace = tmp_path / "repo"
+    workspace.mkdir()
+    cfg = _make_config(tmp_path)
+
+    # Case A: Denial notice in stderr AFTER 2000-byte excerpt cap, exit code 0
+    long_stderr = ("INFO startup warning\n" * 150) + "Permission denied: tool write_file blocked\n"
+
+    class _StreamReaderFake:
+        def __init__(self, chunks: list[bytes]) -> None:
+            self._chunks = list(chunks)
+            self._idx = 0
+
+        async def read(self, _n: int = 65536) -> bytes:
+            if self._idx >= len(self._chunks):
+                return b""
+            c = self._chunks[self._idx]
+            self._idx += 1
+            return c
+
+    class _StreamProc:
+        def __init__(self, out: bytes, err: bytes) -> None:
+            self.pid = 5151
+            self.returncode: int | None = None
+            self.stdout = _StreamReaderFake([out])
+            self.stderr = _StreamReaderFake([err])
+
+        async def wait(self) -> int:
+            self.returncode = 0
+            return 0
+
+        def kill(self) -> None:
+            self.returncode = -9
+
+    async def stderr_denial_exec(*_cmd: str, **_kw: Any) -> _StreamProc:
+        return _StreamProc(
+            b'{"type":"result","summary":"Could not modify file."}\n',
+            long_stderr.encode("utf-8"),
+        )
+
+    backend = AgyCliBackend(
+        config=cfg,
+        which_fn=lambda _n: "/usr/bin/agy",
+        subprocess_exec=stderr_denial_exec,
+        rss_fn=lambda _pid: 100.0,
+    )
+    res_stderr = await backend.execute(
+        DelegationRequest(prompt="Edit", workspace_root=workspace),
+        resolved_root=workspace.resolve(),
+        timeout_s=10.0,
+    )
+    assert res_stderr.exit_code == 0
+    assert res_stderr.ok is False
+    assert res_stderr.error_code == "BRIDGE_SOFT_DENIAL"
+
+    # Case B: Structured permission_denials in JSON event + VerificationPipeline never passes
+    json_denial = json.dumps(
+        {
+            "type": "result",
+            "summary": "Completed partial scan.",
+            "permission_denials": [{"tool": "run_command", "reason": "Blocked in sandbox"}],
+        }
+    ).encode("utf-8")
+
+    async def json_denial_exec(*_cmd: str, **_kw: Any) -> _FakeProcess:
+        return _FakeProcess(returncode=0, stdout=json_denial, stderr=b"")
+
+    memory = MemoryStore(data_dir=cfg.data_dir, config_dir=cfg.config_dir, root_dir=tmp_path)
+    safety = SafetyGate(memory)
+    client = httpx.AsyncClient(
+        transport=httpx.MockTransport(
+            lambda _r: httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {
+                            "message": {
+                                "content": json.dumps(
+                                    {
+                                        "verdict": "pass",
+                                        "confidence": 0.99,
+                                        "discrepancies": [],
+                                        "retry_hint": "",
+                                    }
+                                )
+                            }
+                        }
+                    ]
+                },
+            )
+        )
+    )
+    router = LLMRouter(cfg, client=client)
+    pipeline = VerificationPipeline(config=cfg, memory=memory, router=router)
+    bridge = AntigravityBridge(
+        config=cfg,
+        safety_gate=safety,
+        backend=AgyCliBackend(
+            config=cfg,
+            which_fn=lambda _n: "/usr/bin/agy",
+            subprocess_exec=json_denial_exec,
+            rss_fn=lambda _pid: 100.0,
+        ),
+        verification_pipeline=pipeline,
+        git_runner=lambda _c: (0, "", ""),
+    )
+    try:
+        d_res = await bridge.delegate(
+            DelegationRequest(
+                prompt="Run check",
+                workspace_root=workspace,
+                mode=DelegationMode.PLAN,
+                verify=True,
+            )
+        )
+        assert d_res.ok is False
+        assert d_res.error_code == "BRIDGE_SOFT_DENIAL"
+        assert d_res.verification is not None
+        assert d_res.verification.ok is False
+    finally:
+        await client.aclose()
+        safety.close()
+        memory.close()
+
+
+async def test_agy_cli_backend_pins_model_runs_cached_version_preflight_and_supports_json_schema(
+    tmp_path: Path,
+) -> None:
+    """Pins --model, caches agy --version preflight, and supports json + --json-schema."""
+    workspace = tmp_path / "repo"
+    workspace.mkdir()
+    schema_file = workspace / "out_schema.json"
+    schema_file.write_text('{"type": "object"}', encoding="utf-8")
+    outside_schema = tmp_path / "outside.json"
+    outside_schema.write_text('{"type": "object"}', encoding="utf-8")
+
+    version_calls = 0
+    seen_cmds: list[tuple[str, ...]] = []
+
+    async def fake_version_exec(*cmd: str, **_kw: Any) -> _FakeProcess:
+        nonlocal version_calls
+        version_calls += 1
+        assert "--version" in cmd
+        return _FakeProcess(returncode=0, stdout=b"1.5.20\n")
+
+    async def fake_exec(*cmd: str, **_kw: Any) -> _FakeProcess:
+        seen_cmds.append(cmd)
+        payload = json.dumps(
+            {
+                "session_id": "conv-json-1",
+                "structured_output": {"status": "ok"},
+                "result": '{"status": "ok"}',
+            }
+        ).encode("utf-8")
+        return _FakeProcess(returncode=0, stdout=payload)
+
+    cfg = _make_config(tmp_path)
+    backend = AgyCliBackend(
+        config=cfg,
+        which_fn=lambda _n: "/usr/bin/agy",
+        subprocess_exec=fake_exec,
+        version_exec=fake_version_exec,
+        rss_fn=lambda _pid: 100.0,
+    )
+
+    req = DelegationRequest(
+        prompt="Return structured status",
+        workspace_root=workspace,
+        mode=DelegationMode.PLAN,
+        output_format="json",
+        json_schema_path=Path("out_schema.json"),
+    )
+    res1 = await backend.execute(req, resolved_root=workspace.resolve(), timeout_s=15.0)
+    res2 = await backend.execute(req, resolved_root=workspace.resolve(), timeout_s=15.0)
+
+    assert version_calls == 1  # cached per exe_path
+    assert res1.ok is True and res2.ok is True
+    cmd = seen_cmds[0]
+    assert "--model" in cmd and cfg.primary_model in cmd
+    assert "--output-format" in cmd and cmd[cmd.index("--output-format") + 1] == "json"
+    assert "--json-schema" in cmd
+    assert Path(cmd[cmd.index("--json-schema") + 1]) == schema_file.resolve()
+
+    # Outside-workspace json_schema_path is jailed and rejected
+    bad_req = DelegationRequest(
+        prompt="Bad schema",
+        workspace_root=workspace,
+        output_format="json",
+        json_schema_path=outside_schema,
+    )
+    with pytest.raises(BridgeSafetyError):
+        await backend.execute(bad_req, resolved_root=workspace.resolve(), timeout_s=10.0)
+
+
+async def test_agy_cli_backend_validates_strips_extra_args_and_guards_long_prompts(
+    tmp_path: Path,
+) -> None:
+    """Enforces flag allowlist in execute(), strips extra_args, and guards >24KiB prompts."""
+    workspace = tmp_path / "repo"
+    workspace.mkdir()
+    seen: list[tuple[tuple[str, ...], dict[str, Any]]] = []
+
+    class _StdinProc(_FakeProcess):
+        def __init__(self, **kw: Any) -> None:
+            super().__init__(**kw)
+            self.stdin_received: bytes = b""
+
+        async def communicate(self, input: bytes | None = None) -> tuple[bytes, bytes]:  # noqa: A002
+            if input is not None:
+                self.stdin_received = input
+            return await super().communicate()
+
+    procs: list[_StdinProc] = []
+
+    async def fake_exec(*cmd: str, **kw: Any) -> _StdinProc:
+        p = _StdinProc(stdout=b'{"type":"result","summary":"ok"}\n')
+        procs.append(p)
+        seen.append((cmd, kw))
+        return p
+
+    cfg = _make_config(tmp_path)
+    backend = AgyCliBackend(
+        config=cfg,
+        which_fn=lambda _n: "/usr/bin/agy",
+        subprocess_exec=fake_exec,
+        rss_fn=lambda _pid: 100.0,
+    )
+
+    # 1. Direct execute() blocks forbidden flags without needing AntigravityBridge
+    for bad_args in (("--mode=auto",), ("--dangerously-skip-permissions",), ("--sandbox=false",)):
+        with pytest.raises(BridgeSafetyError):
+            await backend.execute(
+                DelegationRequest(prompt="Hi", workspace_root=workspace, extra_args=bad_args),
+                resolved_root=workspace.resolve(),
+                timeout_s=10.0,
+            )
+
+    # 2. Extra args are normalized/stripped before exec
+    await backend.execute(
+        DelegationRequest(
+            prompt="Hi",
+            workspace_root=workspace,
+            extra_args=(" --model ", " gemini-3.8-flash ", " --disable-slash-commands "),
+        ),
+        resolved_root=workspace.resolve(),
+        timeout_s=10.0,
+    )
+    cmd0, _ = seen[0]
+    assert "--model" in cmd0 and "gemini-3.8-flash" in cmd0
+    assert "--disable-slash-commands" in cmd0
+    assert all(a == a.strip() for a in cmd0)
+
+    # 3. Huge >24 KiB prompt routes safely via stdin stream-json (avoids Windows WinError 206)
+    huge_prompt = "X" * 28_000
+    await backend.execute(
+        DelegationRequest(prompt=huge_prompt, workspace_root=workspace),
+        resolved_root=workspace.resolve(),
+        timeout_s=10.0,
+    )
+    cmd1, kw1 = seen[1]
+    assert not any(len(arg) > 20_000 for arg in cmd1)
+    assert "--input-format" in cmd1 and "stream-json" in cmd1
+    assert kw1.get("stdin") == asyncio.subprocess.PIPE
+    assert huge_prompt.encode("utf-8") in procs[1].stdin_received
+
+
+async def test_agy_stream_bounds_summary_events_and_cancels_sibling_pump_on_overflow(
+    tmp_path: Path,
+) -> None:
+    """Bounds multi-MB summary/events in RAM and cancels sibling stderr pump on overflow."""
+    workspace = tmp_path / "repo"
+    workspace.mkdir()
+    cfg = _make_config(tmp_path)
+
+    class _StreamReaderFake:
+        def __init__(self, chunks: list[bytes], *, hang_forever: bool = False) -> None:
+            self._chunks = list(chunks)
+            self._idx = 0
+            self._hang = hang_forever
+            self.cancelled = False
+
+        async def read(self, _n: int = 65536) -> bytes:
+            if self._idx >= len(self._chunks):
+                if self._hang:
+                    try:
+                        await asyncio.sleep(30.0)
+                    except asyncio.CancelledError:
+                        self.cancelled = True
+                        raise
+                return b""
+            c = self._chunks[self._idx]
+            self._idx += 1
+            return c
+
+    class _StreamProc:
+        def __init__(self, out_reader: _StreamReaderFake, err_reader: _StreamReaderFake) -> None:
+            self.pid = 7979
+            self.returncode: int | None = None
+            self.stdout = out_reader
+            self.stderr = err_reader
+
+        async def wait(self) -> int:
+            if self.returncode is None:
+                self.returncode = 0
+            return self.returncode
+
+        def kill(self) -> None:
+            self.returncode = -9
+
+    # 1. 2 MiB JSON summary under 4 MiB wire cap must be bounded on DelegationResult/BackendResult
+    huge_json = json.dumps({"type": "result", "summary": "Z" * 2_000_000}).encode("utf-8") + b"\n"
+    out_r = _StreamReaderFake([huge_json[i : i + 65536] for i in range(0, len(huge_json), 65536)])
+    err_r = _StreamReaderFake([])
+
+    async def big_exec(*_c: str, **_kw: Any) -> _StreamProc:
+        return _StreamProc(out_r, err_r)
+
+    backend = AgyCliBackend(
+        config=cfg,
+        which_fn=lambda _n: "/usr/bin/agy",
+        subprocess_exec=big_exec,
+        rss_fn=lambda _pid: 100.0,
+    )
+    res_big = await backend.execute(
+        DelegationRequest(prompt="Big summary", workspace_root=workspace),
+        resolved_root=workspace.resolve(),
+        timeout_s=10.0,
+    )
+    assert len(res_big.summary) <= 262_144
+    assert len(str(res_big.events[0].get("summary", ""))) <= 262_144
+
+    # 2. >4 MiB stdout flood must cancel hanging stderr sibling pump via TaskGroup
+    flood_chunks = [b"A" * 524_288 for _ in range(10)]
+    hang_err = _StreamReaderFake([], hang_forever=True)
+
+    async def overflow_exec(*_c: str, **_kw: Any) -> _StreamProc:
+        return _StreamProc(_StreamReaderFake(flood_chunks), hang_err)
+
+    backend_overflow = AgyCliBackend(
+        config=cfg,
+        which_fn=lambda _n: "/usr/bin/agy",
+        subprocess_exec=overflow_exec,
+        rss_fn=lambda _pid: 100.0,
+        kill_fn=lambda _pid: True,
+    )
+    with pytest.raises(BridgeMemoryBudgetError):
+        await backend_overflow.execute(
+            DelegationRequest(prompt="Overflow", workspace_root=workspace),
+            resolved_root=workspace.resolve(),
+            timeout_s=10.0,
+        )
+    assert hang_err.cancelled is True
+
+
+async def test_bridge_lock_timeout_race_aclose_order_and_backend_headroom_serialization(
+    tmp_path: Path,
+) -> None:
+    """Lock timeout never leaks lock, aclose stops new delegates, and direct executes serialize."""
+    workspace = tmp_path / "repo"
+    workspace.mkdir()
+    cfg = _make_config(tmp_path)
+    memory = MemoryStore(data_dir=cfg.data_dir, config_dir=cfg.config_dir, root_dir=tmp_path)
+    safety = SafetyGate(memory)
+
+    class _NoopBackend:
+        async def execute(
+            self,
+            request: DelegationRequest,
+            *,
+            resolved_root: Path,
+            timeout_s: float,
+        ) -> Any:
+            from sushi.bridge.antigravity import BackendExecutionResult
+
+            return BackendExecutionResult(ok=True, exit_code=0, summary="ok", stdout_excerpt="ok")
+
+    bridge = AntigravityBridge(
+        config=cfg,
+        safety_gate=safety,
+        backend=_NoopBackend(),
+        git_runner=lambda _c: (0, "", ""),
+        lock_timeout_s=0.05,
+    )
+
+    # 1. Force same-tick lock acquisition race during timeout; lock must not remain wedged
+    await bridge._lock.acquire()
+    waiter = asyncio.create_task(
+        bridge.delegate(
+            DelegationRequest(prompt="Contend", workspace_root=workspace, verify=False)
+        )
+    )
+    await asyncio.sleep(0.06)
+    bridge._lock.release()
+    with pytest.raises(BridgeBusyError):
+        await waiter
+    assert bridge._lock.locked() is False
+
+    # 2. aclose() prevents new spawns cleanly
+    await bridge.aclose()
+    with pytest.raises(BridgeUnavailableError):
+        await bridge.delegate(
+            DelegationRequest(prompt="After close", workspace_root=workspace, verify=False)
+        )
+
+    # 3. Direct concurrent AgyCliBackend.execute() calls serialize headroom preflight
+    in_flight = 0
+    max_concurrent = 0
+
+    async def slow_exec(*_c: str, **_kw: Any) -> _FakeProcess:
+        nonlocal in_flight, max_concurrent
+        in_flight += 1
+        max_concurrent = max(max_concurrent, in_flight)
+        await asyncio.sleep(0.05)
+        in_flight -= 1
+        return _FakeProcess(stdout=b'{"type":"result","summary":"ok"}\n')
+
+    serial_backend = AgyCliBackend(
+        config=cfg,
+        which_fn=lambda _n: "/usr/bin/agy",
+        subprocess_exec=slow_exec,
+        rss_fn=lambda _pid: 100.0,
+    )
+    await asyncio.gather(
+        serial_backend.execute(
+            DelegationRequest(prompt="one", workspace_root=workspace),
+            resolved_root=workspace.resolve(),
+            timeout_s=5.0,
+        ),
+        serial_backend.execute(
+            DelegationRequest(prompt="two", workspace_root=workspace),
+            resolved_root=workspace.resolve(),
+            timeout_s=5.0,
+        ),
+    )
+    assert max_concurrent == 1
+
+    safety.close()
+    memory.close()

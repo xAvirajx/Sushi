@@ -83,6 +83,7 @@ class EvidenceBundle:
     file_hashes: dict[str, str] = field(default_factory=dict)
     screenshot_ref: str | None = None
     captured_at: str = ""
+    soft_denials: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)

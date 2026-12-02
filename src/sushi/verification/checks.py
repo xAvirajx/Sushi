@@ -136,6 +136,10 @@ def run_deterministic_checks(
             "actual": evidence.exit_code,
         }
 
+    if evidence.soft_denials:
+        failed.append("soft_denial_detected")
+        details["soft_denials"] = list(evidence.soft_denials)
+
     if spec.require_non_empty_output and not _has_non_empty_evidence(evidence, output_payload):
         failed.append("empty_output")
 
