@@ -22,9 +22,17 @@ from sushi.verification.models import (
     VerificationSpec,
     VerificationStatus,
 )
+from sushi.verification.pipeline import (
+    AttemptFeedback,
+    AttemptOutcome,
+    VerificationPipeline,
+    verify_and_repair,
+)
 
 __all__ = [
     "MAX_VERIFICATION_ATTEMPTS_CAP",
+    "AttemptFeedback",
+    "AttemptOutcome",
     "CriticUnavailableError",
     "CriticVerdict",
     "CrossModelCritic",
@@ -32,6 +40,7 @@ __all__ = [
     "EvidenceBundle",
     "VerificationCircuitOpenError",
     "VerificationError",
+    "VerificationPipeline",
     "VerificationResult",
     "VerificationSpec",
     "VerificationStatus",
@@ -42,4 +51,5 @@ __all__ = [
     "run_deterministic_checks",
     "sanitize_untrusted_text",
     "truncate_excerpt",
+    "verify_and_repair",
 ]

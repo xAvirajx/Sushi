@@ -29,7 +29,7 @@ from pydantic import BaseModel, ValidationError
 from starlette.datastructures import UploadFile as StarletteUploadFile
 
 from sushi.body.fast_path import FastPathError, FastPathRouter, OSHandlers
-from sushi.body.safety import SafetyError, SafetyGate
+from sushi.body.safety import SafetyError, SafetyGate, SafetyTier
 from sushi.core.config import (
     BannedModelError,
     SushiConfig,
@@ -37,7 +37,13 @@ from sushi.core.config import (
     validate_model_allowed,
 )
 from sushi.core.memory import ApprovalError, ApprovalRecord, MemoryStore
-from sushi.core.router import LLMRouter, MidStreamError, RouterExhaustedError, TaskProfile
+from sushi.core.router import (
+    ChatMessage,
+    LLMRouter,
+    MidStreamError,
+    RouterExhaustedError,
+    TaskProfile,
+)
 from sushi.relay.client import RelayClient
 from sushi.relay.middleware import OriginAuthMiddleware
 from sushi.relay.wake_drain import WakeDrainWorker
@@ -51,6 +57,12 @@ from sushi.server.auth import (
     sign_session_token,
     verify_app_secret,
     verify_session_token,
+)
+from sushi.verification import (
+    AttemptFeedback,
+    VerificationPipeline,
+    VerificationSpec,
+    capture_evidence,
 )
 
 logger = logging.getLogger(__name__)
@@ -82,6 +94,8 @@ class ChatPayload(BaseModel):
     text: str
     profile: str = "fast"
     idempotency_key: str | None = None
+    verify: bool = False
+    critical: bool = False
 
 
 def _approval_to_event(record: ApprovalRecord) -> dict[str, Any]:
@@ -155,6 +169,7 @@ def create_app(
     relay_client: RelayClient | None = None,
     safety_gate: SafetyGate | None = None,
     fast_path: FastPathRouter | None = None,
+    verification_pipeline: VerificationPipeline | None = None,
     wake_worker: Any | None = None,
     clock: Callable[[], float] | None = None,
 ) -> FastAPI:
@@ -204,6 +219,12 @@ def create_app(
     fast_path_router = fast_path or FastPathRouter(
         safety_gate=active_safety_gate,
         handlers=OSHandlers(workspace_dir=Path(config.data_dir) / "workspace"),
+    )
+    active_verification_pipeline = verification_pipeline or VerificationPipeline(
+        config=config,
+        memory=memory_store,
+        router=llm_router,
+        on_verification_failed=_broadcast,
     )
 
     active_relay_client: RelayClient | None = None
@@ -289,6 +310,7 @@ def create_app(
     app.state.wake_worker = active_wake_worker
     app.state.safety_gate = active_safety_gate
     app.state.fast_path = fast_path_router
+    app.state.verification_pipeline = active_verification_pipeline
     if config.mode == SushiMode.HYBRID:
         app.add_middleware(
             OriginAuthMiddleware,
@@ -319,6 +341,8 @@ def create_app(
         session_id: str,
         text: str,
         profile: TaskProfile,
+        verify: bool = False,
+        critical: bool = False,
     ) -> AsyncIterator[dict[str, Any]]:
         memory_store.add_message(session_id, "user", text)
         message_id = str(uuid.uuid4())
@@ -366,10 +390,12 @@ def create_app(
         )
         parts: list[str] = []
         last_provider = "unknown"
+        last_model = ""
         try:
             async for chunk in llm_router.stream(prompt_messages, profile=profile):
                 parts.append(chunk.delta)
                 last_provider = chunk.provider
+                last_model = chunk.model
                 yield {
                     "type": "assistant_chunk",
                     "message_id": message_id,
@@ -387,11 +413,84 @@ def create_app(
             return
 
         full_text = "".join(parts)
-        memory_store.add_message(session_id, "assistant", full_text)
+        if not verify:
+            memory_store.add_message(session_id, "assistant", full_text)
+            yield {
+                "type": "assistant_done",
+                "message_id": message_id,
+                "full_text": full_text,
+                "provider": last_provider,
+            }
+            return
+
+        latest_reply = full_text
+
+        async def _verify_action(attempt: int, feedback: AttemptFeedback | None) -> Any:
+            nonlocal latest_reply, last_provider, last_model
+            if attempt > 1 and feedback is not None:
+                repair_prompt = list(prompt_messages) + [
+                    ChatMessage(role="assistant", content=latest_reply),
+                    ChatMessage(
+                        role="user",
+                        content=(
+                            "Verification failed. Fix these discrepancies and retry: "
+                            f"{'; '.join(feedback.discrepancies)}. "
+                            f"Hint: {feedback.retry_hint}"
+                        ),
+                    ),
+                ]
+                try:
+                    repaired = await llm_router.complete(repair_prompt, profile=profile)
+                    latest_reply = repaired.text
+                    last_provider = repaired.provider
+                    last_model = repaired.model
+                except (RouterExhaustedError, BannedModelError) as exc:
+                    return capture_evidence(
+                        attempt=attempt,
+                        exit_code=1,
+                        stderr=str(exc),
+                    )
+            return capture_evidence(
+                attempt=attempt,
+                exit_code=0,
+                stdout=latest_reply,
+            )
+
+        spec = VerificationSpec(
+            task_id=message_id,
+            session_id=session_id,
+            goal=text,
+            safety_tier=SafetyTier.GREEN,
+            critical=critical,
+            generator_provider=last_provider,
+            generator_model=last_model,
+        )
+        v_res = await active_verification_pipeline.run(spec, _verify_action)
+        if not v_res.ok:
+            err_msg = (
+                f"Verification halted ({v_res.status.value}) after "
+                f"{v_res.attempts_used} attempt(s)."
+            )
+            memory_store.add_message(session_id, "assistant", err_msg)
+            yield {
+                "type": "error",
+                "code": "verification_failed",
+                "message": err_msg,
+                "details": {
+                    "message_id": message_id,
+                    "task_id": spec.task_id,
+                    "status": v_res.status.value,
+                    "attempts_used": v_res.attempts_used,
+                    "audit_id": v_res.audit_id,
+                },
+            }
+            return
+
+        memory_store.add_message(session_id, "assistant", latest_reply)
         yield {
             "type": "assistant_done",
             "message_id": message_id,
-            "full_text": full_text,
+            "full_text": latest_reply,
             "provider": last_provider,
         }
 
@@ -584,7 +683,11 @@ def create_app(
 
         async def event_stream() -> AsyncIterator[str]:
             async for ev in _stream_chat_turn(
-                session_id=session_id, text=text, profile=profile
+                session_id=session_id,
+                text=text,
+                profile=profile,
+                verify=payload.verify,
+                critical=payload.critical,
             ):
                 ev_type = ev["type"]
                 if ev_type == "assistant_chunk":
@@ -689,10 +792,21 @@ def create_app(
             for rec in memory_store.list_pending_approvals():
                 await _send_ws_json(websocket, _approval_to_event(rec))
 
-            async def _run_user_turn(sid: str, txt: str, prof: TaskProfile) -> None:
+            async def _run_user_turn(
+                sid: str,
+                txt: str,
+                prof: TaskProfile,
+                *,
+                verify: bool = False,
+                critical: bool = False,
+            ) -> None:
                 try:
                     async for ev in _stream_chat_turn(
-                        session_id=sid, text=txt, profile=prof
+                        session_id=sid,
+                        text=txt,
+                        profile=prof,
+                        verify=verify,
+                        critical=critical,
                     ):
                         await _send_ws_json(websocket, ev)
                 except (WebSocketDisconnect, RuntimeError):
@@ -759,8 +873,18 @@ def create_app(
                         )
                         continue
                     profile = _parse_profile(raw_profile)
+                    verify_flag = bool(msg.get("verify", False))
+                    critical_flag = bool(msg.get("critical", False))
                     # Run chat turn asynchronously so /ws stays free to receive approval_response
-                    turn_task = asyncio.create_task(_run_user_turn(session_id, text, profile))
+                    turn_task = asyncio.create_task(
+                        _run_user_turn(
+                            session_id,
+                            text,
+                            profile,
+                            verify=verify_flag,
+                            critical=critical_flag,
+                        )
+                    )
                     ws_tasks.add(turn_task)
                     turn_task.add_done_callback(ws_tasks.discard)
                     continue
