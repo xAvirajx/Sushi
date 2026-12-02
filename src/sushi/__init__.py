@@ -121,6 +121,26 @@ def _build_parser() -> argparse.ArgumentParser:
         default=".env",
         help="Path to .env configuration file (default: .env).",
     )
+
+    batch_parser = subparsers.add_parser(
+        "batch",
+        help="Run a bounded headless Antigravity batch (defaults to 1-target dry-run).",
+    )
+    batch_parser.add_argument(
+        "--manifest",
+        required=True,
+        help="Path to the JSON batch manifest file.",
+    )
+    batch_parser.add_argument(
+        "--confirm-batch",
+        action="store_true",
+        help="Execute all manifest targets sequentially after inspecting 1-target dry-run.",
+    )
+    batch_parser.add_argument(
+        "--env-file",
+        default=".env",
+        help="Path to .env configuration file (default: .env).",
+    )
     return parser
 
 
@@ -174,6 +194,21 @@ def main(argv: Sequence[str] | None = None) -> int:
             min_gap_ms=cfg.clap_min_gap_ms,
             max_gap_ms=cfg.clap_max_gap_ms,
             cooldown_s=cfg.clap_cooldown_s,
+        )
+
+    if args.command == "batch":
+        import asyncio
+        from pathlib import Path
+
+        from sushi.bridge import batch as batch_mod
+
+        cfg = load_config(env_file=args.env_file)
+        return asyncio.run(
+            batch_mod.run_batch_cli(
+                Path(args.manifest),
+                config=cfg,
+                confirm_batch=bool(args.confirm_batch),
+            )
         )
 
     parser.print_help()

@@ -32,6 +32,7 @@ chroma_db/
 data/
 logs/
 *.log
+.sushi/
 
 # Heavy temporary graph caches (keep curated docs/codebase-map/ outputs light)
 graphify-out/

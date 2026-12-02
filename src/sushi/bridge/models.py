@@ -78,6 +78,21 @@ class BridgeAuthError(BridgeError):
         super().__init__("BRIDGE_AUTH_REQUIRED", message)
 
 
+class BatchSoftDenialError(BridgeError):
+    """Raised when headless batch execution hits a soft-denial on stdout or stderr."""
+
+    def __init__(self, message: str, *, soft_denials: tuple[str, ...] = ()) -> None:
+        self.soft_denials = soft_denials
+        super().__init__("BATCH_SOFT_DENIAL", message)
+
+
+class BatchMaxRetriesError(BridgeError):
+    """Raised when a batch target exhausts the 3-attempt `--conversation` retry cap."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__("BATCH_MAX_RETRIES_EXCEEDED", message)
+
+
 @dataclass(frozen=True, slots=True)
 class BridgeEvent:
     """Single parsed stream-json event emitted by the Antigravity CLI."""
@@ -137,3 +152,61 @@ class DelegationResult:
     token_usage: TokenUsage | None = None
     isolated_dirty_paths: tuple[str, ...] = ()
     verification: VerificationResult | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class BatchTarget:
+    """Validated target entry inside a headless batch manifest."""
+
+    id: str
+    prompt_template: str
+    target_paths: tuple[str, ...]
+    verify_cmd: tuple[str, ...]
+    json_schema_path: str
+    mode: DelegationMode
+
+
+@dataclass(frozen=True, slots=True)
+class BatchManifest:
+    """Validated headless batch manifest contract."""
+
+    batch_id: str
+    targets: tuple[BatchTarget, ...]
+    base_ref: str = "HEAD"
+    max_targets: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class BatchTargetOutcome:
+    """Structured per-target outcome emitted by `BatchRunner`."""
+
+    target_id: str
+    ok: bool
+    attempts_used: int
+    exit_code: int
+    conversation_id: str | None = None
+    error_code: str | None = None
+    soft_denials: tuple[str, ...] = ()
+    stderr_tail: str = ""
+    discrepancies: tuple[str, ...] = ()
+    landed_commit: str | None = None
+    diff_stat: str = ""
+    summary: str = ""
+    worktree_path: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class BatchRunReport:
+    """Aggregate report returned by `BatchRunner.run()`."""
+
+    batch_id: str
+    batch_branch: str
+    dry_run: bool
+    total_targets: int
+    attempted_targets: int
+    succeeded: int
+    failed: int
+    halted_early: bool = False
+    halt_reason: str | None = None
+    failures_log_path: str | None = None
+    outcomes: tuple[BatchTargetOutcome, ...] = ()

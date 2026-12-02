@@ -1,0 +1,80 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Project Sushi Headless Batch Manifest",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["batch_id", "targets"],
+  "properties": {
+    "batch_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "pattern": "^[A-Za-z0-9._-]+$"
+    },
+    "base_ref": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "max_targets": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 100
+    },
+    "targets": {
+      "type": "array",
+      "minLength": 1,
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "prompt_template",
+          "target_paths",
+          "verify_cmd",
+          "json_schema_path",
+          "mode"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64,
+            "pattern": "^[A-Za-z0-9._-]+$"
+          },
+          "prompt_template": {
+            "type": "string",
+            "minLength": 1
+          },
+          "target_paths": {
+            "type": "array",
+            "minLength": 1,
+            "minItems": 1,
+            "items": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "verify_cmd": {
+            "type": "array",
+            "minLength": 1,
+            "minItems": 1,
+            "items": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "json_schema_path": {
+            "type": "string",
+            "minLength": 1
+          },
+          "mode": {
+            "type": "string",
+            "enum": ["plan", "accept-edits"]
+          }
+        }
+      }
+    }
+  }
+}

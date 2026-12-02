@@ -215,6 +215,9 @@ class SushiConfig:
     agy_model: str = ""
     agy_sandbox: bool = True
 
+    # Phase 5 Headless Batch Pipeline
+    batch_timeout_s: float = 900.0
+
     @property
     def watchdog_soft_mb(self) -> int:
         """Canonical Phase 2 alias for target_ram_mb."""
@@ -291,6 +294,8 @@ class SushiConfig:
             )
         if self.agy_model.strip():
             validate_model_allowed(self.agy_model)
+        if not math.isfinite(self.batch_timeout_s) or self.batch_timeout_s <= 0.0:
+            raise ConfigError("SUSHI_BATCH_TIMEOUT_S must be a finite positive number.")
         if self.voice_backend.strip().lower() not in {"wispr", "groq", "handy"}:
             raise ConfigError(
                 f"Invalid VOICE_BACKEND='{self.voice_backend}'. "
@@ -527,6 +532,10 @@ def load_config(
         agy_sandbox=_parse_bool(
             get("SUSHI_AGY_SANDBOX", "true"),
             field_name="SUSHI_AGY_SANDBOX",
+        ),
+        batch_timeout_s=_parse_float(
+            get("SUSHI_BATCH_TIMEOUT_S", "900.0"),
+            field_name="SUSHI_BATCH_TIMEOUT_S",
         ),
     )
     cfg.validate()
