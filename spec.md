@@ -152,7 +152,7 @@ Project Sushi is a forever-free, open-source portable personal AI agent combinin
 
 ---
 
-## Phase 4 — Security Hardening Audit, BYO Linux Split Bundle, 72h Soak & Post-Core Polish (`IN PROGRESS — SPEC LOCKED`)
+## Phase 4 — Security Hardening Audit, BYO Linux Split Bundle, 72h Soak & Post-Core Polish (`COMPLETE`)
 
 ### Functional Requirements
 1. **End-to-End Security Hardening (`docs/adr/008-phase4-security-soak-and-polish.md`):**
@@ -177,3 +177,30 @@ Project Sushi is a forever-free, open-source portable personal AI agent combinin
 ### Acceptance Gate (`scripts/verify_phase4.py`)
 - Default offline gate passes with `NO_PROXY=127.0.0.1,localhost`, `trust_env=False`, `uv run pytest` (`>= 85%` coverage), `uv run ruff check .`, `uv run mypy src` (`--strict`), zero `torch`/`torchaudio`, `< 50 ms` fast-path p99, live RSS `<= 384 MB`, adversarial security suite, and accelerated soak thresholds (`RSS <= 384 MB` steady / `< 500 MB` peak, slope `<= 0.5 MB/hr` or `<= 2.0 MB` accelerated, `WAL <= 8 MB` post-checkpoint, tasks/handles delta `<= +2`, event-loop lag `< 250 ms`, `100%` watchdog chaos recovery).
 - Optional `--live-soak <minutes>` and `--browser-e2e` flags execute live telemetry and Playwright Red-card E2E flows.
+
+---
+
+## Phase 5 — Headless Batch Pipeline, Hygiene Cadence, `AgySdkBackend` Gate & `v1.0.0` Polish (`SPEC LOCKED`)
+
+### Functional Requirements
+1. **Bounded Headless Batch Pipeline (`uv run sushi batch`, [ADR 009](docs/adr/009-headless-batch-pipeline-and-hygiene.md)):**
+   - **Manifest & Target Schema (`prompts/batch_manifest.schema.json`):** Pure JSON manifest with `batch_id`, optional `base_ref`, `max_targets`, and `targets[]` where each target defines `{id, prompt_template, target_paths, verify_cmd, json_schema_path, mode}` (`mode` restricted to `"plan" | "accept-edits"`, never `"auto"`).
+   - **Mandatory 1-Target Dry-Run Gate:** Running `uv run sushi batch --manifest <path>` runs Target 0 only inside an isolated worktree, prints redacted JSON summary + `stderr` + verification output + diff, and exits unless `--confirm-batch` is passed.
+   - **Security, Timeout & Soft-Denial Guardrails:** Reuses `AgyCliBackend` (`SUSHI_AGY_AUTH_MODE=api_key` mandatory `GEMINI_API_KEY`, `shell=False`, `scrub_child_env()`, `--sandbox`, pinned `--model`, `--print-timeout 15m` / `SUSHI_BATCH_TIMEOUT_S=900`, `--output-format json|stream-json --json-schema`, never `--dangerously-skip-permissions`), 64 KiB `StreamReader` + 4 MiB OOM cap, concurrent `stderr` soft-denial detection (`BATCH_SOFT_DENIAL` even on exit `0`), allowlisted `verify_cmd` prefixes (`uv run pytest|ruff|mypy`, `uv run python scripts/verify_*`, `npx vitest run`, `shell=False`), protected-path & manifest self-edit block, and fail-closed rejection of `RED`-tier targets.
+   - **Worktree Isolation & Strike-3 Escalation:** Isolates each target in `.sushi/worktrees/<batch-id>/<target-slug>`; passing targets land sequentially onto `batch/<batch-id>` (never `main`) and remove the temp worktree. Failures retry up to 3 attempts via `--conversation <id>`; Strike 3 (`BATCH_MAX_RETRIES_EXCEEDED`) removes the worktree (`git worktree remove --force`), logs a redacted JSONL record (`{batch_id, target_id, conversation_id, attempt, exit_code, error_code, soft_denials, stderr_tail, discrepancies, timestamp}`) to `.sushi/batch_logs/<batch-id>/failures.jsonl`, and advances (halting early on 3 consecutive infra/auth failures).
+2. **Daily `/schedule` Hygiene, Weekly `/retro` & Budget Enforcement:**
+   - Tool-agnostic single-sentence templates in `prompts/hygiene/*.md` & `prompts/batch/*.md` target `hygiene/<date>-<task>` PR-only branches (never `main`, never removing non-`.sushi/worktrees/` directories).
+   - `scripts/audit_harness_budget.py` enforces `<60`-line `AGENTS.md` + `CLAUDE.md` parity, `<20,000`-token customization budget, stale `.sushi/worktrees/` checks, and `lessons.md` `<= 200` lines / `<= 25 KB` (with older resolved entries archived to `docs/lessons_archive.md`).
+3. **Optional `AgySdkBackend` (`google-antigravity>=0.1.24`) Benchmark Gate:**
+   - Declared strictly under `[project.optional-dependencies] agy-sdk`; selected via `SUSHI_AGY_BACKEND=cli|sdk` (default `cli`; `sdk` raises `BridgeUnavailableError` if uninstalled).
+   - Enforces `SUSHI_AGY_AUTH_MODE=api_key`, `save_dir`, and Sushi's `validate_workspace_paths()` + `SafetyGate` inside `@hooks.pre_tool_call_decide`.
+   - `scripts/benchmark_agy_sdk.py` enforces `<= 384 MB` live RSS (`500 MB` watchdog cap) and justified idle delta vs `AgyCliBackend` (`0 MB` idle); failure raises `SDK_RSS_GATE_FAILED` and locks `AgyCliBackend` as default.
+4. **`v1.0.0` Open-Source Polish & `AgentShield` Audit (`scripts/agentshield_audit.py`):**
+   - Pure stdlib audit verifying zero leaked secrets in tracked files, `shell=False` AST compliance, hook/permission/budget parity, MIT `LICENSE`, `README.md` v1.0.0 alignment, and `pyproject.toml` `version = "1.0.0"` on Gate 6 closure.
+
+### Explicit Non-Goals (Deferred Post-v1.0)
+- `agy remote-control` mobile steering wrapper, live Amazon Ergo 3-way eval script, extra `SUSHI_MODE=split` cross-host body bridge beyond `deploy/byo-linux/`, and a separate `ClaudeCliBackend` adapter.
+
+### Acceptance Gate (`scripts/verify_phase5.py`)
+- Preserves all core invariants (`<= 384 MB` live RSS / `500 MB` hard cap, `< 50 ms` fast-path p99, zero `torch`/`torchaudio`, `shell=False`, fail-closed `SafetyGate`, `₹0` local default).
+- Passes `NO_PROXY=127.0.0.1,localhost uv run pytest` (`>= 85%` coverage), `uv run ruff check .`, `uv run mypy src` (`--strict`), `uv run python scripts/audit_harness_budget.py`, `uv run python scripts/agentshield_audit.py`, and offline `AgySdkBackend` unit/gate checks (plus optional `--live-sdk-bench`).

@@ -418,3 +418,29 @@ Per [ADR 008](docs/adr/008-phase4-security-soak-and-polish.md), Phase 4 hardens 
 - **Config-Driven Mic Calibration (`config.py`, `clap_vad.py`):** Exposes `SUSHI_MIC_DEVICE` and `SUSHI_CLAP_*` (`PEAK_MIN=0.08`, `RMS_RATIO=5.0`, `MAX_DURATION_MS=140.0`, `MIN_GAP_MS=150.0`, `MAX_GAP_MS=750.0`, `COOLDOWN_S=2.0`), probes native `default_samplerate` cleanly with `resolved_device` before fallbacks (`np.interp`), keeps `VoiceWakeWorker` alive with backoff re-probing on mic loss, and emits `.env` recommendations in `sushi mic-test`.
 - **Minimal BYO Linux Split Bundle (`deploy/byo-linux/`):** `sushi.service` (`MemoryMax=500M`, `Restart=on-failure`) + concise `README.md` for `SUSHI_MODE=split`.
 - **Phase 4 Gate (`scripts/verify_phase4.py`):** Offline default checks (`NO_PROXY=127.0.0.1,localhost`, `trust_env=False`, `>= 85%` coverage, `ruff`, `mypy --strict`, zero `torch`, `< 50 ms` p99, live RSS `<= 384 MB`, adversarial security suite, accelerated soak) + optional `--live-soak` / `--browser-e2e`.
+
+---
+
+## 12. Phase 5 Headless Batch Pipeline, Hygiene, `AgySdkBackend` Gate & `AgentShield` Contracts
+
+Per [ADR 009](docs/adr/009-headless-batch-pipeline-and-hygiene.md) and the Phase 5 addendum in [ADR 007](docs/adr/007-verification-loop-and-antigravity-bridge.md), Phase 5 closes the final milestone with bounded batch automation, automated harness/lessons budget hygiene, an empirically gated optional SDK benchmark, and `v1.0.0` release verification.
+
+### Bounded Headless Batch Pipeline (`src/sushi/bridge/batch.py`, `uv run sushi batch`)
+- **Target Contract (`prompts/batch_manifest.schema.json`):**
+  - Manifest JSON: `{"batch_id": str, "base_ref": str, "max_targets": int, "targets": [{"id": str, "prompt_template": str, "target_paths": list[str], "verify_cmd": list[str], "json_schema_path": str, "mode": "plan"|"accept-edits"}]}`.
+  - `verify_cmd` is validated against an allowlisted test/lint runner prefix (`uv run pytest`, `uv run ruff`, `uv run mypy`, `uv run python scripts/verify_*`, `npx vitest run`), executed with `shell=False` and `scrub_child_env()`.
+  - Protected paths (`.env*`, `.git/`, `config/`, `skills/`, `.agents/`, `.claude/`, manifest path) are hard-blocked inside batch worktrees; unattended `RED`-tier targets fail closed.
+- **Execution & 3-Strike Worktree Loop:**
+  - Defaults to **1-target dry-run** (`--dry-run`) on Target 0; full execution requires `--confirm-batch`.
+  - Runs each target inside `.sushi/worktrees/<batch-id>/<target-slug>` via `AgyCliBackend` (`SUSHI_AGY_AUTH_MODE=api_key`, `--sandbox`, pinned `--model`, `--print-timeout 15m` / `SUSHI_BATCH_TIMEOUT_S=900`, `--output-format json|stream-json --json-schema`).
+  - Passing targets land sequentially on `batch/<batch-id>` (never `main`) and remove the temporary worktree. Failures retry up to 3 attempts via `--conversation <id>`; Strike 3 removes the worktree, appends a secret-redacted record to `.sushi/batch_logs/<batch-id>/failures.jsonl` (`batch_id`, `target_id`, `conversation_id`, `attempt`, `exit_code`, `error_code`, `soft_denials`, `stderr_tail`, `discrepancies`, `timestamp`), and advances (halting early on 3 consecutive infra/auth failures).
+- **Phase 5 Typed Error Codes:**
+  - `BatchSoftDenialError` (`BATCH_SOFT_DENIAL` — exit-code-`0` or structured soft-denial caught in `stderr`/stream events during batch execution)
+  - `BatchMaxRetriesError` (`BATCH_MAX_RETRIES_EXCEEDED` — Strike-3 circuit breaker reached after `--conversation <id>` retries; triggers worktree removal + `failures.jsonl` append)
+  - `SdkRssGateError` (`SDK_RSS_GATE_FAILED` — `AgySdkBackend` exceeded `<= 384 MB` live RSS or failed idle-delta justification; locks `AgyCliBackend` as default)
+
+### Hygiene Cadence, `AgySdkBackend` Gate & `v1.0.0` `AgentShield` Audit
+- **Hygiene & Budget (`prompts/hygiene/*.md`, `scripts/audit_harness_budget.py`):** Daily `/schedule` cleanup and weekly `/retro` ablation prompts strictly use `hygiene/<date>-<task>` PR branches (never `main`). `audit_harness_budget.py` enforces `<60`-line `AGENTS.md` + `CLAUDE.md` parity, `<20,000`-token budget, stale `.sushi/worktrees/` detection, and `lessons.md` `<= 200` lines / `<= 25 KB` (with older resolved entries archived to `docs/lessons_archive.md`).
+- **`AgySdkBackend` (`src/sushi/bridge/sdk_backend.py`, `scripts/benchmark_agy_sdk.py`):** Optional `[project.optional-dependencies] agy-sdk` (`google-antigravity>=0.1.24`), selected by `SUSHI_AGY_BACKEND=cli|sdk` (default `cli`). Wraps `LocalAgentConfig(api_key=..., save_dir=...)` with Sushi's `validate_workspace_paths()` + `SafetyGate` inside `@hooks.pre_tool_call_decide`. Locked out automatically on `SDK_RSS_GATE_FAILED`.
+- **`AgentShield` & `v1.0.0` Gate (`scripts/agentshield_audit.py`, `scripts/verify_phase5.py`):** Zero-dependency AST/secret/tracked-file/hook/budget check + MIT `LICENSE` + `README.md` v1.0.0 alignment + `pyproject.toml` `version = "1.0.0"` on Gate 6 closure.
+- **Phase 5 Environment Variables (`.env.example`):** `SUSHI_AGY_BACKEND=cli`, `SUSHI_BATCH_TIMEOUT_S=900`.
