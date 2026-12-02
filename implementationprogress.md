@@ -1,7 +1,7 @@
 # Project Sushi (`sushi`) — Implementation Progress
 
-**Current Active Phase:** Phase 3 — Generalized 4-Stage Verification Loop & Antigravity Bridge (`[ ]` In Progress — Gate 4A Complete)
-**Next Action (`NEXT`):** `Phase 3 — Gate 4B (Chat 3, Slices 4–6): Antigravity Bridge (bridge/models.py, bridge/safety_guard.py, bridge/antigravity.py, Slice 4–6 TDD, scripts/verify_phase3.py & Graphify refresh)`
+**Current Active Phase:** Phase 3 — Generalized 4-Stage Verification Loop & Antigravity Bridge (`[ ]` In Progress — Gate 4A & 4B Complete)
+**Next Action (`NEXT`):** `Phase 3 — Gate 5 (Adversarial Code Review) in a fresh chat`
 
 ---
 
@@ -68,9 +68,12 @@
   - Slice 1 (`821daac`): `config.py` Phase 3 fields (`agy_bin`, `agy_timeout_s`, `agy_min_free_mb`, `max_verification_attempts` `1..3`), `memory.py` SQLite `verification_runs` audit table (`record_verification_run()`, `list_verification_runs()`), `verification/models.py`, `verification/evidence.py` (bounded truncation, SHA-256 hashes, nonce-delimited `<untrusted_evidence>` XML sandbox)
   - Slice 2 (`6425936`): `verification/checks.py` (Stage 2 deterministic exit-code, non-empty, path, JSON schema, and banned-model checks), `verification/critic.py` (Stage 3 strict non-Gemini `TaskProfile.CRITIC`, cross-provider self-grading guard, fail-closed `CriticVerdict` JSON parser & `RouterExhaustedError` handling)
   - Slice 3 (`8c654db`): `verification/pipeline.py` (Stage 4 bounded repair for `GREEN`/`YELLOW`, `RED` Attempt 1 zero-retry halt, 3-attempt circuit breaker, SQLite audit + WS `verification_failed` + selective `ntfy` Priority 5 escalation) and selective `server/app.py` integration preserving `< 50 ms` fast-path bypass
-- [ ] Gate 4B (Chat 3: Slices 4–6) — `src/sushi/bridge/` (`models.py`, `safety_guard.py`, `antigravity.py`), `scripts/verify_phase3.py` & Graphify refresh
+- [x] Gate 4B (Chat 3: Slices 4–6) — Antigravity Bridge & Phase 3 E2E Verification complete (`167 passed`, `86.81%` total coverage across `verification`/`bridge`/`core`/`server`/`body`/`voice`, `ruff` + `mypy --strict` clean, `0.825 ms` fast-path p99 `< 50 ms`, `65.35 MB` live RSS `<= 384 MB`):
+  - Slice 4 (`2577ec4`): `src/sushi/bridge/{__init__,models,safety_guard}.py` + `tests/test_antigravity_safety_guard.py` (`DelegationMode`, `DelegationRequest`/`DelegationResult`, structured errors, workspace jail & symlink escape check, protected-path denylist, `git status --porcelain` dirty-tree guard, forbidden `--mode auto`/`--dangerously-skip-permissions` block)
+  - Slice 5 (`673580a`): `src/sushi/bridge/antigravity.py` + `tests/test_antigravity_bridge.py` (`AntigravityBackend`/`Transport` Protocol, `AgyCliBackend` `shell=False`, `ANTIGRAVITY_CLI_PATH`/`SUSHI_AGY_BIN` resolution, RSS headroom preflight, single-flight `asyncio.Lock`, timeout/`CancelledError` `kill_proc_tree` cleanup, `SafetyGate` `min_tier` enforcement, `VerificationPipeline` & `server/app.py` `app.state.antigravity_bridge` wiring, `.env.example` doc)
+  - Slice 6 (`9a64548`): `scripts/verify_phase3.py` + `tests/test_phase3_verification.py` (offline + `--live` Phase 3 verification gate covering coverage, `ruff`, `mypy --strict`, zero `torch`, `< 50 ms` fast-path p99, adversarial critic/circuit-breaker checks, bridge safety/cleanup, and live server RSS)
 - [ ] Gate 5 (ACR) & Gate 6 (Closure) — Adversarial audit, `< 50 ms` fast-path non-regression, `<= 384 MB` RSS verification, and atomic commit on `main`
-- [x] **NEXT:** `Phase 3 — Gate 4B (Chat 3, Slices 4–6): Antigravity Bridge (Slices 4–6) & Phase 3 E2E Verification`
+- [x] **NEXT:** `Phase 3 — Gate 5 (Adversarial Code Review)`
 
 ---
 

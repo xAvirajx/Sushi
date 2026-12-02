@@ -68,17 +68,17 @@
 **Dependencies:** `body/safety.py`, `core/config.py`.
 **New Deps:** None.
 
-- [ ] **T4.1 (TDD Tests):** Create `tests/test_antigravity_safety_guard.py` covering:
+- [x] **T4.1 (TDD Tests):** Create `tests/test_antigravity_safety_guard.py` covering:
   - Path resolution rejects `..` traversal, symlinks/paths escaping `workspace_root`, and absolute outside-jail targets (`BridgeSafetyError`).
   - `DelegationMode.PLAN` (`--mode plan --sandbox`) inside workspace classifies as `SafetyTier.GREEN`.
   - `DelegationMode.ACCEPT_EDITS` on clean git workspace paths classifies as `SafetyTier.YELLOW`.
   - Protected paths (`.env`, `.env.local`, `.git/`, `skills/`, `config/`, `data/`) or `git status --porcelain` dirty/untracked overlap with `target_paths` escalate to `SafetyTier.RED` (`skills.write_approval=True` & `memory.write_approval=True` enforced via `SafetyGate`, `120s` fail-closed approval).
   - Any request attempting shell/auto flags (`--mode auto`, `--dangerously-skip-permissions`) is blocked or forced `RED`.
-- [ ] **T4.2 (Bridge Models & Safety Guard Implementation):**
+- [x] **T4.2 (Bridge Models & Safety Guard Implementation):**
   - Create `src/sushi/bridge/__init__.py`.
   - Implement `src/sushi/bridge/models.py` (`DelegationMode`, `DelegationRequest`, `DelegationResult`, `BridgeUnavailableError`, `BridgeBusyError`, `BridgeMemoryBudgetError`, `BridgeSafetyError`, `BridgeTimeoutError`).
   - Implement `src/sushi/bridge/safety_guard.py` (`PROTECTED_PATH_PREFIXES`, `validate_workspace_paths()`, `inspect_git_state()`, `classify_delegation_tier()`).
-- [ ] **T4.3 (Slice 4 Gate):** Run `uv run pytest tests/test_antigravity_safety_guard.py`, `uv run ruff check`, `uv run mypy src`.
+- [x] **T4.3 (Slice 4 Gate):** Run `uv run pytest tests/test_antigravity_safety_guard.py`, `uv run ruff check`, `uv run mypy src`.
 
 ---
 
@@ -86,16 +86,16 @@
 **Dependencies:** Slice 3 (`VerificationPipeline`), Slice 4 (`safety_guard.py`), `body/watchdog.py` (`process_tree_rss_mb`, `kill_proc_tree`).
 **New Deps:** None.
 
-- [ ] **T5.1 (TDD Tests):** Create `tests/test_antigravity_bridge.py` (100% mocked subprocess/backend, cross-platform Linux + Windows) covering:
+- [x] **T5.1 (TDD Tests):** Create `tests/test_antigravity_bridge.py` (100% mocked subprocess/backend, cross-platform Linux + Windows) covering:
   - `AgyCliBackend` invokes `[agy_bin, "-p", prompt, "--output-format", "stream-json", "--sandbox", "--mode", mode, "--add-dir", str(workspace_root), "--print-timeout", ...]` with `shell=False` and **never** passes `--dangerously-skip-permissions`.
   - Streams NDJSON `init` / `step_update` / `result` events cleanly, captures `pre_git_status` + `post_git_diff_stat`, and hands off to `VerificationPipeline` when `verify=True`.
   - Missing `agy` binary (`safe_which` returns `None`) raises `BridgeUnavailableError` cleanly without crashing app startup.
   - **RSS Headroom Preflight:** When mocked `process_tree_rss_mb()` leaves `< agy_min_free_mb` (`150 MB`) under `max_ram_mb` (`500 MB`), raises `BridgeMemoryBudgetError` without spawning `agy`.
   - **Single-Flight Lock & Cancellation/Timeout Cleanup:** Concurrent calls respect `asyncio.Lock` (`BridgeBusyError` on timeout); subprocess timeout or `asyncio.CancelledError` guarantees `kill_proc_tree(pid)` cleanup in `try/finally`.
-- [ ] **T5.2 (Antigravity Bridge Implementation & Server Wiring):**
+- [x] **T5.2 (Antigravity Bridge Implementation & Server Wiring):**
   - Implement `src/sushi/bridge/antigravity.py` (`AntigravityBackend` Protocol, `AgyCliBackend`, `AntigravityBridge`).
   - Wire optional `AntigravityBridge` onto `app.state.antigravity_bridge` in `src/sushi/server/app.py` (zero idle RAM).
-- [ ] **T5.3 (Slice 5 Gate):** Run `uv run pytest tests/test_antigravity_bridge.py`, `uv run ruff check`, `uv run mypy src`.
+- [x] **T5.3 (Slice 5 Gate):** Run `uv run pytest tests/test_antigravity_bridge.py`, `uv run ruff check`, `uv run mypy src`.
 
 ---
 
@@ -103,10 +103,10 @@
 **Dependencies:** Slices 1–5 complete.
 **New Deps:** None.
 
-- [ ] **T6.1 (Automated Phase 3 Verification Script & Tests):** Create `scripts/verify_phase3.py` and `tests/test_phase3_verification.py` verifying:
+- [x] **T6.1 (Automated Phase 3 Verification Script & Tests):** Create `scripts/verify_phase3.py` and `tests/test_phase3_verification.py` verifying:
   - Full `uv run pytest` (`>= 85%` coverage across `sushi.verification`, `sushi.bridge`, `sushi.core`, `sushi.server`, `sushi.body`, `sushi.voice`).
   - `uv run ruff check .` + `uv run mypy src` (`--strict`) clean.
   - Fast-path `1,000`-query benchmark remains **p99 `< 50 ms`** with verification enabled.
   - Adversarial suite: fabricated success rejection, prompt-injection neutralization, `RouterExhaustedError` fail-closed critic, Attempt 3 circuit breaker, `RED` Attempt 1 halt, and workspace-jail/protected-path/process-tree cleanup checks.
   - Live server RSS check `<= 384 MB` (hard fail `> 500 MB`), plus optional `--live` flag for real Gemini/Groq critic & `agy` smoke test.
-- [ ] **T6.2 (End-of-Phase Protocol):** Run `uv run python scripts/verify_phase3.py`, refresh Graphify (`python scripts/update_graph.py`), update `implementationprogress.md` and `lessons.md`, verify zero secrets/bloat in `git status`, and commit atomically on `main`.
+- [x] **T6.2 (End-of-Phase Protocol):** Run `uv run python scripts/verify_phase3.py`, refresh Graphify (`python scripts/update_graph.py`), update `implementationprogress.md` and `lessons.md`, verify zero secrets/bloat in `git status`, and commit atomically on `main`.

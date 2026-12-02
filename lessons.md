@@ -130,3 +130,10 @@ Do **NOT** configure, fallback to, or test against any of these retired/deprecat
 ## 12. Phase 3 Gate 4A (4-Stage Cross-Model Verification Loop)
 
 - **Loopback `httpx.Client` Under Sandbox `HTTP_PROXY`:** When `http_proxy`/`https_proxy` is set in the shell environment without `no_proxy=127.0.0.1,localhost`, `httpx.Client` routes local `127.0.0.1` health checks in `scripts/verify_phase2.py` through the proxy (`400 Direct IP access is not allowed`). Always set `NO_PROXY=127.0.0.1,localhost` when running loopback integration scripts behind a proxy, and use `MockTransport` or `trust_env=False` in new loopback test clients.
+
+---
+
+## 13. Phase 3 Gate 4B (Antigravity CLI Bridge & Verification Gate)
+
+- **Porcelain Status Leading Space Preservation:** Calling `.strip()` on the full `git status --porcelain` string eats the leading space on line 1 (e.g., `" M file.py"` → `"M file.py"`), corrupting `line[3:]` path slicing. Always split lines first (`splitlines()`) without stripping the overall output.
+- **Symlink Tests on Windows Without Developer Mode:** `os.symlink()` raises `OSError` for unprivileged Windows users; keep traversal/outside-path assertions in an always-run test and test symlink escape cleanly with an `OSError` fallback mock on `Path.resolve` so security assertions never skip silently on Windows.
