@@ -1,7 +1,7 @@
 # Project Sushi (`sushi`) — Implementation Progress
 
-**Current Active Phase:** Phase 3 — Generalized 4-Stage Verification Loop & Antigravity Bridge (`[x]` 100% Complete — Gates 0–6 + Late-2026 Antigravity Hardening)
-**Next Action (`NEXT`):** `Wave 3: Phase 1 & Phase 2 Retrofit (prompt-cache prefix separation, SOUL.md ablation, opt-in credit-guarded Amazon Ergo router tier, file-backed browser snapshots, deferred tool discovery, and Red-tier file-delete routing)`
+**Current Active Phase:** Wave 3 — Phase 1A/1B & Phase 2 Retrofit (`[x]` Complete)
+**Next Action (`NEXT`):** `Phase 4 — Hardening, BYO Linux Split Bundle & 72h Soak Test`
 
 ---
 
@@ -75,7 +75,17 @@
   - Slice 6 (`9a64548`): `scripts/verify_phase3.py` + `tests/test_phase3_verification.py` (offline + `--live` Phase 3 verification gate covering coverage, `ruff`, `mypy --strict`, zero `torch`, `< 50 ms` fast-path p99, adversarial critic/circuit-breaker checks, bridge safety/cleanup, and live server RSS)
 - [x] Gate 5 (ACR) — Hardened `bridge/antigravity.py` & `safety_guard.py` (`a94df9a`: `agy` resolution, flag hygiene, path jail, OOM bounds), `verification/` (`cc0c583`: strict cross-provider critic, nonce evidence fence, verify flow), and `verify_phase2.py`/tests (`2270f0c`: loopback `trust_env=False` proxy bypass, test race & client cleanup); Graphify map refreshed (`6c6036d`).
 - [x] Gate 6 (Closure) — Final baseline verified (`222 passed in 39.60s`, `87.02%` coverage, `0.063 ms` p50 / `0.614 ms` p99 fast-path `< 50 ms`, `65.52 MB` live RSS `<= 384 MB`, `ruff` + `mypy --strict` + `audit_harness_budget.py` clean), `implementationprogress.md` & `lessons.md` updated, Graphify map refreshed, and atomic handoff committed on `main`.
-- [x] **NEXT:** `Wave 3: Phase 1 & Phase 2 Retrofit (prompt-cache prefix separation, SOUL.md ablation, opt-in credit-guarded Amazon Ergo router tier, file-backed browser snapshots, deferred tool discovery, and Red-tier file-delete routing)`
+
+---
+
+## Wave 3 — Phase 1A/1B & Phase 2 Retrofit (`[x]` Complete)
+- [x] Slice 1 (`6b5d47c`) — Byte-identical prompt-cache static prefix (`MemoryStore.build_static_prefix()` + trailing `<dynamic_context>`) and `SOUL.md` / `_CRITIC_SYSTEM_PROMPT` ablation without CoT bloat.
+- [x] Slice 2 (`8b653e0`) — Opt-in credit-guarded Amazon Ergo (`global.amazon.ergo-1.0`) tier in `config.py`, `router.py`, and `.env.example` (disabled by default for ₹0 mode, configurable Bedrock region, `reasoning.effort="low"`, `<= 32768` token cap, `supports_vision=False` / `supports_audio=False`, and `SUSHI_BEDROCK_DAILY_USD_CAP` fallback).
+- [x] Slice 3 (`b9497da`) — Bounded context compaction (`compact_tool_output()`, `compact_retry_traces()`) and evidence-gated, deduplicated SQLite WAL+FTS5 compiled knowledge tier (`knowledge_notes` / `knowledge_notes_fts`, capped at `500` notes).
+- [x] Slice 4 (`d5f68b0`) — File-backed bounded browser DOM snapshots (`BrowserHarness.dom_snapshot()` with temp artifact cleanup) and keyword-searchable deferred tool discovery (`get_baseline_tools()`, `discover_tools()`, `CuaMcpBridge.discover_tools()` favoring read-only tools).
+- [x] Slice 5 (`a8f476a`) — `SafetyGate` reversibility audit (`is_reversible_action()`), `PROTECTED_PATH_PREFIXES` pre-mutation guard, and natural workspace file-delete phrasing routed through `FastPathRouter` + `SafetyGate(SafetyTier.RED)` in `/ws` & `app.py`.
+- [x] Slice 6 — Verified (`235 passed in 33.62s`, `87.03%` coverage `>= 85%`, `ruff` + `mypy --strict` clean, `verify_phase2.py --skip-suite` `p99=0.309 ms` / `118.18 MB` RSS, `verify_phase3.py --live` `p99=0.343 ms` / `65.86 MB` RSS `<= 384 MB`); Graphify map refreshed and committed on `main`.
+- [x] **NEXT:** `Phase 4 — Hardening, BYO Linux Split Bundle & 72h Soak Test`
 
 ---
 
