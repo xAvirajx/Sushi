@@ -163,6 +163,8 @@ class WatchdogSupervisor:
         self._consecutive_hard = 0
         self._restart_timestamps: collections.deque[float] = collections.deque()
         self.state = WatchdogState.HEALTHY
+        self.soft_reap_count = 0
+        self.hard_kill_count = 0
 
     def _prune_restart_window(self, now: float) -> None:
         cutoff = now - self._restart_window_s
@@ -187,15 +189,19 @@ class WatchdogSupervisor:
             logger.error("watchdog.alert_delivery_failed title=%s err=%s", title, exc)
 
     async def _run_soft_reap(self, tree_rss_mb: float) -> None:
+        self.soft_reap_count += 1
         logger.warning(
             "watchdog.soft_reap tree_rss_mb=%.2f soft_mb=%.1f",
             tree_rss_mb,
             self._soft_mb,
         )
         if self._soft_reap_fn is not None:
-            res = self._soft_reap_fn()
-            if isinstance(res, Awaitable):
-                await res
+            try:
+                res = self._soft_reap_fn()
+                if isinstance(res, Awaitable):
+                    await res
+            except Exception as exc:
+                logger.exception("watchdog.soft_reap_failed err=%s", exc)
         gc.collect()
 
     async def _register_restart_or_open_circuit(
@@ -249,6 +255,7 @@ class WatchdogSupervisor:
                 rss_mb,
                 self._hard_mb,
             )
+            self.hard_kill_count += 1
             self._kill_fn(pid)
             await self._send_alert(
                 "Sushi Watchdog Hard Kill",

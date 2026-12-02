@@ -188,11 +188,15 @@ def create_app(
         data_dir=config.data_dir,
         config_dir=config.config_dir,
     )
+    expired_orphans = memory_store.expire_orphaned_approvals()
+    if expired_orphans:
+        logger.info("server.expired_orphaned_approvals count=%d", expired_orphans)
     llm_router = router or LLMRouter(config)
     voice_http = stt_client or httpx.AsyncClient(timeout=30.0)
     rate_limiter = IPRateLimiter(clock=clock)
     active_sockets: set[WebSocket] = set()
     socket_locks: dict[WebSocket, asyncio.Lock] = {}
+    all_ws_tasks: set[asyncio.Task[None]] = set()
     process = psutil.Process()
 
     async def _send_ws_json(sock: WebSocket, payload: dict[str, Any]) -> None:
@@ -290,6 +294,17 @@ def create_app(
         try:
             yield
         finally:
+            for pending_task in list(all_ws_tasks):
+                pending_task.cancel()
+            for pending_task in list(all_ws_tasks):
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await pending_task
+            all_ws_tasks.clear()
+            for sock in list(active_sockets):
+                with contextlib.suppress(Exception):
+                    await sock.close()
+            active_sockets.clear()
+            socket_locks.clear()
             if active_wake_worker is not None:
                 await active_wake_worker.stop()
             if wake_drain_worker is not None:
@@ -321,6 +336,9 @@ def create_app(
     app.state.fast_path = fast_path_router
     app.state.verification_pipeline = active_verification_pipeline
     app.state.antigravity_bridge = active_antigravity_bridge
+    app.state.active_sockets = active_sockets
+    app.state.socket_locks = socket_locks
+    app.state.ws_tasks = all_ws_tasks
     if config.mode == SushiMode.HYBRID:
         app.add_middleware(
             OriginAuthMiddleware,
@@ -934,7 +952,9 @@ def create_app(
                         )
                     )
                     ws_tasks.add(turn_task)
+                    all_ws_tasks.add(turn_task)
                     turn_task.add_done_callback(ws_tasks.discard)
+                    turn_task.add_done_callback(all_ws_tasks.discard)
                     continue
 
                 await _send_ws_json(
