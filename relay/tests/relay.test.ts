@@ -1019,5 +1019,72 @@ describe("Sushi Hybrid Relay Worker", () => {
         )
       ).status
     ).toBe(403);
+
+    // 6. Cookie-auth /ws requires matching-scheme non-empty Origin; POST /api/* enforces Origin/Referer CSRF
+    expect(
+      (
+        await worker.handle(
+          new Request("https://relay.workers.dev/ws", {
+            headers: {
+              Upgrade: "websocket",
+              Cookie: `sushi_session=${token}`,
+            },
+          }),
+          env,
+          deps
+        )
+      ).status
+    ).toBe(403);
+
+    expect(
+      (
+        await worker.handle(
+          new Request("https://relay.workers.dev/ws", {
+            headers: {
+              Upgrade: "websocket",
+              Origin: "http://relay.workers.dev",
+              Cookie: `sushi_session=${token}`,
+            },
+          }),
+          env,
+          deps
+        )
+      ).status
+    ).toBe(403);
+
+    for (const badPostReq of [
+      new Request("https://relay.workers.dev/api/auth/logout", {
+        method: "POST",
+        headers: { Origin: "https://evil.example", Cookie: `sushi_session=${token}` },
+      }),
+      new Request("https://relay.workers.dev/api/auth/login", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Referer: "https://evil.example/phish.html",
+        },
+        body: JSON.stringify({ secret: "relay-app-secret-123" }),
+      }),
+      new Request("https://relay.workers.dev/api/chat", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Origin: "https://evil.example",
+          Cookie: `sushi_session=${token}`,
+        },
+        body: JSON.stringify({ text: "hi" }),
+      }),
+      new Request("https://relay.workers.dev/api/voice", {
+        method: "POST",
+        headers: {
+          Origin: "https://evil.example",
+          Cookie: `sushi_session=${token}`,
+        },
+        body: new FormData(),
+      }),
+    ]) {
+      const res = await worker.handle(badPostReq, env, deps);
+      expect(res.status).toBe(403);
+    }
   });
 });

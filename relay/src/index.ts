@@ -84,20 +84,42 @@ function isStaticShellPath(path: string): boolean {
   return path.startsWith("/static/") && !path.includes("..") && !path.includes("\\");
 }
 
-function isAllowedWsOriginHeader(request: Request, requestUrl: URL): boolean {
-  const originHdr = request.headers.get("Origin")?.trim();
-  if (!originHdr) {
-    return true;
+function isMatchingOriginOrReferer(rawUrl: string | null, requestUrl: URL): boolean {
+  if (!rawUrl) {
+    return false;
   }
   try {
-    const parsed = new URL(originHdr);
+    const parsed = new URL(rawUrl.trim());
     if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
       return false;
     }
-    return parsed.host.toLowerCase() === requestUrl.host.toLowerCase();
+    return (
+      parsed.protocol === requestUrl.protocol &&
+      parsed.host.toLowerCase() === requestUrl.host.toLowerCase()
+    );
   } catch {
     return false;
   }
+}
+
+function isAllowedWsOriginHeader(request: Request, requestUrl: URL): boolean {
+  const originHdr = request.headers.get("Origin")?.trim();
+  if (!originHdr) {
+    return false;
+  }
+  return isMatchingOriginOrReferer(originHdr, requestUrl);
+}
+
+function isAllowedHttpPostOrigin(request: Request, requestUrl: URL): boolean {
+  const originHdr = request.headers.get("Origin");
+  if (originHdr !== null && !isMatchingOriginOrReferer(originHdr, requestUrl)) {
+    return false;
+  }
+  const refererHdr = request.headers.get("Referer");
+  if (refererHdr !== null && !isMatchingOriginOrReferer(refererHdr, requestUrl)) {
+    return false;
+  }
+  return true;
 }
 
 function sleepShellHtml(): string {
@@ -583,6 +605,17 @@ export async function handleRequest(
       laptop_online: probe.online,
       queued_count: queuedCount,
     });
+  }
+
+  if (
+    request.method === "POST" &&
+    path.startsWith("/api/") &&
+    !isAllowedHttpPostOrigin(request, url)
+  ) {
+    return Response.json(
+      { detail: "Cross-origin POST request forbidden." },
+      { status: 403 }
+    );
   }
 
   if (request.method === "POST" && path === "/api/auth/login") {
