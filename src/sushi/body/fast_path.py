@@ -249,8 +249,21 @@ class TimerManager:
         return cancelled
 
     def cancel_all(self) -> int:
-        """Cancel all active timers cleanly (used during server shutdown)."""
+        """Cancel all active timers synchronously."""
         return self.cancel_timer("")
+
+    async def aclose(self) -> int:
+        """Cancel all active timers and await task cancellation cleanly."""
+        pending = [task for _label, task in list(self._timers.values())]
+        cancelled = self.cancel_timer("")
+        for task in pending:
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+            except Exception as exc:
+                logger.debug("fast_path.timer_aclose_note err=%s", exc)
+        return cancelled
 
 
 def normalize_fast_path_text(raw_text: str) -> str:

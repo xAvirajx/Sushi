@@ -253,13 +253,16 @@ def test_websocket_query_secret_rejected_and_streaming_plus_red_cards_work(
             summary="Update USER.md profile",
         )
 
-        # Query-string secrets must be rejected
-        try:
-            with client.websocket_connect("/ws?secret=super-secret-pin-123") as ws:
-                msg = ws.receive_json()
-                assert msg["type"] == "error"
-        except Exception:
+        # Query-string secrets must be rejected before accept
+        import pytest
+        from starlette.websockets import WebSocketDisconnect
+
+        with (
+            pytest.raises(WebSocketDisconnect) as qs_exc,
+            client.websocket_connect("/ws?secret=super-secret-pin-123"),
+        ):
             pass
+        assert qs_exc.value.code == 4401
 
         # Non-browser first-frame auth flow
         with client.websocket_connect("/ws") as ws:
@@ -693,8 +696,6 @@ def test_ws_turn_execution_error_redacts_internal_exception_details(
     tmp_path: Path, monkeypatch: object
 ) -> None:
     """Unexpected internal exceptions (including RuntimeError) emit redacted WS error frames."""
-    import time
-
     client, memory = _make_test_app(tmp_path)
     try:
         assert (
@@ -716,14 +717,13 @@ def test_ws_turn_execution_error_redacts_internal_exception_details(
             ):
                 exc_box[0] = exc
                 ws.send_json({"type": "user_message", "session_id": "err1", "text": "hello there"})
-                time.sleep(0.05)
-                ws.send_json({"type": "ping"})
                 msg = ws.receive_json()
                 assert msg["type"] == "error"
                 assert msg["code"] == "turn_execution_error"
                 assert "C:\\secret\\sushi.db" not in msg["message"]
                 assert "D:\\private\\tokens.json" not in msg["message"]
                 assert "sqlite3" not in msg["message"].lower()
+                ws.send_json({"type": "ping"})
                 pong = ws.receive_json()
                 assert pong == {"type": "pong"}
     finally:
@@ -736,7 +736,6 @@ def test_server_gemini_cache_prefix_identical_and_sse_delete_routes_to_red_gate(
     """Consecutive LLM turns send byte-identical systemInstruction; SSE delete uses Red gate."""
     import json as _json
     import threading
-    import time
 
     import httpx
 
@@ -799,34 +798,43 @@ def test_server_gemini_cache_prefix_identical_and_sse_delete_routes_to_red_gate(
             assert captured_system_instructions[0] == captured_system_instructions[1]
 
             # POST /api/chat SSE delete -> Deny keeps file, Approve deletes jailed file
-            def _resolve_next(decision: str) -> None:
-                for _ in range(100):
-                    pending = memory.list_pending_approvals()
-                    if pending:
-                        memory.resolve_approval(pending[0].request_id, decision=decision)
-                        return
-                    time.sleep(0.01)
+            orig_create = memory.create_pending_approval
 
-            t_deny = threading.Thread(target=_resolve_next, args=("deny",), daemon=True)
-            t_deny.start()
-            res_deny = client.post(
-                "/api/chat",
-                json={"session_id": "sse1", "text": "delete notes/sse_target.txt"},
-            )
-            t_deny.join(timeout=2.0)
-            assert res_deny.status_code == 200
-            assert "approval_denied" in res_deny.text
+            def _post_and_resolve(decision: str) -> object:
+                created_ev = threading.Event()
+
+                def _hook_create(*args: object, **kwargs: object) -> object:
+                    rec = orig_create(*args, **kwargs)
+                    created_ev.set()
+                    return rec
+
+                memory.create_pending_approval = _hook_create  # type: ignore[method-assign]
+
+                def _resolver() -> None:
+                    assert created_ev.wait(timeout=2.0)
+                    pending = memory.list_pending_approvals()
+                    assert pending
+                    memory.resolve_approval(pending[0].request_id, decision=decision)
+
+                worker = threading.Thread(target=_resolver, daemon=True)
+                worker.start()
+                try:
+                    return client.post(
+                        "/api/chat",
+                        json={"session_id": "sse1", "text": "delete notes/sse_target.txt"},
+                    )
+                finally:
+                    worker.join(timeout=2.0)
+                    memory.create_pending_approval = orig_create  # type: ignore[method-assign]
+
+            res_deny = _post_and_resolve("deny")
+            assert res_deny.status_code == 200  # type: ignore[union-attr]
+            assert "approval_denied" in res_deny.text  # type: ignore[union-attr]
             assert target.is_file()
 
-            t_app = threading.Thread(target=_resolve_next, args=("approve",), daemon=True)
-            t_app.start()
-            res_app = client.post(
-                "/api/chat",
-                json={"session_id": "sse1", "text": "delete notes/sse_target.txt"},
-            )
-            t_app.join(timeout=2.0)
-            assert res_app.status_code == 200
-            assert "fast_path" in res_app.text
+            res_app = _post_and_resolve("approve")
+            assert res_app.status_code == 200  # type: ignore[union-attr]
+            assert "fast_path" in res_app.text  # type: ignore[union-attr]
             assert not target.exists()
     finally:
         import asyncio

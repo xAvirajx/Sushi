@@ -170,6 +170,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             device=dev_arg,
             peak_min=args.peak_min if args.peak_min is not None else cfg.clap_peak_min,
             rms_ratio=args.rms_ratio if args.rms_ratio is not None else cfg.clap_rms_ratio,
+            max_duration_ms=cfg.clap_max_duration_ms,
+            min_gap_ms=cfg.clap_min_gap_ms,
+            max_gap_ms=cfg.clap_max_gap_ms,
+            cooldown_s=cfg.clap_cooldown_s,
         )
 
     parser.print_help()

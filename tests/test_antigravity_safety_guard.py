@@ -579,3 +579,27 @@ def test_case_insensitive_protected_paths_nt_prefix_and_symlink_workspace_root(
     monkeypatch.setattr(Path, "resolve", fake_resolve)
     with pytest.raises(BridgeSafetyError, match="symlink|junction"):
         validate_workspace_paths(workspace, (alias_dir / "file.py",))
+
+
+def test_unscoped_accept_edits_on_clean_repo_requires_red_approval(tmp_path: Path) -> None:
+    """ACCEPT_EDITS with empty or root target_paths must classify as RED even on clean git."""
+    workspace = tmp_path / "repo"
+    (workspace / "src").mkdir(parents=True)
+    clean_git = GitState(is_git_repo=True, porcelain="", dirty_paths=())
+
+    for unscoped_targets in ((), (Path("."),), (".",)):
+        req = DelegationRequest(
+            prompt="Refactor across workspace",
+            workspace_root=workspace,
+            mode=DelegationMode.ACCEPT_EDITS,
+            target_paths=unscoped_targets,  # type: ignore[arg-type]
+        )
+        assert classify_delegation_tier(req, git_state=clean_git) == SafetyTier.RED
+
+    scoped_req = DelegationRequest(
+        prompt="Refactor src only",
+        workspace_root=workspace,
+        mode=DelegationMode.ACCEPT_EDITS,
+        target_paths=(Path("src/app.py"),),
+    )
+    assert classify_delegation_tier(scoped_req, git_state=clean_git) == SafetyTier.YELLOW

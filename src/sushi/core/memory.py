@@ -10,7 +10,7 @@ import shutil
 import sqlite3
 import threading
 import uuid
-from collections import deque
+from collections import OrderedDict, deque
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -24,6 +24,7 @@ logger = logging.getLogger(__name__)
 
 MAX_TIER1_TURNS = 20
 MAX_TIER1_CHARS = 6000
+MAX_TIER1_SESSIONS = 64
 MAX_CONTEXT_CHARS = 12_000
 DEFAULT_APPROVAL_TTL_SECONDS = 600
 MAX_TRACE_ENTRY_CHARS = 600
@@ -257,7 +258,7 @@ class MemoryStore:
         self._now = now_fn or _utc_now
         self._lock = threading.RLock()
         self._secrets: tuple[str, ...] = tuple(s for s in secrets if s)
-        self._tier1: dict[str, deque[StoredMessage]] = {}
+        self._tier1: OrderedDict[str, deque[StoredMessage]] = OrderedDict()
         self._approval_listeners: list[Callable[[ApprovalRecord], None]] = []
         self._wal_checkpoint_threshold_bytes = max(1024, int(wal_checkpoint_threshold_bytes))
         self._wal_checkpoint_write_interval = max(1, int(wal_checkpoint_write_interval))
@@ -290,8 +291,17 @@ class MemoryStore:
             return 0
 
     def _checkpoint_wal_unlocked(self) -> int:
-        self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
-        self._writes_since_checkpoint = 0
+        row = self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE);").fetchone()
+        busy = int(row[0]) if row is not None else 0
+        if busy == 0:
+            self._writes_since_checkpoint = 0
+        else:
+            logger.debug(
+                "memory.wal_checkpoint_busy busy=%s log=%s checkpointed=%s",
+                busy,
+                row[1] if row is not None and len(row) > 1 else -1,
+                row[2] if row is not None and len(row) > 2 else -1,
+            )
         return self.wal_size_bytes()
 
     def maybe_checkpoint_wal(self, *, force: bool = False) -> tuple[bool, int]:
@@ -503,10 +513,22 @@ class MemoryStore:
                 ),
                 created_at=now_iso,
             )
-            window = self._tier1.setdefault(session_id, deque())
+            window = self._touch_tier1_unlocked(session_id)
             window.append(msg)
             self._prune_window(window)
             return msg
+
+    def _touch_tier1_unlocked(
+        self, session_id: str, window: deque[StoredMessage] | None = None
+    ) -> deque[StoredMessage]:
+        if session_id in self._tier1:
+            self._tier1.move_to_end(session_id)
+            return self._tier1[session_id]
+        target = window if window is not None else deque()
+        self._tier1[session_id] = target
+        while len(self._tier1) > MAX_TIER1_SESSIONS:
+            self._tier1.popitem(last=False)
+        return target
 
     def _prune_window(self, window: deque[StoredMessage]) -> None:
         while len(window) > MAX_TIER1_TURNS:
@@ -548,7 +570,9 @@ class MemoryStore:
                         )
                     )
                 self._prune_window(window)
-                self._tier1[session_id] = window
+                self._touch_tier1_unlocked(session_id, window)
+            else:
+                self._tier1.move_to_end(session_id)
             return list(self._tier1[session_id])
 
     def recall(
@@ -597,9 +621,12 @@ class MemoryStore:
         evidence_ref: str,
     ) -> KnowledgeNote:
         """Persist an evidence-gated, deduplicated knowledge note within bounded capacity."""
-        clean_topic = topic.strip()
-        clean_evidence = evidence_ref.strip()
-        clean_content = compact_tool_output(content, max_chars=MAX_KNOWLEDGE_NOTE_CHARS)
+        clean_topic = redact_secrets(topic.strip(), extra_secrets=self._secrets)
+        clean_evidence = redact_secrets(evidence_ref.strip(), extra_secrets=self._secrets)
+        clean_content = redact_secrets(
+            compact_tool_output(content, max_chars=MAX_KNOWLEDGE_NOTE_CHARS),
+            extra_secrets=self._secrets,
+        )
         if not clean_topic or not clean_content:
             raise MemoryErrorBase("Knowledge note topic and content cannot be empty.")
         if not clean_evidence:
@@ -926,7 +953,13 @@ class MemoryStore:
         now_dt = self._now()
         expires_dt = now_dt + timedelta(seconds=ttl_seconds)
         request_id = str(uuid.uuid4())
-        details_payload = details or {}
+        safe_summary = redact_secrets(summary, extra_secrets=self._secrets)
+        raw_details = details or {}
+        if action == "tier3_markdown_write":
+            details_payload: dict[str, Any] = dict(raw_details)
+        else:
+            scrubbed = redact_value(raw_details, extra_secrets=self._secrets)
+            details_payload = dict(scrubbed) if isinstance(scrubbed, dict) else {}
         now_iso = _format_iso(now_dt)
         expires_iso = _format_iso(expires_dt)
 
@@ -944,7 +977,7 @@ class MemoryStore:
                     session_id,
                     tier,
                     action,
-                    summary,
+                    safe_summary,
                     json.dumps(details_payload),
                     now_iso,
                     expires_iso,
@@ -962,7 +995,7 @@ class MemoryStore:
             session_id=session_id,
             tier=tier,
             action=action,
-            summary=summary,
+            summary=safe_summary,
             details=details_payload,
             status="pending",
             created_at=now_iso,

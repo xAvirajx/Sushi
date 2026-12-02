@@ -360,6 +360,7 @@ class SafetyGate:
         self._on_toast = on_toast
         self._default_ttl_seconds = float(default_ttl_seconds)
         self._pending_events: dict[str, tuple[asyncio.AbstractEventLoop, asyncio.Event]] = {}
+        self._pending_tasks: dict[str, asyncio.Task[Any]] = {}
         self._resolved_records: dict[str, ApprovalRecord] = {}
         self._unsubscribe = self._memory.register_approval_listener(self._handle_approval_event)
 
@@ -367,6 +368,10 @@ class SafetyGate:
     def pending_event_count(self) -> int:
         """Number of currently suspended Red-tier approval waiters (for leak assertions)."""
         return len(self._pending_events)
+
+    def is_task_awaiting_approval(self, task: asyncio.Task[Any]) -> bool:
+        """Return True if `task` is currently suspended inside a Red-tier approval wait."""
+        return task in self._pending_tasks.values()
 
     def close(self) -> None:
         """Detach the approval listener and wake any pending Red waiters fail-closed."""
@@ -623,6 +628,9 @@ class SafetyGate:
         loop = asyncio.get_running_loop()
         wait_event = asyncio.Event()
         self._pending_events[record.request_id] = (loop, wait_event)
+        cur_task = asyncio.current_task()
+        if cur_task is not None:
+            self._pending_tasks[record.request_id] = cur_task
         try:
             card_payload: dict[str, Any] = {
                 "type": "approval_request",
@@ -643,16 +651,38 @@ class SafetyGate:
 
             try:
                 await asyncio.wait_for(wait_event.wait(), timeout=effective_ttl)
+            except asyncio.CancelledError:
+                self._memory.expire_approval(record.request_id)
+                raise
             except TimeoutError as exc:
                 expired_rec = self._memory.expire_approval(record.request_id)
-                await self._emit(self._on_approval_resolved, expired_rec)
-                logger.warning(
-                    "safety_gate.red_timeout request_id=%s action=%s",
-                    record.request_id,
-                    request.tool_name,
-                )
-                raise ApprovalTimeoutError(
-                    f"Red-tier action '{summary}' timed out after {effective_ttl}s (fail-closed)."
+                if expired_rec.status == "expired":
+                    await self._emit(self._on_approval_resolved, expired_rec)
+                    logger.warning(
+                        "safety_gate.red_timeout request_id=%s action=%s",
+                        record.request_id,
+                        request.tool_name,
+                    )
+                    raise ApprovalTimeoutError(
+                        f"Red-tier action '{summary}' timed out after {effective_ttl}s "
+                        "(fail-closed)."
+                    ) from exc
+                if expired_rec.status == "approved":
+                    output = await self._invoke_executor(executor)
+                    return ExecutionResult(
+                        ok=True,
+                        tier_level=request.tier_level,
+                        safety_tier=SafetyTier.RED,
+                        output=output,
+                        evidence={
+                            "tool_name": request.tool_name,
+                            "request_id": record.request_id,
+                            "status": expired_rec.status,
+                            "reversible": reversible,
+                        },
+                    )
+                raise ApprovalDeniedError(
+                    f"Red-tier action '{summary}' was denied (status={expired_rec.status})."
                 ) from exc
 
             resolved = self._resolved_records.get(record.request_id)
@@ -682,5 +712,6 @@ class SafetyGate:
                 f"Red-tier action '{summary}' was denied (status={resolved.status})."
             )
         finally:
+            self._pending_tasks.pop(record.request_id, None)
             self._pending_events.pop(record.request_id, None)
             self._resolved_records.pop(record.request_id, None)

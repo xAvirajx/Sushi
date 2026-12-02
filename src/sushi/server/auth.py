@@ -97,13 +97,12 @@ def _derive_signing_key(secret: str) -> bytes:
 
 
 def verify_app_secret(candidate: str, configured_secret: str) -> bool:
-    """Constant-time verification of `SUSHI_APP_SECRET` (fail-closed if empty)."""
+    """Constant-time verification of `SUSHI_APP_SECRET` via fixed-length SHA-256 digests."""
     if not configured_secret or not candidate:
         return False
-    return hmac.compare_digest(
-        candidate.encode("utf-8"),
-        configured_secret.encode("utf-8"),
-    )
+    cand_digest = hashlib.sha256(candidate.encode("utf-8")).digest()
+    conf_digest = hashlib.sha256(configured_secret.encode("utf-8")).digest()
+    return hmac.compare_digest(cand_digest, conf_digest)
 
 
 def sign_session_token(
@@ -154,11 +153,11 @@ def verify_session_token(
     return hmac.compare_digest(provided_sig, expected_sig)
 
 
-def extract_client_ip(conn: HTTPConnection) -> str:
+def extract_client_ip(conn: HTTPConnection, *, trust_cf_ip: bool = True) -> str:
     """Extract client IP using trusted loopback-proxy headers without leftmost XFF spoofing."""
     client_host = conn.client.host if conn.client else "127.0.0.1"
     if client_host in _LOOPBACK_PROXIES:
-        if not conn.headers.get("tailscale-user-login"):
+        if trust_cf_ip and not conn.headers.get("tailscale-user-login"):
             cf_ip = conn.headers.get("cf-connecting-ip", "").strip()
             if cf_ip:
                 return cf_ip[:64]
@@ -172,7 +171,7 @@ def extract_client_ip(conn: HTTPConnection) -> str:
 
 def is_https_connection(conn: HTTPConnection) -> bool:
     """Determine whether the external client connection uses HTTPS."""
-    if conn.url.scheme == "https":
+    if conn.url.scheme in {"https", "wss"}:
         return True
     forwarded_proto = conn.headers.get("x-forwarded-proto", "").split(",")[0].strip()
     return forwarded_proto.lower() == "https"
@@ -187,30 +186,52 @@ def _normalize_host_port(netloc: str, scheme: str) -> str:
     return low
 
 
-def _allowed_origin_hosts(
+def _expected_connection_scheme(conn: HTTPConnection) -> str:
+    if is_https_connection(conn):
+        return "https"
+    raw = conn.url.scheme.lower()
+    if raw == "wss":
+        return "https"
+    if raw == "ws":
+        return "http"
+    return raw if raw in {"http", "https"} else "http"
+
+
+def _allowed_origins(
     conn: HTTPConnection,
     *,
-    scheme: str,
+    expected_scheme: str,
     extra_allowed_hosts: Iterable[str] | None = None,
-) -> set[str]:
-    allowed_hosts: set[str] = set()
+) -> set[tuple[str, str]]:
+    allowed: set[tuple[str, str]] = set()
     host_hdr = conn.headers.get("host", "").strip().lower()
     if host_hdr:
-        allowed_hosts.add(_normalize_host_port(host_hdr, scheme))
+        allowed.add((expected_scheme, _normalize_host_port(host_hdr, expected_scheme)))
 
     client_host = conn.client.host if conn.client else "127.0.0.1"
     if client_host in _LOOPBACK_PROXIES:
         fwd_host = conn.headers.get("x-forwarded-host", "").split(",")[0].strip().lower()
         if fwd_host:
-            allowed_hosts.add(_normalize_host_port(fwd_host, scheme))
+            allowed.add((expected_scheme, _normalize_host_port(fwd_host, expected_scheme)))
 
     if extra_allowed_hosts:
         for extra in extra_allowed_hosts:
             cleaned = extra.strip().lower()
-            if cleaned:
-                allowed_hosts.add(_normalize_host_port(cleaned, scheme))
+            if not cleaned:
+                continue
+            if "://" in cleaned:
+                parsed_extra = urlparse(cleaned)
+                if parsed_extra.scheme in {"http", "https"} and parsed_extra.netloc:
+                    allowed.add(
+                        (
+                            parsed_extra.scheme,
+                            _normalize_host_port(parsed_extra.netloc, parsed_extra.scheme),
+                        )
+                    )
+            else:
+                allowed.add((expected_scheme, _normalize_host_port(cleaned, expected_scheme)))
 
-    return allowed_hosts
+    return allowed
 
 
 def _is_matching_origin_url(
@@ -220,15 +241,17 @@ def _is_matching_origin_url(
     extra_allowed_hosts: Iterable[str] | None = None,
 ) -> bool:
     parsed = urlparse(raw_url)
-    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+    origin_scheme = parsed.scheme.lower()
+    if origin_scheme not in {"http", "https"} or not parsed.netloc:
         return False
-    origin_host = _normalize_host_port(parsed.netloc, parsed.scheme)
-    allowed_hosts = _allowed_origin_hosts(
+    origin_host = _normalize_host_port(parsed.netloc, origin_scheme)
+    expected_scheme = _expected_connection_scheme(conn)
+    allowed = _allowed_origins(
         conn,
-        scheme=parsed.scheme,
+        expected_scheme=expected_scheme,
         extra_allowed_hosts=extra_allowed_hosts,
     )
-    return origin_host in allowed_hosts
+    return (origin_scheme, origin_host) in allowed
 
 
 def is_allowed_ws_origin(

@@ -265,3 +265,92 @@ async def test_watchdog_hard_kill_ntfy_backoff_soft_reap_isolation_and_circuit_o
     assert killed == [101, 102, 103, 104, 105, 106]
     assert len(alerts) == 7  # 6 hard-kill alerts + 1 circuit-open alert
     assert [s for s in sleeps if s != 5.0] == [2.0, 4.0, 8.0, 8.0, 8.0]
+
+
+def test_memory_tier1_lru_bounds_distinct_sessions_and_checkpoint_respects_busy(
+    tmp_path: Path,
+) -> None:
+    """_tier1 LRU caps sessions over 72h and busy WAL checkpoint keeps counter."""
+    from sushi.core.memory import MAX_TIER1_SESSIONS
+
+    store = _make_store(tmp_path, wal_write_interval=1000)
+    try:
+        total_sessions = MAX_TIER1_SESSIONS + 25
+        for idx in range(total_sessions):
+            store.add_message(f"sess-{idx}", "user", f"msg-{idx}")
+        assert len(store._tier1) <= MAX_TIER1_SESSIONS
+        # Cold session still rehydrates accurately from SQLite
+        cold = store.get_tier1_window("sess-0")
+        assert len(cold) == 1
+        assert cold[0].content == "msg-0"
+        assert len(store._tier1) <= MAX_TIER1_SESSIONS
+
+        # Busy PRAGMA wal_checkpoint(TRUNCATE) must NOT clear _writes_since_checkpoint
+        class _BusyConnProxy:
+            def __init__(self, real_conn: object) -> None:
+                self._real = real_conn
+
+            def execute(self, sql: str, *args: object, **kwargs: object) -> object:
+                if "wal_checkpoint" in sql.lower():
+                    return _BusyCursor()
+                return self._real.execute(sql, *args, **kwargs)  # type: ignore[attr-defined]
+
+            def __getattr__(self, name: str) -> object:
+                return getattr(self._real, name)
+
+        class _BusyCursor:
+            def fetchone(self) -> tuple[int, int, int]:
+                return (1, 12, 4)
+
+        real_conn = store._conn
+        store._writes_since_checkpoint = 42
+        store._conn = _BusyConnProxy(real_conn)  # type: ignore[assignment]
+        try:
+            store._checkpoint_wal_unlocked()
+            assert store._writes_since_checkpoint > 0
+        finally:
+            store._conn = real_conn
+    finally:
+        store.close()
+
+
+def test_lifespan_shutdown_isolates_cleanup_errors_and_cancels_timers(
+    tmp_path: Path,
+) -> None:
+    """A failing wake_worker.stop() during shutdown must not skip SafetyGate/Memory cleanup."""
+    cfg_dir = tmp_path / "config"
+    data_dir = tmp_path / "data"
+    cfg_dir.mkdir(exist_ok=True)
+    (cfg_dir / "SOUL.md").write_text("You are Sushi.", encoding="utf-8")
+    (cfg_dir / "USER.md.template").write_text("Name: Tester", encoding="utf-8")
+    cfg = SushiConfig(app_secret="shutdown-isolate-secret", data_dir=data_dir, config_dir=cfg_dir)
+
+    class _BrokenWakeWorker:
+        def start(self) -> None:
+            return None
+
+        async def stop(self) -> None:
+            raise RuntimeError("audio teardown crashed")
+
+    mem = MemoryStore(data_dir=data_dir, config_dir=cfg_dir)
+    app = create_app(cfg, memory=mem, wake_worker=_BrokenWakeWorker())
+
+    try:
+        try:
+            with TestClient(app) as tc:
+                login_res = tc.post("/api/auth/login", json={"secret": cfg.app_secret})
+                assert login_res.status_code == 200
+                with tc.websocket_connect("/ws", headers={"Origin": "http://testserver"}) as ws:
+                    ws.send_json(
+                        {"type": "user_message", "session_id": "tm", "text": "set timer for 30s"}
+                    )
+                    _ = ws.receive_json()
+                    _ = ws.receive_json()
+                    assert app.state.fast_path.timers.active_count == 1
+        except RuntimeError:
+            pass
+        assert app.state.fast_path.timers.active_count == 0
+        assert app.state.safety_gate.pending_event_count == 0
+        assert len(mem._approval_listeners) == 0
+    finally:
+        mem.close()

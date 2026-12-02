@@ -8,6 +8,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from fastapi import WebSocket
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -87,3 +88,27 @@ def test_verify_phase4_threshold_guards_and_offline_gates() -> None:
     mod._check_accelerated_soak()
     rss_mb = mod._check_integrated_live_rss_mb()
     assert 0.0 < rss_mb <= 384.0
+
+
+def test_verify_phase4_cswsh_check_fails_when_empty_origin_cookie_ws_accepted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """verify_phase4 CSWSH check must raise RuntimeError if cookie /ws accepts empty Origin."""
+    mod = _load_verify_phase4()
+    real_create_app = mod.create_app
+
+    def _vulnerable_create_app(*args: object, **kwargs: object) -> object:
+        app = real_create_app(*args, **kwargs)
+        app.router.routes = [r for r in app.router.routes if getattr(r, "path", None) != "/ws"]
+
+        @app.websocket("/ws")
+        async def _vulnerable_ws(websocket: WebSocket) -> None:
+            # Deliberately vulnerable: accepts cookie-authenticated /ws with empty Origin!
+            await websocket.accept()
+            await websocket.close()
+
+        return app
+
+    monkeypatch.setattr(mod, "create_app", _vulnerable_create_app)
+    with pytest.raises(RuntimeError, match="Origin"):
+        mod._check_adversarial_security_suite()

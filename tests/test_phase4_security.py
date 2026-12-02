@@ -203,6 +203,189 @@ async def test_router_urgent_alerts_and_memory_scrub_secrets(tmp_path: Path) -> 
             discrepancies=("leaked nvapi-verifyLeak12345",),
         )
         assert "nvapi-verifyLeak12345" not in vrun.discrepancies[0]
+
+        # Pending approvals & knowledge notes + FTS5 must also scrub secrets
+        note = mem.add_knowledge_note(
+            topic="API Note AIzaSyNoteLeak999999",
+            content="Token gsk_noteLeakKey12345 and memSecretXYZ9988",
+            evidence_ref="https://ntfy.sh/secret_ntfy_topic_88",
+        )
+        assert "AIzaSyNoteLeak999999" not in note.topic
+        assert "gsk_noteLeakKey12345" not in note.content
+        assert "memSecretXYZ9988" not in note.content
+        assert "secret_ntfy_topic_88" not in note.evidence_ref
+        note_row = mem._conn.execute(
+            "SELECT topic, content, evidence_ref FROM knowledge_notes WHERE id = ?",
+            (note.note_id,),
+        ).fetchone()
+        assert note_row is not None
+        assert "gsk_noteLeakKey12345" not in str(note_row["content"])
+
+        rec = mem.create_pending_approval(
+            session_id="s1",
+            tier="red",
+            action="run_shell",
+            summary="curl Bearer memSecretXYZ9988",
+            details={
+                "args": {
+                    "command": "curl -H 'Authorization: Bearer bearerApproval999' https://ntfy.sh/secret_ntfy_topic_88"
+                }
+            },
+            ttl_seconds=30,
+        )
+        assert "memSecretXYZ9988" not in rec.summary
+        assert "bearerApproval999" not in str(rec.details)
+        assert "secret_ntfy_topic_88" not in str(rec.details)
+    finally:
+        mem.close()
+
+
+def test_secret_redaction_filter_split_args_post_install_handlers_and_stack_info(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """SecretRedactionFilter scrubs pre-formatted msg+args, stack_info, and late handlers."""
+    from sushi.core.redaction import install_root_redaction_filter
+
+    cfg = SushiConfig(app_secret="late-handler-secret-1", ntfy_topic="late_ntfy_topic_77")
+    flt = install_root_redaction_filter(cfg)
+
+    # Logger attached AFTER install_root_redaction_filter with split Bearer prefix/token in msg+args
+    nonprop_logger = logging.getLogger("sushi.test.late.nonprop")
+    nonprop_logger.propagate = False
+    captured: list[str] = []
+
+    class _ListHandler(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            captured.append(self.format(record))
+
+    late_handler = _ListHandler()
+    nonprop_logger.addHandler(late_handler)
+    nonprop_logger.addFilter(flt)
+    try:
+        nonprop_logger.warning(
+            "Header=%s%s", "Authorization: Bearer ", "ephemeralTok987654321", stack_info=True
+        )
+        nonprop_logger.warning("URL %s/%s", "https://ntfy.sh", "late_ntfy_topic_77")
+    finally:
+        nonprop_logger.removeHandler(late_handler)
+        nonprop_logger.removeFilter(flt)
+        nonprop_logger.propagate = True
+
+    joined = "\n".join(captured)
+    assert "ephemeralTok987654321" not in joined
+    assert "late_ntfy_topic_77" not in joined
+
+    # stack_info containing secrets on root logger must also be scrubbed
+    record = logging.LogRecord(
+        name="sushi.test.stack",
+        level=logging.ERROR,
+        pathname=__file__,
+        lineno=1,
+        msg="boom %s",
+        args=("plain",),
+        exc_info=None,
+        sinfo="File x, in foo\n  token='Authorization: Bearer stackLeakToken999'",
+    )
+    flt.filter(record)
+    assert "stackLeakToken999" not in str(record.stack_info)
+
+
+async def test_verification_pipeline_alerts_and_ws_scrub_secrets(tmp_path: Path) -> None:
+    """VerificationPipeline redacts exception discrepancies in ntfy alerts and WS broadcasts."""
+    from sushi.channels.urgent_alerts import AlertSent
+    from sushi.verification.models import SafetyTier, VerificationSpec
+    from sushi.verification.pipeline import VerificationPipeline
+
+    cfg = SushiConfig(
+        data_dir=tmp_path / "data",
+        config_dir=tmp_path / "config",
+        gemini_api_key="AIzaSyPipeSecretLeak99",
+        ntfy_topic="pipe_ntfy_secret_55",
+    )
+    mem = _make_memory(tmp_path, secrets=("AIzaSyPipeSecretLeak99",))
+    sent_alerts: list[str] = []
+    ws_events: list[dict[str, Any]] = []
+
+    async def fake_alert(_cfg: SushiConfig, *, title: str, message: str, **_kw: Any) -> AlertSent:
+        sent_alerts.append(f"{title}: {message}")
+        return AlertSent(topic="redacted", status_code=200)
+
+    router = LLMRouter(
+        cfg,
+        client=httpx.AsyncClient(transport=httpx.MockTransport(lambda _r: httpx.Response(500))),
+    )
+    pipeline = VerificationPipeline(
+        config=cfg,
+        memory=mem,
+        router=router,
+        alert_fn=fake_alert,
+        on_verification_failed=lambda payload: ws_events.append(payload),
+    )
+
+    async def failing_action(_attempt: int, _fb: Any) -> Any:
+        raise RuntimeError(
+            "Upstream rejected AIzaSyPipeSecretLeak99 on https://ntfy.sh/pipe_ntfy_secret_55"
+        )
+
+    try:
+        res = await pipeline.run(
+            VerificationSpec(
+                task_id="task-leak",
+                session_id="s1",
+                goal="Test leak",
+                safety_tier=SafetyTier.RED,
+                max_attempts=1,
+            ),
+            failing_action,
+        )
+        assert res.ok is False
+        assert sent_alerts and ws_events
+        assert "AIzaSyPipeSecretLeak99" not in sent_alerts[0]
+        assert "pipe_ntfy_secret_55" not in sent_alerts[0]
+        assert "AIzaSyPipeSecretLeak99" not in json.dumps(ws_events[0])
+        assert "pipe_ntfy_secret_55" not in json.dumps(ws_events[0])
+    finally:
+        await router.aclose()
+        mem.close()
+
+
+def test_wispr_handy_subprocess_uses_scrubbed_child_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """WisprBridge Handy subprocess runs with scrub_child_env() so secrets do not leak."""
+    from sushi.body.fast_path import FastPathRouter
+    from sushi.body.safety import SafetyGate
+    from sushi.voice import wispr_bridge as wb_mod
+
+    monkeypatch.setenv("SUSHI_APP_SECRET", "handy-env-leak-secret")
+    monkeypatch.setenv("GEMINI_API_KEY", "AIzaSyHandyEnvLeak9999")
+    captured_envs: list[dict[str, str] | None] = []
+
+    def fake_run(cmd: list[str], **kwargs: Any) -> SimpleNamespace:
+        _ = cmd
+        captured_envs.append(kwargs.get("env"))
+        return SimpleNamespace(returncode=0, stdout="what time is it", stderr="")
+
+    monkeypatch.setattr(wb_mod.subprocess, "run", fake_run)
+    mem = _make_memory(tmp_path)
+    try:
+        cfg = SushiConfig(
+            data_dir=tmp_path / "data",
+            config_dir=tmp_path / "config",
+            voice_backend="handy",
+            handy_path="handy.exe",
+        )
+        bridge = wb_mod.WisprBridge(
+            config=cfg,
+            fast_path=FastPathRouter(safety_gate=SafetyGate(mem)),
+        )
+        res = asyncio.run(bridge.capture_and_route())
+        assert res.backend == "handy"
+        assert len(captured_envs) == 1
+        child_env = captured_envs[0]
+        assert isinstance(child_env, dict)
+        assert "SUSHI_APP_SECRET" not in child_env
+        assert "GEMINI_API_KEY" not in child_env
     finally:
         mem.close()
 
@@ -637,10 +820,13 @@ def test_http_security_headers_cswsh_and_post_csrf(tmp_path: Path) -> None:
             assert r_ok_logout.status_code == 200
 
             # Re-login to test cookie-auth WS without Origin MUST be rejected
+            from starlette.websockets import WebSocketDisconnect
+
             relogin = client.post("/api/auth/login", json={"secret": cfg.app_secret})
             assert relogin.status_code == 200
-            with pytest.raises(Exception), client.websocket_connect("/ws"):  # noqa: B017
+            with pytest.raises(WebSocketDisconnect) as ws_exc, client.websocket_connect("/ws"):
                 pass
+            assert ws_exc.value.code == 4403
 
             # Cookie-auth WS WITH matching Origin succeeds
             with client.websocket_connect(
@@ -648,8 +834,106 @@ def test_http_security_headers_cswsh_and_post_csrf(tmp_path: Path) -> None:
             ) as ws_browser:
                 ws_browser.send_json({"type": "ping"})
                 assert ws_browser.receive_json() == {"type": "pong"}
+
+            # Cross-scheme http Origin against https request MUST be rejected on HTTP POST and WS
+            cross_scheme_post = client.post(
+                "/api/auth/logout",
+                headers={"Origin": "http://testserver", "X-Forwarded-Proto": "https"},
+            )
+            assert cross_scheme_post.status_code == 403
+            with (
+                pytest.raises(WebSocketDisconnect) as scheme_exc,
+                client.websocket_connect(
+                    "/ws",
+                    headers={"Origin": "http://testserver", "X-Forwarded-Proto": "https"},
+                ),
+            ):
+                pass
+            assert scheme_exc.value.code == 4403
+
+            # Spoofing CF-Connecting-IP on loopback in LOCAL mode cannot bypass 5-attempt lockout
+            client.post("/api/auth/logout", headers={"Origin": "http://testserver"})
+            for attempt in range(5):
+                r_bad_login = client.post(
+                    "/api/auth/login",
+                    json={"secret": "wrong-pin"},
+                    headers={
+                        "Origin": "http://testserver",
+                        "CF-Connecting-IP": f"198.51.100.{attempt}",
+                    },
+                )
+                assert r_bad_login.status_code in (401, 429)
+            r_locked = client.post(
+                "/api/auth/login",
+                json={"secret": "wrong-pin"},
+                headers={
+                    "Origin": "http://testserver",
+                    "CF-Connecting-IP": "198.51.100.250",
+                },
+            )
+            assert r_locked.status_code == 429
     finally:
         mem.close()
+
+    # Spoofing CF-Connecting-IP on loopback in SPLIT mode cannot bypass 5-attempt lockout either
+    from sushi.core.config import SushiMode
+
+    split_cfg = SushiConfig(
+        mode=SushiMode.SPLIT,
+        app_secret="split-pin-998877",
+        data_dir=tmp_path / "split_data",
+        config_dir=cfg_dir,
+    )
+    split_mem = MemoryStore(data_dir=split_cfg.data_dir, config_dir=cfg_dir)
+    split_app = create_app(split_cfg, memory=split_mem)
+    try:
+        with TestClient(split_app) as split_client:
+            for attempt in range(5):
+                r_split = split_client.post(
+                    "/api/auth/login",
+                    json={"secret": "wrong-pin"},
+                    headers={
+                        "Origin": "http://testserver",
+                        "CF-Connecting-IP": f"203.0.113.{attempt}",
+                    },
+                )
+                assert r_split.status_code in (401, 429)
+            r_split_locked = split_client.post(
+                "/api/auth/login",
+                json={"secret": "wrong-pin"},
+                headers={
+                    "Origin": "http://testserver",
+                    "CF-Connecting-IP": "203.0.113.250",
+                },
+            )
+            assert r_split_locked.status_code == 429
+    finally:
+        split_mem.close()
+
+
+def test_verify_app_secret_fixed_length_digest_and_browser_harness_trust_env(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """verify_app_secret compares fixed 32-byte digests; BrowserHarness sets trust_env=False."""
+    from sushi.body.browser_harness import _default_http_client_factory
+    from sushi.server import auth as auth_mod
+
+    seen_lens: list[tuple[int, int]] = []
+    real_compare = auth_mod.hmac.compare_digest
+
+    def _spy_compare(a: bytes | str, b: bytes | str) -> bool:
+        seen_lens.append((len(a), len(b)))
+        return real_compare(a, b)
+
+    monkeypatch.setattr(auth_mod.hmac, "compare_digest", _spy_compare)
+    assert auth_mod.verify_app_secret("x", "very-long-configured-secret") is False
+    assert seen_lens == [(32, 32)]
+
+    http_client = _default_http_client_factory()
+    try:
+        assert http_client._trust_env is False
+    finally:
+        asyncio.run(http_client.aclose())
 
 
 def test_byo_linux_split_bundle_and_phase4_security_regressions(tmp_path: Path) -> None:

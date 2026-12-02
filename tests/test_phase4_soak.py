@@ -153,3 +153,73 @@ def test_soak_runner_rejects_empty_telemetry_file(tmp_path: Path) -> None:
     assert main(["--analyze", str(empty)]) == 1
     with pytest.raises(FileNotFoundError):
         main(["--analyze", str(tmp_path / "missing.jsonl")])
+
+
+def test_soak_analyzer_respects_live_mode_and_server_exposes_child_tasks(
+    tmp_path: Path,
+) -> None:
+    """Live telemetry (<1h aborted run) uses live slope mode, and /api/health reports tasks."""
+    from scripts.soak_runner import analyze_telemetry_records
+    from sushi.core.config import SushiConfig
+    from sushi.core.memory import MemoryStore
+    from sushi.server.app import create_app
+
+    # Aborted short live run (<1h) with 3.0 MB leak (>0.5 MB/hr slope) MUST NOT silently pass
+    short_live_leaky = [
+        {
+            "timestamp": "2026-12-01T00:00:00+00:00",
+            "mode": "live",
+            "elapsed_s": 0.0,
+            "rss_mb": 100.0,
+            "vms_mb": 200.0,
+            "db_mb": 2.0,
+            "wal_mb": 0.5,
+            "open_handles": 30,
+            "asyncio_tasks": 3,
+            "loop_lag_ms": 5.0,
+        },
+        {
+            "timestamp": "2026-12-01T00:30:00+00:00",
+            "mode": "live",
+            "elapsed_s": 1800.0,
+            "rss_mb": 101.8,  # +3.6 MB/hr slope, <= 2.0 MB delta
+            "vms_mb": 200.0,
+            "db_mb": 2.0,
+            "wal_mb": 0.5,
+            "open_handles": 30,
+            "asyncio_tasks": 3,
+            "loop_lag_ms": 5.0,
+        },
+    ]
+    res = analyze_telemetry_records(short_live_leaky, warmup_s=0.0)
+    assert res.ok is False
+    assert any("slope" in msg.lower() for msg in res.failures)
+
+    # /api/health reports integer asyncio_tasks from the server's own event loop
+    from fastapi.testclient import TestClient
+
+    cfg_dir = tmp_path / "config"
+    data_dir = tmp_path / "data"
+    cfg_dir.mkdir()
+    (cfg_dir / "SOUL.md").write_text("# SOUL\nSushi", encoding="utf-8")
+    (cfg_dir / "USER.md.template").write_text("# USER\nOwner", encoding="utf-8")
+    cfg = SushiConfig(app_secret="soak-health-secret", data_dir=data_dir, config_dir=cfg_dir)
+    mem = MemoryStore(data_dir=data_dir, config_dir=cfg_dir)
+    app = create_app(cfg, memory=mem)
+    try:
+        with TestClient(app) as tc:
+            body = tc.get("/api/health").json()
+            assert isinstance(body.get("asyncio_tasks"), int)
+            assert body["asyncio_tasks"] >= 1
+    finally:
+        mem.close()
+
+    # run_live_soak must run child via WatchdogSupervisor without opening competing MemoryStore
+    runner_src = (Path(__file__).resolve().parent.parent / "scripts" / "soak_runner.py").read_text(
+        encoding="utf-8"
+    )
+    live_section = runner_src.split("async def run_live_soak", 1)[1].split(
+        "async def run_chaos_drill", 1
+    )[0]
+    assert "WatchdogSupervisor" in live_section
+    assert "observer_mem = MemoryStore" not in live_section

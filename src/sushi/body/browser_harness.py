@@ -101,7 +101,7 @@ async def _default_ws_factory(ws_url: str) -> CdpWebSocketProtocol:
 
 
 def _default_http_client_factory() -> httpx.AsyncClient:
-    return httpx.AsyncClient(timeout=5.0)
+    return httpx.AsyncClient(timeout=5.0, trust_env=False)
 
 
 class BrowserHarness:

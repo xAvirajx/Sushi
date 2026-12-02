@@ -19,6 +19,7 @@ import psutil
 
 from sushi.body.fast_path import FastPathResult, FastPathRouter
 from sushi.core.config import SushiConfig, validate_model_allowed
+from sushi.core.redaction import scrub_child_env
 
 logger = logging.getLogger(__name__)
 
@@ -278,6 +279,7 @@ async def transcribe_groq_wav(
     wav_bytes: bytes,
     config: SushiConfig,
     *,
+    http_client: httpx.AsyncClient | None = None,
     http_client_factory: Callable[[], httpx.AsyncClient] | None = None,
 ) -> str:
     """Forward in-memory WAV bytes to Groq `whisper-large-v3` (zero ffmpeg/disk)."""
@@ -287,15 +289,21 @@ async def transcribe_groq_wav(
     if not wav_bytes:
         raise VoiceBackendError("Cannot transcribe empty WAV buffer.")
 
-    client_factory = http_client_factory or _default_http_client_factory
+    async def _post(client: httpx.AsyncClient) -> httpx.Response:
+        return await client.post(
+            GROQ_STT_URL,
+            headers={"Authorization": f"Bearer {config.groq_api_key}"},
+            data={"model": config.groq_stt_model},
+            files={"file": ("speech.wav", wav_bytes, "audio/wav")},
+        )
+
     try:
-        async with client_factory() as client:
-            resp = await client.post(
-                GROQ_STT_URL,
-                headers={"Authorization": f"Bearer {config.groq_api_key}"},
-                data={"model": config.groq_stt_model},
-                files={"file": ("speech.wav", wav_bytes, "audio/wav")},
-            )
+        if http_client is not None:
+            resp = await _post(http_client)
+        else:
+            client_factory = http_client_factory or _default_http_client_factory
+            async with client_factory() as client:
+                resp = await _post(client)
     except httpx.HTTPError as exc:
         raise VoiceBackendError(f"Groq Whisper request failed: {exc}") from exc
 
@@ -320,6 +328,7 @@ class WisprBridge:
         is_wispr_running_fn: Callable[[], bool] | None = None,
         pill_factory: Callable[[], CapturePillProtocol] | None = None,
         hotkey_fn: Callable[[str], None] | None = None,
+        http_client: httpx.AsyncClient | None = None,
         http_client_factory: Callable[[], httpx.AsyncClient] | None = None,
         handy_path: str = "",
         pill_timeout_s: float = 15.0,
@@ -331,6 +340,7 @@ class WisprBridge:
         self._is_wispr_running = is_wispr_running_fn or _default_is_wispr_running
         self._pill_factory = pill_factory or _default_pill_factory
         self._hotkey_fn = hotkey_fn or (lambda hk: send_hotkey(hk))
+        self._http_client = http_client
         self._http_client_factory = http_client_factory
         self._handy_path = handy_path or config.handy_path
         self._pill_timeout_s = pill_timeout_s
@@ -402,6 +412,7 @@ class WisprBridge:
             text = await transcribe_groq_wav(
                 wav_bytes,
                 self._config,
+                http_client=self._http_client,
                 http_client_factory=self._http_client_factory,
             )
             return await self.handle_dictated_text(
@@ -414,6 +425,7 @@ class WisprBridge:
             text = await transcribe_groq_wav(
                 wav_bytes,
                 self._config,
+                http_client=self._http_client,
                 http_client_factory=self._http_client_factory,
             )
             return await self.handle_dictated_text(
@@ -428,6 +440,7 @@ class WisprBridge:
                     subprocess.run,
                     [self._handy_path],
                     shell=False,
+                    env=scrub_child_env(),
                     capture_output=True,
                     text=True,
                     check=False,

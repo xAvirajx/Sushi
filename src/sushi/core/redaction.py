@@ -228,11 +228,28 @@ class SecretRedactionFilter(logging.Filter):
         return args
 
     def filter(self, record: logging.LogRecord) -> bool:
-        """Scrub record message, arguments, and formatted exception text in place."""
-        if isinstance(record.msg, str):
-            record.msg = self._scrub_text(record.msg)
+        """Scrub formatted record message, stack_info, and exception text in place."""
         if record.args:
-            record.args = self._scrub_args(record.args)
+            try:
+                formatted = record.getMessage()
+            except (TypeError, ValueError):
+                record.msg = (
+                    self._scrub_text(record.msg)
+                    if isinstance(record.msg, str)
+                    else self._scrub_text(str(record.msg))
+                )
+                record.args = self._scrub_args(record.args)
+            else:
+                record.msg = self._scrub_text(formatted)
+                record.args = None
+        else:
+            record.msg = (
+                self._scrub_text(record.msg)
+                if isinstance(record.msg, str)
+                else self._scrub_text(str(record.msg))
+            )
+        if record.stack_info:
+            record.stack_info = self._scrub_text(str(record.stack_info))
         if record.exc_info and not record.exc_text:
             record.exc_text = self._scrub_text(
                 _EXCEPTION_FORMATTER.formatException(record.exc_info)
@@ -245,7 +262,7 @@ def install_root_redaction_filter(
     *,
     extra_secrets: Sequence[str] = (),
 ) -> SecretRedactionFilter:
-    """Attach (or update) a single `SecretRedactionFilter` on the root logger & handlers."""
+    """Attach (or update) a single `SecretRedactionFilter` on root, uvicorn, and fastapi loggers."""
     global _INSTALLED_FILTER
     with _FILTER_LOCK:
         if _INSTALLED_FILTER is None:
@@ -253,10 +270,17 @@ def install_root_redaction_filter(
         else:
             _INSTALLED_FILTER.configure(config=config, extra_secrets=extra_secrets)
 
-        root_logger = logging.getLogger()
-        if _INSTALLED_FILTER not in root_logger.filters:
-            root_logger.addFilter(_INSTALLED_FILTER)
-        for handler in root_logger.handlers:
-            if _INSTALLED_FILTER not in handler.filters:
-                handler.addFilter(_INSTALLED_FILTER)
+        targets: list[logging.Logger] = [
+            logging.getLogger(),
+            logging.getLogger("uvicorn"),
+            logging.getLogger("uvicorn.error"),
+            logging.getLogger("uvicorn.access"),
+            logging.getLogger("fastapi"),
+        ]
+        for target_logger in targets:
+            if _INSTALLED_FILTER not in target_logger.filters:
+                target_logger.addFilter(_INSTALLED_FILTER)
+            for handler in target_logger.handlers:
+                if _INSTALLED_FILTER not in handler.filters:
+                    handler.addFilter(_INSTALLED_FILTER)
         return _INSTALLED_FILTER

@@ -38,6 +38,7 @@ CLAP_COOLDOWN_S = 2.0
 VAD_THRESHOLD = 0.5
 VAD_END_SILENCE_MS = 700.0
 VAD_MAX_SPEECH_S = 20.0
+VAD_PRE_SPEECH_WAIT_S = 4.0
 DEFAULT_SILERO_MODEL_PATH = Path("data/models/silero_vad.onnx")
 
 
@@ -327,6 +328,7 @@ class SileroVadGate:
         threshold: float = VAD_THRESHOLD,
         end_silence_ms: float = VAD_END_SILENCE_MS,
         max_speech_s: float = VAD_MAX_SPEECH_S,
+        max_wait_s: float = VAD_PRE_SPEECH_WAIT_S,
     ) -> None:
         self._sample_rate = sample_rate
         self._threshold = threshold
@@ -335,6 +337,7 @@ class SileroVadGate:
         )
         self._max_speech_blocks = max(1, round(max_speech_s * sample_rate / BLOCK_SAMPLES))
         self._max_speech_samples = max(1, round(max_speech_s * sample_rate))
+        self._max_wait_blocks = max(1, round(max_wait_s * sample_rate / BLOCK_SAMPLES))
         self._session = session or _create_ort_session(Path(model_path))
         self._state = np.zeros((2, 1, 128), dtype=np.float32)
         self._context = np.zeros((1, CONTEXT_SAMPLES), dtype=np.float32)
@@ -368,9 +371,10 @@ class SileroVadGate:
         return float(prob_arr[0])
 
     def capture_speech(self, chunks: Iterable[np.ndarray]) -> bytes | None:
-        """Segment speech from `chunks` until `700 ms` silence or `20s` cap; return WAV bytes."""
+        """Segment speech from `chunks` until `700 ms` silence, `20s` cap, or onset timeout."""
         self.reset()
         speech_started = False
+        waited_blocks = 0
         silence_blocks = 0
         captured: list[np.ndarray] = []
         captured_samples = 0
@@ -386,6 +390,10 @@ class SileroVadGate:
                     captured.extend(pre_roll)
                     captured_samples = sum(int(c.size) for c in captured)
                     silence_blocks = 0
+                else:
+                    waited_blocks += 1
+                    if waited_blocks >= self._max_wait_blocks:
+                        return None
                 continue
 
             captured.append(arr_i16)
@@ -413,7 +421,13 @@ def _resample_mono_int16(
     dst_rate: int,
     out_len: int,
 ) -> np.ndarray:
-    arr = np.asarray(samples, dtype=np.int16).reshape(-1)
+    raw_arr = np.asarray(samples, dtype=np.int16)
+    if raw_arr.ndim >= 2:
+        if raw_arr.shape[1] > 1:
+            raw_arr = np.round(raw_arr.astype(np.float32).mean(axis=1)).astype(np.int16)
+        else:
+            raw_arr = raw_arr[:, 0]
+    arr = raw_arr.reshape(-1)
     if src_rate == dst_rate and arr.size == out_len:
         return arr.copy()
     if arr.size == 0:
@@ -426,11 +440,11 @@ def _resample_mono_int16(
     return cast(np.ndarray, np.clip(np.round(interp_f32), -32768, 32767).astype(np.int16))
 
 
-def select_input_stream_params(
+def select_input_stream_params_ex(
     target_rate: int = SAMPLE_RATE,
     device: int | str | None = None,
-) -> tuple[int, int | str | None, str, float]:
-    """Select an active input device and supported capture sample rate."""
+) -> tuple[int, int | str | None, str, float, int]:
+    """Select an active input device, sample rate, and channel count (1 -> 2 fallback)."""
     dev_name = "default"
     default_sr = float(target_rate)
     resolved_device: int | str | None = device
@@ -442,7 +456,11 @@ def select_input_stream_params(
             default_sr = float(info.get("default_samplerate") or target_rate)
             if resolved_device is None and "index" in info:
                 resolved_device = int(info["index"])
-    except Exception:
+    except Exception as exc:
+        if device is not None:
+            raise AudioDeviceUnavailableError(
+                f"Configured input device '{device}' unavailable: {exc}"
+            ) from exc
         try:
             all_devs = sd.query_devices()
             for idx, dev in enumerate(all_devs):
@@ -451,8 +469,8 @@ def select_input_stream_params(
                     dev_name = str(dev.get("name") or f"device-{idx}")
                     default_sr = float(dev.get("default_samplerate") or target_rate)
                     break
-        except Exception as exc:
-            logger.debug("clap_vad.query_devices_note err=%s", exc)
+        except Exception as list_exc:
+            logger.debug("clap_vad.query_devices_note err=%s", list_exc)
 
     candidates: list[int] = []
     for sr in (round(default_sr), 48_000, 44_100, target_rate, 16_000):
@@ -461,17 +479,35 @@ def select_input_stream_params(
 
     check_fn = getattr(sd, "check_input_settings", None)
     if callable(check_fn):
-        for sr in candidates:
-            try:
-                if resolved_device is not None:
-                    check_fn(device=resolved_device, samplerate=sr, channels=1, dtype="int16")
-                else:
-                    check_fn(samplerate=sr, channels=1, dtype="int16")
-                return sr, resolved_device, dev_name, default_sr
-            except Exception:
-                continue
+        for ch in (1, 2):
+            for sr in candidates:
+                try:
+                    if resolved_device is not None:
+                        check_fn(
+                            device=resolved_device,
+                            samplerate=sr,
+                            channels=ch,
+                            dtype="int16",
+                        )
+                    else:
+                        check_fn(samplerate=sr, channels=ch, dtype="int16")
+                    return sr, resolved_device, dev_name, default_sr, ch
+                except Exception:
+                    continue
 
-    return target_rate, resolved_device, dev_name, default_sr
+    return candidates[0] if candidates else target_rate, resolved_device, dev_name, default_sr, 1
+
+
+def select_input_stream_params(
+    target_rate: int = SAMPLE_RATE,
+    device: int | str | None = None,
+) -> tuple[int, int | str | None, str, float]:
+    """Select an active input device and supported capture sample rate."""
+    sr, resolved_device, dev_name, default_sr, _ch = select_input_stream_params_ex(
+        target_rate=target_rate,
+        device=device,
+    )
+    return sr, resolved_device, dev_name, default_sr
 
 
 def iter_microphone_blocks(
@@ -483,8 +519,9 @@ def iter_microphone_blocks(
     reconnect_delay_s: float = 0.5,
     device: int | str | None = None,
     stop_event: threading.Event | None = None,
+    on_stream_open: Callable[[Any], None] | None = None,
 ) -> Iterator[np.ndarray]:
-    """Yield mono `int16` 16 kHz blocks from mic with sample-rate fallback & disconnect recovery."""
+    """Yield mono `int16` 16 kHz blocks from mic with sample-rate & stereo fallback."""
     max_blocks = (
         max(1, round(max_seconds * sample_rate / block_samples))
         if max_seconds is not None
@@ -495,35 +532,41 @@ def iter_microphone_blocks(
     while (max_blocks is None or emitted < max_blocks) and not (
         stop_event is not None and stop_event.is_set()
     ):
-        native_rate, selected_dev, _dev_name, _def_sr = select_input_stream_params(
-            sample_rate, device=device
-        )
-        native_block = max(1, round(block_samples * native_rate / sample_rate))
-        stream_kwargs: dict[str, Any] = {
-            "samplerate": native_rate,
-            "channels": 1,
-            "dtype": "int16",
-            "blocksize": native_block,
-        }
-        if selected_dev is not None:
-            stream_kwargs["device"] = selected_dev
-
         try:
+            native_rate, selected_dev, _dev_name, _def_sr, channels = select_input_stream_params_ex(
+                sample_rate, device=device
+            )
+            native_block = max(1, round(block_samples * native_rate / sample_rate))
+            stream_kwargs: dict[str, Any] = {
+                "samplerate": native_rate,
+                "channels": channels,
+                "dtype": "int16",
+                "blocksize": native_block,
+            }
+            if selected_dev is not None:
+                stream_kwargs["device"] = selected_dev
+
             with sd.InputStream(**stream_kwargs) as stream:
+                if on_stream_open is not None:
+                    on_stream_open(stream)
                 reconnects = 0
-                while (max_blocks is None or emitted < max_blocks) and not (
-                    stop_event is not None and stop_event.is_set()
-                ):
-                    frames, overflowed = stream.read(native_block)
-                    if overflowed:
-                        logger.debug("clap_vad.input_overflow")
-                    emitted += 1
-                    yield _resample_mono_int16(
-                        frames,
-                        src_rate=native_rate,
-                        dst_rate=sample_rate,
-                        out_len=block_samples,
-                    )
+                try:
+                    while (max_blocks is None or emitted < max_blocks) and not (
+                        stop_event is not None and stop_event.is_set()
+                    ):
+                        frames, overflowed = stream.read(native_block)
+                        if overflowed:
+                            logger.debug("clap_vad.input_overflow")
+                        emitted += 1
+                        yield _resample_mono_int16(
+                            frames,
+                            src_rate=native_rate,
+                            dst_rate=sample_rate,
+                            out_len=block_samples,
+                        )
+                finally:
+                    if on_stream_open is not None:
+                        on_stream_open(None)
         except Exception as exc:
             if stop_event is not None and stop_event.is_set():
                 break
@@ -536,12 +579,6 @@ def iter_microphone_blocks(
                 max_reconnects,
                 exc,
             )
-            if hasattr(sd, "_terminate") and hasattr(sd, "_initialize"):
-                try:
-                    sd._terminate()
-                    sd._initialize()
-                except Exception as reinit_exc:
-                    logger.debug("clap_vad.sd_reinit_note err=%s", reinit_exc)
             if reconnect_delay_s > 0:
                 if stop_event is not None:
                     stop_event.wait(reconnect_delay_s)
@@ -555,14 +592,27 @@ def run_mic_diagnostic(
     device: int | str | None = None,
     peak_min: float | None = None,
     rms_ratio: float | None = None,
+    max_duration_ms: float | None = None,
+    min_gap_ms: float | None = None,
+    max_gap_ms: float | None = None,
+    cooldown_s: float | None = None,
 ) -> int:
     """Print active input device, live RMS/peak meter, and clap detections for `duration_s`."""
-    native_rate, selected_dev, dev_name, def_sr = select_input_stream_params(
-        SAMPLE_RATE, device=device
-    )
+    try:
+        native_rate, selected_dev, dev_name, def_sr, _channels = select_input_stream_params_ex(
+            SAMPLE_RATE, device=device
+        )
+    except AudioDeviceUnavailableError as exc:
+        logger.warning("clap_vad.mic_test_device_unavailable err=%s", exc)
+        print(f"[sushi mic-test] No active microphone available: {exc}")
+        return 1
     detector = DoubleClapDetector(
         peak_min=peak_min if peak_min is not None else CLAP_PEAK_MIN,
         rms_ratio=rms_ratio if rms_ratio is not None else CLAP_RMS_RATIO,
+        max_duration_ms=max_duration_ms if max_duration_ms is not None else CLAP_MAX_DURATION_MS,
+        min_gap_ms=min_gap_ms if min_gap_ms is not None else CLAP_MIN_GAP_MS,
+        max_gap_ms=max_gap_ms if max_gap_ms is not None else CLAP_MAX_GAP_MS,
+        cooldown_s=cooldown_s if cooldown_s is not None else CLAP_COOLDOWN_S,
     )
     print(
         f"[sushi mic-test] device='{dev_name}' (default_sr={def_sr:.0f} Hz, "
@@ -673,6 +723,12 @@ class VoiceWakeWorker:
         self._thread: threading.Thread | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
         self._dispatch_tasks: set[asyncio.Task[None]] = set()
+        self._stream_lock = threading.Lock()
+        self._active_stream: Any = None
+
+    def _set_active_stream(self, stream: Any) -> None:
+        with self._stream_lock:
+            self._active_stream = stream
 
     @property
     def is_running(self) -> bool:
@@ -703,6 +759,14 @@ class VoiceWakeWorker:
         with contextlib.suppress(RuntimeError):
             loop.call_soon_threadsafe(_spawn)
 
+    def _wait_retry_backoff(self, attempt: int) -> tuple[float, int]:
+        delay = min(
+            self._mic_reprobe_max_s,
+            self._mic_reprobe_base_s * (2**attempt),
+        )
+        next_attempt = min(attempt + 1, 10)
+        return delay, next_attempt
+
     def _run_thread(self) -> None:
         detector = self._detector_factory()
         vad: SileroVadGate | None = None
@@ -713,6 +777,7 @@ class VoiceWakeWorker:
                     max_seconds=None,
                     device=self._device,
                     stop_event=self._stop_event,
+                    on_stream_open=self._set_active_stream,
                 )
                 for blk in blocks:
                     if self._stop_event.is_set():
@@ -749,11 +814,8 @@ class VoiceWakeWorker:
             except AudioDeviceUnavailableError as exc:
                 if self._stop_event.is_set():
                     break
-                delay = min(
-                    self._mic_reprobe_max_s,
-                    self._mic_reprobe_base_s * (2**reprobe_attempt),
-                )
-                if reprobe_attempt == 0:
+                delay, reprobe_attempt = self._wait_retry_backoff(reprobe_attempt)
+                if reprobe_attempt == 1:
                     logger.warning(
                         "voice_wake.mic_unavailable_reprobing delay_s=%.2f err=%s",
                         delay,
@@ -762,15 +824,18 @@ class VoiceWakeWorker:
                 else:
                     logger.debug(
                         "voice_wake.mic_reprobe attempt=%d delay_s=%.2f",
-                        reprobe_attempt + 1,
+                        reprobe_attempt,
                         delay,
                     )
-                reprobe_attempt = min(reprobe_attempt + 1, 10)
                 if delay > 0:
                     self._stop_event.wait(delay)
             except Exception:
-                logger.exception("voice_wake.thread_crashed")
-                break
+                if self._stop_event.is_set():
+                    break
+                delay, reprobe_attempt = self._wait_retry_backoff(reprobe_attempt)
+                logger.exception("voice_wake.loop_error_retrying delay_s=%.2f", delay)
+                if delay > 0:
+                    self._stop_event.wait(delay)
 
     def start(self) -> None:
         """Start the background audio wake listener thread."""
@@ -786,8 +851,16 @@ class VoiceWakeWorker:
         self._thread.start()
 
     async def stop(self) -> None:
-        """Signal the mic loop to stop, join the thread cleanly, and cancel pending dispatches."""
+        """Signal the mic loop to stop, abort active stream, join thread, and cancel dispatches."""
         self._stop_event.set()
+        with self._stream_lock:
+            stream = self._active_stream
+        if stream is not None:
+            for method_name in ("abort", "stop", "close"):
+                fn = getattr(stream, method_name, None)
+                if callable(fn):
+                    with contextlib.suppress(Exception):
+                        fn()
         thread = self._thread
         if thread is not None:
             await asyncio.to_thread(thread.join, 2.0)

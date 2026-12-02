@@ -18,6 +18,7 @@ from sushi.channels.urgent_alerts import (
 )
 from sushi.core.config import SushiConfig
 from sushi.core.memory import MemoryStore
+from sushi.core.redaction import redact_secrets
 from sushi.core.router import LLMRouter
 from sushi.verification.checks import run_deterministic_checks
 from sushi.verification.critic import CrossModelCritic
@@ -189,22 +190,23 @@ class VerificationPipeline:
                 err_code = str(getattr(exc, "error_code", "") or "")
                 if err_code in _NON_RETRYABLE_BRIDGE_ERROR_CODES:
                     raise
+                safe_err = redact_secrets(str(exc), config=self._config)
                 logger.warning(
                     "verification.action_failed task_id=%s attempt=%s code=%s err=%s",
                     spec.task_id,
                     attempt,
                     err_code or type(exc).__name__,
-                    exc,
+                    safe_err,
                 )
                 last_evidence = capture_evidence(
                     attempt=attempt,
                     exit_code=1,
-                    stderr=str(exc),
+                    stderr=safe_err,
                 )
                 last_det = run_deterministic_checks(spec, last_evidence)
                 last_critic = None
                 critic_unavailable = False
-                last_discrepancies = (str(exc),)
+                last_discrepancies = (safe_err,)
                 feedback = AttemptFeedback(
                     attempt=attempt,
                     discrepancies=last_discrepancies,
@@ -305,6 +307,9 @@ class VerificationPipeline:
             evidence_hash=evidence_digest(last_evidence),
         )
 
+        safe_discrepancies = [
+            redact_secrets(item, config=self._config) for item in last_discrepancies
+        ]
         escalated_ntfy = False
         if spec.critical or spec.safety_tier == SafetyTier.RED:
             try:
@@ -314,7 +319,7 @@ class VerificationPipeline:
                     message=(
                         f"Task '{spec.task_id}' failed verification "
                         f"({terminal_status.value}, attempts={attempts_used}): "
-                        f"{'; '.join(last_discrepancies[:3])}"
+                        f"{'; '.join(safe_discrepancies[:3])}"
                     ),
                 )
                 escalated_ntfy = isinstance(alert_res, AlertSent)
@@ -322,7 +327,7 @@ class VerificationPipeline:
                 logger.error(
                     "verification.ntfy_escalation_failed task_id=%s err=%s",
                     spec.task_id,
-                    exc,
+                    redact_secrets(str(exc), config=self._config),
                 )
 
         ws_payload: dict[str, Any] = {
@@ -332,7 +337,7 @@ class VerificationPipeline:
             "status": terminal_status.value,
             "attempts_used": attempts_used,
             "safety_tier": spec.safety_tier.value,
-            "discrepancies": list(last_discrepancies),
+            "discrepancies": safe_discrepancies,
             "escalated_ntfy": escalated_ntfy,
         }
         try:

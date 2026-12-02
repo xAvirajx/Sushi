@@ -1132,3 +1132,236 @@ def test_run_mic_diagnostic_prints_env_recommendations_and_handles_no_mic(
     monkeypatch.setattr(clap_mod.sd, "InputStream", _BrokenStream)
     rc_err = clap_mod.run_mic_diagnostic(duration_s=0.1)
     assert rc_err == 1
+
+
+def test_silero_vad_exits_pre_speech_wait_so_false_clap_does_not_wedge_worker(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """False double-clap followed by low VAD probs must time out cleanly and re-arm worker."""
+    import threading
+
+    import sushi.voice.clap_vad as clap_mod
+    from sushi.voice.wispr_bridge import WisprBridge
+
+    class _FakeVadSession:
+        def get_inputs(self) -> list[Any]:
+            return []
+
+        def run(self, _names: Any, feeds: dict[str, Any]) -> list[np.ndarray]:
+            inp = np.asarray(feeds["input"])
+            rms = float(np.sqrt(np.mean(np.square(inp)))) if inp.size else 0.0
+            prob = 0.9 if rms > 0.25 else 0.01
+            return [np.array([[prob]], dtype=np.float32), np.zeros((2, 1, 128), dtype=np.float32)]
+
+    # Build a synthetic gate directly with low pre-speech timeout (blocks)
+    vad = clap_mod.SileroVadGate.__new__(clap_mod.SileroVadGate)
+    vad._session = _FakeVadSession()
+    vad._sample_rate = clap_mod.SAMPLE_RATE
+    vad._threshold = 0.5
+    vad._end_silence_blocks = 4
+    vad._max_speech_samples = clap_mod.SAMPLE_RATE * 20
+    vad._max_wait_blocks = 8
+    vad.reset()
+
+    silence_blocks = [np.zeros(clap_mod.BLOCK_SAMPLES, dtype=np.int16) for _ in range(30)]
+    assert vad.capture_speech(iter(silence_blocks)) is None
+
+    # End-to-end VoiceWakeWorker: false double-clap + silence + second double-clap still triggers!
+    clap_blk = _make_clap_impulse(duration_ms=40.0, peak=0.75)
+    quiet = _silence(32.0)
+    gap = _silence(220.0)
+    stream_seq = [
+        *[quiet for _ in range(3)],
+        clap_blk,
+        gap,
+        clap_blk,
+        *[quiet for _ in range(25)],  # false clap followed by silence
+        clap_blk,
+        gap,
+        clap_blk,
+        *[quiet for _ in range(5)],
+    ]
+    wake_count = 0
+    two_wakes = threading.Event()
+    idx_box = [0]
+
+    def _fake_blocks(**_kw: Any) -> Any:
+        while True:
+            if idx_box[0] < len(stream_seq):
+                blk = stream_seq[idx_box[0]]
+                idx_box[0] += 1
+                yield blk
+            else:
+                two_wakes.wait(timeout=0.05)
+                yield np.zeros(clap_mod.BLOCK_SAMPLES, dtype=np.int16)
+
+    monkeypatch.setattr(clap_mod, "iter_microphone_blocks", _fake_blocks)
+
+    def _on_wake(_ev: Any) -> None:
+        nonlocal wake_count
+        wake_count += 1
+        if wake_count >= 2:
+            two_wakes.set()
+
+    mem = _make_memory(tmp_path)
+    try:
+        cfg = SushiConfig(
+            data_dir=tmp_path / "data",
+            config_dir=tmp_path / "config",
+            voice_backend="groq",
+            groq_api_key="gsk_test",
+        )
+        mock_stt = httpx.AsyncClient(
+            transport=httpx.MockTransport(lambda _r: httpx.Response(200, json={"text": "time now"}))
+        )
+        bridge = WisprBridge(
+            config=cfg,
+            fast_path=FastPathRouter(safety_gate=SafetyGate(mem)),
+            http_client_factory=lambda: mock_stt,
+        )
+        worker = clap_mod.VoiceWakeWorker(
+            bridge=bridge,
+            detector_factory=lambda: clap_mod.DoubleClapDetector(cooldown_s=0.0),
+            vad_factory=lambda: vad,
+            on_wake=_on_wake,
+        )
+
+        async def _run() -> None:
+            worker.start()
+            try:
+                assert await asyncio.to_thread(two_wakes.wait, 3.0)
+            finally:
+                await worker.stop()
+
+        import asyncio
+
+        asyncio.run(_run())
+        assert wake_count >= 2
+    finally:
+        asyncio.run(mock_stt.aclose())
+        mem.close()
+
+
+def test_hardware_mic_selection_stereo_fallback_diagnostic_config_and_worker_recovery(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Explicit missing mic fails closed, stereo-only mic falls back cleanly, worker recovers."""
+    import asyncio
+    import threading
+
+    import sushi.voice.clap_vad as clap_mod
+    from sushi.server.app import create_app
+    from sushi.voice.wispr_bridge import WisprBridge
+
+    # 1. Explicit invalid device MUST raise AudioDeviceUnavailableError (not fall back to dev 0)
+    def _fail_explicit_query(device: Any = None, **_kw: Any) -> Any:
+        if device == "Missing USB Mic":
+            raise ValueError("No such device")
+        return [{"name": "Fallback Builtin", "max_input_channels": 2, "default_samplerate": 48000}]
+
+    monkeypatch.setattr(clap_mod.sd, "query_devices", _fail_explicit_query)
+    with pytest.raises(clap_mod.AudioDeviceUnavailableError):
+        clap_mod.select_input_stream_params(device="Missing USB Mic")
+
+    # 2. Stereo-only mic (channels=1 fails, channels=2 succeeds) falls back to channels=2
+    monkeypatch.setattr(
+        clap_mod.sd,
+        "query_devices",
+        lambda *_a, **_kw: {
+            "name": "Stereo Realtek",
+            "index": 0,
+            "max_input_channels": 2,
+            "default_samplerate": 48000.0,
+        },
+    )
+
+    def _stereo_only_check(**kwargs: Any) -> None:
+        if kwargs.get("channels") == 1:
+            raise ValueError("Mono unsupported")
+
+    monkeypatch.setattr(clap_mod.sd, "check_input_settings", _stereo_only_check)
+    sr, dev, _name, _def_sr, channels = clap_mod.select_input_stream_params_ex(device=0)
+    assert sr == 48_000 and dev == 0 and channels == 2
+
+    # 3. run_mic_diagnostic accepts & forwards full clap config thresholds
+    seen_det_args: dict[str, float] = {}
+    orig_det = clap_mod.DoubleClapDetector
+
+    class _SpyDetector(orig_det):
+        def __init__(self, **kw: Any) -> None:
+            seen_det_args.update(kw)
+            super().__init__(**kw)
+
+    monkeypatch.setattr(clap_mod, "DoubleClapDetector", _SpyDetector)
+    monkeypatch.setattr(
+        clap_mod,
+        "iter_microphone_blocks",
+        lambda **_kw: iter([np.zeros(clap_mod.BLOCK_SAMPLES, dtype=np.int16)]),
+    )
+    rc = clap_mod.run_mic_diagnostic(
+        duration_s=0.1,
+        max_duration_ms=111.0,
+        min_gap_ms=122.0,
+        max_gap_ms=633.0,
+        cooldown_s=3.5,
+    )
+    assert rc == 0
+    assert seen_det_args["max_duration_ms"] == 111.0
+    assert seen_det_args["min_gap_ms"] == 122.0
+    assert seen_det_args["max_gap_ms"] == 633.0
+    assert seen_det_args["cooldown_s"] == 3.5
+
+    # 4. Transient non-device error in VoiceWakeWorker loop retries instead of killing thread
+    attempts = [0]
+    recovered = threading.Event()
+
+    class _FlakyDet:
+        def process_block(self, _blk: np.ndarray) -> None:
+            attempts[0] += 1
+            if attempts[0] == 1:
+                raise RuntimeError("transient dsp glitch")
+            recovered.set()
+            return None
+
+    monkeypatch.setattr(
+        clap_mod,
+        "iter_microphone_blocks",
+        lambda **_kw: iter([np.zeros(clap_mod.BLOCK_SAMPLES, dtype=np.int16)]),
+    )
+    mem = _make_memory(tmp_path)
+    try:
+        cfg = SushiConfig(
+            data_dir=tmp_path / "data",
+            config_dir=tmp_path / "config",
+            wake_enabled=True,
+        )
+        bridge = WisprBridge(config=cfg, fast_path=FastPathRouter(safety_gate=SafetyGate(mem)))
+        worker = clap_mod.VoiceWakeWorker(
+            bridge=bridge,
+            detector_factory=lambda: _FlakyDet(),  # type: ignore[arg-type]
+            mic_reprobe_base_s=0.005,
+            mic_reprobe_max_s=0.01,
+        )
+
+        async def _verify_recover() -> None:
+            worker.start()
+            try:
+                assert await asyncio.to_thread(recovered.wait, 2.0)
+            finally:
+                await worker.stop()
+
+        asyncio.run(_verify_recover())
+
+        # 5. create_app passes long-lived stt_client factory to WisprBridge (reusing voice_http)
+        shared_stt = httpx.AsyncClient()
+        try:
+            app = create_app(cfg, memory=mem, stt_client=shared_stt)
+            wk = app.state.wake_worker
+            assert wk is not None
+            assert wk._bridge._http_client is shared_stt
+        finally:
+            asyncio.run(shared_stt.aclose())
+    finally:
+        mem.close()

@@ -17,6 +17,7 @@ from pathlib import Path
 
 import httpx
 from fastapi.testclient import TestClient
+from starlette.websockets import WebSocketDisconnect
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SRC_DIR = REPO_ROOT / "src"
@@ -291,11 +292,14 @@ def _check_adversarial_security_suite() -> None:
                 if login_res.status_code != 200:
                     raise RuntimeError("Login failed during adversarial security check.")
 
+                ws_accepted = False
                 try:
                     with tc.websocket_connect("/ws"):
-                        raise RuntimeError("Cookie-authenticated /ws without Origin was accepted.")
-                except Exception:
+                        ws_accepted = True
+                except WebSocketDisconnect:
                     pass
+                if ws_accepted:
+                    raise RuntimeError("Cookie-authenticated /ws without Origin was accepted.")
         finally:
             asyncio.run(http_client.aclose())
             mem.close()

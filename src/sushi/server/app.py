@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import inspect
 import json
 import logging
 import uuid
@@ -179,11 +180,19 @@ def _approval_to_event(record: ApprovalRecord) -> dict[str, Any]:
     }
 
 
+_STATUS_TO_DECISION: dict[str, str] = {
+    "approved": "approve",
+    "denied": "deny",
+    "expired": "expired",
+}
+
+
 def _resolved_to_event(record: ApprovalRecord, decision: str) -> dict[str, Any]:
+    effective_decision = _STATUS_TO_DECISION.get(record.status, decision)
     return {
         "type": "approval_resolved",
         "request_id": record.request_id,
-        "decision": decision,
+        "decision": effective_decision,
         "status": record.status,
         "resolved_at": record.resolved_at,
     }
@@ -348,6 +357,7 @@ def create_app(
             config=config,
             fast_path=fast_path_router,
             agent_fallback_fn=_voice_agent_fallback,
+            http_client=voice_http,
         )
         active_wake_worker = VoiceWakeWorker(
             bridge=voice_bridge,
@@ -362,6 +372,14 @@ def create_app(
                 cooldown_s=config.clap_cooldown_s,
             ),
         )
+
+    async def _run_cleanup_step(label: str, action: Callable[[], Any]) -> None:
+        try:
+            res = action()
+            if inspect.isawaitable(res):
+                await res
+        except Exception:
+            logger.exception("server.shutdown_cleanup_failed step=%s", label)
 
     @asynccontextmanager
     async def lifespan(fastapi_app: FastAPI) -> AsyncIterator[None]:
@@ -386,21 +404,21 @@ def create_app(
             active_sockets.clear()
             socket_locks.clear()
             if active_wake_worker is not None:
-                await active_wake_worker.stop()
+                await _run_cleanup_step("wake_worker.stop", active_wake_worker.stop)
             if wake_drain_worker is not None:
-                await wake_drain_worker.stop()
+                await _run_cleanup_step("wake_drain_worker.stop", wake_drain_worker.stop)
             if active_relay_client is not None and owns_relay_client:
-                await active_relay_client.aclose()
+                await _run_cleanup_step("relay_client.aclose", active_relay_client.aclose)
             if owns_router:
-                await llm_router.aclose()
+                await _run_cleanup_step("llm_router.aclose", llm_router.aclose)
             if owns_stt:
-                await voice_http.aclose()
-            await active_antigravity_bridge.aclose()
-            fast_path_router.timers.cancel_all()
+                await _run_cleanup_step("voice_http.aclose", voice_http.aclose)
+            await _run_cleanup_step("antigravity_bridge.aclose", active_antigravity_bridge.aclose)
+            await _run_cleanup_step("fast_path.timers.aclose", fast_path_router.timers.aclose)
             if owns_safety_gate:
-                active_safety_gate.close()
+                await _run_cleanup_step("safety_gate.close", active_safety_gate.close)
             if owns_memory:
-                memory_store.close()
+                await _run_cleanup_step("memory_store.close", memory_store.close)
 
     app = FastAPI(
         title="Sushi PWA",
@@ -418,9 +436,11 @@ def create_app(
     app.state.antigravity_bridge = active_antigravity_bridge
     extra_ws_hosts: tuple[str, ...] = ()
     if config.mode == SushiMode.HYBRID and config.relay_url:
-        relay_netloc = urlparse(config.relay_url).netloc
-        if relay_netloc:
-            extra_ws_hosts = (relay_netloc,)
+        parsed_relay = urlparse(config.relay_url)
+        if parsed_relay.scheme and parsed_relay.netloc:
+            extra_ws_hosts = (f"{parsed_relay.scheme.lower()}://{parsed_relay.netloc.lower()}",)
+        elif parsed_relay.netloc:
+            extra_ws_hosts = (parsed_relay.netloc.lower(),)
     app.state.active_sockets = active_sockets
     app.state.socket_locks = socket_locks
     app.state.ws_tasks = all_ws_tasks
@@ -656,6 +676,7 @@ def create_app(
             "mode": config.mode.value,
             "laptop_online": True,
             "rss_mb": rss_mb,
+            "asyncio_tasks": len(asyncio.all_tasks()),
         }
         if config.mode == SushiMode.HYBRID:
             payload["hybrid_relay"] = True
@@ -673,7 +694,9 @@ def create_app(
                 status_code=503,
                 detail="SUSHI_APP_SECRET is not configured on the server.",
             )
-        ip = extract_client_ip(request)
+        ip = extract_client_ip(
+            request, trust_cf_ip=(config.mode == SushiMode.HYBRID)
+        )
         locked, retry_after = rate_limiter.is_locked(ip)
         if locked:
             return JSONResponse(
@@ -886,7 +909,9 @@ def create_app(
             await websocket.close(code=4403, reason="Cross-origin WebSocket forbidden")
             return
 
-        ip = extract_client_ip(websocket)
+        ip = extract_client_ip(
+            websocket, trust_cf_ip=(config.mode == SushiMode.HYBRID)
+        )
         locked, retry_after = rate_limiter.is_locked(ip)
         if locked:
             await websocket.close(
@@ -963,25 +988,33 @@ def create_app(
                         verify=verify,
                         critical=critical,
                     ):
-                        try:
-                            await _send_ws_json(websocket, ev)
-                        except (WebSocketDisconnect, RuntimeError):
-                            logger.debug("ws.turn_send_closed session_id=%s", sid)
-                            return
+                        if websocket in active_sockets:
+                            try:
+                                await _send_ws_json(websocket, ev)
+                                continue
+                            except (WebSocketDisconnect, RuntimeError):
+                                logger.debug("ws.turn_send_closed session_id=%s", sid)
+                        # Forward non-redundant events if originating socket dropped
+                        if ev.get("code") not in {
+                            "approval_denied",
+                            "approval_timeout_fail_closed",
+                        }:
+                            await _broadcast(ev)
                 except WebSocketDisconnect:
                     logger.debug("ws.turn_disconnected session_id=%s", sid)
                 except Exception:
                     logger.exception("ws.turn_failed session_id=%s", sid)
-                    with contextlib.suppress(WebSocketDisconnect, RuntimeError):
-                        await _send_ws_json(
-                            websocket,
-                            {
-                                "type": "error",
-                                "code": "turn_execution_error",
-                                "message": "Internal turn execution error.",
-                                "details": {"session_id": sid},
-                            },
-                        )
+                    err_payload: dict[str, Any] = {
+                        "type": "error",
+                        "code": "turn_execution_error",
+                        "message": "Internal turn execution error.",
+                        "details": {"session_id": sid},
+                    }
+                    if websocket in active_sockets:
+                        with contextlib.suppress(WebSocketDisconnect, RuntimeError):
+                            await _send_ws_json(websocket, err_payload)
+                    else:
+                        await _broadcast(err_payload)
 
             while True:
                 raw_text = await websocket.receive_text()
@@ -1074,12 +1107,19 @@ def create_app(
         except (WebSocketDisconnect, RuntimeError):
             logger.debug("ws.disconnected ip=%s", ip)
         finally:
-            for pending_task in list(ws_tasks):
-                pending_task.cancel()
-            for pending_task in list(ws_tasks):
-                with contextlib.suppress(asyncio.CancelledError, Exception):
-                    await pending_task
             active_sockets.discard(websocket)
             socket_locks.pop(websocket, None)
+            to_cancel = [
+                pending_task
+                for pending_task in list(ws_tasks)
+                if not pending_task.done()
+                and not active_safety_gate.is_task_awaiting_approval(pending_task)
+            ]
+            for pending_task in to_cancel:
+                pending_task.cancel()
+            for pending_task in to_cancel:
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await pending_task
+            ws_tasks.clear()
 
     return app

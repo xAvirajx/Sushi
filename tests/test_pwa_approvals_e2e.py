@@ -257,3 +257,423 @@ async def test_sse_delete_and_http_approvals_hydrate_before_ws(tmp_path: Path) -
             assert target.is_file()
     finally:
         memory.close()
+
+
+def test_ws_disconnect_before_approve_executes_jailed_action(tmp_path: Path) -> None:
+    """Approving a replayed delete card on WS2 after WS1 disconnected executes the delete."""
+    client, memory, workspace, _root = _setup_workspace_app(tmp_path, approval_ttl_s=120.0)
+    target = workspace / "notes" / "draft.txt"
+    target.write_text("delete after reconnect", encoding="utf-8")
+
+    try:
+        with client:
+            assert (
+                client.post("/api/auth/login", json={"secret": "pwa-slice4-secret"}).status_code
+                == 200
+            )
+            with client.websocket_connect("/ws", headers={"Origin": "http://testserver"}) as ws1:
+                ws1.send_json(
+                    {
+                        "type": "user_message",
+                        "session_id": "s4app",
+                        "text": "delete notes/draft.txt",
+                    }
+                )
+                req = ws1.receive_json()
+                assert req["type"] == "approval_request"
+                assert target.is_file()
+
+            # WS2 reconnects, replays the pending card, and approves via WS2
+            with client.websocket_connect("/ws", headers={"Origin": "http://testserver"}) as ws2:
+                replayed = ws2.receive_json()
+                assert replayed["type"] == "approval_request"
+                assert replayed["request_id"] == req["request_id"]
+
+                ws2.send_json(
+                    {
+                        "type": "approval_response",
+                        "request_id": req["request_id"],
+                        "decision": "approve",
+                    }
+                )
+                import threading
+
+                seen: list[dict[str, object]] = []
+                done_ev = threading.Event()
+
+                def _drain() -> None:
+                    while len(seen) < 3:
+                        try:
+                            frame = ws2.receive_json()
+                        except Exception:
+                            break
+                        seen.append(frame)
+                        if frame.get("type") == "assistant_done":
+                            done_ev.set()
+                            break
+
+                drain_t = threading.Thread(target=_drain, daemon=True)
+                drain_t.start()
+                assert done_ev.wait(timeout=2.0), (
+                    f"Approved Red card never executed/finished after WS1 disconnect; seen={seen}"
+                )
+                drain_t.join(timeout=1.0)
+                by_type = {str(m["type"]): m for m in seen}
+                assert by_type["approval_resolved"]["status"] == "approved"
+                assert by_type["approval_resolved"]["decision"] == "approve"
+                assert by_type["assistant_done"]["provider"] == "fast_path"
+                assert not target.exists()
+    finally:
+        memory.close()
+
+
+async def test_safety_gate_cancelled_waiter_expires_card_fail_closed(tmp_path: Path) -> None:
+    """Cancelling an active SafetyGate waiter expires its SQLite row fail-closed."""
+    from sushi.body.safety import ExecutionRequest, SafetyGate
+
+    cfg_dir = tmp_path / "config"
+    data_dir = tmp_path / "data"
+    cfg_dir.mkdir(exist_ok=True)
+    (cfg_dir / "SOUL.md").write_text("You are Sushi.", encoding="utf-8")
+    (cfg_dir / "USER.md.template").write_text("Name: Tester", encoding="utf-8")
+    mem = MemoryStore(data_dir=data_dir, config_dir=cfg_dir)
+    gate = SafetyGate(mem, default_ttl_seconds=120.0)
+    emitted = asyncio.Event()
+
+    gate._on_approval_request = lambda _card: emitted.set()
+    try:
+        task = asyncio.create_task(
+            gate.gate_and_execute(
+                ExecutionRequest("delete_file", 0, {"path": "notes/x.txt"}),
+                lambda: "never",
+            )
+        )
+        await asyncio.wait_for(emitted.wait(), timeout=1.0)
+        assert len(mem.list_pending_approvals()) == 1
+
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        assert gate.pending_event_count == 0
+        assert mem.list_pending_approvals() == []
+    finally:
+        gate.close()
+        mem.close()
+
+
+def test_duplicate_or_expired_approval_broadcasts_authoritative_decision(tmp_path: Path) -> None:
+    """Replaying a different decision on a resolved/expired card keeps outcome consistent."""
+    client, memory, workspace, _root = _setup_workspace_app(tmp_path, approval_ttl_s=120.0)
+    target = workspace / "notes" / "keep.txt"
+    target.write_text("stay", encoding="utf-8")
+
+    try:
+        with client:
+            assert (
+                client.post("/api/auth/login", json={"secret": "pwa-slice4-secret"}).status_code
+                == 200
+            )
+            pending = memory.create_pending_approval(
+                session_id="s4dup",
+                tier="red",
+                action="delete_file",
+                summary="Delete notes/keep.txt",
+                details={"args": {"path": "notes/keep.txt"}},
+                ttl_seconds=120,
+            )
+            with client.websocket_connect("/ws", headers={"Origin": "http://testserver"}) as ws:
+                card = ws.receive_json()
+                assert card["request_id"] == pending.request_id
+
+                deny_res = client.post(
+                    f"/api/approvals/{pending.request_id}", json={"decision": "deny"}
+                )
+                assert deny_res.status_code == 200
+                ev1 = ws.receive_json()
+                assert ev1["status"] == "denied"
+                assert ev1["decision"] == "deny"
+
+                # Conflicting replay with "approve" MUST NOT broadcast decision="approve"
+                replay_res = client.post(
+                    f"/api/approvals/{pending.request_id}", json={"decision": "approve"}
+                )
+                assert replay_res.status_code == 200
+                assert replay_res.json()["status"] == "denied"
+                assert replay_res.json()["decision"] == "deny"
+                ev2 = ws.receive_json()
+                assert ev2["status"] == "denied"
+                assert ev2["decision"] == "deny"
+                assert target.is_file()
+    finally:
+        memory.close()
+
+
+async def test_safety_gate_timeout_vs_late_resolve_race_stays_consistent(tmp_path: Path) -> None:
+    """Concurrent resolve_approval right at TTL timeout must not emit conflicting events or hang."""
+    from datetime import UTC, datetime
+
+    from sushi.body.safety import ExecutionRequest, SafetyGate
+
+    cfg_dir = tmp_path / "config"
+    data_dir = tmp_path / "data"
+    cfg_dir.mkdir(exist_ok=True)
+    (cfg_dir / "SOUL.md").write_text("You are Sushi.", encoding="utf-8")
+    (cfg_dir / "USER.md.template").write_text("Name: Tester", encoding="utf-8")
+    # Lagging/frozen wall clock reproduces monotonic timeout arriving before DB expires_at
+    fixed_wall_now = datetime(2026, 12, 2, 12, 0, tzinfo=UTC)
+    mem = MemoryStore(data_dir=data_dir, config_dir=cfg_dir, now_fn=lambda: fixed_wall_now)
+    resolved_events: list[str] = []
+    gate = SafetyGate(
+        mem,
+        on_approval_resolved=lambda rec: resolved_events.append(rec.status),
+    )
+
+    orig_expire = mem.expire_approval
+    executed = False
+
+    def _race_approve_then_expire(request_id: str) -> object:
+        # Simulate HTTP thread winning the DB lock microseconds before expire_approval runs
+        mem.resolve_approval(request_id, decision="approve")
+        return orig_expire(request_id)
+
+    mem.expire_approval = _race_approve_then_expire  # type: ignore[method-assign]
+    try:
+        def _run() -> str:
+            nonlocal executed
+            executed = True
+            return "executed"
+
+        result = await gate.gate_and_execute(
+            ExecutionRequest("delete_file", 0, {"path": "notes/race.txt"}),
+            _run,
+            ttl_seconds=0.02,
+        )
+        # DB status == approved -> SafetyGate executes cleanly and does NOT emit in TimeoutError
+        assert result.ok is True
+        assert executed is True
+        assert resolved_events == []
+    finally:
+        gate.close()
+        mem.close()
+
+
+def test_pwa_app_js_clears_state_on_logout_and_recovers_from_ws_drop() -> None:
+    """app.js recovers stuck submitting cards on WS drop and clears timers/bubbles on logout."""
+    import json
+    import shutil
+    import subprocess
+
+    node_bin = shutil.which("node")
+    assert node_bin is not None, "Node binary required to verify static/app.js runtime behavior"
+
+    repo_root = Path(__file__).resolve().parent.parent
+    app_js_path = repo_root / "src" / "sushi" / "server" / "static" / "app.js"
+    app_js_literal = json.dumps(app_js_path.read_text(encoding="utf-8"))
+    harness = f"""
+const vm = require("vm");
+const code = {app_js_literal} +
+  "\\n;globalThis.__testState = {{ streamingBubbles, approvalTimers }};";
+""" + r"""
+class MockElement {
+  constructor(tag, id = "") {
+    this.tagName = tag;
+    this.id = id;
+    this.children = [];
+    this.parentNode = null;
+    this.dataset = {};
+    this.listeners = {};
+    this._textContent = "";
+    this.value = "";
+    this.disabled = false;
+    this.scrollTop = 0;
+    this.scrollHeight = 100;
+    this._classes = new Set(["hidden"]);
+    this.classList = {
+      add: (c) => this._classes.add(c),
+      remove: (c) => this._classes.delete(c),
+      contains: (c) => this._classes.has(c),
+    };
+    this.className = "";
+  }
+  get textContent() { return this._textContent; }
+  set textContent(v) {
+    this._textContent = String(v);
+    if (this._textContent === "") {
+      for (const c of this.children) {
+        if (c.id) idMap.delete(c.id);
+      }
+      this.children = [];
+    }
+  }
+  append(...els) {
+    for (const el of els) {
+      el.parentNode = this;
+      this.children.push(el);
+      if (el.id) idMap.set(el.id, el);
+    }
+  }
+  appendChild(el) { this.append(el); }
+  remove() {
+    if (this.parentNode) {
+      this.parentNode.children = this.parentNode.children.filter((c) => c !== this);
+    }
+    if (this.id) idMap.delete(this.id);
+    for (const c of this.children) {
+      if (c.id) idMap.delete(c.id);
+    }
+  }
+  addEventListener(ev, fn) {
+    (this.listeners[ev] ||= []).push(fn);
+  }
+  dispatch(ev, arg = {}) {
+    for (const fn of this.listeners[ev] || []) fn(arg);
+  }
+  querySelector(sel) {
+    return this.querySelectorAll(sel)[0] || null;
+  }
+  querySelectorAll(sel) {
+    const classes = sel.split(",").map((s) => s.trim().replace(/^\./, ""));
+    const out = [];
+    const walk = (node) => {
+      for (const c of node.children) {
+        if (classes.some((cls) => (c.className || "").split(/\s+/).includes(cls))) out.push(c);
+        walk(c);
+      }
+    };
+    walk(this);
+    return out;
+  }
+  focus() {}
+}
+
+const idMap = new Map();
+for (const id of [
+  "login-view", "app-view", "login-form", "secret-input", "login-error",
+  "logout-btn", "ws-status", "offline-banner", "sleep-banner", "chat-feed",
+  "approvals-tray", "composer-form", "message-input", "profile-select", "mic-btn"
+]) {
+  idMap.set(id, new MockElement("div", id));
+}
+idMap.get("login-view").classList.remove("hidden");
+
+let lastSocket = null;
+const sockets = [];
+class FakeWebSocket {
+  static CONNECTING = 0;
+  static OPEN = 1;
+  static CLOSED = 3;
+  constructor(url) {
+    this.url = url;
+    this.readyState = FakeWebSocket.OPEN;
+    this.listeners = {};
+    this.sent = [];
+    lastSocket = this;
+    sockets.push(this);
+  }
+  addEventListener(ev, fn) { (this.listeners[ev] ||= []).push(fn); }
+  send(data) { this.sent.push(JSON.parse(data)); }
+  close() { this.readyState = FakeWebSocket.CLOSED; this.emit("close", { code: 1000 }); }
+  emit(ev, arg) { for (const fn of this.listeners[ev] || []) fn(arg); }
+}
+
+let nextTimerId = 1;
+const activeIntervals = new Map();
+const sandbox = {
+  document: {
+    getElementById: (id) => idMap.get(id) || null,
+    createElement: (tag) => new MockElement(tag),
+    body: { contains: (el) => Boolean(el && el.parentNode) },
+  },
+  window: { addEventListener: () => {} },
+  navigator: { onLine: true },
+  location: { protocol: "http:", host: "127.0.0.1:8090" },
+  WebSocket: FakeWebSocket,
+  fetch: async () => ({ ok: true, json: async () => ({ authenticated: false, approvals: [] }) }),
+  setInterval: (fn, _ms) => { const id = nextTimerId++; activeIntervals.set(id, fn); return id; },
+  clearInterval: (id) => { activeIntervals.delete(id); },
+  setTimeout: () => 1,
+  clearTimeout: () => {},
+  Date,
+  console,
+};
+vm.runInNewContext(code, sandbox);
+
+(async () => {
+  sandbox.showApp();
+  await new Promise((r) => setTimeout(r, 0));
+  lastSocket.emit("open", {});
+
+  // 1. Render card, click Approve over WS, then simulate WS drop before approval_resolved
+  sandbox.renderApprovalCard({
+    type: "approval_request",
+    request_id: "req-drop-1",
+    tier: "red",
+    action: "delete_file",
+    summary: "Delete note",
+    details: { args: { path: "notes/a.txt" } },
+    expires_at: new Date(Date.now() + 60000).toISOString(),
+  });
+  const card = idMap.get("approval-req-drop-1");
+  const approveBtn = card.querySelector(".btn-approve");
+  sandbox.sendApproval("req-drop-1", "approve");
+  if (!approveBtn.disabled || card.dataset.submitting !== "1") {
+    throw new Error("Expected button locked while submitting over WS");
+  }
+  // Drop WS -> card must reset submitting lock & re-enable buttons so reconnect/retry works
+  lastSocket.readyState = FakeWebSocket.CLOSED;
+  lastSocket.emit("close", { code: 1006 });
+  if (approveBtn.disabled || card.dataset.submitting === "1") {
+    throw new Error("Approval card stayed wedged in submitting=1 after WS close");
+  }
+
+  // 2. Streaming chunk interrupted by error frame clears streamingBubbles entry
+  lastSocket.emit("message", {
+    data: JSON.stringify({
+      type: "assistant_chunk", message_id: "m-err", delta: "hi", provider: "gemini"
+    })
+  });
+  lastSocket.emit("message", {
+    data: JSON.stringify({ type: "error", message: "failed", details: { message_id: "m-err" } })
+  });
+  if (sandbox.__testState.streamingBubbles.has("m-err")) {
+    throw new Error("streamingBubbles retained m-err after error frame");
+  }
+
+  // 3. showLogin clears trays, chat feed, intervals, and streamingBubbles
+  lastSocket.emit("message", {
+    data: JSON.stringify({
+      type: "assistant_chunk", message_id: "m-open", delta: "partial", provider: "gemini"
+    })
+  });
+  sandbox.showLogin("Session expired");
+  if (activeIntervals.size !== 0) {
+    throw new Error("approvalTimers interval leaked after showLogin");
+  }
+  if (idMap.get("approvals-tray").children.length !== 0) {
+    throw new Error("approvalsTray not cleared on showLogin");
+  }
+  if (idMap.get("chat-feed").children.length !== 0) {
+    throw new Error("chatFeed not cleared on showLogin");
+  }
+  if (sandbox.__testState.streamingBubbles.size !== 0) {
+    throw new Error("streamingBubbles not cleared on showLogin");
+  }
+
+  console.log(JSON.stringify({ ok: true }));
+})().catch((err) => {
+  console.error(err && err.stack ? err.stack : String(err));
+  process.exit(1);
+});
+"""
+    proc = subprocess.run(
+        [node_bin],
+        input=harness,
+        text=True,
+        capture_output=True,
+        shell=False,
+        check=False,
+        timeout=10.0,
+    )
+    assert proc.returncode == 0, f"Node PWA test failed:\n{proc.stdout}\n{proc.stderr}"
+    assert json.loads(proc.stdout.strip())["ok"] is True

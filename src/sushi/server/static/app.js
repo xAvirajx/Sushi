@@ -21,6 +21,28 @@ let mediaRecorder = null;
 let audioChunks = [];
 const streamingBubbles = new Map();
 const approvalTimers = new Map();
+const pendingApprovalTimeouts = new Map();
+
+function unlockApprovalCard(card) {
+  if (!card || card.dataset.expired === "1") {
+    return;
+  }
+  delete card.dataset.submitting;
+  card.querySelectorAll(".btn-approve, .btn-deny").forEach((btn) => {
+    btn.disabled = false;
+  });
+}
+
+function clearPendingApprovalSubmits() {
+  for (const timeoutId of pendingApprovalTimeouts.values()) {
+    clearTimeout(timeoutId);
+  }
+  pendingApprovalTimeouts.clear();
+  if (!approvalsTray) {
+    return;
+  }
+  approvalsTray.querySelectorAll(".approval-card").forEach(unlockApprovalCard);
+}
 
 function updateOnlineState() {
   if (navigator.onLine) {
@@ -41,6 +63,21 @@ if ("serviceWorker" in navigator) {
 }
 
 function showLogin(errorText = "") {
+  for (const timerId of approvalTimers.values()) {
+    clearInterval(timerId);
+  }
+  approvalTimers.clear();
+  for (const timeoutId of pendingApprovalTimeouts.values()) {
+    clearTimeout(timeoutId);
+  }
+  pendingApprovalTimeouts.clear();
+  streamingBubbles.clear();
+  if (approvalsTray) {
+    approvalsTray.textContent = "";
+  }
+  if (chatFeed) {
+    chatFeed.textContent = "";
+  }
   appView.classList.add("hidden");
   loginView.classList.remove("hidden");
   if (errorText) {
@@ -122,6 +159,11 @@ function clearApprovalTimer(requestId) {
   if (timerId !== undefined) {
     clearInterval(timerId);
     approvalTimers.delete(requestId);
+  }
+  const submitTimer = pendingApprovalTimeouts.get(requestId);
+  if (submitTimer !== undefined) {
+    clearTimeout(submitTimer);
+    pendingApprovalTimeouts.delete(requestId);
   }
 }
 
@@ -290,6 +332,20 @@ async function sendApproval(requestId, decision) {
     b.disabled = true;
   });
   if (ws && ws.readyState === WebSocket.OPEN) {
+    const prevTimer = pendingApprovalTimeouts.get(requestId);
+    if (prevTimer !== undefined) {
+      clearTimeout(prevTimer);
+    }
+    const recoveryTimer = setTimeout(() => {
+      pendingApprovalTimeouts.delete(requestId);
+      const curCard = document.getElementById(`approval-${requestId}`);
+      if (!curCard || curCard.dataset.expired === "1" || curCard.dataset.submitting !== "1") {
+        return;
+      }
+      unlockApprovalCard(curCard);
+      hydratePendingApprovals();
+    }, 5000);
+    pendingApprovalTimeouts.set(requestId, recoveryTimer);
     ws.send(
       JSON.stringify({
         type: "approval_response",
@@ -308,12 +364,7 @@ async function sendApproval(requestId, decision) {
     if (!res.ok) {
       const err = await res.json().catch(() => ({ detail: "Approval request failed" }));
       appendMessage("error", err.detail || "Approval request failed", "Approval");
-      if (card) {
-        delete card.dataset.submitting;
-      }
-      buttons.forEach((b) => {
-        b.disabled = false;
-      });
+      unlockApprovalCard(card);
       return;
     }
     const resolved = await res.json();
@@ -325,12 +376,7 @@ async function sendApproval(requestId, decision) {
     appendMessage("assistant", `Action ${resolved.status}: ${requestId}`, "Audit");
   } catch {
     appendMessage("error", "Unable to reach Sushi to submit approval.", "Approval");
-    if (card) {
-      delete card.dataset.submitting;
-    }
-    buttons.forEach((b) => {
-      b.disabled = false;
-    });
+    unlockApprovalCard(card);
   }
 }
 
@@ -350,6 +396,7 @@ function connectWebSocket() {
   });
 
   ws.addEventListener("close", (event) => {
+    clearPendingApprovalSubmits();
     if (laptopOnline) {
       setWsBadge("offline", "Disconnected");
     }
@@ -417,6 +464,11 @@ function connectWebSocket() {
         "Verification"
       );
     } else if (data.type === "error") {
+      if (data.details && data.details.message_id) {
+        streamingBubbles.delete(data.details.message_id);
+      } else {
+        streamingBubbles.clear();
+      }
       appendMessage("error", data.message || "Request error", "Error");
     }
   });

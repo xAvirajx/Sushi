@@ -238,7 +238,21 @@ def analyze_telemetry_records(
     first_t = parsed[0].elapsed_s
     last_t = parsed[-1].elapsed_s
     duration_s = max(0.0, last_t - first_t)
-    is_accel = (duration_s < 3600.0) if accelerated is None else accelerated
+    is_accel: bool
+    if accelerated is not None:
+        is_accel = accelerated
+    else:
+        mode_vals = {
+            str(r.get("mode", "")).strip().lower()
+            for r in records
+            if isinstance(r.get("mode"), str) and str(r.get("mode", "")).strip()
+        }
+        if "live" in mode_vals:
+            is_accel = False
+        elif "accelerated" in mode_vals or "live_smoke" in mode_vals:
+            is_accel = True
+        else:
+            is_accel = duration_s < 3600.0
 
     effective_warmup = warmup_s if any(s.elapsed_s >= warmup_s for s in parsed[:-1]) else 0.0
     post_warmup = [s for s in parsed if s.elapsed_s >= effective_warmup]
@@ -311,12 +325,12 @@ async def _run_soak_tick(
     http_client: httpx.AsyncClient,
     ws_url: str,
     app_secret: str,
-    memory: MemoryStore,
-    safety_gate: SafetyGate,
+    memory: MemoryStore | None,
+    safety_gate: SafetyGate | None,
     cycle: int,
     wal_churn_writes: int,
-) -> float:
-    """Execute one zero-quota soak tick and return measured event-loop lag in ms."""
+) -> tuple[float, int | None]:
+    """Execute one zero-quota soak tick and return `(loop_lag_ms, child_asyncio_tasks)`."""
     # 1. Measure event-loop lag across a short scheduled yield
     target_sleep = 0.005
     t_sched = time.perf_counter()
@@ -327,6 +341,9 @@ async def _run_soak_tick(
     health_resp = await http_client.get("/api/health")
     if health_resp.status_code != 200:
         raise RuntimeError(f"/api/health returned HTTP {health_resp.status_code}")
+    health_body = health_resp.json()
+    raw_tasks = health_body.get("asyncio_tasks")
+    child_tasks = int(raw_tasks) if isinstance(raw_tasks, int) else None
 
     # 3. WebSocket connect/auth/ping/fast-path/disconnect churn
     async with websockets.connect(ws_url, open_timeout=5.0, close_timeout=2.0) as ws:
@@ -350,36 +367,58 @@ async def _run_soak_tick(
         if chunk.get("provider") != "fast_path" or done.get("type") != "assistant_done":
             raise RuntimeError(f"Unexpected fast-path soak frames: {chunk} / {done}")
 
-    # 4. SQLite WAL churn + bounded checkpoint
-    for idx in range(wal_churn_writes):
-        memory.add_message("soak_wal", "user", f"cycle-{cycle}-row-{idx} " + ("w" * 128))
-    memory.recall("cycle")
-    memory.maybe_checkpoint_wal()
+        if memory is None:
+            # Live out-of-process soak: drive Red-card deny directly against child server API
+            await ws.send(
+                json.dumps(
+                    {
+                        "type": "user_message",
+                        "session_id": "soak",
+                        "text": f"delete soak_nonexistent_{cycle}.txt",
+                    }
+                )
+            )
+            card = json.loads(await asyncio.wait_for(ws.recv(), timeout=5.0))
+            if card.get("type") != "approval_request":
+                raise RuntimeError(f"Expected approval_request in soak, got {card}")
+            deny_live = await http_client.post(
+                f"/api/approvals/{card['request_id']}",
+                json={"decision": "deny"},
+            )
+            if deny_live.status_code != 200:
+                raise RuntimeError(f"Live Red-card deny failed: HTTP {deny_live.status_code}")
 
-    # 5. Isolated temp Red-card deny + expire cycles
-    pending_deny = memory.create_pending_approval(
-        session_id="soak",
-        tier="red",
-        action="delete_file",
-        summary=f"Soak deny cycle {cycle}",
-        details={"path": "nonexistent_soak.txt"},
-        ttl_seconds=30,
-    )
-    deny_res = await http_client.post(
-        f"/api/approvals/{pending_deny.request_id}",
-        json={"decision": "deny"},
-    )
-    if deny_res.status_code != 200:
-        raise RuntimeError(f"Red-card deny failed: HTTP {deny_res.status_code}")
+    # 4. In-process accelerated WAL churn & Red-card deny/expire checks
+    if memory is not None:
+        for idx in range(wal_churn_writes):
+            memory.add_message("soak_wal", "user", f"cycle-{cycle}-row-{idx} " + ("w" * 128))
+        memory.recall("cycle")
+        memory.maybe_checkpoint_wal()
 
-    with contextlib.suppress(ApprovalTimeoutError):
-        await safety_gate.gate_and_execute(
-            ExecutionRequest("delete_file", 0, {"path": "soak_expire_noop.txt"}),
-            lambda: "never",
-            ttl_seconds=0.005,
+        pending_deny = memory.create_pending_approval(
+            session_id="soak",
+            tier="red",
+            action="delete_file",
+            summary=f"Soak deny cycle {cycle}",
+            details={"path": "nonexistent_soak.txt"},
+            ttl_seconds=30,
         )
+        deny_res = await http_client.post(
+            f"/api/approvals/{pending_deny.request_id}",
+            json={"decision": "deny"},
+        )
+        if deny_res.status_code != 200:
+            raise RuntimeError(f"Red-card deny failed: HTTP {deny_res.status_code}")
 
-    return loop_lag_ms
+    if safety_gate is not None:
+        with contextlib.suppress(ApprovalTimeoutError):
+            await safety_gate.gate_and_execute(
+                ExecutionRequest("delete_file", 0, {"path": "soak_expire_noop.txt"}),
+                lambda: "never",
+                ttl_seconds=0.005,
+            )
+
+    return loop_lag_ms, child_tasks
 
 
 def _collect_sample(
@@ -388,6 +427,7 @@ def _collect_sample(
     elapsed_s: float,
     db_path: Path,
     loop_lag_ms: float,
+    child_asyncio_tasks: int | None = None,
 ) -> TelemetrySample:
     rss_mb, vms_mb, open_handles = _process_tree_stats(pid)
     wal_path = Path(f"{db_path}-wal")
@@ -399,6 +439,11 @@ def _collect_sample(
         wal_mb = round(wal_path.stat().st_size / (1024.0 * 1024.0), 4)
     except OSError:
         wal_mb = 0.0
+    task_count = (
+        int(child_asyncio_tasks)
+        if child_asyncio_tasks is not None
+        else len(asyncio.all_tasks())
+    )
     return TelemetrySample(
         timestamp=datetime.now(UTC).isoformat(),
         elapsed_s=round(elapsed_s, 3),
@@ -407,7 +452,7 @@ def _collect_sample(
         db_mb=db_mb,
         wal_mb=wal_mb,
         open_handles=open_handles,
-        asyncio_tasks=len(asyncio.all_tasks()),
+        asyncio_tasks=task_count,
         loop_lag_ms=round(loop_lag_ms, 3),
     )
 
@@ -497,7 +542,7 @@ async def run_accelerated_soak(
             db_path = data_dir / "sushi.db"
             started = time.monotonic()
             for cycle in range(cycles):
-                lag_ms = await _run_soak_tick(
+                lag_ms, child_tasks = await _run_soak_tick(
                     http_client=client,
                     ws_url=ws_url,
                     app_secret=cfg.app_secret,
@@ -512,8 +557,10 @@ async def run_accelerated_soak(
                     elapsed_s=time.monotonic() - started,
                     db_path=db_path,
                     loop_lag_ms=lag_ms,
+                    child_asyncio_tasks=child_tasks,
                 )
                 rec = asdict(sample)
+                rec["mode"] = "accelerated"
                 writer.write_record(rec)
                 records.append(rec)
 
@@ -555,7 +602,7 @@ async def run_live_soak(
     max_telemetry_bytes: int = DEFAULT_MAX_TELEMETRY_BYTES,
     max_telemetry_backups: int = DEFAULT_MAX_TELEMETRY_BACKUPS,
 ) -> SoakAnalysis:
-    """Run an out-of-process Windows Session 1 soak test for `duration_hours`."""
+    """Run an out-of-process Windows Session 1 soak test under `WatchdogSupervisor`."""
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
         root_dir = Path(tmp)
         cfg_dir = root_dir / "config"
@@ -579,21 +626,41 @@ async def run_live_soak(
         child_env = dict(os.environ)
         child_env["NO_PROXY"] = "127.0.0.1,localhost"
         child_env["no_proxy"] = "127.0.0.1,localhost"
-        proc = subprocess.Popen(
-            [sys.executable, "-c", runner_code],
-            cwd=REPO_ROOT,
-            env=child_env,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
+
+        proc_box: list[subprocess.Popen[bytes]] = []
+
+        def _spawn_live_child() -> subprocess.Popen[bytes]:
+            p = subprocess.Popen(
+                [sys.executable, "-c", runner_code],
+                cwd=REPO_ROOT,
+                env=child_env,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            proc_box[:] = [p]
+            return p
+
+        cfg = SushiConfig(
+            data_dir=data_dir,
+            config_dir=cfg_dir,
+            app_secret=app_secret,
+            target_ram_mb=int(STEADY_RSS_MAX_MB),
+            max_ram_mb=int(HARD_RSS_PEAK_MB),
         )
+        supervisor = WatchdogSupervisor(
+            cfg,
+            spawn_fn=_spawn_live_child,
+            rss_fn=lambda pid: float(process_tree_rss_mb(pid) or 0.0),
+            kill_fn=kill_proc_tree,
+            poll_interval_s=max(1.0, min(5.0, interval_s)),
+        )
+        watchdog_task = asyncio.create_task(supervisor.run())
         writer = RotatingJsonlWriter(
             telemetry_path,
             max_bytes=max_telemetry_bytes,
             backup_count=max_telemetry_backups,
         )
         records: list[dict[str, Any]] = []
-        observer_mem = MemoryStore(data_dir=data_dir, config_dir=cfg_dir, root_dir=root_dir)
-        observer_gate = SafetyGate(observer_mem)
         try:
             base_url = f"http://127.0.0.1:{port}"
             ws_url = f"ws://127.0.0.1:{port}/ws"
@@ -610,8 +677,8 @@ async def run_live_soak(
                             break
                     except httpx.HTTPError:
                         pass
-                    if proc.poll() is not None:
-                        raise RuntimeError(f"Soak child exited early (code={proc.returncode}).")
+                    if watchdog_task.done() or supervisor.state == WatchdogState.CIRCUIT_OPEN:
+                        raise RuntimeError("Soak child failed under WatchdogSupervisor.")
                     if time.monotonic() >= ready_deadline:
                         raise TimeoutError("Timed out waiting for soak child server.")
                     await asyncio.sleep(0.2)
@@ -625,23 +692,34 @@ async def run_live_soak(
                 end_at = time.monotonic() + max(0.05, duration_hours * 3600.0)
                 started = time.monotonic()
                 cycle = 0
+                is_short_smoke = duration_hours < 1.0
+                sample_mode = "live_smoke" if is_short_smoke else "live"
                 while True:
-                    lag_ms = await _run_soak_tick(
+                    if watchdog_task.done() or supervisor.state == WatchdogState.CIRCUIT_OPEN:
+                        raise RuntimeError("WatchdogSupervisor halted during live soak.")
+                    lag_ms, child_tasks = await _run_soak_tick(
                         http_client=client,
                         ws_url=ws_url,
                         app_secret=app_secret,
-                        memory=observer_mem,
-                        safety_gate=observer_gate,
+                        memory=None,
+                        safety_gate=None,
                         cycle=cycle,
-                        wal_churn_writes=10,
+                        wal_churn_writes=0,
+                    )
+                    active_pid = (
+                        int(proc_box[0].pid)
+                        if proc_box and proc_box[0].poll() is None
+                        else os.getpid()
                     )
                     sample = _collect_sample(
-                        pid=int(proc.pid),
+                        pid=active_pid,
                         elapsed_s=time.monotonic() - started,
                         db_path=data_dir / "sushi.db",
                         loop_lag_ms=lag_ms,
+                        child_asyncio_tasks=child_tasks,
                     )
                     rec = asdict(sample)
+                    rec["mode"] = sample_mode
                     writer.write_record(rec)
                     records.append(rec)
                     cycle += 1
@@ -654,14 +732,18 @@ async def run_live_soak(
             return analyze_telemetry_records(
                 records,
                 warmup_s=warmup_minutes * 60.0,
+                accelerated=is_short_smoke,
             )
         finally:
             writer.close()
-            observer_gate.close()
-            observer_mem.close()
-            kill_proc_tree(int(proc.pid))
-            with contextlib.suppress(subprocess.TimeoutExpired, OSError):
-                proc.wait(timeout=3.0)
+            watchdog_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await watchdog_task
+            for proc in proc_box:
+                if proc.poll() is None:
+                    kill_proc_tree(int(proc.pid))
+                    with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+                        proc.wait(timeout=3.0)
 
 
 async def run_chaos_drill(*, work_dir: Path | None = None) -> dict[str, Any]:

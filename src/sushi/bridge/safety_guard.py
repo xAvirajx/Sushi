@@ -392,13 +392,13 @@ def classify_delegation_tier(
     if request.mode is DelegationMode.PLAN:
         return SafetyTier.GREEN
 
-    # ACCEPT_EDITS: require clean git safety net & check dirty/untracked overlap
+    # ACCEPT_EDITS: require clean git safety net & explicit non-root target_paths
+    if not rel_targets or any(not _has_meaningful_parts(rel) for rel in rel_targets):
+        return SafetyTier.RED
     state = git_state if git_state is not None else inspect_git_state(root, runner=git_runner)
     if not state.is_git_repo:
         return SafetyTier.RED
     if state.dirty_paths:
-        if not rel_targets or any(not _has_meaningful_parts(rel) for rel in rel_targets):
-            return SafetyTier.RED
         for rel in rel_targets:
             rel_posix = rel.as_posix()
             if any(_paths_overlap(rel_posix, dirty) for dirty in state.dirty_paths):
