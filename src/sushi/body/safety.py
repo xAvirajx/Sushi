@@ -232,6 +232,44 @@ _TIER_RANK: dict[SafetyTier, int] = {
     SafetyTier.RED: 2,
 }
 
+_PROTECTED_PREFIX_SEGMENTS = frozenset({"skills", "config", "data"})
+_PROTECTED_ANY_SEGMENTS = frozenset({".git", ".ssh", "skills"})
+_PROTECTED_FILENAMES_NORM = frozenset(
+    {
+        "soul.md",
+        "user.md",
+        "user.md.template",
+        "lessons.md",
+        "id_rsa",
+        "id_ed25519",
+    }
+)
+
+
+def _normalize_win_segment(segment: str) -> str:
+    """Strip NTFS ADS streams and trailing dots/spaces before case-insensitive checks."""
+    base = segment.split(":", 1)[0]
+    return base.rstrip(". ").lower()
+
+
+def is_protected_relative_path(raw_path: str) -> bool:
+    """Return True if a workspace-relative path hits protected secrets/skills/config/data."""
+    normalized = raw_path.strip().replace("\\", "/")
+    if not normalized:
+        return False
+    raw_parts = [p for p in normalized.split("/") if p and p != "."]
+    if not raw_parts:
+        return False
+    parts = [_normalize_win_segment(p) for p in raw_parts]
+    if any(not p for p in parts):
+        return True
+    if parts[0] in _PROTECTED_PREFIX_SEGMENTS:
+        return True
+    for part in parts:
+        if part in _PROTECTED_ANY_SEGMENTS or part.startswith(".env"):
+            return True
+    return parts[-1] in _PROTECTED_FILENAMES_NORM
+
 
 class SafetyGate:
     """Central Green / Yellow (Amber) / Red classifier and non-blocking async approval gate."""
@@ -299,7 +337,10 @@ class SafetyGate:
                 if bool(args.get("protected_path")) or bool(args.get("force_red")):
                     return SafetyTier.RED
                 all_strings = _all_arg_strings(args.get("target_paths", []))
-                if any(_SENSITIVE_PATH_RE.search(s) for s in all_strings):
+                if any(
+                    _SENSITIVE_PATH_RE.search(s) or is_protected_relative_path(s)
+                    for s in all_strings
+                ):
                     return SafetyTier.RED
                 return SafetyTier.GREEN
             if tool == "antigravity_accept_edits":
@@ -310,7 +351,10 @@ class SafetyGate:
                 ):
                     return SafetyTier.RED
                 all_strings = _all_arg_strings(args.get("target_paths", []))
-                if any(_SENSITIVE_PATH_RE.search(s) for s in all_strings):
+                if any(
+                    _SENSITIVE_PATH_RE.search(s) or is_protected_relative_path(s)
+                    for s in all_strings
+                ):
                     return SafetyTier.RED
                 return SafetyTier.YELLOW
             if tool in _TIER0_RED:

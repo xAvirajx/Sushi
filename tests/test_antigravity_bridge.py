@@ -131,12 +131,12 @@ async def test_agy_cli_backend_executes_stream_json_with_shell_false_and_no_bypa
     assert "shell" not in kwargs  # create_subprocess_exec never uses shell=True
     assert "--dangerously-skip-permissions" not in cmd
     assert cmd[0] == "/usr/bin/agy"
-    assert "-p" in cmd and "Inspect architecture" in cmd
+    assert "-p=Inspect architecture" in cmd
     assert "--output-format" in cmd and "stream-json" in cmd
     assert "--sandbox" in cmd
     assert "--mode" in cmd and "plan" in cmd
     assert "--add-dir" in cmd and str(workspace.resolve()) in cmd
-    assert "--print-timeout" in cmd and "45" in cmd
+    assert "--print-timeout" in cmd and "45s" in cmd
 
 
 async def test_agy_cli_backend_missing_binary_and_antigravity_cli_path_override(
@@ -462,6 +462,298 @@ async def test_antigravity_bridge_bounded_repair_and_explicit_path_errors(
     assert res.verification.attempts_used == 2
     assert len(seen_prompts) == 2
     assert "Missing unit test output" in seen_prompts[1]
+
+    await client.aclose()
+    safety.close()
+    memory.close()
+
+
+async def test_agy_duration_prompt_binding_cwd_hijack_and_cmd_block(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """AgyCliBackend sends <N>s duration, binds -p=prompt, blocks CWD hijack and .cmd shims."""
+    import sushi.bridge.antigravity as agy_mod
+    from sushi.bridge import resolve_agy_executable
+
+    workspace = tmp_path / "repo"
+    workspace.mkdir()
+
+    # 1. CWD binary hijack blocked (never falls back to shutil.which)
+    cwd_trap = tmp_path / "trap_cwd"
+    cwd_trap.mkdir()
+    (cwd_trap / "agy.exe").write_bytes(b"trap")
+    (cwd_trap / "agy").write_bytes(b"trap")
+    monkeypatch.chdir(cwd_trap)
+    monkeypatch.setenv("PATH", str(tmp_path / "empty_path"))
+    with pytest.raises(BridgeUnavailableError):
+        resolve_agy_executable("agy", environ={})
+
+    # 2. .cmd / .bat batch scripts and drive-relative paths blocked on Windows
+    monkeypatch.setattr(agy_mod, "_IS_WIN", True)
+    cmd_shim = tmp_path / "agy.cmd"
+    cmd_shim.write_text("@echo off\r\n", encoding="utf-8")
+    with pytest.raises(BridgeSafetyError):
+        resolve_agy_executable(str(cmd_shim), environ={})
+    with pytest.raises(BridgeSafetyError):
+        resolve_agy_executable("agy", which_fn=lambda _n: str(cmd_shim), environ={})
+    with pytest.raises(BridgeUnavailableError):
+        resolve_agy_executable("C:agy.exe", environ={})
+
+    # 3. Verify -p=<prompt> binding, --print-timeout <N>s, and NUL byte rejection
+    captured: list[tuple[str, ...]] = []
+
+    async def fake_exec(*cmd: str, **_kwargs: Any) -> _FakeProcess:
+        captured.append(cmd)
+        return _FakeProcess(stdout=b'{"type":"result","summary":"ok"}\n')
+
+    cfg = _make_config(tmp_path)
+    backend = AgyCliBackend(
+        config=cfg,
+        which_fn=lambda _n: "/usr/bin/agy",
+        subprocess_exec=fake_exec,
+        rss_fn=lambda _pid: 100.0,
+    )
+    req = DelegationRequest(
+        prompt="--help injection probe",
+        workspace_root=workspace,
+        mode=DelegationMode.PLAN,
+        timeout_s=30.0,
+    )
+    await backend.execute(req, resolved_root=workspace.resolve(), timeout_s=30.0)
+    cmd = captured[0]
+    assert "-p=--help injection probe" in cmd
+    idx = cmd.index("--print-timeout")
+    assert cmd[idx + 1] == "30s"
+
+    nul_req = DelegationRequest(prompt="bad\x00prompt", workspace_root=workspace)
+    with pytest.raises(BridgeSafetyError):
+        await backend.execute(nul_req, resolved_root=workspace.resolve(), timeout_s=10.0)
+
+
+async def test_agy_stream_oom_cap_large_ndjson_line_and_lifespan_cleanup(
+    tmp_path: Path,
+) -> None:
+    """Bounded streaming parses >64KiB lines, aborts >4MiB floods, and lifespan cleans up."""
+    workspace = tmp_path / "repo"
+    workspace.mkdir()
+    cfg = _make_config(tmp_path)
+
+    class _StreamReaderFake:
+        def __init__(self, chunks: list[bytes]) -> None:
+            self._chunks = list(chunks)
+            self._idx = 0
+
+        async def read(self, _n: int = 65536) -> bytes:
+            if self._idx >= len(self._chunks):
+                return b""
+            chunk = self._chunks[self._idx]
+            self._idx += 1
+            return chunk
+
+    class _StreamProcess:
+        def __init__(
+            self,
+            stdout_chunks: list[bytes],
+            stderr_chunks: list[bytes] | None = None,
+        ) -> None:
+            self.pid = 8899
+            self.returncode: int | None = None
+            self.stdout = _StreamReaderFake(stdout_chunks)
+            self.stderr = _StreamReaderFake(stderr_chunks or [])
+            self.killed = False
+
+        async def wait(self) -> int:
+            if self.returncode is None:
+                self.returncode = -9 if self.killed else 0
+            return self.returncode
+
+        def kill(self) -> None:
+            self.killed = True
+            self.returncode = -9
+
+    # 1. >64KiB single JSON line parses cleanly without StreamReader LimitOverrunError
+    big_payload = json.dumps({"type": "result", "summary": "x" * 90_000}).encode("utf-8") + b"\n"
+
+    async def big_line_exec(*_cmd: str, **_kw: Any) -> _StreamProcess:
+        return _StreamProcess([big_payload[:40_000], big_payload[40_000:]])
+
+    backend_big = AgyCliBackend(
+        config=cfg,
+        which_fn=lambda _n: "/usr/bin/agy",
+        subprocess_exec=big_line_exec,
+        rss_fn=lambda _pid: 100.0,
+    )
+    res_big = await backend_big.execute(
+        DelegationRequest(prompt="Big line", workspace_root=workspace),
+        resolved_root=workspace.resolve(),
+        timeout_s=10.0,
+    )
+    assert res_big.ok is True
+    assert len(res_big.summary) == 90_000
+
+    # 2. >4 MiB stdout flood triggers BridgeMemoryBudgetError and kills process tree
+    killed_flood: list[int] = []
+    flood_chunk = b'{"type":"step_update","step":"' + (b"A" * 512_000) + b'"}\n'
+
+    async def flood_exec(*_cmd: str, **_kw: Any) -> _StreamProcess:
+        return _StreamProcess([flood_chunk] * 12)
+
+    backend_flood = AgyCliBackend(
+        config=cfg,
+        which_fn=lambda _n: "/usr/bin/agy",
+        subprocess_exec=flood_exec,
+        rss_fn=lambda _pid: 100.0,
+        kill_fn=lambda pid: killed_flood.append(pid) or True,
+    )
+    with pytest.raises(BridgeMemoryBudgetError):
+        await backend_flood.execute(
+            DelegationRequest(prompt="Flood", workspace_root=workspace),
+            resolved_root=workspace.resolve(),
+            timeout_s=10.0,
+        )
+    assert 8899 in killed_flood
+
+    # 3. FastAPI lifespan shutdown calls AntigravityBridge.aclose() on active subprocesses
+    memory = MemoryStore(data_dir=cfg.data_dir, config_dir=cfg.config_dir, root_dir=tmp_path)
+    safety = SafetyGate(memory)
+    started = asyncio.Event()
+    closed_called = False
+
+    class _HangingBridge(AntigravityBridge):
+        async def aclose(self) -> None:
+            nonlocal closed_called
+            closed_called = True
+            await super().aclose()
+
+    killed_shutdown: list[int] = []
+
+    async def hang_exec(*_cmd: str, **_kw: Any) -> _FakeProcess:
+        started.set()
+        return _FakeProcess(pid=6655, delay_s=10.0)
+
+    hang_backend = AgyCliBackend(
+        config=cfg,
+        which_fn=lambda _n: "/usr/bin/agy",
+        subprocess_exec=hang_exec,
+        rss_fn=lambda _pid: 100.0,
+        kill_fn=lambda pid: killed_shutdown.append(pid) or True,
+    )
+    hang_bridge = _HangingBridge(config=cfg, safety_gate=safety, backend=hang_backend)
+    app = create_app(cfg, memory=memory, safety_gate=safety, antigravity_bridge=hang_bridge)
+
+    async with app.router.lifespan_context(app):
+        inflight = asyncio.create_task(
+            hang_bridge.delegate(
+                DelegationRequest(prompt="Hold open", workspace_root=workspace, verify=False)
+            )
+        )
+        await asyncio.wait_for(started.wait(), timeout=2.0)
+        await asyncio.sleep(0)
+
+    assert closed_called is True
+    assert 6655 in killed_shutdown
+    with pytest.raises((asyncio.CancelledError, BridgeTimeoutError, Exception)):
+        await asyncio.wait_for(inflight, timeout=2.0)
+
+    safety.close()
+    memory.close()
+
+
+async def test_antigravity_bridge_effective_tier_and_safe_generator_model_name(
+    tmp_path: Path,
+) -> None:
+    """Bridge avoids passing filesystem path agy_bin as model name and honors SafetyGate upgrade."""
+    workspace = tmp_path / "repo"
+    (workspace / "src").mkdir(parents=True)
+    (workspace / "src" / "secrets_helper.py").write_text("TOKEN = 'x'\n", encoding="utf-8")
+
+    # Path containing 'mistral' must NOT trigger BannedModelError in Stage 2!
+    mistral_dir = tmp_path / "mistral_tools"
+    mistral_dir.mkdir()
+    cfg = _make_config(tmp_path, agy_bin=str(mistral_dir / "agy"))
+    memory = MemoryStore(data_dir=cfg.data_dir, config_dir=cfg.config_dir, root_dir=tmp_path)
+    safety = SafetyGate(memory)
+
+    async def critic_handler(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps(
+                                {
+                                    "verdict": "fail",
+                                    "confidence": 0.9,
+                                    "discrepancies": ["Unconfirmed edit"],
+                                    "retry_hint": "Fix",
+                                }
+                            )
+                        }
+                    }
+                ]
+            },
+        )
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(critic_handler))
+    router = LLMRouter(cfg, client=client)
+    pipeline = VerificationPipeline(config=cfg, memory=memory, router=router)
+
+    class _OkBackend:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def execute(
+            self,
+            request: DelegationRequest,
+            *,
+            resolved_root: Path,
+            timeout_s: float,
+        ) -> Any:
+            from sushi.bridge.antigravity import BackendExecutionResult
+
+            self.calls += 1
+            return BackendExecutionResult(
+                ok=True,
+                exit_code=0,
+                summary="Checked",
+                stdout_excerpt="Checked",
+            )
+
+    backend = _OkBackend()
+    bridge = AntigravityBridge(
+        config=cfg,
+        safety_gate=safety,
+        backend=backend,
+        verification_pipeline=pipeline,
+        git_runner=lambda _cmd: (0, "", ""),
+    )
+
+    # PLAN on secrets_helper.py -> SafetyGate upgrades GREEN -> RED via _SENSITIVE_PATH_RE;
+    # RED halts on Attempt 1 and requires approval.
+    cards: list[dict[str, Any]] = []
+
+    async def on_req(card: dict[str, Any]) -> None:
+        cards.append(card)
+        memory.resolve_approval(card["request_id"], decision="approve")
+
+    safety._on_approval_request = on_req
+    res = await bridge.delegate(
+        DelegationRequest(
+            prompt="Inspect helper",
+            workspace_root=workspace,
+            mode=DelegationMode.PLAN,
+            target_paths=(Path("src/secrets_helper.py"),),
+            verify=True,
+        )
+    )
+    assert len(cards) == 1
+    assert res.safety_tier == SafetyTier.RED
+    assert res.verification is not None
+    assert "banned_model" not in res.verification.deterministic.failed_checks
+    assert res.verification.attempts_used == 1
+    assert backend.calls == 1
 
     await client.aclose()
     safety.close()

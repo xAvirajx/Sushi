@@ -299,6 +299,7 @@ def create_app(
                 await llm_router.aclose()
             if owns_stt:
                 await voice_http.aclose()
+            await active_antigravity_bridge.aclose()
             fast_path_router.timers.cancel_all()
             if owns_safety_gate:
                 active_safety_gate.close()

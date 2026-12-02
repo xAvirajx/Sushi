@@ -247,3 +247,144 @@ def test_inspect_git_state_parses_porcelain_without_stripping_leading_space(
     non_git = inspect_git_state(workspace, runner=non_git_runner)
     assert non_git.is_git_repo is False
     assert non_git.dirty_paths == ()
+
+
+def test_validate_workspace_paths_rejects_drive_relative_ads_and_trailing_dots(
+    tmp_path: Path,
+) -> None:
+    """Path jail blocks Windows drive-relative paths, NTFS ADS streams, and trailing dots/spaces."""
+    workspace = tmp_path / "repo"
+    workspace.mkdir()
+
+    for bad_target in (
+        "D:foo.py",
+        "C:.env",
+        ".env:$DATA",
+        "src/app.py:stream",
+        "skills /evil.md",
+        "config.",
+        ".env ",
+    ):
+        with pytest.raises(BridgeSafetyError):
+            validate_workspace_paths(workspace, (bad_target,))
+
+
+def test_is_protected_path_catches_windows_ads_trailing_dots_and_env_variants() -> None:
+    """is_protected_path catches NTFS ADS, trailing spaces/dots, and all .env* filenames."""
+    from sushi.bridge.safety_guard import is_protected_path
+
+    for sneaky in (
+        ".env:$DATA",
+        ".env ",
+        ".env-prod",
+        "config.",
+        "skills /x.md",
+        "data./sushi.db",
+        ".git./config",
+        "lessons.md:$DATA",
+        "lessons.md.",
+    ):
+        assert is_protected_path(Path(sneaky)) is True, f"Missed protected path: {sneaky}"
+
+
+def test_porcelain_dotfiles_root_dot_non_git_and_safety_gate_unification(
+    tmp_path: Path,
+) -> None:
+    """Dotfiles stay intact, Path('.')/non-git escalate to RED, and SafetyGate matches."""
+    from sushi.body.safety import ExecutionRequest, SafetyGate
+    from sushi.bridge.safety_guard import _parse_porcelain_paths
+    from sushi.core.memory import MemoryStore
+
+    parsed = _parse_porcelain_paths(" M .env.example\n M .github/workflows/ci.yml\n?? .gitignore\n")
+    assert parsed == (".env.example", ".github/workflows/ci.yml", ".gitignore")
+
+    workspace = tmp_path / "repo"
+    (workspace / "sub").mkdir(parents=True)
+    dirty_git = GitState(is_git_repo=True, porcelain=" M src/app.py\n", dirty_paths=("src/app.py",))
+
+    # Path(".") targets entire repo, so dirty git must escalate to RED
+    dot_req = DelegationRequest(
+        prompt="Edit workspace",
+        workspace_root=workspace,
+        mode=DelegationMode.ACCEPT_EDITS,
+        target_paths=(Path("."),),
+    )
+    assert classify_delegation_tier(dot_req, git_state=dirty_git) == SafetyTier.RED
+
+    # Non-git or errored git state must fail closed to RED for ACCEPT_EDITS
+    non_git = GitState(is_git_repo=False, porcelain="", dirty_paths=())
+    edit_req = DelegationRequest(
+        prompt="Edit app",
+        workspace_root=workspace,
+        mode=DelegationMode.ACCEPT_EDITS,
+        target_paths=(Path("src/app.py"),),
+    )
+    assert classify_delegation_tier(edit_req, git_state=non_git) == SafetyTier.RED
+
+    # Subdirectory workspace inside a git repo must strip --show-prefix before overlap check
+    def subdir_git(cmd: list[str]) -> tuple[int, str, str]:
+        if "rev-parse" in cmd:
+            return (0, "sub/\n", "")
+        if "status" in cmd:
+            return (0, " M sub/app.py\n", "")
+        return (0, "", "")
+
+    sub_state = inspect_git_state(workspace / "sub", runner=subdir_git)
+    assert "app.py" in sub_state.dirty_paths
+    sub_req = DelegationRequest(
+        prompt="Edit sub/app.py",
+        workspace_root=workspace / "sub",
+        mode=DelegationMode.ACCEPT_EDITS,
+        target_paths=(Path("app.py"),),
+    )
+    assert classify_delegation_tier(sub_req, git_state=sub_state) == SafetyTier.RED
+
+    # SafetyGate direct classification without bridge's protected_path flag must still escalate
+    cfg_dir = tmp_path / "cfg"
+    data_dir = tmp_path / "dat"
+    cfg_dir.mkdir()
+    (cfg_dir / "SOUL.md").write_text("# SOUL", encoding="utf-8")
+    (cfg_dir / "USER.md.template").write_text("# USER", encoding="utf-8")
+    mem = MemoryStore(data_dir=data_dir, config_dir=cfg_dir, root_dir=tmp_path)
+    try:
+        gate = SafetyGate(mem)
+        for p in ("config/foo.json", ".git/config", "skills/new/SKILL.md", "data/extra.db"):
+            tier = gate.classify(
+                ExecutionRequest("antigravity_accept_edits", 0, {"target_paths": [p]})
+            )
+            assert tier == SafetyTier.RED, f"SafetyGate missed protected path {p}"
+    finally:
+        mem.close()
+
+
+def test_validate_delegation_flags_strict_allowlist_blocks_bypass_variants(
+    tmp_path: Path,
+) -> None:
+    """Allowlist rejects single-dash Go flags, = overrides, --add-dir escapes, and bad models."""
+    from sushi.bridge.safety_guard import validate_delegation_flags
+
+    for sneaky_args in (
+        ("-mode=auto",),
+        ("-mode", "auto"),
+        ("--dangerously-skip-permissions=true",),
+        ("-dangerously-skip-permissions",),
+        ("--sandbox=false",),
+        ("--sandbox=0",),
+        ("-sandbox=false",),
+        ("--mode", "accept-edits"),
+        ("--mode=accept-edits",),
+        ("--add-dir", str(tmp_path)),
+        ("--settings", "evil.json"),
+        ("--print-timeout", "0s"),
+        ("-p", "hijack"),
+        ("positional-arg",),
+        ("--model", "gemini-2.0-flash"),
+        ("--effort", "invalid-level"),
+    ):
+        with pytest.raises(BridgeSafetyError):
+            validate_delegation_flags(sneaky_args)
+
+    # Safe allowlisted flags succeed
+    validate_delegation_flags(
+        ("--model", "gemini-3.8-flash", "--effort=high", "--disable-slash-commands")
+    )
