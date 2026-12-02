@@ -13,6 +13,7 @@
 - [x] `sushi-core` Antigravity workspace profile configured (`.agents/skills.json`, `.agents/plugins.json`, `.agents/sushi-core.profile.json`, `.planning/config.json`)
 - [x] 7-file persistent environment + 3 ADRs authored (`AGENTS.md`, `.specify/memory/constitution.md`, `spec.md`, `design.md`, `GLOSSARY.md` + ADRs, `implementationprogress.md`, `lessons.md`)
 - [x] Cross-platform Graphify helper (`scripts/update_graph.py`) added & initial map generated in `docs/codebase-map/`
+- [x] **Wave 1 Harness Retrofit (`[x]` Complete):** Ablated `AGENTS.md` to 22 lines (`< 60`) with `CLAUDE.md` parity + path-scoped `.claude/rules/` (`windows-body.md`, `antigravity-bridge.md`, `cloudflare-relay.md`, `core-router-and-memory.md`), deterministic hooks (`.agents/hooks.json` + `scripts/hooks/{block_secrets,fast_lint,verify_before_stop}.py`), 3 cross-harness skills (`.claude/skills/` + `.agents/skills/`: `harness-ablation-audit`, `vertical-slice-build`, `headless-batch-loop`), `scripts/audit_harness_budget.py`, evidence-gated `lessons.md` contract (`<= 200` lines), and `tests/test_harness_hooks.py` (backup branch `backup/pre-wave1-ablation`).
 
 ---
 

@@ -1,6 +1,11 @@
 # Project Sushi (`sushi`) — Lessons Learned & Pitfall Guardrails
 
-This log prevents repeating `sushi-v1-archive` mistakes and blocks deprecated/retired endpoints. Append new entries at the end of every session where a bug or constraint is discovered.
+> **Evidence-Gated Entry Contract (Harness² Rule):**
+> - Every new entry MUST cite observed proof using: `Observed Failure Trace` → `Root Cause` → `Verified Fix & Regression Test`.
+> - **Zero speculative or unverified rules**—if it has not failed in a real run/test, it does not belong here.
+> - **Active Budget Cap:** Keep this file `<= 200 lines` and `<= 25 KB`. When exceeded, archive older resolved entries into `docs/lessons_archive.md` while keeping active invariants intact.
+
+This log prevents repeating `sushi-v1-archive` mistakes and blocks deprecated/retired endpoints.
 
 ---
 

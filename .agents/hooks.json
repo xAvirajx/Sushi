@@ -1,0 +1,28 @@
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "read_file|view_file|run_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "uv run python ../scripts/hooks/block_secrets.py",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "write_file|edit_file|replace_file_content",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "uv run python ../scripts/hooks/fast_lint.py",
+            "timeout": 15
+          }
+        ]
+      }
+    ]
+  }
+}

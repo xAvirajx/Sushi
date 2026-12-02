@@ -1,0 +1,22 @@
+# Project Sushi (`sushi`) — Master Agent Rules
+
+## Exact Commands
+- Test suite: `NO_PROXY=127.0.0.1,localhost uv run pytest`
+- Lint: `uv run ruff check .`
+- Type check: `uv run mypy src`
+- Live Phase 3 gate: `uv run python scripts/verify_phase3.py --live`
+- Git push: Antigravity's sandbox proxy (`127.0.0.1:57954`) blocks `git push`; run `git push origin main` from normal Windows PowerShell.
+
+## Locked Non-Negotiable Invariants
+- **Budget & Runtime:** Live RSS `<= 384 MB` (`500 MB` hard watchdog cap); zero `torch`/`torchaudio`; `< 50 ms` fast-path bypass; `₹0` local default (zero Azure runtime dependency); Windows Interactive Session 1 runtime (never Session 0).
+- **Execution & Safety:** Strictly `shell=False`; fail-closed `SafetyGate` (`120s` expiry); `skills.write_approval: true` & `memory.write_approval: true`; zero silent `except: pass`.
+- **Secrets & Protection:** Never read or print `.env*` (except `.env.example`), secrets, or credentials; redact tokens in logs. Never push directly to `main` from untrusted automation or modify/delete `"D:\sushi-v1-archive"`.
+- **Path-Scoped & Progressive Rules:** Consult `.claude/rules/` for domain rules and `docs/codebase-map/GRAPH_REPORT.md` before broad searches.
+
+## Engineering Principles
+1. **Think Before Coding:** State assumptions; push back if ambiguous or if a simpler design exists.
+2. **Simplicity First:** Minimum code that solves the problem; zero speculative abstractions.
+3. **Surgical Changes:** Touch only files required by the task; remove orphans you create.
+4. **Verifiable Goals:** Establish a failing test or red-capable command before editing production code; never weaken tests to pass.
+5. **Three-Strike Architectural Stop:** After 3 failed fixes on the same bug, STOP patching, summarize root-cause evidence, and ask the user.
+6. **30-Second Scope Gate:** If a change fits cleanly in one session's context window, skip heavy Gate 1–3 specs and go straight to a failing test + thin vertical slice.
