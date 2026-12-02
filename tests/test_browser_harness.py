@@ -552,3 +552,140 @@ async def test_browser_harness_file_backed_dom_snapshot_and_cleanup(tmp_path: Pa
         assert not snap_path.exists()
     finally:
         mem.close()
+
+
+async def test_browser_harness_snapshot_multibyte_and_oversized_fields_stay_valid_json(
+    tmp_path: Path,
+) -> None:
+    """Multibyte UTF-8 and oversized title/url/interactive fields stay valid JSON under cap."""
+    from sushi.body.browser_harness import MAX_SNAPSHOT_DUMP_BYTES, BrowserHarness
+
+    mem = _make_memory(tmp_path)
+    try:
+        gate = SafetyGate(mem)
+        cfg = SushiConfig(data_dir=tmp_path / "data", config_dir=tmp_path / "config")
+        emoji_text = "🚀" * 200_000  # 800 KB UTF-8
+        huge_title = "T" * 10_000
+        huge_url = "https://example.com/" + ("u" * 10_000)
+        huge_interactive = [
+            {"tag": "button", "text": "B" * 5000, "id": f"id-{i}", "href": "https://x/" * 200}
+            for i in range(30)
+        ]
+
+        class _WeirdDomWs(_FakeCdpWebSocket):
+            async def recv(self) -> str:
+                last = self.sent[-1]
+                if last["method"] == "Runtime.evaluate":
+                    return json.dumps(
+                        {
+                            "id": last["id"],
+                            "result": {
+                                "result": {
+                                    "value": {
+                                        "title": huge_title,
+                                        "url": huge_url,
+                                        "text": emoji_text,
+                                        "interactive": huge_interactive,
+                                    }
+                                }
+                            },
+                        }
+                    )
+                return await super().recv()
+
+        ws = _WeirdDomWs()
+        harness = BrowserHarness(
+            config=cfg,
+            safety_gate=gate,
+            http_client_factory=lambda: httpx.AsyncClient(
+                transport=_mock_cdp_transport(reachable=True)
+            ),
+            ws_factory=lambda _url: asyncio.sleep(0, result=ws),
+            amber_countdown_s=0.0,
+        )
+
+        async with harness.bounded_session():
+            res = await harness.dom_snapshot()
+            assert res.ok is True
+            out = res.output
+            assert len(out["title"]) <= 512
+            assert len(out["url"]) <= 2048
+            snap_path = Path(out["snapshot_path"])
+            raw = snap_path.read_bytes()
+            assert len(raw) <= MAX_SNAPSHOT_DUMP_BYTES
+            parsed = json.loads(raw.decode("utf-8"))
+            assert parsed["truncated"] is True
+    finally:
+        mem.close()
+
+
+async def test_browser_harness_snapshot_blocks_symlink_and_reap_idle_cleans_after_dead_ws(
+    tmp_path: Path,
+) -> None:
+    """Snapshot writer blocks symlink/junction hijacks and reap_idle cleans leaked temp dirs."""
+    import os
+    import sys
+
+    from sushi.body.browser_harness import BrowserHarness
+
+    mem = _make_memory(tmp_path)
+    try:
+        gate = SafetyGate(mem)
+        cfg = SushiConfig(data_dir=tmp_path / "data", config_dir=tmp_path / "config")
+        ws = _FakeCdpWebSocket()
+        harness = BrowserHarness(
+            config=cfg,
+            safety_gate=gate,
+            http_client_factory=lambda: httpx.AsyncClient(
+                transport=_mock_cdp_transport(reachable=True)
+            ),
+            ws_factory=lambda _url: asyncio.sleep(0, result=ws),
+            amber_countdown_s=0.0,
+        )
+
+        res = await harness.dom_snapshot()
+        snap_path = Path(res.output["snapshot_path"])
+        snap_dir = snap_path.parent
+        assert snap_path.is_file()
+
+        # 1. Pre-planted outside file via symlink/junction swap must be rejected
+        outside_file = tmp_path / "outside_target.json"
+        outside_file.write_text("UNTOUCHED", encoding="utf-8")
+        next_snap = snap_dir / f"snapshot_{harness._snapshot_seq + 1}.json"
+        try:
+            os.symlink(outside_file, next_snap)
+            symlink_planted = True
+        except OSError:
+            # Windows without symlink privilege: test directory junction swap instead
+            symlink_planted = False
+
+        if symlink_planted:
+            with pytest.raises((OSError, RuntimeError)):
+                harness._write_snapshot_artifact({"text": "hijack"})
+            assert outside_file.read_text(encoding="utf-8") == "UNTOUCHED"
+            next_snap.unlink(missing_ok=True)
+        elif sys.platform == "win32":
+            import _winapi
+            import shutil
+
+            outside_dir = tmp_path / "outside_dir"
+            outside_dir.mkdir()
+            shutil.rmtree(snap_dir)
+            _winapi.CreateJunction(str(outside_dir), str(snap_dir))
+            try:
+                with pytest.raises((OSError, RuntimeError)):
+                    harness._write_snapshot_artifact({"text": "hijack"})
+                assert list(outside_dir.iterdir()) == []
+            finally:
+                os.rmdir(snap_dir)
+
+        # 2. Even after dead WS reset (_ws is None), reap_idle(force=True) cleans snapshot artifacts
+        await harness._reset_dead_ws(ws)
+        assert harness._ws is None and harness._spawned_pid is None
+        reaped = await harness.reap_idle(force=True)
+        assert reaped is True
+        assert not snap_path.exists()
+        assert not snap_dir.exists()
+    finally:
+        mem.close()
+

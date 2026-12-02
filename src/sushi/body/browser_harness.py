@@ -40,7 +40,38 @@ MAX_INLINE_DOM_EXCERPT_CHARS = 1200
 MAX_SNAPSHOT_DUMP_BYTES = 512 * 1024
 MAX_INTERACTIVE_ELEMENTS = 25
 MAX_RETAINED_SNAPSHOT_FILES = 8
+MAX_SNAPSHOT_TITLE_CHARS = 512
+MAX_SNAPSHOT_URL_CHARS = 2048
+MAX_INTERACTIVE_FIELD_CHARS = 160
 _BROWSER_EXECUTABLES: tuple[str, ...] = ("msedge", "chrome", "chromium", "google-chrome")
+
+
+def _is_symlink_or_junction(path: Path) -> bool:
+    if path.is_symlink():
+        return True
+    is_junction_fn = getattr(os.path, "isjunction", None)
+    if callable(is_junction_fn):
+        try:
+            return bool(is_junction_fn(path))
+        except OSError:
+            return False
+    return False
+
+
+def _bound_interactive_items(raw_interactive: Any) -> list[dict[str, str]]:
+    if not isinstance(raw_interactive, list):
+        return []
+    bounded: list[dict[str, str]] = []
+    for item in raw_interactive[:MAX_INTERACTIVE_ELEMENTS]:
+        if not isinstance(item, dict):
+            continue
+        bounded.append(
+            {
+                str(k)[:32]: str(v)[:MAX_INTERACTIVE_FIELD_CHARS]
+                for k, v in item.items()
+            }
+        )
+    return bounded
 
 
 class BrowserCdpUnreachableError(RuntimeError):
@@ -334,22 +365,64 @@ class BrowserHarness:
             self._snapshot_dir = tempfile.TemporaryDirectory(
                 prefix="sushi_snap_", ignore_cleanup_errors=True
             )
+        snap_dir = Path(self._snapshot_dir.name)
+        if not snap_dir.is_dir() or _is_symlink_or_junction(snap_dir):
+            raise RuntimeError(f"Unsafe or missing snapshot directory '{snap_dir}'.")
+
         self._snapshot_seq += 1
-        snap_path = Path(self._snapshot_dir.name) / f"snapshot_{self._snapshot_seq}.json"
-        raw_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        snap_path = snap_dir / f"snapshot_{self._snapshot_seq}.json"
+        if _is_symlink_or_junction(snap_path) or snap_path.exists():
+            raise RuntimeError(f"Refusing to overwrite existing/symlink snapshot '{snap_path}'.")
+        if snap_path.resolve(strict=False).parent != snap_dir.resolve(strict=False):
+            raise RuntimeError(f"Snapshot path '{snap_path}' escapes temp directory '{snap_dir}'.")
+
+        bounded_payload = dict(payload)
+        if "url" in bounded_payload:
+            bounded_payload["url"] = str(bounded_payload["url"])[:MAX_SNAPSHOT_URL_CHARS]
+        if "title" in bounded_payload:
+            bounded_payload["title"] = str(bounded_payload["title"])[:MAX_SNAPSHOT_TITLE_CHARS]
+        if "interactive" in bounded_payload:
+            bounded_payload["interactive"] = _bound_interactive_items(
+                bounded_payload["interactive"]
+            )
+
+        raw_bytes = json.dumps(bounded_payload, ensure_ascii=False).encode("utf-8")
         truncated = False
         if len(raw_bytes) > MAX_SNAPSHOT_DUMP_BYTES:
             truncated = True
-            bounded_payload = dict(payload)
-            raw_text = str(bounded_payload.get("text", ""))
-            # Shrink text so serialized JSON fits within MAX_SNAPSHOT_DUMP_BYTES
-            keep_chars = max(256, MAX_SNAPSHOT_DUMP_BYTES // 2)
-            bounded_payload["text"] = raw_text[:keep_chars]
             bounded_payload["truncated"] = True
-            raw_bytes = json.dumps(bounded_payload, ensure_ascii=False).encode("utf-8")[
-                :MAX_SNAPSHOT_DUMP_BYTES
-            ]
-        snap_path.write_bytes(raw_bytes)
+            raw_text = str(bounded_payload.get("text", ""))
+            lo = 0
+            hi = len(raw_text)
+            best_bytes = b""
+            while lo <= hi:
+                mid = (lo + hi) // 2
+                bounded_payload["text"] = raw_text[:mid]
+                cand = json.dumps(bounded_payload, ensure_ascii=False).encode("utf-8")
+                if len(cand) <= MAX_SNAPSHOT_DUMP_BYTES:
+                    best_bytes = cand
+                    lo = mid + 1
+                else:
+                    hi = mid - 1
+            if not best_bytes:
+                bounded_payload["text"] = ""
+                bounded_payload.pop("interactive", None)
+                best_bytes = json.dumps(bounded_payload, ensure_ascii=False).encode("utf-8")[
+                    :MAX_SNAPSHOT_DUMP_BYTES
+                ]
+            raw_bytes = best_bytes
+
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        fd = os.open(snap_path, flags, 0o600)
+        try:
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(raw_bytes)
+        except Exception:
+            snap_path.unlink(missing_ok=True)
+            raise
+
         self._snapshot_files.append(snap_path)
         while len(self._snapshot_files) > MAX_RETAINED_SNAPSHOT_FILES:
             stale = self._snapshot_files.pop(0)
@@ -418,15 +491,10 @@ class BrowserHarness:
             )
             val = res.get("result", {}).get("value", res)
             if isinstance(val, dict):
-                title = str(val.get("title", ""))
-                url = str(val.get("url", ""))
+                title = str(val.get("title", ""))[:MAX_SNAPSHOT_TITLE_CHARS]
+                url = str(val.get("url", ""))[:MAX_SNAPSHOT_URL_CHARS]
                 full_text = str(val.get("text", ""))
-                raw_interactive = val.get("interactive", [])
-                interactive = (
-                    list(raw_interactive)[:MAX_INTERACTIVE_ELEMENTS]
-                    if isinstance(raw_interactive, list)
-                    else []
-                )
+                interactive = _bound_interactive_items(val.get("interactive", []))
             else:
                 title = ""
                 url = ""
@@ -594,7 +662,12 @@ class BrowserHarness:
 
     async def reap_idle(self, *, force: bool = False) -> bool:
         """Close CDP session and kill bounded child when idle >= `SUSHI_BRIDGE_IDLE_TTL_S`."""
-        if self._ws is None and self._spawned_pid is None:
+        if (
+            self._ws is None
+            and self._spawned_pid is None
+            and self._snapshot_dir is None
+            and self._temp_profile_dir is None
+        ):
             return False
         if (
             not force
