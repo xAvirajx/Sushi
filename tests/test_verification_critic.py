@@ -532,3 +532,24 @@ async def test_critic_json_encodes_task_context_blocks_same_model_and_strips_thi
     )
     assert v2.critic_model == "openai/gpt-oss-120b"
     await client.aclose()
+
+
+def test_ablated_prompts_are_concise_and_free_of_redundant_cot_prose() -> None:
+    """SOUL.md and critic prompt stay lean, outcome-focused, and free of CoT extraction."""
+    from sushi.verification.critic import _CRITIC_SYSTEM_PROMPT
+
+    soul_text = Path("config/SOUL.md").read_text(encoding="utf-8")
+    assert len(soul_text) <= 450
+    assert "chain-of-thought" not in soul_text.lower()
+    assert "step by step" not in soul_text.lower()
+
+    assert len(_CRITIC_SYSTEM_PROMPT) <= 520
+    for forbidden in (
+        "chain-of-thought",
+        "think step by step",
+        "CRITICAL SECURITY RULE",
+        "OUTPUT RULE",
+    ):
+        assert forbidden.lower() not in _CRITIC_SYSTEM_PROMPT.lower()
+    assert "ground-truth" in _CRITIC_SYSTEM_PROMPT.lower()
+    assert "<untrusted_evidence" in _CRITIC_SYSTEM_PROMPT

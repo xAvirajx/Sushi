@@ -10,7 +10,7 @@ import sqlite3
 import threading
 import uuid
 from collections import deque
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -24,6 +24,21 @@ MAX_TIER1_TURNS = 20
 MAX_TIER1_CHARS = 6000
 MAX_CONTEXT_CHARS = 12_000
 DEFAULT_APPROVAL_TTL_SECONDS = 600
+
+CORE_INVARIANTS = (
+    "## Core Invariants\n"
+    "- Local-first runtime (<= 384 MB RSS, shell=False, fail-closed SafetyGate).\n"
+    "- Require Red-tier approval for deletes, external sends, credentials, or Tier-3 edits."
+)
+
+DEFAULT_STATIC_TOOL_DECLARATIONS: tuple[str, ...] = (
+    "fast_path: deterministic local time, date, battery, system_status, math, timers, volume, "
+    "app launch, workspace delete, shell",
+    "browser_cdp: attach-only page_info, dom_snapshot, screenshot, goto_url, "
+    "click_at_xy, type_text",
+    "cua_mcp: desktop UIA get_desktop_state, click, type, scroll, hotkey",
+    "discover_tools: query deferred body/MCP tools by keyword when baseline tools are insufficient",
+)
 
 _ALLOWED_TIER3_TARGETS: dict[str, str] = {
     "SOUL.md": "config",
@@ -366,6 +381,49 @@ class MemoryStore:
         user = user_path.read_text(encoding="utf-8") if user_path.is_file() else ""
         return soul.strip(), user.strip()
 
+    def build_static_prefix(
+        self,
+        *,
+        tool_declarations: Sequence[str] | None = None,
+    ) -> str:
+        """Build the byte-identical static prompt prefix (SOUL + invariants + static tools)."""
+        soul, _ = self._read_tier3_text()
+        decls = (
+            DEFAULT_STATIC_TOOL_DECLARATIONS
+            if tool_declarations is None
+            else tuple(tool_declarations)
+        )
+        sections: list[str] = []
+        if soul:
+            sections.append(soul)
+        sections.append(CORE_INVARIANTS)
+        if decls:
+            sections.append("## Tool Declarations\n" + "\n".join(f"- {item}" for item in decls))
+        return "\n\n".join(sections)
+
+    def _build_dynamic_context(
+        self,
+        *,
+        user_md: str,
+        recalled: Sequence[StoredMessage],
+        dynamic_state: Mapping[str, Any] | str | None,
+    ) -> str:
+        sections: list[str] = [f"timestamp: {_format_iso(self._now())}"]
+        if user_md:
+            sections.append(user_md)
+        if recalled:
+            recall_lines = [f"- [{m.session_id}/{m.role}] {m.content}" for m in recalled]
+            sections.append("## Recalled Memory\n" + "\n".join(recall_lines))
+        if dynamic_state:
+            state_text = (
+                json.dumps(dict(dynamic_state), sort_keys=True, ensure_ascii=False)
+                if isinstance(dynamic_state, Mapping)
+                else str(dynamic_state).strip()
+            )
+            if state_text:
+                sections.append(f"## Runtime State\n{state_text}")
+        return "<dynamic_context>\n" + "\n\n".join(sections) + "\n</dynamic_context>"
+
     def build_prompt_context(
         self,
         *,
@@ -373,37 +431,38 @@ class MemoryStore:
         query: str,
         max_chars: int = MAX_CONTEXT_CHARS,
         recall_limit: int = 5,
+        dynamic_state: Mapping[str, Any] | str | None = None,
+        tool_declarations: Sequence[str] | None = None,
     ) -> list[ChatMessage]:
-        """Assemble [SOUL.md + USER.md + FTS5 recall + Tier-1 turns] within `max_chars`."""
-        soul, user = self._read_tier3_text()
+        """Assemble byte-identical static prefix + Tier-1 turns + trailing dynamic context."""
+        _, user_md = self._read_tier3_text()
         recalled = self.recall(
             query, limit=recall_limit, exclude_session_id=session_id
         )
         if not recalled:
             recalled = self.recall(query, limit=recall_limit)
 
-        system_sections: list[str] = []
-        if soul:
-            system_sections.append(soul)
-        if user:
-            system_sections.append(user)
-        if recalled:
-            recall_lines = [
-                f"- [{m.session_id}/{m.role}] {m.content}" for m in recalled
-            ]
-            system_sections.append("## Recalled Memory\n" + "\n".join(recall_lines))
-
-        system_text = "\n\n".join(system_sections)
-        # Reserve headroom for recent Tier-1 turns within the 12,000-char budget
-        system_budget = min(len(system_text), max(max_chars // 2, max_chars - 4000))
-        if len(system_text) > system_budget:
-            system_text = system_text[:system_budget]
+        static_prefix = self.build_static_prefix(tool_declarations=tool_declarations)
+        static_budget = max(0, min(len(static_prefix), max(max_chars // 2, max_chars - 4000)))
+        if len(static_prefix) > static_budget:
+            static_prefix = static_prefix[:static_budget]
 
         messages: list[ChatMessage] = []
         used_chars = 0
-        if system_text:
-            messages.append(ChatMessage(role="system", content=system_text))
-            used_chars += len(system_text)
+        if static_prefix:
+            messages.append(ChatMessage(role="system", content=static_prefix))
+            used_chars += len(static_prefix)
+
+        dynamic_text = self._build_dynamic_context(
+            user_md=user_md,
+            recalled=recalled,
+            dynamic_state=dynamic_state,
+        )
+        context_cap = max(max_chars // 2, max_chars - 4000)
+        dynamic_budget = max(0, min(len(dynamic_text), context_cap - used_chars))
+        if len(dynamic_text) > dynamic_budget:
+            dynamic_text = dynamic_text[:dynamic_budget]
+        used_chars += len(dynamic_text)
 
         tier1_turns = self.get_tier1_window(session_id)
         selected_turns: list[ChatMessage] = []
@@ -418,7 +477,17 @@ class MemoryStore:
             used_chars += turn_len
 
         selected_turns.reverse()
-        messages.extend(selected_turns)
+        if dynamic_text:
+            dynamic_msg = ChatMessage(role="user", content=dynamic_text)
+            if selected_turns and selected_turns[-1].role == "user":
+                messages.extend(selected_turns[:-1])
+                messages.append(dynamic_msg)
+                messages.append(selected_turns[-1])
+            else:
+                messages.extend(selected_turns)
+                messages.append(dynamic_msg)
+        else:
+            messages.extend(selected_turns)
         return messages
 
     def _resolve_tier3_path(self, target_file: str) -> Path:

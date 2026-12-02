@@ -397,6 +397,7 @@ def create_app(
         prompt_messages = memory_store.build_prompt_context(
             session_id=session_id,
             query=text,
+            dynamic_state={"mode": config.mode.value},
         )
         parts: list[str] = []
         last_provider = "unknown"

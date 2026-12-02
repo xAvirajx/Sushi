@@ -200,3 +200,65 @@ def test_tier3_deny_and_path_traversal_and_expiry(tmp_path: Path) -> None:
             store.resolve_approval(req_exp.request_id, decision="approve")
     finally:
         store.close()
+
+
+def test_prompt_cache_static_prefix_byte_identical_across_turns(tmp_path: Path) -> None:
+    """Static prefix bytes stay identical while volatile data lives in trailing context."""
+    now_box = [datetime(2026, 12, 2, 9, 0, tzinfo=UTC)]
+    cfg_dir = tmp_path / "config"
+    data_dir = tmp_path / "data"
+    cfg_dir.mkdir()
+    (cfg_dir / "SOUL.md").write_text("# SOUL\nYou are Sushi.", encoding="utf-8")
+    (cfg_dir / "USER.md.template").write_text("# USER\nName: Owner\n", encoding="utf-8")
+
+    store = MemoryStore(
+        data_dir=data_dir,
+        config_dir=cfg_dir,
+        root_dir=tmp_path,
+        now_fn=lambda: now_box[0],
+    )
+    try:
+        store.add_message("archive", "user", "My deploy target is ap-south-1.")
+        store.add_message("active", "user", "Check deploy region")
+
+        msgs_turn1 = store.build_prompt_context(
+            session_id="active",
+            query="deploy region",
+            dynamic_state={"browser_cdp": "disconnected", "cua_bridges": ()},
+        )
+        prefix_bytes_1 = msgs_turn1[0].content.encode("utf-8")
+        assert msgs_turn1[0].role == "system"
+        assert "You are Sushi." in msgs_turn1[0].content
+        # Volatile data MUST NOT appear in the static prefix
+        assert "2026-12-02" not in msgs_turn1[0].content
+        assert "Name: Owner" not in msgs_turn1[0].content
+        assert "ap-south-1" not in msgs_turn1[0].content
+        assert "disconnected" not in msgs_turn1[0].content
+
+        # Mutate timestamp, USER.md, FTS5 hits, and active bridge/body state on turn 2
+        now_box[0] = datetime(2026, 12, 2, 14, 45, tzinfo=UTC)
+        (data_dir / "USER.md").write_text("# USER\nName: Aviraj\n", encoding="utf-8")
+        store.add_message("archive", "user", "Use edge browser on port 9222.")
+        store.add_message("active", "assistant", "Region is ap-south-1.")
+        store.add_message("active", "user", "Open browser on port 9222")
+
+        msgs_turn2 = store.build_prompt_context(
+            session_id="active",
+            query="browser port 9222",
+            dynamic_state={"browser_cdp": "connected", "cua_bridges": ("windows-mcp",)},
+        )
+        prefix_bytes_2 = msgs_turn2[0].content.encode("utf-8")
+
+        assert prefix_bytes_1 == prefix_bytes_2
+        assert prefix_bytes_1 == store.build_static_prefix().encode("utf-8")
+
+        trailing_text = "\n".join(m.content for m in msgs_turn2[1:])
+        assert "2026-12-02T14:45:00" in trailing_text
+        assert "Name: Aviraj" in trailing_text
+        assert "9222" in trailing_text
+        assert "connected" in trailing_text
+        assert "windows-mcp" in trailing_text
+        assert msgs_turn2[-1].role == "user"
+        assert "Open browser on port 9222" in msgs_turn2[-1].content
+    finally:
+        store.close()
