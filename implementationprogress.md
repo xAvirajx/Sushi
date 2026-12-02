@@ -1,7 +1,7 @@
 # Project Sushi (`sushi`) — Implementation Progress
 
-**Current Active Phase:** Phase 4 (`[x]` Complete — Gates 0–4B Passed; Ready for `git push origin main` / Phase 5 Wave 5)
-**Next Action (`NEXT`):** `Push main (git push origin main) -> Optional 72h Session 1 Soak (scripts/soak_runner.py) / Phase 5 (AgySdkBackend & /schedule)`
+**Current Active Phase:** Phase 4 (`[x]` Complete — Gates 0–6 Passed; Ready for `git push origin main` → Phase 5 Wave 5)
+**Next Action (`NEXT`):** `Push main (git push origin main) -> Phase 5 (Wave 5: Headless Batch Loops, /schedule Hygiene & Optional AgySdkBackend RSS Benchmark)`
 
 ---
 
@@ -100,4 +100,6 @@
 - [x] Gate 4B (Slices 4–6) —
   - Slice 4 (`7affd46`): Configurable `SUSHI_APPROVAL_TTL_S` (`120.0s` default) wired to `SafetyGate`, PWA `sw.js` `sushi-pwa-shell-v3`, `GET /api/approvals` boot/WS-open hydration, sticky auto-focused `#approvals-tray`, live countdown, structured details, duplicate-click lock, `EXPIRED — FAIL-CLOSED (Not Executed)` UI, mobile/desktop responsive polish (`>= 44px` tap targets), and native `/browser` E2E verification (`Deny`, `Approve`, `Expire` with `0` console errors).
   - Slice 5 (`744d795`): `SUSHI_MIC_DEVICE` & `SUSHI_CLAP_*` config validation and wiring into `VoiceWakeWorker`, native `default_samplerate` probing with `resolved_device`, bounded-backoff no-mic/hot-plug re-probing, and `uv run sushi mic-test` `.env` threshold recommendations.
-  - Slice 6: `scripts/verify_phase4.py` (`--live`, `--live-soak`, `--browser-e2e`, `--skip-suite`) + `tests/test_phase4_verification.py`; final gate passed (`324 passed in 68.25s`, `88.19%` coverage `>= 85%`, `ruff` + `mypy --strict` + `audit_harness_budget.py` clean, `1.046 ms` fast-path p99 `< 50 ms`, accelerated soak `steady_rss=69.72 MB` / `max_wal=3.95 MB` / `max_lag=14.14 ms`, `65.88 MB` live RSS `<= 384 MB`, `agy` `1.5.20`, Realtek mic `44100 Hz`), Graphify map refreshed.
+  - Slice 6 (`343376a`): `scripts/verify_phase4.py` (`--live`, `--live-soak`, `--browser-e2e`, `--skip-suite`) + `tests/test_phase4_verification.py`; final gate passed (`324 passed in 68.25s`, `88.19%` coverage `>= 85%`, `ruff` + `mypy --strict` + `audit_harness_budget.py` clean, `1.046 ms` fast-path p99 `< 50 ms`, accelerated soak `steady_rss=69.72 MB` / `max_wal=3.95 MB` / `max_lag=14.14 ms`, `65.88 MB` live RSS `<= 384 MB`, `agy` `1.5.20`, Realtek mic `44100 Hz`), Graphify map refreshed.
+- [x] Gate 5A/5B (ACR & Hardening, `7c1ef99`, `764b65e`, `2d06c55`) — Enforced WS `Origin`/scheme and POST CSRF checks in `relay/`, remediated Gate 5A security/soak/voice/test findings, and preserved `uvicorn.access` `record.args` tuple in `SecretRedactionFilter`.
+- [x] Gate 6 (Live Verification Handoff & Closure) — Live HP EliteBook 840 G2 hardware verification passed: PWA Red-tier `[Approve]`/`[Deny]` card lifecycle verified, `uv run sushi mic-test` calibrated Realtek mic thresholds (`44100 Hz`), and 72-hour Session 1 soak telemetry tracking ready (`uv run python scripts/soak_runner.py` + `--analyze`); **NEXT:** `Phase 5 (Wave 5: Headless Batch Loops, /schedule Hygiene & Optional AgySdkBackend RSS Benchmark)`.
