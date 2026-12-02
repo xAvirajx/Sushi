@@ -352,11 +352,13 @@ class SafetyGate:
         on_approval_request: Callable[[dict[str, Any]], Awaitable[None] | None] | None = None,
         on_approval_resolved: Callable[[ApprovalRecord], Awaitable[None] | None] | None = None,
         on_toast: Callable[[str, SafetyTier], Awaitable[None] | None] | None = None,
+        default_ttl_seconds: float = DEFAULT_DESKTOP_APPROVAL_TTL_S,
     ) -> None:
         self._memory = memory
         self._on_approval_request = on_approval_request
         self._on_approval_resolved = on_approval_resolved
         self._on_toast = on_toast
+        self._default_ttl_seconds = float(default_ttl_seconds)
         self._pending_events: dict[str, tuple[asyncio.AbstractEventLoop, asyncio.Event]] = {}
         self._resolved_records: dict[str, ApprovalRecord] = {}
         self._unsubscribe = self._memory.register_approval_listener(self._handle_approval_event)
@@ -525,10 +527,13 @@ class SafetyGate:
         *,
         countdown_s: float = 0.0,
         abort_event: asyncio.Event | None = None,
-        ttl_seconds: float = DEFAULT_DESKTOP_APPROVAL_TTL_S,
+        ttl_seconds: float | None = None,
         min_tier: SafetyTier | None = None,
     ) -> ExecutionResult:
         """Enforce Green/Yellow/Red safety policy around `executor`."""
+        effective_ttl = (
+            self._default_ttl_seconds if ttl_seconds is None else float(ttl_seconds)
+        )
         reversible = is_reversible_action(request)
         safety_tier = self.classify(request)
         if not reversible:
@@ -613,7 +618,7 @@ class SafetyGate:
                 "args": request.args,
                 "reversible": reversible,
             },
-            ttl_seconds=ttl_seconds,
+            ttl_seconds=effective_ttl,
         )
         loop = asyncio.get_running_loop()
         wait_event = asyncio.Event()
@@ -637,7 +642,7 @@ class SafetyGate:
                 raise
 
             try:
-                await asyncio.wait_for(wait_event.wait(), timeout=ttl_seconds)
+                await asyncio.wait_for(wait_event.wait(), timeout=effective_ttl)
             except TimeoutError as exc:
                 expired_rec = self._memory.expire_approval(record.request_id)
                 await self._emit(self._on_approval_resolved, expired_rec)
@@ -647,7 +652,7 @@ class SafetyGate:
                     request.tool_name,
                 )
                 raise ApprovalTimeoutError(
-                    f"Red-tier action '{summary}' timed out after {ttl_seconds}s (fail-closed)."
+                    f"Red-tier action '{summary}' timed out after {effective_ttl}s (fail-closed)."
                 ) from exc
 
             resolved = self._resolved_records.get(record.request_id)

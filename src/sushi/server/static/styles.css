@@ -128,6 +128,7 @@ textarea:focus {
   font-size: 0.95rem;
   border: none;
   border-radius: 12px;
+  min-height: 44px;
   padding: 0.82rem 1rem;
   cursor: pointer;
 }
@@ -146,7 +147,8 @@ textarea:focus {
   display: flex;
   flex-direction: column;
   height: 100dvh;
-  max-width: 720px;
+  width: 100%;
+  max-width: 760px;
   margin: 0 auto;
 }
 
@@ -232,26 +234,42 @@ textarea:focus {
 }
 
 .profile-select {
-  padding: 0.35rem 0.55rem;
-  font-size: 0.82rem;
+  min-height: 44px;
+  padding: 0.35rem 0.65rem;
+  font-size: 0.85rem;
   border-radius: 9px;
 }
 
 .btn-ghost {
+  min-height: 44px;
   background: transparent;
   color: var(--muted);
   border: 1px solid var(--border);
   border-radius: 9px;
-  padding: 0.38rem 0.65rem;
-  font-size: 0.82rem;
+  padding: 0.38rem 0.75rem;
+  font-size: 0.85rem;
   cursor: pointer;
 }
 
+.btn-ghost:hover {
+  color: var(--text);
+  border-color: var(--muted);
+}
+
 .approvals-tray {
+  position: sticky;
+  top: 0;
+  z-index: 20;
   display: flex;
   flex-direction: column;
-  gap: 0.6rem;
-  padding: 0.5rem 0.9rem 0;
+  gap: 0.65rem;
+  padding: 0.65rem 0.9rem;
+  max-height: 46dvh;
+  overflow-y: auto;
+  background: rgba(11, 15, 23, 0.96);
+  backdrop-filter: blur(8px);
+  border-bottom: 1px solid rgba(239, 68, 68, 0.35);
+  outline: none;
 }
 
 .approvals-tray:empty {
@@ -259,27 +277,94 @@ textarea:focus {
 }
 
 .approval-card {
-  background: rgba(239, 68, 68, 0.1);
-  border: 1px solid rgba(239, 68, 68, 0.45);
+  background: linear-gradient(180deg, rgba(239, 68, 68, 0.16) 0%, rgba(19, 26, 41, 0.98) 100%);
+  border: 1px solid rgba(239, 68, 68, 0.55);
   border-radius: 14px;
-  padding: 0.85rem;
+  padding: 0.9rem;
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.35);
+}
+
+.approval-card.expired {
+  background: rgba(30, 41, 59, 0.92);
+  border-color: rgba(245, 158, 11, 0.55);
 }
 
 .approval-header {
   display: flex;
+  flex-wrap: wrap;
   justify-content: space-between;
   align-items: center;
+  gap: 0.45rem;
   font-size: 0.75rem;
   font-weight: 700;
   text-transform: uppercase;
   color: #fca5a5;
-  margin-bottom: 0.35rem;
+  margin-bottom: 0.45rem;
+}
+
+.approval-title-group {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  flex-wrap: wrap;
+}
+
+.approval-badge {
+  background: rgba(239, 68, 68, 0.22);
+  border: 1px solid rgba(239, 68, 68, 0.5);
+  color: #fecaca;
+  padding: 0.15rem 0.45rem;
+  border-radius: 999px;
+}
+
+.approval-action {
+  color: var(--text);
+  letter-spacing: 0.02em;
+}
+
+.approval-countdown {
+  font-variant-numeric: tabular-nums;
+  color: #fcd34d;
+  font-size: 0.74rem;
+}
+
+.approval-card.expired .approval-countdown {
+  color: #fbbf24;
+  background: rgba(245, 158, 11, 0.18);
+  padding: 0.15rem 0.5rem;
+  border-radius: 6px;
 }
 
 .approval-summary {
-  margin: 0 0 0.65rem;
-  font-size: 0.92rem;
-  line-height: 1.35;
+  margin: 0 0 0.55rem;
+  font-size: 0.94rem;
+  line-height: 1.4;
+  color: var(--text);
+}
+
+.approval-details {
+  margin-bottom: 0.7rem;
+  background: rgba(11, 15, 23, 0.65);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 0.4rem 0.65rem;
+  font-size: 0.8rem;
+  color: var(--muted);
+}
+
+.approval-details summary {
+  cursor: pointer;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.approval-details-pre {
+  margin: 0.45rem 0 0.1rem;
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.76rem;
+  color: #cbd5e1;
 }
 
 .approval-actions {
@@ -288,14 +373,22 @@ textarea:focus {
 }
 
 .btn-approve,
-.btn-deny {
+.btn-deny,
+.btn-dismiss {
   flex: 1;
+  min-height: 44px;
   border: none;
   border-radius: 10px;
-  padding: 0.55rem 0.75rem;
+  padding: 0.6rem 0.85rem;
   font-weight: 700;
-  font-size: 0.85rem;
+  font-size: 0.88rem;
   cursor: pointer;
+}
+
+.btn-approve:disabled,
+.btn-deny:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
 }
 
 .btn-approve {
@@ -307,6 +400,12 @@ textarea:focus {
   background: var(--surface-2);
   color: #fca5a5;
   border: 1px solid rgba(239, 68, 68, 0.4);
+}
+
+.btn-dismiss {
+  background: var(--surface-2);
+  color: var(--text);
+  border: 1px solid var(--border);
 }
 
 .chat-feed {
@@ -410,4 +509,25 @@ textarea:focus {
   font-size: 0.92rem;
   cursor: pointer;
   flex-shrink: 0;
+}
+
+@media (min-width: 768px) {
+  .app-shell {
+    max-width: 860px;
+    border-left: 1px solid var(--border);
+    border-right: 1px solid var(--border);
+    background: rgba(19, 26, 41, 0.28);
+  }
+
+  .top-bar,
+  .approvals-tray,
+  .chat-feed,
+  .composer {
+    padding-left: 1.25rem;
+    padding-right: 1.25rem;
+  }
+
+  .msg {
+    max-width: 76%;
+  }
 }

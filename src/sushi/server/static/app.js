@@ -20,6 +20,7 @@ let laptopOnline = true;
 let mediaRecorder = null;
 let audioChunks = [];
 const streamingBubbles = new Map();
+const approvalTimers = new Map();
 
 function updateOnlineState() {
   if (navigator.onLine) {
@@ -53,6 +54,7 @@ function showLogin(errorText = "") {
 function showApp() {
   loginView.classList.add("hidden");
   appView.classList.remove("hidden");
+  hydratePendingApprovals();
   checkRelayHealth().finally(() => connectWebSocket());
 }
 
@@ -115,7 +117,86 @@ function appendMessage(role, text, meta = role === "user" ? "You" : "Sushi", que
   return { wrapper, metaEl, bodyEl };
 }
 
+function clearApprovalTimer(requestId) {
+  const timerId = approvalTimers.get(requestId);
+  if (timerId !== undefined) {
+    clearInterval(timerId);
+    approvalTimers.delete(requestId);
+  }
+}
+
+function removeApprovalCard(requestId) {
+  clearApprovalTimer(requestId);
+  const card = document.getElementById(`approval-${requestId}`);
+  if (card) {
+    card.remove();
+  }
+}
+
+function markApprovalExpired(requestId) {
+  clearApprovalTimer(requestId);
+  const card = document.getElementById(`approval-${requestId}`);
+  if (!card) {
+    return;
+  }
+  card.classList.add("expired");
+  card.dataset.expired = "1";
+  const countdownEl = card.querySelector(".approval-countdown");
+  if (countdownEl) {
+    countdownEl.textContent = "EXPIRED — FAIL-CLOSED (Not Executed)";
+  }
+  const actionsEl = card.querySelector(".approval-actions");
+  if (actionsEl) {
+    actionsEl.querySelectorAll(".btn-approve, .btn-deny").forEach((btn) => {
+      btn.disabled = true;
+    });
+    if (!actionsEl.querySelector(".btn-dismiss")) {
+      const dismissBtn = document.createElement("button");
+      dismissBtn.type = "button";
+      dismissBtn.className = "btn-dismiss";
+      dismissBtn.textContent = "Dismiss";
+      dismissBtn.addEventListener("click", () => removeApprovalCard(requestId));
+      actionsEl.appendChild(dismissBtn);
+    }
+  }
+}
+
+function updateApprovalCountdown(card, requestId, expiresMs) {
+  const countdownEl = card.querySelector(".approval-countdown");
+  if (!countdownEl) {
+    return;
+  }
+  if (!Number.isFinite(expiresMs)) {
+    countdownEl.textContent = "Expires in 120s";
+    return;
+  }
+  const remainingSec = Math.ceil((expiresMs - Date.now()) / 1000);
+  if (remainingSec <= 0) {
+    markApprovalExpired(requestId);
+    return;
+  }
+  countdownEl.textContent = `Expires in ${remainingSec}s`;
+}
+
+async function hydratePendingApprovals() {
+  try {
+    const res = await fetch("/api/approvals");
+    if (!res.ok) {
+      return;
+    }
+    const data = await res.json();
+    if (data && Array.isArray(data.approvals)) {
+      data.approvals.forEach((ev) => renderApprovalCard(ev));
+    }
+  } catch {
+    // Offline banner or WS reconnect will retry hydration
+  }
+}
+
 function renderApprovalCard(ev) {
+  if (!ev || !ev.request_id) {
+    return;
+  }
   if (document.getElementById(`approval-${ev.request_id}`)) {
     return;
   }
@@ -125,11 +206,42 @@ function renderApprovalCard(ev) {
 
   const header = document.createElement("div");
   header.className = "approval-header";
-  header.textContent = `${ev.tier.toUpperCase()} APPROVAL · ${ev.action}`;
+
+  const titleGroup = document.createElement("div");
+  titleGroup.className = "approval-title-group";
+
+  const badge = document.createElement("span");
+  badge.className = "approval-badge";
+  const tierLabel = String(ev.tier || "red").toUpperCase();
+  badge.textContent = `${tierLabel} APPROVAL`;
+
+  const actionEl = document.createElement("span");
+  actionEl.className = "approval-action";
+  actionEl.textContent = String(ev.action || "action");
+
+  titleGroup.append(badge, actionEl);
+
+  const countdown = document.createElement("span");
+  countdown.className = "approval-countdown";
+
+  header.append(titleGroup, countdown);
 
   const summary = document.createElement("p");
   summary.className = "approval-summary";
-  summary.textContent = ev.summary;
+  summary.textContent = String(ev.summary || "");
+
+  const detailsEl = document.createElement("details");
+  detailsEl.className = "approval-details";
+  const detailsSummary = document.createElement("summary");
+  detailsSummary.textContent = "Target & details";
+  const detailsPre = document.createElement("pre");
+  detailsPre.className = "approval-details-pre";
+  try {
+    detailsPre.textContent = JSON.stringify(ev.details || {}, null, 2);
+  } catch {
+    detailsPre.textContent = String(ev.details || "");
+  }
+  detailsEl.append(detailsSummary, detailsPre);
 
   const actions = document.createElement("div");
   actions.className = "approval-actions";
@@ -147,13 +259,33 @@ function renderApprovalCard(ev) {
   denyBtn.addEventListener("click", () => sendApproval(ev.request_id, "deny"));
 
   actions.append(approveBtn, denyBtn);
-  card.append(header, summary, actions);
+  card.append(header, summary, detailsEl, actions);
   approvalsTray.appendChild(card);
+
+  const expiresMs = ev.expires_at ? Date.parse(ev.expires_at) : NaN;
+  updateApprovalCountdown(card, ev.request_id, expiresMs);
+  if (card.dataset.expired !== "1" && Number.isFinite(expiresMs)) {
+    const timerId = setInterval(() => {
+      if (!document.body.contains(card)) {
+        clearApprovalTimer(ev.request_id);
+        return;
+      }
+      updateApprovalCountdown(card, ev.request_id, expiresMs);
+    }, 1000);
+    approvalTimers.set(ev.request_id, timerId);
+  }
+  approvalsTray.focus();
 }
 
 async function sendApproval(requestId, decision) {
   const card = document.getElementById(`approval-${requestId}`);
-  const buttons = card ? Array.from(card.querySelectorAll("button")) : [];
+  if (card && (card.dataset.submitting === "1" || card.dataset.expired === "1")) {
+    return;
+  }
+  if (card) {
+    card.dataset.submitting = "1";
+  }
+  const buttons = card ? Array.from(card.querySelectorAll(".btn-approve, .btn-deny")) : [];
   buttons.forEach((b) => {
     b.disabled = true;
   });
@@ -176,12 +308,26 @@ async function sendApproval(requestId, decision) {
     if (!res.ok) {
       const err = await res.json().catch(() => ({ detail: "Approval request failed" }));
       appendMessage("error", err.detail || "Approval request failed", "Approval");
+      if (card) {
+        delete card.dataset.submitting;
+      }
       buttons.forEach((b) => {
         b.disabled = false;
       });
+      return;
     }
+    const resolved = await res.json();
+    if (resolved.status === "expired") {
+      markApprovalExpired(requestId);
+    } else {
+      removeApprovalCard(requestId);
+    }
+    appendMessage("assistant", `Action ${resolved.status}: ${requestId}`, "Audit");
   } catch {
     appendMessage("error", "Unable to reach Sushi to submit approval.", "Approval");
+    if (card) {
+      delete card.dataset.submitting;
+    }
     buttons.forEach((b) => {
       b.disabled = false;
     });
@@ -200,6 +346,7 @@ function connectWebSocket() {
     reconnectDelay = 1000;
     setSleepMode(false, 0);
     setWsBadge("online", "Online");
+    hydratePendingApprovals();
   });
 
   ws.addEventListener("close", (event) => {
@@ -256,9 +403,10 @@ function connectWebSocket() {
     } else if (data.type === "approval_request") {
       renderApprovalCard(data);
     } else if (data.type === "approval_resolved") {
-      const card = document.getElementById(`approval-${data.request_id}`);
-      if (card) {
-        card.remove();
+      if (data.status === "expired") {
+        markApprovalExpired(data.request_id);
+      } else {
+        removeApprovalCard(data.request_id);
       }
       appendMessage("assistant", `Action ${data.status}: ${data.request_id}`, "Audit");
     } else if (data.type === "verification_failed") {
@@ -432,6 +580,7 @@ composerForm.addEventListener("submit", async (e) => {
   }
   try {
     await sendViaSseFallback(text, profileSelect.value);
+    hydratePendingApprovals();
   } catch {
     appendMessage("error", "Unable to reach Sushi or edge relay.", "Network");
   }

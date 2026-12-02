@@ -190,6 +190,7 @@ class SushiConfig:
     skills_write_approval: bool = True
     memory_write_approval: bool = True
     max_verification_attempts: int = 3
+    approval_ttl_s: float = 120.0
 
     # Phase 2 Local Windows Body & Voice Wake
     wake_enabled: bool = False
@@ -260,6 +261,8 @@ class SushiConfig:
             )
         if self.max_verification_attempts < 1 or self.max_verification_attempts > 3:
             raise ConfigError("SUSHI_MAX_VERIFICATION_ATTEMPTS must be between 1 and 3.")
+        if not math.isfinite(self.approval_ttl_s) or self.approval_ttl_s <= 0.0:
+            raise ConfigError("SUSHI_APPROVAL_TTL_S must be a finite positive number.")
         if not self.agy_bin.strip():
             raise ConfigError("SUSHI_AGY_BIN cannot be empty.")
         if self.agy_timeout_s < 1:
@@ -436,6 +439,10 @@ def load_config(
         max_verification_attempts=_parse_int(
             get("SUSHI_MAX_VERIFICATION_ATTEMPTS", "3"),
             field_name="SUSHI_MAX_VERIFICATION_ATTEMPTS",
+        ),
+        approval_ttl_s=_parse_float(
+            get("SUSHI_APPROVAL_TTL_S", "120.0"),
+            field_name="SUSHI_APPROVAL_TTL_S",
         ),
         wake_enabled=_parse_bool(
             get("SUSHI_WAKE_ENABLED", "true"),

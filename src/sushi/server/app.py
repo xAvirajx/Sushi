@@ -292,6 +292,7 @@ def create_app(
         memory_store,
         on_approval_request=_broadcast,
         on_approval_resolved=_broadcast_approval_resolved,
+        default_ttl_seconds=config.approval_ttl_s,
     )
     fast_path_router = fast_path or FastPathRouter(
         safety_gate=active_safety_gate,
