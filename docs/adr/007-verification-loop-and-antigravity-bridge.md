@@ -62,4 +62,30 @@
 
 - Zero new heavy Python dependencies in `pyproject.toml`; `<= 384 MB` steady-state RSS and `500 MB` hard watchdog cap remain intact.
 - Zero silent `except: pass` blocks; every verification failure, critic outage, or bridge refusal surfaces typed errors and SQLite audit telemetry.
-- Optional `.env.example` keys (`SUSHI_AGY_BIN`, `SUSHI_AGY_TIMEOUT_S`, `SUSHI_AGY_MIN_FREE_MB`) default safely (`agy`, `120`, `150`) with zero breaking changes to existing `SUSHI_MODE=local|hybrid` configs.
+- Optional `.env.example` keys (`SUSHI_AGY_BIN`, `SUSHI_AGY_TIMEOUT_S`, `SUSHI_AGY_MIN_FREE_MB`, `SUSHI_AGY_AUTH_MODE`, `SUSHI_AGY_MODEL`, `SUSHI_AGY_SANDBOX`) default safely (`agy`, `120`, `150`, `api_key`, `""`, `true`) with zero breaking changes to existing `SUSHI_MODE=local|hybrid` configs.
+
+---
+
+## Addendum (Gate 5B — Late-2026 Antigravity Hardening & Security Audit)
+
+Following the Gate 5A adversarial review, the following invariants are locked into `src/sushi/bridge/` and `src/sushi/verification/`:
+
+1. **Consumer ToS Guardrail (`SUSHI_AGY_AUTH_MODE=api_key`) & Scrubbed Child Env:**
+   - `AgyCliBackend` defaults to `SUSHI_AGY_AUTH_MODE=api_key` (`SushiConfig.agy_auth_mode`), failing closed with `BridgeAuthError` (`BRIDGE_AUTH_REQUIRED`) before spawn if `GEMINI_API_KEY` is missing, unless explicitly overridden by user config (`SUSHI_AGY_AUTH_MODE=consumer_override`).
+   - Child `agy` processes run with a minimal allowlisted environment containing `GEMINI_API_KEY` and safe OS runtime paths only—stripping all Sushi secrets (`SUSHI_APP_SECRET`, `SUSHI_RELAY_SECRET`, `GROQ_API_KEY`, WhatsApp/Twilio tokens) and loader injection variables (`NODE_OPTIONS`, `PYTHONPATH`), with API-key values redacted from logs, excerpts, and repair prompts.
+
+2. **Headless Soft-Denial Trap (`BRIDGE_SOFT_DENIAL` on `stderr` + Exit Code `0`):**
+   - `AgyCliBackend` scans full `stderr` streams (beyond the 2000-byte excerpt cap) and structured JSON event fields (`permission_denials`, `denied_tools`, `permission_denied`, denial `is_error` messages) concurrently via `asyncio.TaskGroup`.
+   - Any headless soft-denial maps to `ok=False`, `error_code="BRIDGE_SOFT_DENIAL"`, and `EvidenceBundle.soft_denials`, failing Stage 2 deterministic checks (`soft_denial_detected`) so `VerificationPipeline` can never report a blocked run as `PASSED`.
+
+3. **Explicit Pinning, Cached Preflight, `--conversation <id>` Resume & 3-Strike Stop:**
+   - Every invocation explicitly pins `--model` (validated via `validate_model_allowed`), `--mode`, `--sandbox` (when `SUSHI_AGY_SANDBOX=true`), and `--print-timeout <N>s`, optionally supporting `--output-format json --json-schema <jailed_path>` alongside `stream-json`, and runs a cached `agy --version` preflight check.
+   - `AgyCliBackend` extracts `conversation_id` and `TokenUsage` (`input_tokens`, `output_tokens`, `thinking_tokens`, `cache_read_tokens`). On Stage 2/3 failure, `VerificationPipeline` feeds sanitized tail 40–60 failure log lines back into `--conversation <id>` up to the hard **3-Strike Stop**, which isolates newly dirtied git edits (`git stash push -u`) and audits/escalates root-cause evidence (`verification_runs`, WS `verification_failed`, `ntfy` P5 on `critical=True` or `RED`).
+
+4. **Windows Path-Jail, Device/UNC Guards & Stage 3 Evidence Sandbox:**
+   - `validate_workspace_paths()` rejects UNC/device namespaces (`\\server\share`, `//?/`, `\\.\`), Windows reserved device names (`CON`, `NUL`, `PRN`, `AUX`, `COM1..9`, `LPT1..9`, `CONIN$`, `CONOUT$`), NTFS ADS streams, trailing dots/spaces, and symlink/junction components, while `inspect_git_state()` uses `git status -z` + C-unescaping.
+   - Stage 3 `CrossModelCritic` JSON-encodes `<task_context nonce="...">`, escapes XML/chat control tokens, enforces `pre_file_hashes` vs `file_hashes` edit proof (`no_workspace_mutations`), keeps a lean CoT-free prompt anchored on ground-truth artifacts, and forbids identical `generator_model` self-grading even under `generator_provider="antigravity"`.
+
+5. **Future `AgySdkBackend` Entry Criteria (`google-antigravity` Apache 2.0 SDK):**
+   - `AgyCliBackend` remains the zero-idle-RAM default behind `AntigravityBackend` (`create_antigravity_backend()`).
+   - A future `AgySdkBackend` (using `policy.workspace_only()`, `save_dir`, and `@hooks.pre_tool_call_decide` with `safety_tier` propagation) may slot behind `AntigravityBackend` ONLY if it honors `SafetyGate` + `validate_workspace_paths` + `SUSHI_AGY_AUTH_MODE=api_key` and passes a live soak benchmark within Sushi's `<= 384 MB` steady-state RSS target (`500 MB` hard watchdog ceiling).

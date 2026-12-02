@@ -28,6 +28,7 @@ from sushi.body.safety import SafetyGate, SafetyTier  # noqa: E402
 from sushi.body.watchdog import kill_proc_tree, process_tree_rss_mb  # noqa: E402
 from sushi.bridge import (  # noqa: E402
     AgyCliBackend,
+    BridgeAuthError,
     BridgeMemoryBudgetError,
     BridgeSafetyError,
     BridgeTimeoutError,
@@ -309,13 +310,39 @@ def _check_antigravity_bridge_safety_and_cleanup() -> None:
             (workspace / "src").mkdir(parents=True)
             cfg = _make_temp_config(tmp_path)
 
-            # 1. Workspace jail escape
+            # 1. Workspace jail escape & Windows reserved device block
             try:
                 validate_workspace_paths(workspace, (Path("../outside.txt"),))
             except BridgeSafetyError:
                 pass
             else:
                 raise RuntimeError("Workspace traversal was not blocked.")
+            try:
+                validate_workspace_paths(workspace, ("CON.txt",))
+            except BridgeSafetyError:
+                pass
+            else:
+                raise RuntimeError("Windows reserved device path was not blocked.")
+
+            # 1b. Consumer ToS GEMINI_API_KEY guardrail (fail-closed under api_key mode)
+            no_key_cfg = _make_temp_config(tmp_path, gemini_api_key="")
+            auth_backend = AgyCliBackend(
+                config=no_key_cfg,
+                which_fn=lambda _name: "/usr/bin/agy",
+                rss_fn=lambda _pid: 100.0,
+            )
+            try:
+                await auth_backend.execute(
+                    DelegationRequest(prompt="Plan", workspace_root=workspace),
+                    resolved_root=workspace.resolve(),
+                    timeout_s=5.0,
+                )
+            except BridgeAuthError:
+                pass
+            else:
+                raise RuntimeError(
+                    "Missing GEMINI_API_KEY did not fail closed with BridgeAuthError."
+                )
 
             # 2. Protected path & dirty git escalation to RED
             clean = GitState(is_git_repo=True, porcelain="", dirty_paths=())
@@ -502,7 +529,17 @@ def _check_live_smoke() -> None:
     cfg = load_config(env_file=REPO_ROOT / ".env")
     try:
         exe = resolve_agy_executable(cfg.agy_bin)
-        print(f"[verify_phase3 --live] Resolved agy binary: {exe}")
+        ver = subprocess.run(
+            [exe, "--version"],
+            shell=False,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+            check=False,
+        )
+        ver_str = (ver.stdout or ver.stderr or "unknown").strip().splitlines()[0]
+        print(f"[verify_phase3 --live] Resolved agy binary: {exe} (version={ver_str})")
     except BridgeUnavailableError as exc:
         print(f"[verify_phase3 --live] agy not present on PATH: {exc}")
 
