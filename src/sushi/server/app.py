@@ -326,7 +326,7 @@ def create_app(
 
     active_wake_worker = wake_worker
     if active_wake_worker is None and config.wake_enabled:
-        from sushi.voice.clap_vad import VoiceWakeWorker
+        from sushi.voice.clap_vad import DoubleClapDetector, VoiceWakeWorker
         from sushi.voice.wispr_bridge import WisprBridge
 
         async def _voice_agent_fallback(spoken_text: str) -> str:
@@ -352,6 +352,15 @@ def create_app(
         active_wake_worker = VoiceWakeWorker(
             bridge=voice_bridge,
             model_path=Path(config.data_dir) / "models" / "silero_vad.onnx",
+            device=config.resolved_mic_device,
+            detector_factory=lambda: DoubleClapDetector(
+                peak_min=config.clap_peak_min,
+                rms_ratio=config.clap_rms_ratio,
+                max_duration_ms=config.clap_max_duration_ms,
+                min_gap_ms=config.clap_min_gap_ms,
+                max_gap_ms=config.clap_max_gap_ms,
+                cooldown_s=config.clap_cooldown_s,
+            ),
         )
 
     @asynccontextmanager

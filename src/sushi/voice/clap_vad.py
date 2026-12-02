@@ -455,7 +455,7 @@ def select_input_stream_params(
             logger.debug("clap_vad.query_devices_note err=%s", exc)
 
     candidates: list[int] = []
-    for sr in (target_rate, round(default_sr), 48_000, 44_100, 16_000):
+    for sr in (round(default_sr), 48_000, 44_100, target_rate, 16_000):
         if sr > 0 and sr not in candidates:
             candidates.append(sr)
 
@@ -463,15 +463,15 @@ def select_input_stream_params(
     if callable(check_fn):
         for sr in candidates:
             try:
-                if device is not None:
-                    check_fn(device=device, samplerate=sr, channels=1, dtype="int16")
+                if resolved_device is not None:
+                    check_fn(device=resolved_device, samplerate=sr, channels=1, dtype="int16")
                 else:
                     check_fn(samplerate=sr, channels=1, dtype="int16")
-                return sr, device, dev_name, default_sr
+                return sr, resolved_device, dev_name, default_sr
             except Exception:
                 continue
 
-    return target_rate, device, dev_name, default_sr
+    return target_rate, resolved_device, dev_name, default_sr
 
 
 def iter_microphone_blocks(
@@ -575,9 +575,12 @@ def run_mic_diagnostic(
     candidates = 0
     wakes = 0
     max_peak_seen = 0.0
+    max_snr_seen = 0.0
     blocks_per_report = max(1, round(0.5 * SAMPLE_RATE / BLOCK_SAMPLES))
     window_peaks: list[float] = []
     window_rms: list[float] = []
+    noise_floors: list[float] = []
+    candidate_peaks: list[float] = []
 
     try:
         for idx, blk in enumerate(
@@ -586,11 +589,14 @@ def run_mic_diagnostic(
         ):
             tel = detector.process_block_with_telemetry(blk)
             max_peak_seen = max(max_peak_seen, tel.peak)
+            max_snr_seen = max(max_snr_seen, tel.snr_ratio)
             window_peaks.append(tel.peak)
             window_rms.append(tel.rms)
+            noise_floors.append(tel.noise_floor)
 
             if tel.candidate:
                 candidates += 1
+                candidate_peaks.append(tel.peak)
                 print(
                     f"  [CLAP_CANDIDATE #{candidates}] peak={tel.peak:.4f} "
                     f"rms={tel.rms:.4f} noise={tel.noise_floor:.4f} snr={tel.snr_ratio:.1f}x"
@@ -615,10 +621,26 @@ def run_mic_diagnostic(
         print(f"[sushi mic-test] ERROR: {exc}")
         return 1
 
+    ambient_floor = max(float(np.median(noise_floors)) if noise_floors else 1e-4, 1e-4)
+    if candidate_peaks:
+        rec_peak_min = max(0.04, min(0.5, round(0.55 * min(candidate_peaks), 3)))
+    else:
+        rec_peak_min = max(
+            0.05,
+            min(0.5, round(max(ambient_floor * 6.0, max_peak_seen * 0.6, 0.06), 3)),
+        )
+    rec_rms_ratio = max(
+        3.5,
+        min(12.0, round((rec_peak_min / ambient_floor) * 0.7, 1)),
+    )
     print(
-        f"[sushi mic-test] Done: max_peak={max_peak_seen:.4f}, "
+        f"[sushi mic-test] Done: ambient_noise_floor={ambient_floor:.4f}, "
+        f"max_peak={max_peak_seen:.4f}, max_snr={max_snr_seen:.1f}x, "
         f"clap_candidates={candidates}, double_clap_wakes={wakes}"
     )
+    print("[sushi mic-test] Recommended .env values:")
+    print(f"  SUSHI_CLAP_PEAK_MIN={rec_peak_min:.3f}")
+    print(f"  SUSHI_CLAP_RMS_RATIO={rec_rms_ratio:.1f}")
     return 0
 
 
@@ -634,6 +656,8 @@ class VoiceWakeWorker:
         vad_factory: Callable[[], SileroVadGate] | None = None,
         device: int | str | None = None,
         on_wake: Callable[[WakeEvent], None] | None = None,
+        mic_reprobe_base_s: float = 1.0,
+        mic_reprobe_max_s: float = 15.0,
     ) -> None:
         self._bridge = bridge
         self._model_path = Path(model_path)
@@ -643,6 +667,8 @@ class VoiceWakeWorker:
         )
         self._device = device
         self._on_wake = on_wake
+        self._mic_reprobe_base_s = max(0.0, float(mic_reprobe_base_s))
+        self._mic_reprobe_max_s = max(self._mic_reprobe_base_s, float(mic_reprobe_max_s))
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -680,47 +706,71 @@ class VoiceWakeWorker:
     def _run_thread(self) -> None:
         detector = self._detector_factory()
         vad: SileroVadGate | None = None
-        try:
-            blocks = iter_microphone_blocks(
-                max_seconds=None,
-                device=self._device,
-                stop_event=self._stop_event,
-            )
-            for blk in blocks:
+        reprobe_attempt = 0
+        while not self._stop_event.is_set():
+            try:
+                blocks = iter_microphone_blocks(
+                    max_seconds=None,
+                    device=self._device,
+                    stop_event=self._stop_event,
+                )
+                for blk in blocks:
+                    if self._stop_event.is_set():
+                        break
+                    reprobe_attempt = 0
+                    ev = detector.process_block(blk)
+                    if ev is None:
+                        continue
+                    logger.info(
+                        "voice_wake.double_clap gap_ms=%.1f p1=%.3f p2=%.3f",
+                        ev.gap_ms,
+                        ev.first_peak,
+                        ev.second_peak,
+                    )
+                    if self._on_wake is not None:
+                        self._on_wake(ev)
+
+                    backend = self._bridge._config.voice_backend.strip().lower()
+                    needs_vad = backend == "groq" or (
+                        backend == "wispr" and not self._bridge._is_wispr_running()
+                    )
+                    wav_bytes: bytes | None = None
+                    if needs_vad:
+                        if vad is None:
+                            try:
+                                vad = self._vad_factory()
+                            except AudioDeviceUnavailableError as exc:
+                                logger.warning("voice_wake.vad_unavailable err=%s", exc)
+                                continue
+                        wav_bytes = vad.capture_speech(blocks)
+                        if wav_bytes is None:
+                            continue
+                    self._schedule_route(wav_bytes)
+            except AudioDeviceUnavailableError as exc:
                 if self._stop_event.is_set():
                     break
-                ev = detector.process_block(blk)
-                if ev is None:
-                    continue
-                logger.info(
-                    "voice_wake.double_clap gap_ms=%.1f p1=%.3f p2=%.3f",
-                    ev.gap_ms,
-                    ev.first_peak,
-                    ev.second_peak,
+                delay = min(
+                    self._mic_reprobe_max_s,
+                    self._mic_reprobe_base_s * (2**reprobe_attempt),
                 )
-                if self._on_wake is not None:
-                    self._on_wake(ev)
-
-                backend = self._bridge._config.voice_backend.strip().lower()
-                needs_vad = backend == "groq" or (
-                    backend == "wispr" and not self._bridge._is_wispr_running()
-                )
-                wav_bytes: bytes | None = None
-                if needs_vad:
-                    if vad is None:
-                        try:
-                            vad = self._vad_factory()
-                        except AudioDeviceUnavailableError as exc:
-                            logger.warning("voice_wake.vad_unavailable err=%s", exc)
-                            continue
-                    wav_bytes = vad.capture_speech(blocks)
-                    if wav_bytes is None:
-                        continue
-                self._schedule_route(wav_bytes)
-        except AudioDeviceUnavailableError as exc:
-            logger.warning("voice_wake.mic_unavailable err=%s", exc)
-        except Exception:
-            logger.exception("voice_wake.thread_crashed")
+                if reprobe_attempt == 0:
+                    logger.warning(
+                        "voice_wake.mic_unavailable_reprobing delay_s=%.2f err=%s",
+                        delay,
+                        exc,
+                    )
+                else:
+                    logger.debug(
+                        "voice_wake.mic_reprobe attempt=%d delay_s=%.2f",
+                        reprobe_attempt + 1,
+                        delay,
+                    )
+                reprobe_attempt = min(reprobe_attempt + 1, 10)
+                if delay > 0:
+                    self._stop_event.wait(delay)
+            except Exception:
+                logger.exception("voice_wake.thread_crashed")
+                break
 
     def start(self) -> None:
         """Start the background audio wake listener thread."""

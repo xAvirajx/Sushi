@@ -908,3 +908,227 @@ async def test_voice_wake_worker_dispatches_wispr_and_groq_vad_paths(
         assert worker.is_running is False
     finally:
         mem.close()
+
+
+def test_config_clap_calibration_and_mic_device_validation(tmp_path: Path) -> None:
+    """SushiConfig parses SUSHI_MIC_DEVICE and SUSHI_CLAP_* with bounded validation."""
+    from sushi.core.config import ConfigError, load_config
+
+    missing = tmp_path / "missing.env"
+    cfg_def = load_config(env_file=missing, environ={})
+    assert cfg_def.mic_device == ""
+    assert cfg_def.resolved_mic_device is None
+    assert cfg_def.clap_peak_min == 0.08
+    assert cfg_def.clap_rms_ratio == 5.0
+    assert cfg_def.clap_max_duration_ms == 140.0
+    assert cfg_def.clap_min_gap_ms == 150.0
+    assert cfg_def.clap_max_gap_ms == 750.0
+    assert cfg_def.clap_cooldown_s == 2.0
+
+    cfg_idx = load_config(
+        env_file=missing,
+        environ={
+            "SUSHI_MIC_DEVICE": "2",
+            "SUSHI_CLAP_PEAK_MIN": "0.12",
+            "SUSHI_CLAP_RMS_RATIO": "6.5",
+            "SUSHI_CLAP_MAX_DURATION_MS": "160",
+            "SUSHI_CLAP_MIN_GAP_MS": "180",
+            "SUSHI_CLAP_MAX_GAP_MS": "800",
+            "SUSHI_CLAP_COOLDOWN_S": "1.5",
+        },
+    )
+    assert cfg_idx.resolved_mic_device == 2
+    assert cfg_idx.clap_peak_min == 0.12
+    assert cfg_idx.clap_rms_ratio == 6.5
+
+    cfg_name = load_config(env_file=missing, environ={"SUSHI_MIC_DEVICE": "Realtek Audio"})
+    assert cfg_name.resolved_mic_device == "Realtek Audio"
+
+    for bad_env in (
+        {"SUSHI_CLAP_PEAK_MIN": "0"},
+        {"SUSHI_CLAP_PEAK_MIN": "1.5"},
+        {"SUSHI_CLAP_RMS_RATIO": "0.5"},
+        {"SUSHI_CLAP_MAX_DURATION_MS": "0"},
+        {"SUSHI_CLAP_MIN_GAP_MS": "0"},
+        {"SUSHI_CLAP_MIN_GAP_MS": "400", "SUSHI_CLAP_MAX_GAP_MS": "300"},
+        {"SUSHI_CLAP_COOLDOWN_S": "-1"},
+    ):
+        with pytest.raises(ConfigError):
+            load_config(env_file=missing, environ=bad_env)
+
+
+def test_select_input_stream_params_probes_native_rate_first_with_resolved_device(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """select_input_stream_params probes native default_samplerate first using resolved_device."""
+    import sushi.voice.clap_vad as clap_mod
+
+    probed: list[tuple[Any, int]] = []
+    monkeypatch.setattr(
+        clap_mod.sd,
+        "query_devices",
+        lambda *_a, **_kw: {"name": "HP Array Mic", "index": 3, "default_samplerate": 48000.0},
+    )
+
+    def _check_settings(**kw: Any) -> None:
+        probed.append((kw.get("device"), int(kw["samplerate"])))
+        if int(kw["samplerate"]) == 48000:
+            raise OSError("48k busy")
+
+    monkeypatch.setattr(clap_mod.sd, "check_input_settings", _check_settings)
+    sr, dev, dev_name, def_sr = clap_mod.select_input_stream_params(16_000, device=None)
+    assert probed[0] == (3, 48_000)
+    assert probed[1] == (3, 44_100)
+    assert sr == 44_100
+    assert dev == 3
+    assert dev_name == "HP Array Mic"
+    assert def_sr == 48000.0
+
+
+async def test_voice_wake_worker_graceful_no_mic_reprobe_and_config_wiring(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """VoiceWakeWorker degrades gracefully without mic, recovers on attach, and uses config DSP."""
+    import asyncio
+
+    from fastapi.testclient import TestClient
+
+    import sushi.voice.clap_vad as clap_mod
+    from sushi.server.app import create_app
+    from sushi.voice.wispr_bridge import WisprBridge
+
+    cfg_dir = tmp_path / "config"
+    data_dir = tmp_path / "data"
+    cfg_dir.mkdir(exist_ok=True)
+    (cfg_dir / "SOUL.md").write_text("You are Sushi.", encoding="utf-8")
+    (cfg_dir / "USER.md.template").write_text("Name: Tester", encoding="utf-8")
+
+    # 1. Start with no mic (OSError x2), then mic attaches -> worker stays alive and recovers
+    probe_calls = 0
+    recovered_ev = asyncio.Event()
+    loop = asyncio.get_running_loop()
+
+    class _ReprobingStream:
+        def __init__(self, **_kw: Any) -> None:
+            nonlocal probe_calls
+            probe_calls += 1
+            if probe_calls <= 4:  # initial + 3 reconnects inside first iter_microphone_blocks
+                raise OSError("No microphone attached")
+            loop.call_soon_threadsafe(recovered_ev.set)
+
+        def __enter__(self) -> _ReprobingStream:
+            return self
+
+        def __exit__(self, *_a: Any) -> None:
+            return None
+
+        def read(self, n: int) -> tuple[np.ndarray, bool]:
+            return np.zeros((n, 1), dtype=np.int16), False
+
+    monkeypatch.setattr(clap_mod.sd, "InputStream", _ReprobingStream)
+    monkeypatch.setattr(clap_mod.sd, "check_input_settings", lambda **_kw: None)
+
+    mem = _make_memory(tmp_path)
+    try:
+        cfg = SushiConfig(
+            app_secret="mic-reprobe-secret",
+            data_dir=data_dir,
+            config_dir=cfg_dir,
+            wake_enabled=True,
+            mic_device="1",
+            clap_peak_min=0.11,
+            clap_rms_ratio=6.0,
+            clap_max_duration_ms=130.0,
+            clap_min_gap_ms=160.0,
+            clap_max_gap_ms=700.0,
+            clap_cooldown_s=1.5,
+        )
+        bridge = WisprBridge(config=cfg, fast_path=FastPathRouter(safety_gate=SafetyGate(mem)))
+        worker = clap_mod.VoiceWakeWorker(
+            bridge=bridge,
+            device=cfg.resolved_mic_device,
+            mic_reprobe_base_s=0.01,
+            mic_reprobe_max_s=0.02,
+        )
+        worker.start()
+        try:
+            await asyncio.wait_for(recovered_ev.wait(), timeout=2.0)
+            assert worker.is_running is True
+        finally:
+            await worker.stop()
+        assert worker.is_running is False
+
+        # 2. create_app wires SUSHI_MIC_DEVICE & SUSHI_CLAP_* into VoiceWakeWorker
+        app = create_app(cfg, memory=mem)
+        with TestClient(app):
+            wk = app.state.wake_worker
+            assert wk is not None
+            assert wk._device == 1
+            det = wk._detector_factory()
+            assert det._peak_min == 0.11
+            assert det._rms_ratio == 6.0
+            assert det._max_duration_ms == 130.0
+            assert det._min_gap_ms == 160.0
+            assert det._max_gap_ms == 700.0
+            assert det._cooldown_s == 1.5
+    finally:
+        mem.close()
+
+
+def test_run_mic_diagnostic_prints_env_recommendations_and_handles_no_mic(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """sushi mic-test emits .env threshold recommendations and exits 1 cleanly without mic."""
+    import sushi
+    import sushi.voice.clap_vad as clap_mod
+
+    rng = np.random.default_rng(7)
+    noise_bg = (rng.normal(0.0, 0.005, size=int(SAMPLE_RATE * 0.25)) * 32767.0).astype(np.int16)
+    clap = _make_clap_impulse(duration_ms=90.0, peak=0.14)
+    pcm = np.concatenate([noise_bg, clap, noise_bg, clap, noise_bg])
+    blk_sz = clap_mod.BLOCK_SAMPLES
+    chunks = iter([pcm[i : i + blk_sz] for i in range(0, pcm.size, blk_sz)])
+
+    class _DiagStream:
+        def __init__(self, **_kw: Any) -> None:
+            pass
+
+        def __enter__(self) -> _DiagStream:
+            return self
+
+        def __exit__(self, *_a: Any) -> None:
+            return None
+
+        def read(self, n: int) -> tuple[np.ndarray, bool]:
+            blk = next(chunks, np.zeros(n, dtype=np.int16))
+            if blk.size < n:
+                blk = np.pad(blk, (0, n - blk.size))
+            return blk.reshape(-1, 1), False
+
+    monkeypatch.setattr(clap_mod.sd, "InputStream", _DiagStream)
+    monkeypatch.setattr(
+        clap_mod.sd,
+        "query_devices",
+        lambda *_a, **_kw: {
+            "name": "HP EliteBook Mic",
+            "index": 1,
+            "max_input_channels": 2,
+            "default_samplerate": 48000.0,
+        },
+    )
+    monkeypatch.setattr(clap_mod.sd, "check_input_settings", lambda **_kw: None)
+
+    rc = sushi.main(["mic-test", "--duration", "0.9"])
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert "SUSHI_CLAP_PEAK_MIN=" in out
+    assert "SUSHI_CLAP_RMS_RATIO=" in out
+
+    # Graceful exit 1 when no mic is available
+    class _BrokenStream:
+        def __init__(self, **_kw: Any) -> None:
+            raise OSError("PortAudio: no input device")
+
+    monkeypatch.setattr(clap_mod.sd, "InputStream", _BrokenStream)
+    rc_err = clap_mod.run_mic_diagnostic(duration_s=0.1)
+    assert rc_err == 1

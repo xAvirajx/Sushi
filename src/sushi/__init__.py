@@ -116,6 +116,11 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Override double-clap peak/noise-floor SNR ratio (default: 5.0).",
     )
+    mic_parser.add_argument(
+        "--env-file",
+        default=".env",
+        help="Path to .env configuration file (default: .env).",
+    )
     return parser
 
 
@@ -154,14 +159,17 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command == "mic-test":
         from sushi.voice.clap_vad import run_mic_diagnostic
 
-        dev_arg: int | str | None = args.device
+        cfg = load_config(env_file=args.env_file)
+        dev_arg: int | str | None = (
+            args.device if args.device is not None else cfg.resolved_mic_device
+        )
         if isinstance(dev_arg, str) and dev_arg.isdigit():
             dev_arg = int(dev_arg)
         return run_mic_diagnostic(
             duration_s=args.duration,
             device=dev_arg,
-            peak_min=args.peak_min,
-            rms_ratio=args.rms_ratio,
+            peak_min=args.peak_min if args.peak_min is not None else cfg.clap_peak_min,
+            rms_ratio=args.rms_ratio if args.rms_ratio is not None else cfg.clap_rms_ratio,
         )
 
     parser.print_help()

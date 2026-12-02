@@ -197,6 +197,13 @@ class SushiConfig:
     voice_backend: str = "wispr"
     wispr_hotkey: str = "ctrl+win+space"
     handy_path: str = ""
+    mic_device: str = ""
+    clap_peak_min: float = 0.08
+    clap_rms_ratio: float = 5.0
+    clap_max_duration_ms: float = 140.0
+    clap_min_gap_ms: float = 150.0
+    clap_max_gap_ms: float = 750.0
+    clap_cooldown_s: float = 2.0
     browser_cdp_url: str = "http://127.0.0.1:9222"
     bridge_idle_ttl_s: int = 60
 
@@ -217,6 +224,14 @@ class SushiConfig:
     def watchdog_hard_mb(self) -> int:
         """Canonical Phase 2 alias for max_ram_mb."""
         return self.max_ram_mb
+
+    @property
+    def resolved_mic_device(self) -> int | str | None:
+        """Return parsed sounddevice selector (`int` index, `str` substring, or `None`)."""
+        raw = self.mic_device.strip()
+        if not raw:
+            return None
+        return int(raw) if raw.isdigit() else raw
 
     def validate(self) -> None:
         """Enforce constitutional invariants and banned-model guards."""
@@ -281,6 +296,21 @@ class SushiConfig:
                 f"Invalid VOICE_BACKEND='{self.voice_backend}'. "
                 "Expected one of: wispr, groq, handy."
             )
+        if not math.isfinite(self.clap_peak_min) or not (0.0 < self.clap_peak_min <= 1.0):
+            raise ConfigError("SUSHI_CLAP_PEAK_MIN must be in (0.0, 1.0].")
+        if not math.isfinite(self.clap_rms_ratio) or self.clap_rms_ratio < 1.0:
+            raise ConfigError("SUSHI_CLAP_RMS_RATIO must be >= 1.0.")
+        if not math.isfinite(self.clap_max_duration_ms) or self.clap_max_duration_ms <= 0.0:
+            raise ConfigError("SUSHI_CLAP_MAX_DURATION_MS must be > 0.0.")
+        if not math.isfinite(self.clap_min_gap_ms) or self.clap_min_gap_ms <= 0.0:
+            raise ConfigError("SUSHI_CLAP_MIN_GAP_MS must be > 0.0.")
+        if (
+            not math.isfinite(self.clap_max_gap_ms)
+            or self.clap_max_gap_ms <= self.clap_min_gap_ms
+        ):
+            raise ConfigError("SUSHI_CLAP_MAX_GAP_MS must be > SUSHI_CLAP_MIN_GAP_MS.")
+        if not math.isfinite(self.clap_cooldown_s) or self.clap_cooldown_s < 0.0:
+            raise ConfigError("SUSHI_CLAP_COOLDOWN_S must be >= 0.0.")
         if self.bridge_idle_ttl_s < 1:
             raise ConfigError("SUSHI_BRIDGE_IDLE_TTL_S must be >= 1.")
         parsed_cdp = urlparse(self.browser_cdp_url)
@@ -451,6 +481,31 @@ def load_config(
         voice_backend=get_alias("SUSHI_VOICE_BACKEND", "VOICE_BACKEND", "wispr").lower(),
         wispr_hotkey=get_alias("SUSHI_WISPR_HOTKEY", "WISPR_HOTKEY", "ctrl+win+space"),
         handy_path=get("SUSHI_HANDY_PATH", ""),
+        mic_device=get("SUSHI_MIC_DEVICE", ""),
+        clap_peak_min=_parse_float(
+            get("SUSHI_CLAP_PEAK_MIN", "0.08"),
+            field_name="SUSHI_CLAP_PEAK_MIN",
+        ),
+        clap_rms_ratio=_parse_float(
+            get("SUSHI_CLAP_RMS_RATIO", "5.0"),
+            field_name="SUSHI_CLAP_RMS_RATIO",
+        ),
+        clap_max_duration_ms=_parse_float(
+            get("SUSHI_CLAP_MAX_DURATION_MS", "140.0"),
+            field_name="SUSHI_CLAP_MAX_DURATION_MS",
+        ),
+        clap_min_gap_ms=_parse_float(
+            get("SUSHI_CLAP_MIN_GAP_MS", "150.0"),
+            field_name="SUSHI_CLAP_MIN_GAP_MS",
+        ),
+        clap_max_gap_ms=_parse_float(
+            get("SUSHI_CLAP_MAX_GAP_MS", "750.0"),
+            field_name="SUSHI_CLAP_MAX_GAP_MS",
+        ),
+        clap_cooldown_s=_parse_float(
+            get("SUSHI_CLAP_COOLDOWN_S", "2.0"),
+            field_name="SUSHI_CLAP_COOLDOWN_S",
+        ),
         browser_cdp_url=get_alias(
             "SUSHI_BROWSER_CDP_URL", "BROWSER_CDP_URL", "http://127.0.0.1:9222"
         ).rstrip("/"),
