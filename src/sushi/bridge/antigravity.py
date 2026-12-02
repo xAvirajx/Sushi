@@ -46,6 +46,7 @@ from sushi.bridge.safety_guard import (
     validate_workspace_paths,
 )
 from sushi.core.config import SushiConfig, validate_model_allowed
+from sushi.core.redaction import redact_secrets, redact_value, scrub_child_env
 from sushi.verification import (
     AttemptFeedback,
     VerificationPipeline,
@@ -69,32 +70,6 @@ _MAX_CLI_PROMPT_CHARS = 20_000
 _READ_CHUNK_BYTES = 65_536
 _DANGEROUS_BIN_EXTENSIONS = frozenset(
     {".cmd", ".bat", ".ps1", ".vbs", ".vbe", ".js", ".jse", ".wsf", ".wsh", ".hta"}
-)
-_SAFE_CHILD_ENV_KEYS = frozenset(
-    {
-        "PATH",
-        "PATHEXT",
-        "SYSTEMROOT",
-        "WINDIR",
-        "COMSPEC",
-        "TEMP",
-        "TMP",
-        "TMPDIR",
-        "HOME",
-        "USERPROFILE",
-        "HOMEDRIVE",
-        "HOMEPATH",
-        "APPDATA",
-        "LOCALAPPDATA",
-        "PROGRAMDATA",
-        "LANG",
-        "LC_ALL",
-        "LC_CTYPE",
-        "SSL_CERT_FILE",
-        "SSL_CERT_DIR",
-        "NO_PROXY",
-        "no_proxy",
-    }
 )
 _SOFT_DENIAL_RE = re.compile(
     r"(?:"
@@ -221,24 +196,6 @@ def resolve_agy_executable(
         )
     _reject_dangerous_windows_shim(resolved)
     return resolved
-
-
-def _redact_secret(text: str, secret: str) -> str:
-    if not secret or not text:
-        return text
-    return text.replace(secret, "[REDACTED]")
-
-
-def _redact_value(value: Any, secret: str) -> Any:
-    if not secret:
-        return value
-    if isinstance(value, str):
-        return value.replace(secret, "[REDACTED]")
-    if isinstance(value, dict):
-        return {k: _redact_value(v, secret) for k, v in value.items()}
-    if isinstance(value, list):
-        return [_redact_value(item, secret) for item in value]
-    return value
 
 
 def _bound_event_value(value: Any, *, max_chars: int = MAX_EVENT_SUMMARY_CHARS) -> Any:
@@ -513,12 +470,8 @@ class AgyCliBackend:
                 "(consumer-plan agy login wrapping is disabled)."
             )
         source = os.environ if self._environ is None else self._environ
-        scrubbed = {
-            k: v for k, v in source.items() if k in _SAFE_CHILD_ENV_KEYS and "\x00" not in v
-        }
-        if auth_mode == "api_key":
-            scrubbed["GEMINI_API_KEY"] = api_key
-        return scrubbed, api_key
+        extra = {"GEMINI_API_KEY": api_key} if auth_mode == "api_key" else None
+        return scrub_child_env(source, extra_allowed=extra), api_key
 
     async def _ensure_version_preflight(
         self, exe_path: str, child_env: dict[str, str], api_key: str
@@ -563,11 +516,15 @@ class AgyCliBackend:
                 self._active_procs.discard(proc)
 
         rc = int(proc.returncode if proc.returncode is not None else 1)
-        out_str = _redact_secret(
-            (raw_out or b"").decode("utf-8", errors="replace").strip(), api_key
+        out_str = redact_secrets(
+            (raw_out or b"").decode("utf-8", errors="replace").strip(),
+            extra_secrets=(api_key,),
+            config=self._config,
         )
-        err_str = _redact_secret(
-            (raw_err or b"").decode("utf-8", errors="replace").strip(), api_key
+        err_str = redact_secrets(
+            (raw_err or b"").decode("utf-8", errors="replace").strip(),
+            extra_secrets=(api_key,),
+            config=self._config,
         )
         if rc != 0:
             raise BridgeUnavailableError(
@@ -1014,11 +971,20 @@ class AgyCliBackend:
                     self._terminate_proc(proc)
 
         exit_code = int(proc.returncode if proc.returncode is not None else 1)
-        summary = _redact_secret(summary, api_key)
-        stdout_excerpt = _redact_secret(stdout_excerpt, api_key)
-        stderr_excerpt = _redact_secret(stderr_excerpt, api_key)
-        redacted_events = tuple(_redact_value(ev, api_key) for ev in events)
-        redacted_denials = tuple(_redact_secret(d, api_key) for d in soft_denials)
+        summary = redact_secrets(summary, extra_secrets=(api_key,), config=self._config)
+        stdout_excerpt = redact_secrets(
+            stdout_excerpt, extra_secrets=(api_key,), config=self._config
+        )
+        stderr_excerpt = redact_secrets(
+            stderr_excerpt, extra_secrets=(api_key,), config=self._config
+        )
+        redacted_events = tuple(
+            redact_value(ev, extra_secrets=(api_key,), config=self._config) for ev in events
+        )
+        redacted_denials = tuple(
+            redact_secrets(d, extra_secrets=(api_key,), config=self._config)
+            for d in soft_denials
+        )
         if not summary:
             summary = stderr_excerpt if exit_code != 0 else stdout_excerpt
 
@@ -1304,11 +1270,12 @@ class AntigravityBridge:
                     f"Discrepancies: {'; '.join(feedback.discrepancies)}\n"
                     f"Hint: {feedback.retry_hint}{tail_section}"
                 )
-                repair_prompt = _redact_secret(
+                repair_prompt = redact_secrets(
                     repair_suffix.lstrip()
                     if active_conversation_id
                     else request.prompt + repair_suffix,
-                    self._config.gemini_api_key.strip(),
+                    extra_secrets=(self._config.gemini_api_key.strip(),),
+                    config=self._config,
                 )
                 attempt_output_format: Literal["stream-json", "json"] = (
                     "stream-json"

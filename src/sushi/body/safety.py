@@ -13,6 +13,13 @@ from typing import Any
 from urllib.parse import urlparse
 
 from sushi.body.os_primitives import APP_ALLOWLIST
+from sushi.body.path_jail import (
+    PROTECTED_PATH_PREFIXES as PROTECTED_PATH_PREFIXES,
+)
+from sushi.body.path_jail import (
+    is_protected_relative_path,
+    targets_protected_prefix_or_file,
+)
 from sushi.core.memory import ApprovalRecord, MemoryStore
 
 logger = logging.getLogger(__name__)
@@ -234,9 +241,6 @@ _TIER_RANK: dict[SafetyTier, int] = {
     SafetyTier.RED: 2,
 }
 
-PROTECTED_PATH_PREFIXES: tuple[str, ...] = ("skills", "config", "data", ".git", ".ssh")
-_PROTECTED_PREFIX_SEGMENTS = frozenset(PROTECTED_PATH_PREFIXES)
-_PROTECTED_ANY_SEGMENTS = frozenset({".git", ".ssh", "skills"})
 _TIER0_FILE_MUTATION_TOOLS = frozenset(
     {
         "delete_file",
@@ -267,90 +271,6 @@ _TIER0_IRREVERSIBLE_TOOLS = frozenset(
         "tier3_markdown_write",
     }
 )
-_PROTECTED_FILENAMES_NORM = frozenset(
-    {
-        "soul.md",
-        "user.md",
-        "user.md.template",
-        "lessons.md",
-        "sushi.db",
-        "sushi.db-wal",
-        "sushi.db-shm",
-        "id_rsa",
-        "id_ed25519",
-    }
-)
-
-
-def _normalize_win_segment(segment: str) -> str:
-    """Strip NTFS ADS streams and trailing dots/spaces before case-insensitive checks."""
-    base = segment.split(":", 1)[0]
-    return base.rstrip(". ").lower()
-
-
-def _check_protected_parts(raw_parts: list[str]) -> bool:
-    if not raw_parts:
-        return False
-    parts = [_normalize_win_segment(p) for p in raw_parts]
-    if any(not p for p in parts):
-        return True
-    if parts[0] in _PROTECTED_PREFIX_SEGMENTS:
-        return True
-    for part in parts:
-        if part in _PROTECTED_ANY_SEGMENTS or part.startswith(".env"):
-            return True
-    return parts[-1] in _PROTECTED_FILENAMES_NORM
-
-
-def is_protected_relative_path(raw_path: str) -> bool:
-    """Return True if a workspace-relative path hits protected secrets/skills/config/data."""
-    normalized = raw_path.strip().replace("\\", "/")
-    if not normalized:
-        return False
-    raw_parts = [p for p in normalized.split("/") if p and p != "."]
-    return _check_protected_parts(raw_parts)
-
-
-def _collapse_posix_segments(normalized: str) -> tuple[bool, list[str]]:
-    is_abs = normalized.startswith(("/", "~")) or (
-        len(normalized) >= 2 and normalized[1] == ":" and normalized[0].isalpha()
-    )
-    body = normalized
-    if len(body) >= 2 and body[1] == ":" and body[0].isalpha():
-        body = body[2:]
-    resolved: list[str] = []
-    for part in body.split("/"):
-        if not part or part == ".":
-            continue
-        if part == "..":
-            if resolved and resolved[-1] != "..":
-                resolved.pop()
-            elif not is_abs:
-                resolved.append("..")
-        else:
-            resolved.append(part)
-    return is_abs, resolved
-
-
-def _targets_protected_prefix_or_file(raw_path: str) -> bool:
-    """Check `PROTECTED_PATH_PREFIXES` and protected filenames after normalizing `.`/`..`."""
-    normalized = raw_path.strip().replace("\\", "/")
-    if not normalized:
-        return False
-    is_abs, collapsed = _collapse_posix_segments(normalized)
-    if not collapsed:
-        return is_abs
-    if is_abs:
-        norm_parts = [_normalize_win_segment(p) for p in collapsed]
-        if any(p in _PROTECTED_PREFIX_SEGMENTS for p in norm_parts):
-            return True
-        return _check_protected_parts(collapsed)
-
-    while collapsed and collapsed[0] == "..":
-        collapsed.pop(0)
-    return _check_protected_parts(collapsed)
-
-
 def is_reversible_action(request: ExecutionRequest) -> bool:
     """Return False when an execution request is destructive or irreversible."""
     tool = request.tool_name.strip().lower()
@@ -622,7 +542,7 @@ class SafetyGate:
             and request.tool_name.strip().lower() in _TIER0_FILE_MUTATION_TOOLS
         ):
             for candidate_path in _all_arg_strings(request.args):
-                if _targets_protected_prefix_or_file(candidate_path):
+                if targets_protected_prefix_or_file(candidate_path):
                     raise SafetyError(
                         "PROTECTED_PATH_BLOCKED",
                         f"Action '{request.tool_name}' targeting protected path "

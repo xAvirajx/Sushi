@@ -1,0 +1,262 @@
+"""Zero-dependency secret redaction, root logging filter, and child-env scrubbing."""
+
+from __future__ import annotations
+
+import logging
+import os
+import re
+import threading
+from collections.abc import Mapping, Sequence
+from typing import Any
+
+REDACTED = "[REDACTED]"
+MIN_LITERAL_SECRET_LEN = 8
+
+SAFE_CHILD_ENV_KEYS: frozenset[str] = frozenset(
+    {
+        "PATH",
+        "PATHEXT",
+        "SYSTEMROOT",
+        "WINDIR",
+        "COMSPEC",
+        "TEMP",
+        "TMP",
+        "TMPDIR",
+        "HOME",
+        "USERPROFILE",
+        "HOMEDRIVE",
+        "HOMEPATH",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "PROGRAMDATA",
+        "LANG",
+        "LC_ALL",
+        "LC_CTYPE",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "NO_PROXY",
+        "no_proxy",
+    }
+)
+
+_CONFIG_SECRET_ATTRS: tuple[str, ...] = (
+    "app_secret",
+    "gemini_api_key",
+    "groq_api_key",
+    "openrouter_api_key",
+    "nvidia_nim_api_key",
+    "cloudflare_api_token",
+    "aws_bearer_token_bedrock",
+    "relay_secret",
+    "ntfy_topic",
+)
+
+_NTFY_URL_RE = re.compile(
+    r"(https?://[^/\s\"'?#]*ntfy[^/\s\"'?#]*/)([^/\s\"'?#]+)",
+    re.IGNORECASE,
+)
+_AUTH_BEARER_RE = re.compile(
+    r"(?i)(Authorization\s*:\s*Bearer\s+)([^\s\"',;]+)"
+)
+_BARE_BEARER_RE = re.compile(
+    r"(?i)(\bBearer\s+)([A-Za-z0-9._~+/=-]{8,})"
+)
+_QUERY_SECRET_RE = re.compile(
+    r"(?i)([?&](?:api_?key|key|token|secret|access_token)=)([^&\s\"'#]+)"
+)
+_KNOWN_TOKEN_PREFIX_RE = re.compile(
+    r"\b(?:AIza[0-9A-Za-z_-]{8,}|gsk_[0-9A-Za-z_-]{8,}|sk-or-v1-[0-9A-Za-z_-]{8,}|nvapi-[0-9A-Za-z_-]{8,})"
+)
+
+_EXCEPTION_FORMATTER = logging.Formatter()
+_FILTER_LOCK = threading.RLock()
+_INSTALLED_FILTER: SecretRedactionFilter | None = None
+
+
+def collect_configured_secrets(config: Any) -> tuple[str, ...]:
+    """Extract configured runtime secret strings (`len >= 8`) from a config-like object."""
+    if config is None:
+        return ()
+    seen: list[str] = []
+    for attr in _CONFIG_SECRET_ATTRS:
+        raw = getattr(config, attr, "")
+        if isinstance(raw, str):
+            cleaned = raw.strip()
+            if len(cleaned) >= MIN_LITERAL_SECRET_LEN and cleaned not in seen:
+                seen.append(cleaned)
+    return tuple(seen)
+
+
+def _gather_secrets(
+    extra_secrets: Sequence[str] = (),
+    config: Any | None = None,
+) -> tuple[str, ...]:
+    merged: list[str] = list(collect_configured_secrets(config))
+    for item in extra_secrets:
+        if isinstance(item, str):
+            cleaned = item.strip()
+            if len(cleaned) >= MIN_LITERAL_SECRET_LEN and cleaned not in merged:
+                merged.append(cleaned)
+    merged.sort(key=len, reverse=True)
+    return tuple(merged)
+
+
+def redact_secrets(
+    text: str,
+    *,
+    extra_secrets: Sequence[str] = (),
+    config: Any | None = None,
+) -> str:
+    """Scrub configured secrets, ntfy topic URLs, Bearer/query tokens, and key prefixes."""
+    if not text:
+        return text
+
+    out = text
+
+    if config is not None:
+        topic = str(getattr(config, "ntfy_topic", "") or "").strip()
+        server = str(getattr(config, "ntfy_server", "") or "").strip().rstrip("/")
+        if topic and server:
+            out = out.replace(f"{server}/{topic}", f"{server}/{REDACTED}")
+
+    out = _NTFY_URL_RE.sub(rf"\1{REDACTED}", out)
+    out = _AUTH_BEARER_RE.sub(rf"\1{REDACTED}", out)
+    out = _BARE_BEARER_RE.sub(rf"\1{REDACTED}", out)
+    out = _QUERY_SECRET_RE.sub(rf"\1{REDACTED}", out)
+    out = _KNOWN_TOKEN_PREFIX_RE.sub(REDACTED, out)
+
+    for secret in _gather_secrets(extra_secrets=extra_secrets, config=config):
+        if secret in out:
+            out = out.replace(secret, REDACTED)
+
+    return out
+
+
+def redact_value(
+    value: Any,
+    *,
+    extra_secrets: Sequence[str] = (),
+    config: Any | None = None,
+) -> Any:
+    """Recursively redact secrets inside nested strings, dicts, lists, and tuples."""
+    if isinstance(value, str):
+        return redact_secrets(value, extra_secrets=extra_secrets, config=config)
+    if isinstance(value, dict):
+        return {
+            k: redact_value(v, extra_secrets=extra_secrets, config=config)
+            for k, v in value.items()
+        }
+    if isinstance(value, list):
+        return [redact_value(item, extra_secrets=extra_secrets, config=config) for item in value]
+    if isinstance(value, tuple):
+        return tuple(
+            redact_value(item, extra_secrets=extra_secrets, config=config) for item in value
+        )
+    return value
+
+
+def scrub_child_env(
+    environ: Mapping[str, str] | None = None,
+    *,
+    extra_allowed: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    """Return a minimal safe environment dict stripping SUSHI_*, API keys, and loader vars."""
+    source = os.environ if environ is None else environ
+    scrubbed = {
+        k: v
+        for k, v in source.items()
+        if k in SAFE_CHILD_ENV_KEYS and isinstance(v, str) and "\x00" not in v
+    }
+    if extra_allowed:
+        for k, v in extra_allowed.items():
+            if isinstance(v, str) and "\x00" not in v:
+                scrubbed[k] = v
+    return scrubbed
+
+
+class SecretRedactionFilter(logging.Filter):
+    """Stdlib `logging.Filter` scrubbing secrets from log messages, args, and exceptions."""
+
+    def __init__(
+        self,
+        secrets: Sequence[str] = (),
+        *,
+        config: Any | None = None,
+    ) -> None:
+        super().__init__()
+        self._lock = threading.RLock()
+        self._secrets: list[str] = []
+        self._configs: list[Any] = []
+        self.configure(extra_secrets=secrets, config=config)
+
+    def configure(
+        self,
+        *,
+        config: Any | None = None,
+        extra_secrets: Sequence[str] = (),
+    ) -> None:
+        """Register additional runtime config or secret strings on this filter."""
+        with self._lock:
+            if config is not None and config not in self._configs:
+                self._configs.append(config)
+            for item in extra_secrets:
+                if isinstance(item, str):
+                    cleaned = item.strip()
+                    if len(cleaned) >= MIN_LITERAL_SECRET_LEN and cleaned not in self._secrets:
+                        self._secrets.append(cleaned)
+
+    def _scrub_text(self, text: str) -> str:
+        with self._lock:
+            configs = tuple(self._configs)
+            extras = list(self._secrets)
+        out = text
+        for cfg in configs:
+            out = redact_secrets(out, extra_secrets=extras, config=cfg)
+        if not configs:
+            out = redact_secrets(out, extra_secrets=extras)
+        return out
+
+    def _scrub_args(self, args: Any) -> Any:
+        if isinstance(args, str):
+            return self._scrub_text(args)
+        if isinstance(args, tuple):
+            return tuple(self._scrub_args(item) for item in args)
+        if isinstance(args, list):
+            return [self._scrub_args(item) for item in args]
+        if isinstance(args, dict):
+            return {k: self._scrub_args(v) for k, v in args.items()}
+        return args
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        """Scrub record message, arguments, and formatted exception text in place."""
+        if isinstance(record.msg, str):
+            record.msg = self._scrub_text(record.msg)
+        if record.args:
+            record.args = self._scrub_args(record.args)
+        if record.exc_info and not record.exc_text:
+            record.exc_text = self._scrub_text(
+                _EXCEPTION_FORMATTER.formatException(record.exc_info)
+            )
+        return True
+
+
+def install_root_redaction_filter(
+    config: Any | None = None,
+    *,
+    extra_secrets: Sequence[str] = (),
+) -> SecretRedactionFilter:
+    """Attach (or update) a single `SecretRedactionFilter` on the root logger & handlers."""
+    global _INSTALLED_FILTER
+    with _FILTER_LOCK:
+        if _INSTALLED_FILTER is None:
+            _INSTALLED_FILTER = SecretRedactionFilter(extra_secrets, config=config)
+        else:
+            _INSTALLED_FILTER.configure(config=config, extra_secrets=extra_secrets)
+
+        root_logger = logging.getLogger()
+        if _INSTALLED_FILTER not in root_logger.filters:
+            root_logger.addFilter(_INSTALLED_FILTER)
+        for handler in root_logger.handlers:
+            if _INSTALLED_FILTER not in handler.filters:
+                handler.addFilter(_INSTALLED_FILTER)
+        return _INSTALLED_FILTER

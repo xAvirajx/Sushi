@@ -8,6 +8,7 @@ from dataclasses import dataclass
 import httpx
 
 from sushi.core.config import SushiConfig
+from sushi.core.redaction import redact_secrets
 
 logger = logging.getLogger(__name__)
 
@@ -82,15 +83,18 @@ async def send_urgent_alert(
                 timeout=timeout,
             )
         except httpx.HTTPError as exc:
-            reason = f"{type(exc).__name__}: {exc}"
-            logger.error("urgent_alert.transport_failed url=%s err=%s", url, reason)
+            reason = redact_secrets(f"{type(exc).__name__}: {exc}", config=config)
+            safe_url = redact_secrets(url, config=config)
+            logger.error("urgent_alert.transport_failed url=%s err=%s", safe_url, reason)
             raise AlertDeliveryError(status_code=None, reason=reason) from exc
 
         if response.status_code >= 400:
-            reason = response.text[:200].strip() or f"HTTP {response.status_code}"
+            raw_reason = response.text[:200].strip() or f"HTTP {response.status_code}"
+            reason = redact_secrets(raw_reason, config=config)
+            safe_url = redact_secrets(url, config=config)
             logger.error(
                 "urgent_alert.http_failed url=%s status=%s reason=%s",
-                url,
+                safe_url,
                 response.status_code,
                 reason,
             )

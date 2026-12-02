@@ -179,7 +179,7 @@ def test_cookie_authenticated_ws_and_http_approvals(tmp_path: Path) -> None:
         assert len(listed.json()["approvals"]) == 1
 
         # Cookie auth on /ws without explicit auth frame
-        with client.websocket_connect("/ws") as ws:
+        with client.websocket_connect("/ws", headers={"Origin": "http://testserver"}) as ws:
             replayed = ws.receive_json()
             assert replayed["request_id"] == pending.request_id
             ws.send_json({"type": "user_message", "session_id": "default", "text": "  "})
@@ -584,7 +584,7 @@ def test_ws_delete_file_red_approval_card_deny_then_approve_and_pwa_contract(
             assert "approval_response" in app_js
             assert "/api/approvals/" in app_js
 
-            with client.websocket_connect("/ws") as ws:
+            with client.websocket_connect("/ws", headers={"Origin": "http://testserver"}) as ws:
                 # 1. Request delete -> Red card arrives IMMEDIATELY; Deny keeps file
                 ws.send_json(
                     {"type": "user_message", "session_id": "del1", "text": "delete notes/todo.txt"}
@@ -709,7 +709,7 @@ def test_ws_turn_execution_error_redacts_internal_exception_details(
 
         monkeypatch.setattr(memory, "build_prompt_context", _boom)  # type: ignore[attr-defined]
 
-        with client.websocket_connect("/ws") as ws:
+        with client.websocket_connect("/ws", headers={"Origin": "http://testserver"}) as ws:
             for exc in (
                 RuntimeError("sqlite3 error at C:\\secret\\sushi.db"),
                 ValueError("internal path D:\\private\\tokens.json"),
@@ -780,7 +780,7 @@ def test_server_gemini_cache_prefix_identical_and_sse_delete_routes_to_red_gate(
                 client.post("/api/auth/login", json={"secret": "super-secret-pin-123"}).status_code
                 == 200
             )
-            with client.websocket_connect("/ws") as ws:
+            with client.websocket_connect("/ws", headers={"Origin": "http://testserver"}) as ws:
                 for turn_idx, text in enumerate(
                     ("Explain static cache prefixes", "Summarize our previous turn"),
                     start=1,

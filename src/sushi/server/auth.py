@@ -187,35 +187,87 @@ def _normalize_host_port(netloc: str, scheme: str) -> str:
     return low
 
 
-def is_allowed_ws_origin(
+def _allowed_origin_hosts(
     conn: HTTPConnection,
     *,
+    scheme: str,
     extra_allowed_hosts: Iterable[str] | None = None,
-) -> bool:
-    """Validate WebSocket `Origin` header against `Host`/`X-Forwarded-Host` (CSWSH guard)."""
-    origin = conn.headers.get("origin", "").strip()
-    if not origin:
-        return True
-    parsed = urlparse(origin)
-    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
-        return False
-
-    origin_host = _normalize_host_port(parsed.netloc, parsed.scheme)
+) -> set[str]:
     allowed_hosts: set[str] = set()
     host_hdr = conn.headers.get("host", "").strip().lower()
     if host_hdr:
-        allowed_hosts.add(_normalize_host_port(host_hdr, parsed.scheme))
+        allowed_hosts.add(_normalize_host_port(host_hdr, scheme))
 
     client_host = conn.client.host if conn.client else "127.0.0.1"
     if client_host in _LOOPBACK_PROXIES:
         fwd_host = conn.headers.get("x-forwarded-host", "").split(",")[0].strip().lower()
         if fwd_host:
-            allowed_hosts.add(_normalize_host_port(fwd_host, parsed.scheme))
+            allowed_hosts.add(_normalize_host_port(fwd_host, scheme))
 
     if extra_allowed_hosts:
         for extra in extra_allowed_hosts:
             cleaned = extra.strip().lower()
             if cleaned:
-                allowed_hosts.add(_normalize_host_port(cleaned, parsed.scheme))
+                allowed_hosts.add(_normalize_host_port(cleaned, scheme))
 
+    return allowed_hosts
+
+
+def _is_matching_origin_url(
+    raw_url: str,
+    *,
+    conn: HTTPConnection,
+    extra_allowed_hosts: Iterable[str] | None = None,
+) -> bool:
+    parsed = urlparse(raw_url)
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        return False
+    origin_host = _normalize_host_port(parsed.netloc, parsed.scheme)
+    allowed_hosts = _allowed_origin_hosts(
+        conn,
+        scheme=parsed.scheme,
+        extra_allowed_hosts=extra_allowed_hosts,
+    )
     return origin_host in allowed_hosts
+
+
+def is_allowed_ws_origin(
+    conn: HTTPConnection,
+    *,
+    extra_allowed_hosts: Iterable[str] | None = None,
+    allow_empty: bool = True,
+) -> bool:
+    """Validate WebSocket `Origin` header against `Host`/`X-Forwarded-Host` (CSWSH guard)."""
+    origin = conn.headers.get("origin", "").strip()
+    if not origin:
+        return allow_empty
+    return _is_matching_origin_url(
+        origin,
+        conn=conn,
+        extra_allowed_hosts=extra_allowed_hosts,
+    )
+
+
+def is_allowed_http_origin(
+    conn: HTTPConnection,
+    *,
+    extra_allowed_hosts: Iterable[str] | None = None,
+) -> bool:
+    """Validate `Origin` and `Referer` headers when present on state-changing HTTP requests."""
+    if "origin" in conn.headers:
+        origin = conn.headers["origin"].strip()
+        if not origin or not _is_matching_origin_url(
+            origin,
+            conn=conn,
+            extra_allowed_hosts=extra_allowed_hosts,
+        ):
+            return False
+    if "referer" in conn.headers:
+        referer = conn.headers["referer"].strip()
+        if not referer or not _is_matching_origin_url(
+            referer,
+            conn=conn,
+            extra_allowed_hosts=extra_allowed_hosts,
+        ):
+            return False
+    return True

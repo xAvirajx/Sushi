@@ -3,14 +3,25 @@
 from __future__ import annotations
 
 import logging
-import os
 import subprocess
 import sys
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
-from sushi.body.safety import SafetyTier, is_protected_relative_path
+from sushi.body.path_jail import (
+    PROTECTED_PATH_PREFIXES as PROTECTED_PATH_PREFIXES,
+)
+from sushi.body.path_jail import (
+    PathJailViolation,
+    check_windows_path_hygiene,
+    expand_windows_short_path,
+    is_protected_relative_path,
+    is_symlink_or_junction,
+    is_unc_or_device_path,
+    reject_symlink_or_junction_components,
+)
+from sushi.body.safety import SafetyTier
 from sushi.bridge.models import BridgeSafetyError, DelegationMode, DelegationRequest
 from sushi.core.config import BannedModelError, validate_model_allowed
 
@@ -19,22 +30,9 @@ logger = logging.getLogger(__name__)
 _IS_WIN = sys.platform == "win32"
 _CREATE_NO_WINDOW = 0x08000000 if _IS_WIN else 0
 
-PROTECTED_PATH_PREFIXES: tuple[str, ...] = (".env", ".git", "skills", "config", "data")
 _ALLOWED_EXTRA_FLAGS_WITH_VALUE = frozenset({"--model", "--effort"})
 _ALLOWED_EXTRA_BOOL_FLAGS = frozenset({"--disable-slash-commands"})
 _ALLOWED_EFFORT_VALUES = frozenset({"low", "medium", "high", "xhigh", "max"})
-_RESERVED_WIN_DEVICES = frozenset(
-    {
-        "CON",
-        "PRN",
-        "AUX",
-        "NUL",
-        "CONIN$",
-        "CONOUT$",
-        *(f"COM{i}" for i in range(1, 10)),
-        *(f"LPT{i}" for i in range(1, 10)),
-    }
-)
 _C_ESCAPE_BYTES: dict[str, int] = {
     "a": 7,
     "b": 8,
@@ -307,90 +305,6 @@ def validate_delegation_flags(extra_args: Sequence[str]) -> tuple[str, ...]:
     return tuple(args)
 
 
-def _is_unc_or_device_path(raw: str) -> bool:
-    norm = raw.strip().replace("\\", "/")
-    if norm.startswith("//") or norm.startswith("/??/"):
-        return True
-    drive = Path(raw).drive
-    return drive.startswith("\\\\")
-
-
-def _is_junction(path: Path) -> bool:
-    is_junction_fn = getattr(os.path, "isjunction", None)
-    if callable(is_junction_fn):
-        try:
-            return bool(is_junction_fn(path))
-        except OSError:
-            return False
-    return False
-
-
-def _reject_symlink_or_junction_components(
-    raw_path: Path, *, root: Path, workspace_root: Path
-) -> None:
-    if raw_path.is_absolute():
-        cursor = raw_path.expanduser()
-        while True:
-            if cursor in (workspace_root, root):
-                break
-            if cursor.is_symlink() or _is_junction(cursor):
-                raise BridgeSafetyError(
-                    f"Symlink or junction component '{cursor}' escapes or bypasses "
-                    f"workspace '{root}'."
-                )
-            if cursor.resolve(strict=False) == root:
-                break
-            parent = cursor.parent
-            if parent == cursor:
-                break
-            cursor = parent
-        return
-
-    cursor = root
-    for seg in raw_path.parts:
-        if seg in {"", "."}:
-            continue
-        cursor = cursor / seg
-        if cursor.is_symlink() or _is_junction(cursor):
-            raise BridgeSafetyError(
-                f"Symlink or junction component '{cursor}' escapes or bypasses "
-                f"workspace '{root}'."
-            )
-
-
-def _check_segment_hygiene(raw_path: Path, raw_label: Path | str) -> None:
-    raw_str = str(raw_label)
-    if "\x00" in raw_str:
-        raise BridgeSafetyError(f"Path '{raw_label}' contains disallowed NUL byte.")
-    if _is_unc_or_device_path(raw_str):
-        raise BridgeSafetyError(
-            f"UNC or Win32 device path '{raw_label}' is disallowed outside workspace jail."
-        )
-    if raw_path.drive and not raw_path.is_absolute():
-        raise BridgeSafetyError(
-            f"Drive-relative path '{raw_label}' is disallowed outside explicit workspace jail."
-        )
-    parts = raw_path.parts[1:] if raw_path.anchor else raw_path.parts
-    for part in parts:
-        if part == "..":
-            raise BridgeSafetyError(
-                f"Path '{raw_label}' contains disallowed '..' traversal."
-            )
-        if ":" in part:
-            raise BridgeSafetyError(
-                f"Path '{raw_label}' contains disallowed alternate data stream ':'."
-            )
-        if part != "." and part.endswith((" ", ".")):
-            raise BridgeSafetyError(
-                f"Path '{raw_label}' contains disallowed trailing space or dot."
-            )
-        device_stem = part.split(":", 1)[0].rstrip(". ").split(".", 1)[0].upper()
-        if device_stem in _RESERVED_WIN_DEVICES:
-            raise BridgeSafetyError(
-                f"Path '{raw_label}' contains disallowed Windows reserved device '{part}'."
-            )
-
-
 def validate_workspace_paths(
     workspace_root: Path,
     target_paths: Sequence[Path | str] = (),
@@ -399,30 +313,33 @@ def validate_workspace_paths(
     raw_root = str(workspace_root)
     if not raw_root.strip():
         raise BridgeSafetyError("Workspace root cannot be empty.")
-    if "\x00" in raw_root or _is_unc_or_device_path(raw_root):
+    if "\x00" in raw_root or is_unc_or_device_path(raw_root):
         raise BridgeSafetyError(
             f"Workspace root '{workspace_root}' cannot be a UNC or Win32 device path."
         )
 
     raw_ws = workspace_root.expanduser()
-    if raw_ws.is_symlink() or _is_junction(raw_ws):
+    if is_symlink_or_junction(raw_ws):
         raise BridgeSafetyError(
             f"Workspace root '{workspace_root}' cannot be a symlink or NTFS junction."
         )
 
-    root = raw_ws.resolve(strict=False)
+    root = expand_windows_short_path(raw_ws).resolve(strict=False)
     resolved_targets: list[Path] = []
     for raw_target in target_paths:
         raw_str = str(raw_target)
         if not raw_str.strip():
             raise BridgeSafetyError("Target path cannot be empty.")
         raw_path = Path(raw_str)
-        _check_segment_hygiene(raw_path, raw_target)
-        _reject_symlink_or_junction_components(
-            raw_path, root=root, workspace_root=workspace_root
-        )
+        try:
+            check_windows_path_hygiene(raw_path, raw_target, workspace_root=workspace_root)
+            reject_symlink_or_junction_components(
+                raw_path, root=root, workspace_root=workspace_root
+            )
+        except PathJailViolation as exc:
+            raise BridgeSafetyError(exc.message) from exc
         candidate = raw_path if raw_path.is_absolute() else (root / raw_path)
-        resolved = candidate.expanduser().resolve(strict=False)
+        resolved = expand_windows_short_path(candidate.expanduser()).resolve(strict=False)
         try:
             resolved.relative_to(root)
         except ValueError as exc:
