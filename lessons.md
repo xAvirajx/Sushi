@@ -124,3 +124,9 @@ Do **NOT** configure, fallback to, or test against any of these retired/deprecat
 
 - **Never Await `SafetyGate` Red Cards Inline Inside `/ws` Receive Loop:** Running `_stream_chat_turn` synchronously inside `while True: raw_text = await websocket.receive_text()` deadlocks the connection—`SafetyGate` emits `approval_request` and suspends on `asyncio.Event`, while the user's `approval_response` on the same WebSocket can never be read until the 120s timeout expires. Dispatch `user_message` turns as tracked background `asyncio.Task`s with per-socket `asyncio.Lock` around `send_json()`.
 - **Real Laptop Mic Double-Clap Thresholds & Sample-Rate Fallback:** Synthetic WAV claps (`peak=0.8`, `30ms`, `16 kHz`) mask real HP EliteBook Realtek mic physics (Windows AGC/noise suppression + room reverb yield `peak ~0.10-0.25`, `~100ms` tail, `44100/48000 Hz` native rate). Use `CLAP_PEAK_MIN=0.08`, `CLAP_RMS_RATIO=5.0`, `CLAP_MAX_DURATION_MS=140.0`, median noise floor, proportional tail threshold, and automatic `44100/48000 -> 16000 Hz` resampling, plus `SUSHI_WAKE_ENABLED` wired into `create_app()` lifespan (`VoiceWakeWorker`) and `sushi mic-test` for live threshold verification.
+
+---
+
+## 12. Phase 3 Gate 4A (4-Stage Cross-Model Verification Loop)
+
+- **Loopback `httpx.Client` Under Sandbox `HTTP_PROXY`:** When `http_proxy`/`https_proxy` is set in the shell environment without `no_proxy=127.0.0.1,localhost`, `httpx.Client` routes local `127.0.0.1` health checks in `scripts/verify_phase2.py` through the proxy (`400 Direct IP access is not allowed`). Always set `NO_PROXY=127.0.0.1,localhost` when running loopback integration scripts behind a proxy, and use `MockTransport` or `trust_env=False` in new loopback test clients.

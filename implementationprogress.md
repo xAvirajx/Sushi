@@ -1,7 +1,7 @@
 # Project Sushi (`sushi`) — Implementation Progress
 
-**Current Active Phase:** Phase 3 — Generalized 4-Stage Verification Loop & Antigravity Bridge (`[ ]` In Progress — Gates 0–3 Locked)
-**Next Action (`NEXT`):** `Phase 3 — Gate 4A (Chat 2, Slices 1–3): 4-Stage Cross-Model Verification Loop (models, evidence sandbox, Stage 2 checks, non-Gemini TaskProfile.CRITIC, 3-attempt circuit breaker, and selective server integration)`
+**Current Active Phase:** Phase 3 — Generalized 4-Stage Verification Loop & Antigravity Bridge (`[ ]` In Progress — Gate 4A Complete)
+**Next Action (`NEXT`):** `Phase 3 — Gate 4B (Chat 3, Slices 4–6): Antigravity Bridge (bridge/models.py, bridge/safety_guard.py, bridge/antigravity.py, Slice 4–6 TDD, scripts/verify_phase3.py & Graphify refresh)`
 
 ---
 
@@ -64,10 +64,13 @@
 - [x] Gate 1 — Relentless Design Grill (Rounds 1–3 resolved 10 architectural forks across transport, selective verification, strict non-Gemini critic, `SafetyGate` tiers, RSS headroom, nonce evidence sandbox, git dirty-tree guard, and Phase 4 exclusions)
 - [x] Gate 2 — Locked `docs/adr/007-verification-loop-and-antigravity-bridge.md`, `spec.md`, `design.md`, `GLOSSARY.md`, `.env.example`
 - [x] Gate 3 — Vertical-slice `plan.md` & `tasks.md` (`speckit-analyze` + `gstack-plan-eng-review` passed; Gate 4A Slices 1–3, Gate 4B Slices 4–6)
-- [ ] Gate 4A (Chat 2: Slices 1–3) — `src/sushi/verification/` (`models.py`, `evidence.py`, `checks.py`, `critic.py`, `pipeline.py`), SQLite `verification_runs`, WS `verification_failed` & selective chat hook
+- [x] Gate 4A (Chat 2: Slices 1–3) — Generalized 4-Stage Cross-Model Verification Loop complete (`153 passed`, `89%` coverage on `sushi.verification`, `ruff` + `mypy --strict` clean):
+  - Slice 1 (`821daac`): `config.py` Phase 3 fields (`agy_bin`, `agy_timeout_s`, `agy_min_free_mb`, `max_verification_attempts` `1..3`), `memory.py` SQLite `verification_runs` audit table (`record_verification_run()`, `list_verification_runs()`), `verification/models.py`, `verification/evidence.py` (bounded truncation, SHA-256 hashes, nonce-delimited `<untrusted_evidence>` XML sandbox)
+  - Slice 2 (`6425936`): `verification/checks.py` (Stage 2 deterministic exit-code, non-empty, path, JSON schema, and banned-model checks), `verification/critic.py` (Stage 3 strict non-Gemini `TaskProfile.CRITIC`, cross-provider self-grading guard, fail-closed `CriticVerdict` JSON parser & `RouterExhaustedError` handling)
+  - Slice 3 (`8c654db`): `verification/pipeline.py` (Stage 4 bounded repair for `GREEN`/`YELLOW`, `RED` Attempt 1 zero-retry halt, 3-attempt circuit breaker, SQLite audit + WS `verification_failed` + selective `ntfy` Priority 5 escalation) and selective `server/app.py` integration preserving `< 50 ms` fast-path bypass
 - [ ] Gate 4B (Chat 3: Slices 4–6) — `src/sushi/bridge/` (`models.py`, `safety_guard.py`, `antigravity.py`), `scripts/verify_phase3.py` & Graphify refresh
 - [ ] Gate 5 (ACR) & Gate 6 (Closure) — Adversarial audit, `< 50 ms` fast-path non-regression, `<= 384 MB` RSS verification, and atomic commit on `main`
-- [x] **NEXT:** `Phase 3 — Gate 4A (Chat 2, Slices 1–3): 4-Stage Cross-Model Verification Loop`
+- [x] **NEXT:** `Phase 3 — Gate 4B (Chat 3, Slices 4–6): Antigravity Bridge (Slices 4–6) & Phase 3 E2E Verification`
 
 ---
 
