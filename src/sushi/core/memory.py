@@ -29,6 +29,8 @@ DEFAULT_APPROVAL_TTL_SECONDS = 600
 MAX_TRACE_ENTRY_CHARS = 600
 MAX_KNOWLEDGE_NOTE_CHARS = 800
 MAX_KNOWLEDGE_NOTES = 500
+DEFAULT_WAL_CHECKPOINT_THRESHOLD_BYTES = 4 * 1024 * 1024  # 4 MB
+DEFAULT_WAL_CHECKPOINT_WRITE_INTERVAL = 250
 
 CORE_INVARIANTS = (
     "## Core Invariants\n"
@@ -244,6 +246,8 @@ class MemoryStore:
         root_dir: Path | str | None = None,
         now_fn: Callable[[], datetime] | None = None,
         secrets: Sequence[str] = (),
+        wal_checkpoint_threshold_bytes: int = DEFAULT_WAL_CHECKPOINT_THRESHOLD_BYTES,
+        wal_checkpoint_write_interval: int = DEFAULT_WAL_CHECKPOINT_WRITE_INTERVAL,
     ) -> None:
         self._data_dir = Path(data_dir)
         self._config_dir = Path(config_dir)
@@ -255,6 +259,9 @@ class MemoryStore:
         self._secrets: tuple[str, ...] = tuple(s for s in secrets if s)
         self._tier1: dict[str, deque[StoredMessage]] = {}
         self._approval_listeners: list[Callable[[ApprovalRecord], None]] = []
+        self._wal_checkpoint_threshold_bytes = max(1024, int(wal_checkpoint_threshold_bytes))
+        self._wal_checkpoint_write_interval = max(1, int(wal_checkpoint_write_interval))
+        self._writes_since_checkpoint = 0
 
         self._data_dir.mkdir(parents=True, exist_ok=True)
         self._bootstrap_user_md()
@@ -273,6 +280,44 @@ class MemoryStore:
                 if item and item not in merged:
                     merged.append(item)
             self._secrets = tuple(merged)
+
+    def wal_size_bytes(self) -> int:
+        """Return current SQLite `-wal` sidecar size in bytes (`0` if absent)."""
+        wal_path = Path(f"{self._db_path}-wal")
+        try:
+            return int(wal_path.stat().st_size)
+        except OSError:
+            return 0
+
+    def _checkpoint_wal_unlocked(self) -> int:
+        self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+        self._writes_since_checkpoint = 0
+        return self.wal_size_bytes()
+
+    def maybe_checkpoint_wal(self, *, force: bool = False) -> tuple[bool, int]:
+        """Run `PRAGMA wal_checkpoint(TRUNCATE)` when forced or `-wal` exceeds threshold."""
+        with self._lock:
+            wal_bytes = self.wal_size_bytes()
+            if force or wal_bytes >= self._wal_checkpoint_threshold_bytes:
+                post_bytes = self._checkpoint_wal_unlocked()
+                return True, post_bytes
+            return False, wal_bytes
+
+    def _commit_unlocked(self) -> None:
+        self._conn.commit()
+        self._writes_since_checkpoint += 1
+        if (
+            self._writes_since_checkpoint >= self._wal_checkpoint_write_interval
+            or self.wal_size_bytes() >= self._wal_checkpoint_threshold_bytes
+        ):
+            self._checkpoint_wal_unlocked()
+
+    def integrity_check(self) -> tuple[bool, list[str]]:
+        """Run `PRAGMA integrity_check` and return `(ok, messages)`."""
+        with self._lock:
+            rows = self._conn.execute("PRAGMA integrity_check;").fetchall()
+        msgs = [str(row[0]) for row in rows]
+        return (msgs == ["ok"], msgs)
 
     def _bootstrap_user_md(self) -> None:
         user_md = self._data_dir / "USER.md"
@@ -448,7 +493,7 @@ class MemoryStore:
                 """,
                 (session_id, role, safe_content, now_iso),
             )
-            self._conn.commit()
+            self._commit_unlocked()
             msg = StoredMessage(
                 message_id=int(cursor.lastrowid or 0),
                 session_id=session_id,
@@ -594,7 +639,7 @@ class MemoryStore:
                     """,
                     (excess,),
                 )
-            self._conn.commit()
+            self._commit_unlocked()
             row = self._conn.execute(
                 "SELECT * FROM knowledge_notes WHERE content_hash = ?",
                 (content_hash,),
@@ -840,7 +885,7 @@ class MemoryStore:
         """Persist a structured audit entry to SQLite `audit_log`."""
         with self._lock:
             self._log_audit_unlocked(event_type, actor, payload or {})
-            self._conn.commit()
+            self._commit_unlocked()
 
     def register_approval_listener(
         self, callback: Callable[[ApprovalRecord], None]
@@ -910,7 +955,7 @@ class MemoryStore:
                 "agent",
                 {"request_id": request_id, "tier": tier, "action": action},
             )
-            self._conn.commit()
+            self._commit_unlocked()
 
         return ApprovalRecord(
             request_id=request_id,
@@ -991,13 +1036,58 @@ class MemoryStore:
             (_format_iso(now_dt), request_id),
         )
         self._log_audit_unlocked("approval_expired", "system", {"request_id": request_id})
-        self._conn.commit()
+        self._commit_unlocked()
         updated = self._conn.execute(
             "SELECT * FROM pending_approvals WHERE request_id = ?",
             (request_id,),
         ).fetchone()
         assert updated is not None
         return self._row_to_approval(updated)
+
+    def expire_orphaned_approvals(
+        self,
+        *,
+        preserve_actions: Sequence[str] = ("tier3_markdown_write",),
+    ) -> int:
+        """Expire orphaned pending approvals on startup while preserving Tier-3 replay."""
+        now_dt = self._now()
+        now_iso = _format_iso(now_dt)
+        preserved = frozenset(preserve_actions)
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT request_id, action, expires_at
+                FROM pending_approvals
+                WHERE status = 'pending'
+                """
+            ).fetchall()
+            to_expire: list[tuple[str, str]] = []
+            for row in rows:
+                req_id = str(row["request_id"])
+                action = str(row["action"])
+                expires_at = _parse_iso(str(row["expires_at"]))
+                if action not in preserved or expires_at <= now_dt:
+                    to_expire.append((req_id, action))
+
+            if not to_expire:
+                return 0
+
+            for req_id, action in to_expire:
+                self._conn.execute(
+                    """
+                    UPDATE pending_approvals
+                    SET status = 'expired', resolved_at = ?
+                    WHERE request_id = ?
+                    """,
+                    (now_iso, req_id),
+                )
+                self._log_audit_unlocked(
+                    "approval_orphaned_expired",
+                    "system",
+                    {"request_id": req_id, "action": action},
+                )
+            self._commit_unlocked()
+            return len(to_expire)
 
     def count_approvals(self, *, status: str | None = None) -> int:
         """Return count of approval rows, optionally filtered by status."""
@@ -1057,7 +1147,7 @@ class MemoryStore:
                     "user",
                     {"request_id": request_id, "decision": normalized, "status": new_status},
                 )
-                self._conn.commit()
+                self._commit_unlocked()
 
                 updated = self._conn.execute(
                     "SELECT * FROM pending_approvals WHERE request_id = ?",
@@ -1108,7 +1198,7 @@ class MemoryStore:
                 """,
                 (idempotency_key, now_iso),
             )
-            self._conn.commit()
+            self._commit_unlocked()
             return cursor.rowcount > 0
 
     def commit_relay_event(
@@ -1160,7 +1250,7 @@ class MemoryStore:
                 "relay_wake_drain",
                 audit_payload or {"idempotency_key": idempotency_key},
             )
-            self._conn.commit()
+            self._commit_unlocked()
 
             if stored_msg is not None:
                 window = self._tier1.setdefault(session_id, deque())
@@ -1245,7 +1335,7 @@ class MemoryStore:
                     "status": status,
                 },
             )
-            self._conn.commit()
+            self._commit_unlocked()
         return VerificationRunRecord(
             id=run_id,
             task_id=task_id,
