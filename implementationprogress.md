@@ -1,7 +1,7 @@
 # Project Sushi (`sushi`) — Implementation Progress
 
 **Current Active Phase:** Wave 3 — Phase 1A/1B & Phase 2 Retrofit (`[x]` Complete)
-**Next Action (`NEXT`):** `Phase 4 — Hardening, BYO Linux Split Bundle & 72h Soak Test`
+**Next Action (`NEXT`):** `Wave 4: Phase 4 (Hardening, BYO Linux Split Bundle & 72h Soak Test) & Phase 5`
 
 ---
 
