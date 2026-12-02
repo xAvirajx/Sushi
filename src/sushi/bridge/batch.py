@@ -16,14 +16,22 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 
-from sushi.body.path_jail import normalize_win_segment
+from sushi.body.path_jail import (
+    PathJailViolation,
+    is_symlink_or_junction,
+    normalize_win_segment,
+    validate_workspace_segment,
+)
 from sushi.body.safety import ExecutionRequest, SafetyGate, SafetyTier
 from sushi.body.watchdog import kill_proc_tree
 from sushi.bridge.antigravity import (
     _MAX_CLI_PROMPT_CHARS,
+    MAX_PROCESS_OUTPUT_BYTES,
     AgyCliBackend,
     AntigravityBackend,
     BackendExecutionResult,
+    StreamOverflowError,
+    read_process_streams_bounded,
 )
 from sushi.bridge.models import (
     BatchManifest,
@@ -107,6 +115,30 @@ def _default_batch_git_runner(cmd: list[str]) -> tuple[int, str, str]:
         return (1, "", str(exc))
 
 
+async def _kill_verify_proc_async(proc: Any) -> None:
+    pid = getattr(proc, "pid", None)
+    try:
+        if isinstance(pid, int) and pid > 0:
+            await asyncio.shield(asyncio.to_thread(kill_proc_tree, pid))
+    except asyncio.CancelledError:
+        if isinstance(pid, int) and pid > 0:
+            kill_proc_tree(pid)
+        if getattr(proc, "returncode", None) is None:
+            with contextlib.suppress(ProcessLookupError, OSError):
+                proc.kill()
+        raise
+    if getattr(proc, "returncode", None) is None:
+        with contextlib.suppress(ProcessLookupError, OSError):
+            proc.kill()
+    with contextlib.suppress(Exception):
+        await asyncio.wait_for(proc.wait(), timeout=2.0)
+    transport = getattr(proc, "_transport", None)
+    if transport is not None and hasattr(transport, "close"):
+        with contextlib.suppress(Exception):
+            transport.close()
+    await asyncio.sleep(0)
+
+
 async def _default_verify_runner(
     cmd: list[str],
     cwd: Path,
@@ -126,17 +158,16 @@ async def _default_verify_runner(
     proc = await asyncio.create_subprocess_exec(*cmd, **kwargs)
     try:
         raw_out, raw_err = await asyncio.wait_for(
-            proc.communicate(),
+            read_process_streams_bounded(proc, max_bytes=MAX_PROCESS_OUTPUT_BYTES),
             timeout=max(1.0, float(timeout_s)),
         )
+    except StreamOverflowError as exc:
+        await _kill_verify_proc_async(proc)
+        raise BridgeMemoryBudgetError(
+            "Batch verify_cmd output exceeded 4 MiB RAM safety cap (tree killed)."
+        ) from exc
     except (TimeoutError, asyncio.CancelledError):
-        pid = getattr(proc, "pid", None)
-        if isinstance(pid, int) and pid > 0:
-            await asyncio.shield(asyncio.to_thread(kill_proc_tree, pid))
-        with contextlib.suppress(ProcessLookupError, OSError):
-            proc.kill()
-        with contextlib.suppress(Exception):
-            await asyncio.wait_for(proc.wait(), timeout=2.0)
+        await _kill_verify_proc_async(proc)
         raise
 
     rc = int(proc.returncode if proc.returncode is not None else 1)
@@ -155,6 +186,10 @@ def _validate_slug(value: str, *, label: str) -> str:
         or not _SLUG_RE.fullmatch(cleaned)
     ):
         raise BridgeSafetyError(f"Invalid batch {label} '{value}'.")
+    try:
+        validate_workspace_segment(cleaned, kind=f"batch {label}")
+    except PathJailViolation as exc:
+        raise BridgeSafetyError(f"Invalid batch {label} '{value}': {exc}") from exc
     return cleaned
 
 
@@ -220,6 +255,17 @@ def _is_batch_protected_rel(
         rel_posix = rel_path.as_posix().strip("/").lower()
         man_posix = manifest_rel.as_posix().strip("/").lower()
         if rel_posix == man_posix or man_posix.startswith(f"{rel_posix}/"):
+            return True
+    return False
+
+
+def _is_within_target_paths(dirty_rel: str, target_paths: Sequence[str]) -> bool:
+    d = Path(dirty_rel).as_posix().strip("/").lower()
+    if not d:
+        return False
+    for raw_target in target_paths:
+        t = Path(raw_target).as_posix().strip("/").lower()
+        if t and (d == t or d.startswith(f"{t}/")):
             return True
     return False
 
@@ -300,9 +346,10 @@ def load_batch_manifest(manifest_path: Path, workspace_root: Path) -> BatchManif
 
     for raw_target in raw_payload["targets"]:
         tid = _validate_slug(str(raw_target["id"]), label="target.id")
-        if tid in seen_ids:
+        tid_key = tid.lower()
+        if tid_key in seen_ids:
             raise BridgeSafetyError(f"Duplicate batch target id '{tid}'.")
-        seen_ids.add(tid)
+        seen_ids.add(tid_key)
 
         raw_mode = str(raw_target["mode"]).strip().lower()
         if raw_mode == "plan":
@@ -522,13 +569,37 @@ class BatchRunner:
         ref = f"refs/heads/{batch_branch}"
         code, out, _ = self._run_git("rev-parse", "--verify", ref)
         if code == 0 and out.strip():
-            return out.strip()
+            raise BridgeSafetyError(
+                f"Batch branch '{batch_branch}' already exists at {out.strip()[:12]}; "
+                "choose a new batch_id or remove the stale branch."
+            )
         b_code, _, b_err = self._run_git("branch", batch_branch, base_sha)
         if b_code != 0:
             raise BridgeSafetyError(
                 f"Failed to create batch branch '{batch_branch}': {self._redact(b_err.strip())}"
             )
         return base_sha
+
+    def _is_valid_isolated_worktree(self, worktree_path: Path) -> bool:
+        sushi_dir = self._root / ".sushi"
+        worktrees_root = sushi_dir / "worktrees"
+        for candidate in (sushi_dir, worktrees_root, worktree_path.parent, worktree_path):
+            if is_symlink_or_junction(candidate):
+                return False
+        resolved_root = worktrees_root.resolve(strict=False)
+        resolved_wt = worktree_path.resolve(strict=False)
+        if not resolved_wt.is_relative_to(resolved_root) or resolved_wt == resolved_root:
+            return False
+        dot_git = worktree_path / ".git"
+        if is_symlink_or_junction(dot_git) or not dot_git.is_file():
+            return False
+        code, top_out, _ = self._run_git("rev-parse", "--show-toplevel", cwd=worktree_path)
+        if code != 0 or not top_out.strip():
+            return False
+        resolved_top = Path(top_out.strip()).resolve(strict=False)
+        if _IS_WIN:
+            return os.path.normcase(str(resolved_top)) == os.path.normcase(str(resolved_wt))
+        return resolved_top == resolved_wt
 
     def _create_worktree(self, worktree_path: Path, commit_sha: str) -> None:
         worktree_path.parent.mkdir(parents=True, exist_ok=True)
@@ -548,16 +619,28 @@ class BatchRunner:
             )
 
     def _remove_worktree(self, worktree_path: Path) -> None:
-        if worktree_path.exists():
-            # Reset & clean ONLY inside the isolated temporary worktree before removal
+        if is_symlink_or_junction(worktree_path):
+            with contextlib.suppress(OSError):
+                if worktree_path.is_symlink():
+                    worktree_path.unlink()
+                else:
+                    worktree_path.rmdir()
+            self._run_git("worktree", "prune")
+            return
+        if worktree_path.exists() and self._is_valid_isolated_worktree(worktree_path):
+            # Reset & clean ONLY after verifying worktree owns its own .git boundary
             self._run_git("reset", "--hard", cwd=worktree_path)
             self._run_git("clean", "-fd", cwd=worktree_path)
-        self._run_git("worktree", "remove", "--force", str(worktree_path))
+            self._run_git("worktree", "remove", "--force", str(worktree_path))
         self._run_git("worktree", "prune")
-        if worktree_path.exists():
+        if worktree_path.exists() and not is_symlink_or_junction(worktree_path):
             shutil.rmtree(worktree_path, ignore_errors=True)
         parent_dir = worktree_path.parent
-        if parent_dir.is_dir() and not any(parent_dir.iterdir()):
+        if (
+            not is_symlink_or_junction(parent_dir)
+            and parent_dir.is_dir()
+            and not any(parent_dir.iterdir())
+        ):
             with contextlib.suppress(OSError):
                 parent_dir.rmdir()
 
@@ -576,11 +659,29 @@ class BatchRunner:
         parent_sha: str,
         batch_id: str,
         target_id: str,
+        target_paths: Sequence[str] = (),
     ) -> str | None:
+        if not self._is_valid_isolated_worktree(worktree_path):
+            raise BridgeSafetyError(
+                f"Refusing to commit from unisolated worktree '{worktree_path}'."
+            )
         state = inspect_git_state(worktree_path, runner=self._git_runner)
         if not state.dirty_paths:
             return None
-        add_code, _, add_err = self._run_git("add", "-A", cwd=worktree_path)
+        scoped_paths = (
+            [p for p in state.dirty_paths if _is_within_target_paths(p, target_paths)]
+            if target_paths
+            else list(state.dirty_paths)
+        )
+        if len(scoped_paths) != len(state.dirty_paths):
+            out_of_scope = [p for p in state.dirty_paths if p not in set(scoped_paths)]
+            raise BridgeSafetyError(
+                "Refusing to stage out-of-scope edits outside target_paths: "
+                f"{', '.join(out_of_scope)}"
+            )
+        add_code, _, add_err = self._run_git(
+            "add", "-A", "--", *scoped_paths, cwd=worktree_path
+        )
         if add_code != 0:
             raise BridgeSafetyError(
                 f"Failed to stage batch changes in '{worktree_path}': "
@@ -664,6 +765,7 @@ class BatchRunner:
         last_summary = ""
         last_diff = ""
         infra_failed = False
+        attempts_used_final = _MAX_BATCH_ATTEMPTS
 
         for attempt in range(1, _MAX_BATCH_ATTEMPTS + 1):
             if attempt == 1:
@@ -725,6 +827,13 @@ class BatchRunner:
                     ),
                     infra_failed,
                 )
+            except BridgeSafetyError as exc:
+                last_exit_code = 1
+                last_error_code = exc.error_code
+                last_stderr_tail = self._redact(str(exc))
+                last_discrepancies = (last_stderr_tail,)
+                attempts_used_final = attempt
+                break
             except BridgeError as exc:
                 last_exit_code = 1
                 last_error_code = exc.error_code
@@ -753,6 +862,17 @@ class BatchRunner:
                 last_discrepancies = (last_stderr_tail or last_summary or last_error_code,)
                 continue
 
+            valid_wt = await asyncio.to_thread(self._is_valid_isolated_worktree, worktree_path)
+            if not valid_wt:
+                last_exit_code = 1
+                last_error_code = "BRIDGE_SAFETY_VIOLATION"
+                last_discrepancies = (
+                    "Isolated batch worktree metadata (.git) missing or compromised.",
+                )
+                last_stderr_tail = last_discrepancies[0]
+                attempts_used_final = attempt
+                break
+
             post_state = await asyncio.to_thread(
                 inspect_git_state, worktree_path, runner=self._git_runner
             )
@@ -767,19 +887,58 @@ class BatchRunner:
                     f"Protected path modified inside batch worktree: {', '.join(protected_hits)}",
                 )
                 last_stderr_tail = last_discrepancies[0]
+                attempts_used_final = attempt
                 break
 
+            out_of_scope = [
+                p
+                for p in post_state.dirty_paths
+                if not _is_within_target_paths(p, target.target_paths)
+            ]
+            if out_of_scope:
+                last_exit_code = 1
+                last_error_code = "BRIDGE_SCOPE_VIOLATION"
+                last_discrepancies = (
+                    f"Out-of-scope edits outside target_paths: {', '.join(out_of_scope)}",
+                )
+                last_stderr_tail = last_stderr_tail or last_discrepancies[0]
+                continue
+
             verify_env = scrub_child_env(os.environ)
-            v_code, v_out, v_err = await self._verify_runner(
-                list(target.verify_cmd),
-                worktree_path,
-                verify_env,
-                self._config.batch_timeout_s,
-            )
+            try:
+                v_code, v_out, v_err = await self._verify_runner(
+                    list(target.verify_cmd),
+                    worktree_path,
+                    verify_env,
+                    self._config.batch_timeout_s,
+                )
+            except (BridgeMemoryBudgetError, BridgeTimeoutError) as exc:
+                infra_failed = True
+                last_exit_code = 1
+                last_error_code = exc.error_code
+                last_stderr_tail = self._redact(str(exc))
+                last_discrepancies = (last_stderr_tail,)
+                return (
+                    BatchTargetOutcome(
+                        target_id=target.id,
+                        ok=False,
+                        attempts_used=attempt,
+                        exit_code=last_exit_code,
+                        conversation_id=conversation_id,
+                        error_code=last_error_code,
+                        soft_denials=(),
+                        stderr_tail=last_stderr_tail,
+                        discrepancies=last_discrepancies,
+                        worktree_path=str(worktree_path),
+                    ),
+                    infra_failed,
+                )
+
             if v_code != 0:
                 last_exit_code = v_code
                 last_error_code = "BATCH_VERIFY_FAILED"
-                combined_err = self._redact((v_err or v_out).strip())
+                raw_combined = "\n".join(part.strip() for part in (v_out, v_err) if part.strip())
+                combined_err = self._redact(raw_combined)
                 last_stderr_tail = _tail_lines(combined_err)
                 last_discrepancies = (
                     last_stderr_tail or f"verify_cmd exited with {v_code}",
@@ -796,6 +955,7 @@ class BatchRunner:
                     parent_sha=parent_sha,
                     batch_id=manifest.batch_id,
                     target_id=target.id,
+                    target_paths=target.target_paths,
                 )
 
             return (
@@ -829,7 +989,7 @@ class BatchRunner:
             BatchTargetOutcome(
                 target_id=target.id,
                 ok=False,
-                attempts_used=_MAX_BATCH_ATTEMPTS,
+                attempts_used=attempts_used_final,
                 exit_code=last_exit_code,
                 conversation_id=conversation_id,
                 error_code=final_code,

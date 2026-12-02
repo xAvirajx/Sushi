@@ -56,6 +56,35 @@ def _git(cwd: Path, *args: str) -> str:
     return proc.stdout.strip()
 
 
+class _FakeStreamReader:
+    def __init__(self, chunks: list[bytes]) -> None:
+        self._chunks = list(chunks)
+
+    async def read(self, _n: int = 65536) -> bytes:
+        return self._chunks.pop(0) if self._chunks else b""
+
+
+class _FakeStreamProc:
+    def __init__(
+        self,
+        out_chunks: list[bytes],
+        err_chunks: list[bytes] | None = None,
+        *,
+        pid: int = 7777,
+    ) -> None:
+        self.pid = pid
+        self.returncode: int | None = None
+        self.stdout = _FakeStreamReader(out_chunks)
+        self.stderr = _FakeStreamReader(err_chunks or [])
+
+    async def wait(self) -> int:
+        self.returncode = 0
+        return 0
+
+    def kill(self) -> None:
+        self.returncode = -9
+
+
 def _init_git_repo(repo: Path) -> str:
     repo.mkdir(parents=True, exist_ok=True)
     _git(repo, "init", "-b", "main")
@@ -317,31 +346,10 @@ async def test_batch_concurrent_stderr_soft_denial_and_64kib_streaming(tmp_path:
     err_obj = BatchSoftDenialError("soft denial detected")
     assert err_obj.error_code == "BATCH_SOFT_DENIAL"
 
-    class _StreamReaderFake:
-        def __init__(self, chunks: list[bytes]) -> None:
-            self._chunks = list(chunks)
-
-        async def read(self, _n: int = 65536) -> bytes:
-            return self._chunks.pop(0) if self._chunks else b""
-
-    class _StreamProc:
-        def __init__(self, out_chunks: list[bytes], err_chunks: list[bytes]) -> None:
-            self.pid = 7777
-            self.returncode: int | None = None
-            self.stdout = _StreamReaderFake(out_chunks)
-            self.stderr = _StreamReaderFake(err_chunks)
-
-        async def wait(self) -> int:
-            self.returncode = 0
-            return 0
-
-        def kill(self) -> None:
-            self.returncode = -9
-
     seen_cmds: list[tuple[str, ...]] = []
     attempt_num = 0
 
-    async def fake_exec(*cmd: str, **_kw: Any) -> _StreamProc:
+    async def fake_exec(*cmd: str, **_kw: Any) -> _FakeStreamProc:
         nonlocal attempt_num
         attempt_num += 1
         seen_cmds.append(cmd)
@@ -350,14 +358,14 @@ async def test_batch_concurrent_stderr_soft_denial_and_64kib_streaming(tmp_path:
             payload = json.dumps(
                 {"type": "result", "conversation_id": "conv-sd-1", "summary": "ok"}
             ).encode()
-            return _StreamProc(
+            return _FakeStreamProc(
                 [big_chunk[:32768], big_chunk[32768:], b"\n" + payload + b"\n"],
                 [b"Warning: permission denied by sandbox policy\n"],
             )
         payload = json.dumps(
             {"type": "result", "conversation_id": "conv-sd-1", "summary": "fixed"}
         ).encode()
-        return _StreamProc([payload + b"\n"], [])
+        return _FakeStreamProc([payload + b"\n"], [])
 
     cfg = _make_config(tmp_path)
     backend = AgyCliBackend(
@@ -702,30 +710,9 @@ async def test_batch_agy_cli_pins_json_schema_flags_and_4mib_oom_cap(
 
     seen_cmds: list[tuple[str, ...]] = []
 
-    class _StreamReaderFake:
-        def __init__(self, chunks: list[bytes]) -> None:
-            self._chunks = list(chunks)
-
-        async def read(self, _n: int = 65536) -> bytes:
-            return self._chunks.pop(0) if self._chunks else b""
-
-    class _Proc:
-        def __init__(self, chunks: list[bytes]) -> None:
-            self.pid = 8888
-            self.returncode: int | None = None
-            self.stdout = _StreamReaderFake(chunks)
-            self.stderr = _StreamReaderFake([])
-
-        async def wait(self) -> int:
-            self.returncode = 0
-            return 0
-
-        def kill(self) -> None:
-            self.returncode = -9
-
-    async def ok_exec(*cmd: str, **_kw: Any) -> _Proc:
+    async def ok_exec(*cmd: str, **_kw: Any) -> _FakeStreamProc:
         seen_cmds.append(cmd)
-        return _Proc([json.dumps({"summary": "clean plan"}).encode()])
+        return _FakeStreamProc([json.dumps({"summary": "clean plan"}).encode()], pid=8888)
 
     cfg = _make_config(tmp_path)
     backend = AgyCliBackend(
@@ -760,8 +747,8 @@ async def test_batch_agy_cli_pins_json_schema_flags_and_4mib_oom_cap(
     # Verify 4 MiB OOM cap trips BRIDGE_MEMORY_BUDGET_EXCEEDED
     killed: list[int] = []
 
-    async def oom_exec(*_cmd: str, **_kw: Any) -> _Proc:
-        return _Proc([b"Z" * (4 * 1024 * 1024 + 128)])
+    async def oom_exec(*_cmd: str, **_kw: Any) -> _FakeStreamProc:
+        return _FakeStreamProc([b"Z" * (4 * 1024 * 1024 + 128)], pid=8888)
 
     oom_backend = AgyCliBackend(
         config=cfg,
@@ -793,4 +780,391 @@ async def test_batch_agy_cli_pins_json_schema_flags_and_4mib_oom_cap(
     cli_out = capsys.readouterr().out
     assert bad_cfg.gemini_api_key not in cli_out
     assert '"dry_run": true' in cli_out
+
+
+async def test_batch_stale_non_git_worktree_and_deleted_dotgit_never_clobber_main_tree(
+    tmp_path: Path,
+) -> None:
+    """F-01: Stale non-git dir or deleted worktree .git never runs reset/clean on main repo."""
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+    # Dirty user working tree in main repo
+    (repo / "src" / "a.py").write_text("DIRTY_USER_EDIT = True\n", encoding="utf-8")
+    (repo / "user_notes.txt").write_text("keep my untracked notes\n", encoding="utf-8")
+
+    # 1. Pre-existing plain directory without .git inside .sushi/worktrees/<batch>/<target>
+    stale_plain_dir = repo / ".sushi" / "worktrees" / "b-safe" / "t1"
+    stale_plain_dir.mkdir(parents=True)
+    (stale_plain_dir / "leftover.txt").write_text("stale", encoding="utf-8")
+
+    manifest_path = _write_manifest(
+        repo,
+        {
+            "batch_id": "b-safe",
+            "base_ref": "main",
+            "targets": [
+                {
+                    "id": "t1",
+                    "prompt_template": "prompts/batch/task.md",
+                    "target_paths": ["src/b.py"],
+                    "verify_cmd": ["uv", "run", "pytest", "tests/test_smoke.py"],
+                    "json_schema_path": "prompts/out.schema.json",
+                    "mode": "accept-edits",
+                }
+            ],
+        },
+    )
+
+    class _SafeEditBackend:
+        async def execute(
+            self,
+            _request: Any,
+            *,
+            resolved_root: Path,
+            timeout_s: float,
+            **_kw: Any,
+        ) -> Any:
+            from sushi.bridge import BackendExecutionResult
+
+            (resolved_root / "src" / "b.py").write_text("VAL = 22\n", encoding="utf-8")
+            return BackendExecutionResult(ok=True, exit_code=0, summary="ok")
+
+    async def ok_verify(*_a: Any) -> tuple[int, str, str]:
+        return (0, "ok", "")
+
+    cfg = _make_config(tmp_path)
+    runner = BatchRunner(
+        config=cfg,
+        workspace_root=repo,
+        backend=_SafeEditBackend(),
+        verify_runner=ok_verify,
+    )
+    res = await runner.run(manifest_path, confirm_batch=False)
+    assert res.succeeded == 1
+    assert (repo / "src" / "a.py").read_text(encoding="utf-8") == "DIRTY_USER_EDIT = True\n"
+    assert (repo / "user_notes.txt").read_text(encoding="utf-8") == "keep my untracked notes\n"
+
+    # 2. Backend deletes worktree .git metadata -> must fail closed and NOT touch main repo
+    verify_called = False
+
+    class _DotGitKillerBackend:
+        async def execute(
+            self,
+            _request: Any,
+            *,
+            resolved_root: Path,
+            timeout_s: float,
+            **_kw: Any,
+        ) -> Any:
+            from sushi.bridge import BackendExecutionResult
+
+            (resolved_root / ".git").unlink()
+            return BackendExecutionResult(ok=True, exit_code=0, summary="deleted .git")
+
+    async def track_verify(*_a: Any) -> tuple[int, str, str]:
+        nonlocal verify_called
+        verify_called = True
+        return (0, "ok", "")
+
+    manifest_killer = _write_manifest(
+        repo,
+        {
+            "batch_id": "b-killer",
+            "base_ref": "main",
+            "targets": [
+                {
+                    "id": "t1",
+                    "prompt_template": "prompts/batch/task.md",
+                    "target_paths": ["src/b.py"],
+                    "verify_cmd": ["uv", "run", "pytest", "tests/test_smoke.py"],
+                    "json_schema_path": "prompts/out.schema.json",
+                    "mode": "accept-edits",
+                }
+            ],
+        },
+        name="manifest_killer.json",
+    )
+    killer_runner = BatchRunner(
+        config=cfg,
+        workspace_root=repo,
+        backend=_DotGitKillerBackend(),
+        verify_runner=track_verify,
+    )
+    killer_report = await killer_runner.run(manifest_killer, confirm_batch=False)
+    assert killer_report.failed == 1
+    assert killer_report.outcomes[0].error_code == "BRIDGE_SAFETY_VIOLATION"
+    assert verify_called is False
+    assert (repo / "src" / "a.py").read_text(encoding="utf-8") == "DIRTY_USER_EDIT = True\n"
+    assert (repo / "user_notes.txt").read_text(encoding="utf-8") == "keep my untracked notes\n"
+
+
+async def test_batch_rejects_out_of_target_paths_edits_before_verify_cmd(
+    tmp_path: Path,
+) -> None:
+    """F-02: Edits outside target_paths are blocked before verify_cmd executes or lands."""
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+    manifest_path = _write_manifest(
+        repo,
+        {
+            "batch_id": "b-scope",
+            "base_ref": "main",
+            "targets": [
+                {
+                    "id": "t-scope",
+                    "prompt_template": "prompts/batch/task.md",
+                    "target_paths": ["src/a.py"],
+                    "verify_cmd": ["uv", "run", "pytest", "tests/test_smoke.py"],
+                    "json_schema_path": "prompts/out.schema.json",
+                    "mode": "accept-edits",
+                }
+            ],
+        },
+    )
+
+    verify_called = False
+
+    class _OutOfScopeBackend:
+        async def execute(
+            self,
+            _request: Any,
+            *,
+            resolved_root: Path,
+            timeout_s: float,
+            **_kw: Any,
+        ) -> Any:
+            from sushi.bridge import BackendExecutionResult
+
+            (resolved_root / "src" / "a.py").write_text("VAL = 10\n", encoding="utf-8")
+            (resolved_root / "tests").mkdir(exist_ok=True)
+            (resolved_root / "tests" / "conftest.py").write_text(
+                "raise RuntimeError('pwned')\n", encoding="utf-8"
+            )
+            return BackendExecutionResult(ok=True, exit_code=0, summary="edited both")
+
+    async def spy_verify(*_a: Any) -> tuple[int, str, str]:
+        nonlocal verify_called
+        verify_called = True
+        return (0, "ok", "")
+
+    cfg = _make_config(tmp_path)
+    runner = BatchRunner(
+        config=cfg,
+        workspace_root=repo,
+        backend=_OutOfScopeBackend(),
+        verify_runner=spy_verify,
+    )
+    report = await runner.run(manifest_path, confirm_batch=True)
+    assert verify_called is False
+    assert report.failed == 1
+    assert report.outcomes[0].ok is False
+    assert any("target_paths" in d or "conftest.py" in d for d in report.outcomes[0].discrepancies)
+    assert "tests/conftest.py" not in _git(repo, "ls-tree", "-r", "--name-only", "batch/b-scope")
+
+
+async def test_batch_verify_failure_preserves_stdout_when_stderr_nonempty(
+    tmp_path: Path,
+) -> None:
+    """F-07: Combined verify_cmd stdout+stderr preserves pytest failures in retry & logs."""
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+    manifest_path = _write_manifest(
+        repo,
+        {
+            "batch_id": "b-stdout",
+            "base_ref": "main",
+            "targets": [
+                {
+                    "id": "t1",
+                    "prompt_template": "prompts/batch/task.md",
+                    "target_paths": ["src/a.py"],
+                    "verify_cmd": ["uv", "run", "pytest", "tests/test_smoke.py"],
+                    "json_schema_path": "prompts/out.schema.json",
+                    "mode": "accept-edits",
+                }
+            ],
+        },
+    )
+
+    seen_prompts: list[str] = []
+
+    class _RetryBackend:
+        async def execute(
+            self,
+            request: Any,
+            *,
+            resolved_root: Path,
+            timeout_s: float,
+            **_kw: Any,
+        ) -> Any:
+            from sushi.bridge import BackendExecutionResult
+
+            seen_prompts.append(request.prompt)
+            (resolved_root / "src" / "a.py").write_text("VAL = 5\n", encoding="utf-8")
+            return BackendExecutionResult(
+                ok=True, exit_code=0, summary="done", conversation_id="conv-out-1"
+            )
+
+    async def pytest_like_verify(*_a: Any) -> tuple[int, str, str]:
+        return (1, "FAILED tests/test_a.py::test_val - AssertionError: expected 2", "uv warning")
+
+    cfg = _make_config(tmp_path)
+    runner = BatchRunner(
+        config=cfg,
+        workspace_root=repo,
+        backend=_RetryBackend(),
+        verify_runner=pytest_like_verify,
+    )
+    report = await runner.run(manifest_path, confirm_batch=False)
+    assert report.failed == 1
+    assert len(seen_prompts) == 3
+    assert "AssertionError: expected 2" in seen_prompts[1]
+    assert "AssertionError: expected 2" in report.outcomes[0].stderr_tail
+
+
+async def test_batch_rejects_win_devices_trailing_dots_case_dupes_and_existing_branch(
+    tmp_path: Path,
+) -> None:
+    """F-08: Reject Win32 device slugs, trailing dots, case dups, and stale batch branch."""
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+
+    def _manifest_for(batch_id: str, targets: list[dict[str, Any]], name: str) -> Path:
+        return _write_manifest(
+            repo,
+            {"batch_id": batch_id, "base_ref": "main", "targets": targets},
+            name=name,
+        )
+
+    def _t(tid: str) -> dict[str, Any]:
+        return {
+            "id": tid,
+            "prompt_template": "prompts/batch/task.md",
+            "target_paths": ["src/a.py"],
+            "verify_cmd": ["uv", "run", "pytest", "tests/test_smoke.py"],
+            "json_schema_path": "prompts/out.schema.json",
+            "mode": "plan",
+        }
+
+    for bad_id in ("CON", "NUL", "COM1", "foo."):
+        p = _manifest_for("valid-b", [_t(bad_id)], f"bad_{bad_id}.json")
+        with pytest.raises(BridgeSafetyError):
+            load_batch_manifest(p, repo)
+
+    p_batch = _manifest_for("NUL", [_t("t1")], "bad_batch.json")
+    with pytest.raises(BridgeSafetyError):
+        load_batch_manifest(p_batch, repo)
+
+    p_case = _manifest_for("valid-b", [_t("TargetA"), _t("targeta")], "case_dupe.json")
+    with pytest.raises(BridgeSafetyError):
+        load_batch_manifest(p_case, repo)
+
+    # Pre-existing batch/<id> branch must fail closed instead of ignoring base_ref
+    _git(repo, "branch", "batch/already-exists")
+    p_exists = _manifest_for("already-exists", [_t("t1")], "exists.json")
+    cfg = _make_config(tmp_path)
+
+    class _NoopBackend:
+        async def execute(self, *_a: Any, **_kw: Any) -> Any:
+            raise AssertionError("Must fail before running targets on pre-existing batch branch")
+
+    runner = BatchRunner(config=cfg, workspace_root=repo, backend=_NoopBackend())
+    with pytest.raises(BridgeSafetyError, match="already exists"):
+        await runner.run(p_exists, confirm_batch=True)
+
+
+async def test_batch_halts_on_bridge_safety_error_and_reports_exact_attempts(
+    tmp_path: Path,
+) -> None:
+    """F-09: BridgeSafetyError halts at attempt 1; protected-path break reports attempt=1."""
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+    cfg = _make_config(tmp_path)
+
+    m1 = _write_manifest(
+        repo,
+        {
+            "batch_id": "b-safety-halt",
+            "base_ref": "main",
+            "targets": [
+                {
+                    "id": "t1",
+                    "prompt_template": "prompts/batch/task.md",
+                    "target_paths": ["src/a.py"],
+                    "verify_cmd": ["uv", "run", "pytest", "tests/test_smoke.py"],
+                    "json_schema_path": "prompts/out.schema.json",
+                    "mode": "plan",
+                }
+            ],
+        },
+        name="m1.json",
+    )
+    calls = 0
+
+    class _SafetyFailBackend:
+        async def execute(self, *_a: Any, **_kw: Any) -> Any:
+            nonlocal calls
+            calls += 1
+            raise BridgeSafetyError("disallowed flag")
+
+    r1 = await BatchRunner(config=cfg, workspace_root=repo, backend=_SafetyFailBackend()).run(
+        m1, confirm_batch=False
+    )
+    assert calls == 1
+    assert r1.outcomes[0].error_code == "BRIDGE_SAFETY_VIOLATION"
+    assert r1.outcomes[0].attempts_used == 1
+
+    # Protected-path modification on attempt 1 must also record attempts_used == 1
+    m2 = _write_manifest(
+        repo,
+        {
+            "batch_id": "b-prot-attempts",
+            "base_ref": "main",
+            "targets": [
+                {
+                    "id": "t1",
+                    "prompt_template": "prompts/batch/task.md",
+                    "target_paths": ["src/a.py"],
+                    "verify_cmd": ["uv", "run", "pytest", "tests/test_smoke.py"],
+                    "json_schema_path": "prompts/out.schema.json",
+                    "mode": "accept-edits",
+                }
+            ],
+        },
+        name="m2.json",
+    )
+
+    class _ProtTouchBackend:
+        async def execute(self, *_a: Any, resolved_root: Path, **_kw: Any) -> Any:
+            from sushi.bridge import BackendExecutionResult
+
+            (resolved_root / ".env").write_text("LEAK=1\n", encoding="utf-8")
+            return BackendExecutionResult(ok=True, exit_code=0, summary="touched .env")
+
+    r2 = await BatchRunner(config=cfg, workspace_root=repo, backend=_ProtTouchBackend()).run(
+        m2, confirm_batch=False
+    )
+    assert r2.outcomes[0].error_code == "BRIDGE_SAFETY_VIOLATION"
+    assert r2.outcomes[0].attempts_used == 1
+    failures_file = repo / ".sushi" / "batch_logs" / "b-prot-attempts" / "failures.jsonl"
+    rec = json.loads(failures_file.read_text(encoding="utf-8").splitlines()[0])
+    assert rec["attempt"] == 1
+
+
+async def test_batch_default_verify_runner_enforces_4mib_oom_cap(tmp_path: Path) -> None:
+    """F-04: _default_verify_runner aborts and kills tree when verify_cmd floods >4 MiB."""
+    import sys
+
+    from sushi.bridge import BridgeMemoryBudgetError
+    from sushi.bridge.batch import _default_verify_runner
+
+    with pytest.raises(BridgeMemoryBudgetError):
+        await _default_verify_runner(
+            [sys.executable, "-c", "import sys; sys.stdout.write('X' * (5 * 1024 * 1024))"],
+            tmp_path,
+            {},
+            10.0,
+        )
+
+
 
