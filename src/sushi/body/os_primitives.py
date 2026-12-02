@@ -8,7 +8,7 @@ import os
 import shutil
 import subprocess
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from ctypes import wintypes
 from pathlib import Path
 from typing import Any
@@ -276,6 +276,7 @@ def resolve_safe_executable(
     exe_name: str,
     *,
     which_fn: Callable[[str], str | None] | None = None,
+    environ: Mapping[str, str] | None = None,
 ) -> str | None:
     """Resolve an executable on PATH while preventing Windows CWD binary hijacking."""
     if which_fn is not None:
@@ -286,7 +287,8 @@ def resolve_safe_executable(
     except OSError:
         cwd = None
 
-    raw_path = os.environ.get("PATH", "")
+    env = os.environ if environ is None else environ
+    raw_path = env.get("PATH", "")
     for entry in raw_path.split(os.pathsep):
         cleaned = entry.strip()
         if not cleaned or cleaned == ".":

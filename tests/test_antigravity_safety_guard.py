@@ -388,3 +388,114 @@ def test_validate_delegation_flags_strict_allowlist_blocks_bypass_variants(
     validate_delegation_flags(
         ("--model", "gemini-3.8-flash", "--effort=high", "--disable-slash-commands")
     )
+
+
+def test_validate_workspace_paths_blocks_win_devices_unc_roots_junctions_and_quoted_porcelain(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Path jail blocks Windows reserved devices, UNC/device roots, junctions, and C-quoted git."""
+    from sushi.bridge.safety_guard import _parse_porcelain_paths
+
+    workspace = tmp_path / "repo"
+    (workspace / "src").mkdir(parents=True)
+
+    # 1. Windows reserved device names (bare, with extension, or nested)
+    for bad_dev in (
+        "CON",
+        "NUL",
+        "PRN",
+        "AUX",
+        "COM1",
+        "LPT1",
+        "CON.txt",
+        "NUL.py",
+        "src/CON.py",
+        "CONIN$",
+        "CONOUT$",
+    ):
+        with pytest.raises(BridgeSafetyError):
+            validate_workspace_paths(workspace, (bad_dev,))
+
+    # 2. UNC and Win32 device namespace workspace roots and targets
+    for bad_root in (
+        Path(r"\\server\share\repo"),
+        Path("//server/share/repo"),
+        Path("//?/C:/repo"),
+        Path(r"\\?\C:\repo"),
+        Path(r"\\.\pipe\evil"),
+    ):
+        with pytest.raises(BridgeSafetyError):
+            validate_workspace_paths(bad_root, ("src/app.py",))
+
+    for bad_target in (
+        r"\\server\share\file",
+        "//server/share/file",
+        "//?/C:/Windows/win.ini",
+        r"\\.\NUL",
+    ):
+        with pytest.raises(BridgeSafetyError):
+            validate_workspace_paths(workspace, (bad_target,))
+
+    # 3. Junction / symlink component inside workspace pointing to protected or external dir
+    junction_target = workspace / "src" / "linked_dir"
+    junction_target.mkdir()
+    monkeypatch.setattr(
+        os.path,
+        "isjunction",
+        lambda p: Path(p) == junction_target,
+        raising=False,
+    )
+    with pytest.raises(BridgeSafetyError, match="escape|symlink|junction"):
+        validate_workspace_paths(workspace, (Path("src/linked_dir/app.py"),))
+
+    # 4. C-quoted and -z git porcelain paths preserve exact dirty path overlap
+    quoted_porcelain = ' M "src/my\\tfile.py"\n?? "skills/\\303\\251vil.md"\n'
+    parsed = _parse_porcelain_paths(quoted_porcelain)
+    assert "src/my\tfile.py" in parsed
+    assert "skills/\u00e9vil.md" in parsed
+
+    nul_porcelain = " M src/app.py\x00R  src/new name.py\x00src/old name.py\x00"
+    parsed_nul = _parse_porcelain_paths(nul_porcelain)
+    assert parsed_nul == ("src/app.py", "src/new name.py", "src/old name.py")
+
+    dirty_quoted = GitState(is_git_repo=True, porcelain=quoted_porcelain, dirty_paths=parsed)
+    req_quoted = DelegationRequest(
+        prompt="Edit file",
+        workspace_root=workspace,
+        mode=DelegationMode.ACCEPT_EDITS,
+        target_paths=(Path("src/my\tfile.py"),),
+    )
+    assert classify_delegation_tier(req_quoted, git_state=dirty_quoted) == SafetyTier.RED
+
+
+def test_resolve_agy_honors_custom_environ_path_and_protects_sushi_db_anywhere(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """resolve_agy_executable honors custom environ PATH and sushi.db* is protected anywhere."""
+    from sushi.bridge import resolve_agy_executable
+    from sushi.bridge.safety_guard import is_protected_path, validate_delegation_flags
+
+    custom_bin = tmp_path / "custom_bin"
+    custom_bin.mkdir()
+    exe_name = "agy.exe" if os.name == "nt" else "agy"
+    fake_exe = custom_bin / exe_name
+    fake_exe.write_bytes(b"#!/bin/sh\n")
+    if os.name != "nt":
+        fake_exe.chmod(0o755)
+
+    monkeypatch.setenv("PATH", str(tmp_path / "empty_global_path"))
+    resolved = resolve_agy_executable("agy", environ={"PATH": str(custom_bin)})
+    assert Path(resolved).resolve() == fake_exe.resolve()
+
+    for db_variant in (
+        Path("backup/sushi.db"),
+        Path("backup/sushi.db-wal"),
+        Path("backup/sushi.db-shm"),
+        Path("SUSHI.DB"),
+    ):
+        assert is_protected_path(db_variant) is True, f"Missed db protection: {db_variant}"
+
+    normalized = validate_delegation_flags((" --model ", " gemini-3.8-flash "))
+    assert normalized == ("--model", "gemini-3.8-flash")

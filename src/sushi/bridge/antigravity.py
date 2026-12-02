@@ -145,7 +145,11 @@ def resolve_agy_executable(
             )
         return str(bin_path)
 
-    resolved = which_fn(candidate) if which_fn is not None else resolve_safe_executable(candidate)
+    resolved = (
+        which_fn(candidate)
+        if which_fn is not None
+        else resolve_safe_executable(candidate, environ=environ)
+    )
     if not resolved:
         raise BridgeUnavailableError(
             f"Antigravity CLI '{candidate}' was not found on safe PATH. "

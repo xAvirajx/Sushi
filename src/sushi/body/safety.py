@@ -240,6 +240,9 @@ _PROTECTED_FILENAMES_NORM = frozenset(
         "user.md",
         "user.md.template",
         "lessons.md",
+        "sushi.db",
+        "sushi.db-wal",
+        "sushi.db-shm",
         "id_rsa",
         "id_ed25519",
     }
