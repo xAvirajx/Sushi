@@ -1,7 +1,7 @@
 # Project Sushi (`sushi`) — Implementation Progress
 
-**Current Active Phase:** Phase 3 — Generalized 4-Stage Verification Loop & Antigravity Bridge (`[x]` Complete — Gates 0–6)
-**Next Action (`NEXT`):** `Phase 4 — Gate 0 (Context Boot & Recon) → Gate 3 (Plan & Eng Review): Full Security Audit, 72-Hour RAM/Stability Soak Test & Post-Core Polish Execution`
+**Current Active Phase:** Phase 3 — Generalized 4-Stage Verification Loop & Antigravity Bridge (`[x]` 100% Complete — Gates 0–6 + Late-2026 Antigravity Hardening)
+**Next Action (`NEXT`):** `Wave 3: Phase 1 & Phase 2 Retrofit (prompt-cache prefix separation, SOUL.md ablation, opt-in credit-guarded Amazon Ergo router tier, file-backed browser snapshots, deferred tool discovery, and Red-tier file-delete routing)`
 
 ---
 
@@ -74,8 +74,8 @@
   - Slice 5 (`673580a`): `src/sushi/bridge/antigravity.py` + `tests/test_antigravity_bridge.py` (`AntigravityBackend`/`Transport` Protocol, `AgyCliBackend` `shell=False`, `ANTIGRAVITY_CLI_PATH`/`SUSHI_AGY_BIN` resolution, RSS headroom preflight, single-flight `asyncio.Lock`, timeout/`CancelledError` `kill_proc_tree` cleanup, `SafetyGate` `min_tier` enforcement, `VerificationPipeline` & `server/app.py` `app.state.antigravity_bridge` wiring, `.env.example` doc)
   - Slice 6 (`9a64548`): `scripts/verify_phase3.py` + `tests/test_phase3_verification.py` (offline + `--live` Phase 3 verification gate covering coverage, `ruff`, `mypy --strict`, zero `torch`, `< 50 ms` fast-path p99, adversarial critic/circuit-breaker checks, bridge safety/cleanup, and live server RSS)
 - [x] Gate 5 (ACR) — Hardened `bridge/antigravity.py` & `safety_guard.py` (`a94df9a`: `agy` resolution, flag hygiene, path jail, OOM bounds), `verification/` (`cc0c583`: strict cross-provider critic, nonce evidence fence, verify flow), and `verify_phase2.py`/tests (`2270f0c`: loopback `trust_env=False` proxy bypass, test race & client cleanup); Graphify map refreshed (`6c6036d`).
-- [x] Gate 6 (Closure) — Final baseline verified (`180 passed in 33.41s`, `0.973 ms` fast-path p99 `< 50 ms`, `65.35 MB` live RSS `<= 384 MB`), `implementationprogress.md` & `lessons.md` updated, Graphify map refreshed, and atomic handoff committed on `main`.
-- [x] **NEXT:** `Phase 4 — Gate 0 (Context Boot & Recon) → Gate 3 (Plan & Eng Review): Full Security Audit, 72-Hour RAM/Stability Soak Test & Post-Core Polish Execution`
+- [x] Gate 6 (Closure) — Final baseline verified (`222 passed in 39.60s`, `87.02%` coverage, `0.063 ms` p50 / `0.614 ms` p99 fast-path `< 50 ms`, `65.52 MB` live RSS `<= 384 MB`, `ruff` + `mypy --strict` + `audit_harness_budget.py` clean), `implementationprogress.md` & `lessons.md` updated, Graphify map refreshed, and atomic handoff committed on `main`.
+- [x] **NEXT:** `Wave 3: Phase 1 & Phase 2 Retrofit (prompt-cache prefix separation, SOUL.md ablation, opt-in credit-guarded Amazon Ergo router tier, file-backed browser snapshots, deferred tool discovery, and Red-tier file-delete routing)`
 
 ---
 
