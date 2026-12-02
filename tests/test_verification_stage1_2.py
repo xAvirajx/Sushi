@@ -9,14 +9,16 @@ from pathlib import Path
 import pytest
 
 from sushi.body.safety import SafetyTier
-from sushi.core.config import ConfigError, SushiConfig, load_config
+from sushi.core.config import BannedModelError, ConfigError, SushiConfig, load_config
 from sushi.core.memory import MemoryStore
 from sushi.verification import (
+    DeterministicCheckResult,
     EvidenceBundle,
     VerificationSpec,
     VerificationStatus,
     capture_evidence,
     render_sandboxed_evidence,
+    run_deterministic_checks,
 )
 
 
@@ -186,3 +188,76 @@ def test_evidence_capture_truncates_hashes_and_nonce_sandboxes_injections(
     )
     assert spec.max_attempts == 3
     assert spec.safety_tier == SafetyTier.GREEN
+
+
+def test_deterministic_checks_pass_when_exit_paths_schema_and_models_valid(
+    tmp_path: Path,
+) -> None:
+    """Stage 2 deterministic checks pass when exit code, paths, schema, and model are valid."""
+    out_file = tmp_path / "result.txt"
+    out_file.write_text("ok", encoding="utf-8")
+    spec = VerificationSpec(
+        task_id="t-det-pass",
+        session_id="s1",
+        goal="Create JSON result and file",
+        safety_tier=SafetyTier.GREEN,
+        expected_paths=(out_file,),
+        required_exit_code=0,
+        output_schema={
+            "type": "object",
+            "required": ["status", "count"],
+            "properties": {
+                "status": {"type": "string", "enum": ["ok", "done"]},
+                "count": {"type": "integer"},
+            },
+        },
+        generator_provider="gemini",
+        generator_model="gemini-3.8-flash",
+    )
+    evidence = capture_evidence(
+        attempt=1,
+        exit_code=0,
+        stdout='{"status": "ok", "count": 2}',
+        paths=[out_file],
+    )
+    res = run_deterministic_checks(spec, evidence)
+    assert isinstance(res, DeterministicCheckResult)
+    assert res.ok is True
+    assert res.failed_checks == ()
+
+
+def test_deterministic_checks_fail_on_exit_empty_missing_path_schema_and_banned_model(
+    tmp_path: Path,
+) -> None:
+    """Stage 2 returns structured failed_checks on every mismatch without calling Critic."""
+    missing = tmp_path / "missing.txt"
+    spec = VerificationSpec(
+        task_id="t-det-fail",
+        session_id="s1",
+        goal="Check all deterministic failures",
+        safety_tier=SafetyTier.YELLOW,
+        expected_paths=(missing,),
+        required_exit_code=0,
+        output_schema={
+            "type": "object",
+            "required": ["status"],
+            "properties": {"status": {"type": "string"}},
+        },
+        generator_provider="gemini",
+        generator_model="gemini-2.0-flash",
+    )
+    evidence = capture_evidence(
+        attempt=1,
+        exit_code=1,
+        stdout="   ",
+    )
+    res = run_deterministic_checks(spec, evidence)
+    assert res.ok is False
+    assert "exit_code_mismatch" in res.failed_checks
+    assert "empty_output" in res.failed_checks
+    assert any(c.startswith("missing_expected_path:") for c in res.failed_checks)
+    assert "invalid_json_output" in res.failed_checks
+    assert "banned_model" in res.failed_checks
+
+    with pytest.raises(BannedModelError):
+        SushiConfig(primary_model="gemini-2.0-flash").validate()
