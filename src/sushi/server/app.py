@@ -30,6 +30,7 @@ from starlette.datastructures import UploadFile as StarletteUploadFile
 
 from sushi.body.fast_path import FastPathError, FastPathRouter, OSHandlers
 from sushi.body.safety import SafetyError, SafetyGate, SafetyTier
+from sushi.bridge import AntigravityBridge
 from sushi.core.config import (
     BannedModelError,
     SushiConfig,
@@ -170,6 +171,7 @@ def create_app(
     safety_gate: SafetyGate | None = None,
     fast_path: FastPathRouter | None = None,
     verification_pipeline: VerificationPipeline | None = None,
+    antigravity_bridge: AntigravityBridge | None = None,
     wake_worker: Any | None = None,
     clock: Callable[[], float] | None = None,
 ) -> FastAPI:
@@ -225,6 +227,11 @@ def create_app(
         memory=memory_store,
         router=llm_router,
         on_verification_failed=_broadcast,
+    )
+    active_antigravity_bridge = antigravity_bridge or AntigravityBridge(
+        config=config,
+        safety_gate=active_safety_gate,
+        verification_pipeline=active_verification_pipeline,
     )
 
     active_relay_client: RelayClient | None = None
@@ -311,6 +318,7 @@ def create_app(
     app.state.safety_gate = active_safety_gate
     app.state.fast_path = fast_path_router
     app.state.verification_pipeline = active_verification_pipeline
+    app.state.antigravity_bridge = active_antigravity_bridge
     if config.mode == SushiMode.HYBRID:
         app.add_middleware(
             OriginAuthMiddleware,

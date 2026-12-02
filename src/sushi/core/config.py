@@ -371,7 +371,7 @@ def load_config(
             get("SUSHI_BRIDGE_IDLE_TTL_S", "60"),
             field_name="SUSHI_BRIDGE_IDLE_TTL_S",
         ),
-        agy_bin=get("SUSHI_AGY_BIN", "agy"),
+        agy_bin=get_alias("SUSHI_AGY_BIN", "ANTIGRAVITY_CLI_PATH", "agy"),
         agy_timeout_s=_parse_int(
             get("SUSHI_AGY_TIMEOUT_S", "120"),
             field_name="SUSHI_AGY_TIMEOUT_S",

@@ -226,6 +226,13 @@ def _matches_red_pattern(pattern: re.Pattern[str], text: str) -> bool:
     return bool(pattern.search(text) or pattern.search(_normalize_tokens(text)))
 
 
+_TIER_RANK: dict[SafetyTier, int] = {
+    SafetyTier.GREEN: 0,
+    SafetyTier.YELLOW: 1,
+    SafetyTier.RED: 2,
+}
+
+
 class SafetyGate:
     """Central Green / Yellow (Amber) / Red classifier and non-blocking async approval gate."""
 
@@ -288,6 +295,24 @@ class SafetyGate:
         args = request.args
 
         if tier == 0:
+            if tool == "antigravity_plan":
+                if bool(args.get("protected_path")) or bool(args.get("force_red")):
+                    return SafetyTier.RED
+                all_strings = _all_arg_strings(args.get("target_paths", []))
+                if any(_SENSITIVE_PATH_RE.search(s) for s in all_strings):
+                    return SafetyTier.RED
+                return SafetyTier.GREEN
+            if tool == "antigravity_accept_edits":
+                if (
+                    bool(args.get("protected_path"))
+                    or bool(args.get("dirty_git"))
+                    or bool(args.get("force_red"))
+                ):
+                    return SafetyTier.RED
+                all_strings = _all_arg_strings(args.get("target_paths", []))
+                if any(_SENSITIVE_PATH_RE.search(s) for s in all_strings):
+                    return SafetyTier.RED
+                return SafetyTier.YELLOW
             if tool in _TIER0_RED:
                 return SafetyTier.RED
             if tool == "launch_app":
@@ -386,9 +411,12 @@ class SafetyGate:
         countdown_s: float = 0.0,
         abort_event: asyncio.Event | None = None,
         ttl_seconds: float = DEFAULT_DESKTOP_APPROVAL_TTL_S,
+        min_tier: SafetyTier | None = None,
     ) -> ExecutionResult:
         """Enforce Green/Yellow/Red safety policy around `executor`."""
         safety_tier = self.classify(request)
+        if min_tier is not None and _TIER_RANK[min_tier] > _TIER_RANK[safety_tier]:
+            safety_tier = min_tier
         summary = request.summary.strip() or f"Tier {request.tier_level}: {request.tool_name}"
 
         if safety_tier == SafetyTier.GREEN:

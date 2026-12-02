@@ -1,0 +1,468 @@
+"""TDD tests for Slice 5: AgyCliBackend, RSS preflight, tree cleanup & pipeline wiring."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+from fastapi.testclient import TestClient
+
+from sushi.body.safety import SafetyGate, SafetyTier
+from sushi.bridge import (
+    AgyCliBackend,
+    AntigravityBridge,
+    BridgeBusyError,
+    BridgeMemoryBudgetError,
+    BridgeSafetyError,
+    BridgeTimeoutError,
+    BridgeUnavailableError,
+    DelegationMode,
+    DelegationRequest,
+)
+from sushi.core.config import SushiConfig, load_config
+from sushi.core.memory import MemoryStore
+from sushi.core.router import LLMRouter
+from sushi.server.app import create_app
+from sushi.verification import VerificationPipeline, VerificationStatus
+
+
+def _make_config(tmp_path: Path, **overrides: object) -> SushiConfig:
+    cfg_dir = tmp_path / "config"
+    data_dir = tmp_path / "data"
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+    (cfg_dir / "SOUL.md").write_text("# SOUL\nYou are Sushi.", encoding="utf-8")
+    (cfg_dir / "USER.md.template").write_text("# USER\nName: Tester\n", encoding="utf-8")
+    defaults: dict[str, object] = {
+        "app_secret": "super-secret-pin-123",
+        "gemini_api_key": "test-gemini-key",
+        "groq_api_key": "test-groq-key",
+        "ntfy_topic": "sushi-test-alerts",
+        "data_dir": data_dir,
+        "config_dir": cfg_dir,
+    }
+    defaults.update(overrides)
+    return SushiConfig(**defaults)  # type: ignore[arg-type]
+
+
+class _FakeProcess:
+    def __init__(
+        self,
+        *,
+        pid: int = 4242,
+        returncode: int = 0,
+        stdout: bytes = b"",
+        stderr: bytes = b"",
+        delay_s: float = 0.0,
+    ) -> None:
+        self.pid = pid
+        self._final_rc = returncode
+        self.returncode: int | None = None
+        self._stdout = stdout
+        self._stderr = stderr
+        self._delay_s = delay_s
+        self.killed = False
+
+    async def communicate(self) -> tuple[bytes, bytes]:
+        if self._delay_s > 0:
+            await asyncio.sleep(self._delay_s)
+        self.returncode = self._final_rc
+        return (self._stdout, self._stderr)
+
+    async def wait(self) -> int:
+        if self.returncode is None:
+            self.returncode = -9 if self.killed else self._final_rc
+        return self.returncode
+
+    def kill(self) -> None:
+        self.killed = True
+        self.returncode = -9
+
+
+async def test_agy_cli_backend_executes_stream_json_with_shell_false_and_no_bypass(
+    tmp_path: Path,
+) -> None:
+    """AgyCliBackend invokes shell=False arg list, parses NDJSON events, and never passes bypass."""
+    workspace = tmp_path / "repo"
+    (workspace / "src").mkdir(parents=True)
+    (workspace / "src" / "app.py").write_text("x = 1\n", encoding="utf-8")
+    captured_cmds: list[tuple[tuple[str, ...], dict[str, Any]]] = []
+
+    ndjson = "\n".join(
+        [
+            json.dumps({"type": "init", "session_id": "s1"}),
+            json.dumps({"type": "step_update", "step": "Analyzing src/app.py"}),
+            json.dumps({"type": "result", "summary": "Architecture looks clean."}),
+        ]
+    ).encode("utf-8")
+
+    async def fake_exec(*cmd: str, **kwargs: Any) -> _FakeProcess:
+        captured_cmds.append((cmd, kwargs))
+        return _FakeProcess(stdout=ndjson, stderr=b"")
+
+    cfg = _make_config(tmp_path)
+    backend = AgyCliBackend(
+        config=cfg,
+        which_fn=lambda name: f"/usr/bin/{name}",
+        subprocess_exec=fake_exec,
+        rss_fn=lambda _pid: 120.0,
+    )
+    req = DelegationRequest(
+        prompt="Inspect architecture",
+        workspace_root=workspace,
+        mode=DelegationMode.PLAN,
+        target_paths=(Path("src/app.py"),),
+        timeout_s=45.0,
+    )
+    res = await backend.execute(req, resolved_root=workspace.resolve(), timeout_s=45.0)
+
+    assert res.ok is True
+    assert res.exit_code == 0
+    assert res.summary == "Architecture looks clean."
+    assert len(res.events) == 3
+    assert res.events[0]["type"] == "init"
+    assert res.events[2]["type"] == "result"
+
+    assert len(captured_cmds) == 1
+    cmd, kwargs = captured_cmds[0]
+    assert "shell" not in kwargs  # create_subprocess_exec never uses shell=True
+    assert "--dangerously-skip-permissions" not in cmd
+    assert cmd[0] == "/usr/bin/agy"
+    assert "-p" in cmd and "Inspect architecture" in cmd
+    assert "--output-format" in cmd and "stream-json" in cmd
+    assert "--sandbox" in cmd
+    assert "--mode" in cmd and "plan" in cmd
+    assert "--add-dir" in cmd and str(workspace.resolve()) in cmd
+    assert "--print-timeout" in cmd and "45" in cmd
+
+
+async def test_agy_cli_backend_missing_binary_and_antigravity_cli_path_override(
+    tmp_path: Path,
+) -> None:
+    """Missing binary raises BridgeUnavailableError; ANTIGRAVITY_CLI_PATH override is honored."""
+    workspace = tmp_path / "repo"
+    workspace.mkdir()
+
+    # ANTIGRAVITY_CLI_PATH alias parsed cleanly by load_config
+    custom_bin = tmp_path / "bin" / "custom-agy"
+    custom_bin.parent.mkdir()
+    custom_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+    cfg_override = load_config(
+        env_file=tmp_path / "missing.env",
+        environ={"ANTIGRAVITY_CLI_PATH": str(custom_bin)},
+    )
+    assert cfg_override.agy_bin == str(custom_bin)
+
+    cfg = _make_config(tmp_path)
+    missing_backend = AgyCliBackend(
+        config=cfg,
+        which_fn=lambda _name: None,
+        rss_fn=lambda _pid: 100.0,
+    )
+    req = DelegationRequest(prompt="Plan", workspace_root=workspace, mode=DelegationMode.PLAN)
+    with pytest.raises(BridgeUnavailableError) as exc_info:
+        await missing_backend.execute(req, resolved_root=workspace.resolve(), timeout_s=10.0)
+    assert exc_info.value.error_code == "BRIDGE_UNAVAILABLE"
+
+
+async def test_agy_cli_backend_rss_headroom_preflight_blocks_spawn(tmp_path: Path) -> None:
+    """When free RSS headroom < agy_min_free_mb, refuses spawn without calling subprocess."""
+    workspace = tmp_path / "repo"
+    workspace.mkdir()
+    spawn_called = False
+
+    async def fake_exec(*_cmd: str, **_kwargs: Any) -> _FakeProcess:
+        nonlocal spawn_called
+        spawn_called = True
+        return _FakeProcess()
+
+    cfg = _make_config(tmp_path, max_ram_mb=500, agy_min_free_mb=150)
+    backend = AgyCliBackend(
+        config=cfg,
+        which_fn=lambda _name: "/usr/bin/agy",
+        subprocess_exec=fake_exec,
+        rss_fn=lambda _pid: 375.0,  # 500 - 375 = 125 MB < 150 MB required
+    )
+    req = DelegationRequest(prompt="Plan", workspace_root=workspace, mode=DelegationMode.PLAN)
+    with pytest.raises(BridgeMemoryBudgetError) as exc_info:
+        await backend.execute(req, resolved_root=workspace.resolve(), timeout_s=10.0)
+    assert exc_info.value.error_code == "BRIDGE_MEMORY_BUDGET_EXCEEDED"
+    assert spawn_called is False
+
+
+async def test_agy_cli_backend_timeout_and_cancellation_kill_process_tree(
+    tmp_path: Path,
+) -> None:
+    """Timeout and CancelledError guarantee recursive kill_proc_tree cleanup."""
+    workspace = tmp_path / "repo"
+    workspace.mkdir()
+    killed_pids: list[int] = []
+
+    async def slow_exec(*_cmd: str, **_kwargs: Any) -> _FakeProcess:
+        return _FakeProcess(pid=7788, delay_s=5.0)
+
+    def fake_kill(pid: int) -> bool:
+        killed_pids.append(pid)
+        return True
+
+    cfg = _make_config(tmp_path)
+    backend = AgyCliBackend(
+        config=cfg,
+        which_fn=lambda _name: "/usr/bin/agy",
+        subprocess_exec=slow_exec,
+        rss_fn=lambda _pid: 100.0,
+        kill_fn=fake_kill,
+    )
+    req = DelegationRequest(
+        prompt="Slow job",
+        workspace_root=workspace,
+        mode=DelegationMode.PLAN,
+        timeout_s=0.05,
+    )
+
+    with pytest.raises(BridgeTimeoutError) as exc_info:
+        await backend.execute(req, resolved_root=workspace.resolve(), timeout_s=0.05)
+    assert exc_info.value.error_code == "BRIDGE_TIMEOUT"
+    assert 7788 in killed_pids
+
+    killed_pids.clear()
+    task = asyncio.create_task(
+        backend.execute(req, resolved_root=workspace.resolve(), timeout_s=5.0)
+    )
+    await asyncio.sleep(0.03)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert 7788 in killed_pids
+
+
+async def test_antigravity_bridge_single_flight_safety_gate_and_verification_pipeline(
+    tmp_path: Path,
+) -> None:
+    """Bridge enforces single-flight lock, SafetyGate RED fail-closed, and Stage 1-4 pipeline."""
+    workspace = tmp_path / "repo"
+    (workspace / "src").mkdir(parents=True)
+    (workspace / "src" / "app.py").write_text("x = 1\n", encoding="utf-8")
+    cfg = _make_config(tmp_path)
+    memory = MemoryStore(data_dir=cfg.data_dir, config_dir=cfg.config_dir, root_dir=tmp_path)
+    safety = SafetyGate(memory)
+
+    async def critic_handler(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps(
+                                {
+                                    "verdict": "pass",
+                                    "confidence": 0.95,
+                                    "discrepancies": [],
+                                    "retry_hint": "",
+                                }
+                            )
+                        }
+                    }
+                ]
+            },
+        )
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(critic_handler))
+    router = LLMRouter(cfg, client=client)
+    pipeline = VerificationPipeline(config=cfg, memory=memory, router=router)
+
+    class _SlowMockBackend:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def execute(
+            self,
+            request: DelegationRequest,
+            *,
+            resolved_root: Path,
+            timeout_s: float,
+        ) -> Any:
+            from sushi.bridge.antigravity import BackendExecutionResult
+
+            self.calls += 1
+            if "slow" in request.prompt:
+                await asyncio.sleep(0.25)
+            return BackendExecutionResult(
+                ok=True,
+                exit_code=0,
+                summary="Edits applied cleanly",
+                events=({"type": "result", "summary": "Edits applied cleanly"},),
+                stdout_excerpt="Edits applied cleanly",
+                stderr_excerpt="",
+            )
+
+    def fake_git(cmd: list[str]) -> tuple[int, str, str]:
+        if "status" in cmd:
+            return (0, "", "")
+        if "diff" in cmd:
+            return (0, " src/app.py | 4 ++--\n 1 file changed", "")
+        return (0, "", "")
+
+    backend = _SlowMockBackend()
+    bridge = AntigravityBridge(
+        config=cfg,
+        safety_gate=safety,
+        backend=backend,
+        verification_pipeline=pipeline,
+        git_runner=fake_git,
+        lock_timeout_s=0.05,
+    )
+
+    # 1. Single-flight lock contention raises BridgeBusyError
+    slow_req = DelegationRequest(
+        prompt="slow inspection",
+        workspace_root=workspace,
+        mode=DelegationMode.PLAN,
+        verify=False,
+    )
+    concurrent_req = DelegationRequest(
+        prompt="second inspection",
+        workspace_root=workspace,
+        mode=DelegationMode.PLAN,
+        verify=False,
+    )
+    t1 = asyncio.create_task(bridge.delegate(slow_req))
+    await asyncio.sleep(0.02)
+    with pytest.raises(BridgeBusyError):
+        await bridge.delegate(concurrent_req)
+    res1 = await t1
+    assert res1.ok is True
+
+    # 2. Clean ACCEPT_EDITS -> YELLOW -> git diff captured -> Stage 1-4 Verification passes
+    edit_req = DelegationRequest(
+        prompt="Refactor src/app.py",
+        workspace_root=workspace,
+        mode=DelegationMode.ACCEPT_EDITS,
+        target_paths=(Path("src/app.py"),),
+        verify=True,
+    )
+    edit_res = await bridge.delegate(edit_req)
+    assert edit_res.ok is True
+    assert edit_res.safety_tier == SafetyTier.YELLOW
+    assert "src/app.py" in edit_res.post_git_diff_stat
+    assert edit_res.verification is not None
+    assert edit_res.verification.status == VerificationStatus.PASSED
+
+    # 3. Protected path (.env) -> RED -> fails closed when approval denied/not given
+    red_req = DelegationRequest(
+        prompt="Edit .env",
+        workspace_root=workspace,
+        mode=DelegationMode.ACCEPT_EDITS,
+        target_paths=(Path(".env"),),
+        timeout_s=0.05,
+    )
+    with pytest.raises(BridgeSafetyError):
+        await bridge.delegate(red_req, approval_ttl_s=0.05)
+
+    # 4. Server app.state wires AntigravityBridge with zero idle subprocesses
+    app = create_app(cfg, memory=memory, router=router)
+    with TestClient(app):
+        assert isinstance(app.state.antigravity_bridge, AntigravityBridge)
+
+    await client.aclose()
+    safety.close()
+    memory.close()
+
+
+async def test_antigravity_bridge_bounded_repair_and_explicit_path_errors(
+    tmp_path: Path,
+) -> None:
+    """Bridge feeds Stage 3 discrepancy feedback into Attempt 2 and rejects missing path."""
+    workspace = tmp_path / "repo"
+    (workspace / "src").mkdir(parents=True)
+    (workspace / "src" / "mod.py").write_text("def f() -> int:\n    return 1\n", encoding="utf-8")
+    cfg = _make_config(tmp_path, agy_bin=str(tmp_path / "missing-agy-bin"))
+    memory = MemoryStore(data_dir=cfg.data_dir, config_dir=cfg.config_dir, root_dir=tmp_path)
+    safety = SafetyGate(memory)
+
+    # Explicit missing path fails gracefully with BridgeUnavailableError
+    raw_backend = AgyCliBackend(config=cfg, rss_fn=lambda _pid: 100.0)
+    with pytest.raises(BridgeUnavailableError):
+        await raw_backend.execute(
+            DelegationRequest(prompt="Plan", workspace_root=workspace),
+            resolved_root=workspace.resolve(),
+            timeout_s=5.0,
+        )
+
+    critic_calls = 0
+
+    async def critic_handler(_req: httpx.Request) -> httpx.Response:
+        nonlocal critic_calls
+        critic_calls += 1
+        if critic_calls == 1:
+            verdict = {
+                "verdict": "fail",
+                "confidence": 0.9,
+                "discrepancies": ["Missing unit test output"],
+                "retry_hint": "Include test verification summary.",
+            }
+        else:
+            verdict = {
+                "verdict": "pass",
+                "confidence": 0.98,
+                "discrepancies": [],
+                "retry_hint": "",
+            }
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"content": json.dumps(verdict)}}]},
+        )
+
+    seen_prompts: list[str] = []
+
+    class _RepairMockBackend:
+        async def execute(
+            self,
+            request: DelegationRequest,
+            *,
+            resolved_root: Path,
+            timeout_s: float,
+        ) -> Any:
+            from sushi.bridge.antigravity import BackendExecutionResult
+
+            seen_prompts.append(request.prompt)
+            return BackendExecutionResult(
+                ok=True,
+                exit_code=0,
+                summary=f"attempt={len(seen_prompts)} done",
+                stdout_excerpt=f"attempt={len(seen_prompts)} output",
+            )
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(critic_handler))
+    router = LLMRouter(cfg, client=client)
+    pipeline = VerificationPipeline(config=cfg, memory=memory, router=router)
+    bridge = AntigravityBridge(
+        config=cfg,
+        safety_gate=safety,
+        backend=_RepairMockBackend(),
+        verification_pipeline=pipeline,
+        git_runner=lambda _cmd: (0, "", ""),
+    )
+
+    res = await bridge.delegate(
+        DelegationRequest(
+            prompt="Inspect mod.py",
+            workspace_root=workspace,
+            mode=DelegationMode.PLAN,
+            target_paths=(Path("src/mod.py"),),
+            verify=True,
+        )
+    )
+    assert res.ok is True
+    assert res.verification is not None
+    assert res.verification.attempts_used == 2
+    assert len(seen_prompts) == 2
+    assert "Missing unit test output" in seen_prompts[1]
+
+    await client.aclose()
+    safety.close()
+    memory.close()

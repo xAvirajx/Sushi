@@ -1,5 +1,14 @@
 """Antigravity CLI bridge, workspace safety guard, and delegation models."""
 
+from sushi.bridge.antigravity import (
+    AgyCliBackend,
+    AntigravityBackend,
+    AntigravityBridge,
+    BackendExecutionResult,
+    Transport,
+    parse_stream_json_events,
+    resolve_agy_executable,
+)
 from sushi.bridge.models import (
     BridgeBusyError,
     BridgeError,
@@ -25,6 +34,10 @@ from sushi.bridge.safety_guard import (
 
 __all__ = [
     "PROTECTED_PATH_PREFIXES",
+    "AgyCliBackend",
+    "AntigravityBackend",
+    "AntigravityBridge",
+    "BackendExecutionResult",
     "BridgeBusyError",
     "BridgeError",
     "BridgeEvent",
@@ -36,10 +49,13 @@ __all__ = [
     "DelegationRequest",
     "DelegationResult",
     "GitState",
+    "Transport",
     "capture_git_diff_stat",
     "classify_delegation_tier",
     "inspect_git_state",
     "is_protected_path",
+    "parse_stream_json_events",
+    "resolve_agy_executable",
     "validate_delegation_flags",
     "validate_workspace_paths",
 ]
