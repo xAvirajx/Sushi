@@ -26,6 +26,7 @@ from sushi.body.safety import (
     SafetyTier,
 )
 from sushi.core.config import SushiConfig
+from sushi.core.redaction import scrub_child_env
 
 logger = logging.getLogger(__name__)
 
@@ -359,7 +360,11 @@ class _StdioMcpSession:
         connect_timeout_s: float = 15.0,
         call_timeout_s: float = 30.0,
     ) -> None:
-        self._params = StdioServerParameters(command=command, args=args or [])
+        self._params = StdioServerParameters(
+            command=command,
+            args=args or [],
+            env=scrub_child_env(),
+        )
         self._connect_timeout_s = connect_timeout_s
         self._call_timeout_s = call_timeout_s
         self._session: ClientSession | None = None

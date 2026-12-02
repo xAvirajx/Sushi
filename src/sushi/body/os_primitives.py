@@ -13,22 +13,17 @@ from ctypes import wintypes
 from pathlib import Path
 from typing import Any
 
+from sushi.body.path_jail import (
+    PathJailViolation,
+    resolve_jailed_relative_path,
+    validate_workspace_segment,
+)
+from sushi.core.redaction import scrub_child_env
+
 logger = logging.getLogger(__name__)
 
 _IS_WIN = sys.platform == "win32"
 _CREATE_NO_WINDOW = 0x08000000 if _IS_WIN else 0
-
-_ILLEGAL_NAME_CHARS = frozenset('<>:"|?*/\\')
-_RESERVED_WIN_NAMES = frozenset(
-    {
-        "CON",
-        "PRN",
-        "AUX",
-        "NUL",
-        *(f"COM{i}" for i in range(1, 10)),
-        *(f"LPT{i}" for i in range(1, 10)),
-    }
-)
 
 # Static allowlist for fast, safe app launch without WMI or Start-Menu scans
 APP_ALLOWLIST: dict[str, str] = {
@@ -61,33 +56,6 @@ class OSPrimitiveError(RuntimeError):
         super().__init__(f"[{code}] {message}")
 
 
-def _validate_workspace_segment(name: str, kind: str) -> str:
-    cleaned = name.strip()
-    if (
-        not cleaned
-        or cleaned in {".", ".."}
-        or len(cleaned) > 255
-        or cleaned.endswith((".", " "))
-        or any(c in _ILLEGAL_NAME_CHARS or ord(c) < 32 for c in cleaned)
-        or cleaned.split(".")[0].upper() in _RESERVED_WIN_NAMES
-    ):
-        raise OSPrimitiveError("INVALID_NAME", f"Invalid {kind} '{name}'.")
-    return cleaned
-
-
-def _resolve_workspace_path(workspace_dir: Path, relative_parts: tuple[str, ...]) -> Path:
-    root = workspace_dir.expanduser().resolve()
-    candidate = root.joinpath(*relative_parts).resolve()
-    try:
-        candidate.relative_to(root)
-    except ValueError as exc:
-        raise OSPrimitiveError(
-            "WORKSPACE_ESCAPE",
-            f"Resolved path '{candidate}' escapes workspace '{root}'.",
-        ) from exc
-    return candidate
-
-
 def create_workspace_item(
     name: str,
     *,
@@ -101,15 +69,20 @@ def create_workspace_item(
     if normalized_kind not in {"folder", "file"}:
         raise OSPrimitiveError("INVALID_KIND", f"Unsupported workspace item kind '{kind}'.")
 
-    segment = _validate_workspace_segment(name, f"{normalized_kind} name")
-    parts: tuple[str, ...]
-    if folder:
-        folder_seg = _validate_workspace_segment(folder, "folder name")
-        parts = (folder_seg, segment)
-    else:
-        parts = (segment,)
-
-    target = _resolve_workspace_path(workspace_dir, parts)
+    try:
+        segment = validate_workspace_segment(name, f"{normalized_kind} name")
+        if folder:
+            folder_seg = validate_workspace_segment(folder, "folder name")
+            rel_input = f"{folder_seg}/{segment}"
+        else:
+            rel_input = segment
+        _root, target, _parts = resolve_jailed_relative_path(
+            workspace_dir,
+            rel_input,
+            block_protected=True,
+        )
+    except PathJailViolation as exc:
+        raise OSPrimitiveError(exc.code, exc.message) from exc
 
     try:
         if normalized_kind == "folder":
@@ -144,99 +117,17 @@ def create_workspace_item(
     return f"Created file '{segment}' in workspace."
 
 
-_PROTECTED_WORKSPACE_PREFIXES = frozenset({"skills", "config", "data", ".git", ".ssh"})
-_PROTECTED_WORKSPACE_ANY_SEGMENTS = frozenset({".git", ".ssh", "skills"})
-_SENSITIVE_WORKSPACE_FILENAMES = frozenset(
-    {
-        ".env",
-        ".envrc",
-        "sushi.db",
-        "sushi.db-wal",
-        "sushi.db-shm",
-        "soul.md",
-        "user.md",
-        "user.md.template",
-        "lessons.md",
-        "id_rsa",
-        "id_ed25519",
-    }
-)
-
-
-def _is_symlink_or_junction(path: Path) -> bool:
-    if path.is_symlink():
-        return True
-    is_junction_fn = getattr(os.path, "isjunction", None)
-    if callable(is_junction_fn):
-        try:
-            return bool(is_junction_fn(path))
-        except OSError:
-            return False
-    return False
-
-
-def _is_protected_workspace_parts(parts: tuple[str, ...]) -> bool:
-    if not parts:
-        return False
-    norm = [p.split(":", 1)[0].rstrip(". ").lower() for p in parts]
-    if any(not p for p in norm):
-        return True
-    if norm[0] in _PROTECTED_WORKSPACE_PREFIXES:
-        return True
-    if any(p in _PROTECTED_WORKSPACE_ANY_SEGMENTS or p.startswith(".env") for p in norm):
-        return True
-    return norm[-1] in _SENSITIVE_WORKSPACE_FILENAMES
-
-
 def delete_workspace_item(path_str: str, *, workspace_dir: Path) -> str:
     """Delete a regular file strictly inside `workspace_dir` (blocks traversal, dirs, symlinks)."""
-    raw = path_str.strip()
-    if len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in {"'", '"', "`"}:
-        raw = raw[1:-1].strip()
-    if (
-        not raw
-        or raw.startswith(("/", "\\", "~"))
-        or (len(raw) >= 2 and raw[1] == ":" and raw[0].isalpha())
-    ):
-        raise OSPrimitiveError(
-            "WORKSPACE_ESCAPE",
-            f"Path '{path_str}' must be a relative path inside the workspace.",
+    try:
+        _root, target, parts = resolve_jailed_relative_path(
+            workspace_dir,
+            path_str,
+            block_protected=True,
         )
+    except PathJailViolation as exc:
+        raise OSPrimitiveError(exc.code, exc.message) from exc
 
-    raw_parts = [p for p in raw.replace("\\", "/").split("/") if p not in {"", "."}]
-    if not raw_parts:
-        raise OSPrimitiveError("INVALID_NAME", "File path cannot be empty.")
-
-    parts = tuple(_validate_workspace_segment(seg, "path segment") for seg in raw_parts)
-    if _is_protected_workspace_parts(parts):
-        raise OSPrimitiveError(
-            "SENSITIVE_PATH",
-            f"Refusing to delete protected path '{'/'.join(parts)}'.",
-        )
-
-    raw_ws = workspace_dir.expanduser()
-    if _is_symlink_or_junction(raw_ws):
-        raise OSPrimitiveError(
-            "WORKSPACE_ESCAPE",
-            f"Refusing to operate through symlink/junction workspace '{raw_ws}'.",
-        )
-    root = raw_ws.resolve()
-    cursor = root
-    for seg in parts:
-        cursor = cursor / seg
-        if _is_symlink_or_junction(cursor):
-            raise OSPrimitiveError(
-                "WORKSPACE_ESCAPE",
-                f"Refusing to follow symlink or junction '{cursor}' inside workspace.",
-            )
-
-    target = _resolve_workspace_path(workspace_dir, parts)
-    resolved_rel = target.relative_to(root).parts
-    if _is_protected_workspace_parts(resolved_rel):
-        raise OSPrimitiveError(
-            "SENSITIVE_PATH",
-            f"Refusing to delete protected path '{'/'.join(resolved_rel)}'.",
-        )
     if not target.exists():
         raise OSPrimitiveError(
             "FILE_NOT_FOUND",
@@ -305,6 +196,7 @@ def run_shell_command(
             argv,
             shell=False,
             cwd=str(cwd_path),
+            env=scrub_child_env(),
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
@@ -390,6 +282,7 @@ def launch_allowlisted_app(
         spawner(
             [resolved],
             shell=False,
+            env=scrub_child_env(),
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,

@@ -31,6 +31,7 @@ from sushi.body.watchdog import (
     process_tree_rss_mb,
 )
 from sushi.core.config import SushiConfig
+from sushi.core.redaction import scrub_child_env
 
 logger = logging.getLogger(__name__)
 
@@ -207,6 +208,7 @@ class BrowserHarness:
             proc = self._popen(
                 cmd,
                 shell=False,
+                env=scrub_child_env(),
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,

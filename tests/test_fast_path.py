@@ -217,7 +217,7 @@ def test_stream_chat_turn_uses_fast_path_before_llm(tmp_path: Path) -> None:
     client = TestClient(app)
     try:
         assert client.post("/api/auth/login", json={"secret": "test-secret-xyz"}).status_code == 200
-        with client.websocket_connect("/ws") as ws:
+        with client.websocket_connect("/ws", headers={"Origin": "http://testserver"}) as ws:
             ws.send_json({"type": "user_message", "session_id": "fp1", "text": "time now"})
             chunk = ws.receive_json()
             done = ws.receive_json()

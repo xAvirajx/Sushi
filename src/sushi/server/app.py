@@ -26,7 +26,9 @@ from fastapi import (
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ValidationError
+from starlette.datastructures import MutableHeaders
 from starlette.datastructures import UploadFile as StarletteUploadFile
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from sushi.body.fast_path import FastPathError, FastPathRouter, OSHandlers
 from sushi.body.safety import SafetyError, SafetyGate, SafetyTier
@@ -38,6 +40,11 @@ from sushi.core.config import (
     validate_model_allowed,
 )
 from sushi.core.memory import ApprovalError, ApprovalRecord, MemoryStore
+from sushi.core.redaction import (
+    collect_configured_secrets,
+    install_root_redaction_filter,
+    redact_secrets,
+)
 from sushi.core.router import (
     ChatMessage,
     LLMRouter,
@@ -53,6 +60,7 @@ from sushi.server.auth import (
     SESSION_TTL_SECONDS,
     IPRateLimiter,
     extract_client_ip,
+    is_allowed_http_origin,
     is_allowed_ws_origin,
     is_https_connection,
     sign_session_token,
@@ -75,6 +83,64 @@ MAX_VOICE_BYTES = 10 * 1024 * 1024  # 10 MB hard upload cap
 MAX_VOICE_MULTIPART_OVERHEAD = 65_536
 WS_AUTH_TIMEOUT_SECONDS = 10.0
 GROQ_STT_URL = "https://api.groq.com/openai/v1/audio/transcriptions"
+STRICT_LOCAL_CSP = (
+    "default-src 'self'; script-src 'self'; style-src 'self'; "
+    "img-src 'self' data:; connect-src 'self' ws: wss:; "
+    "worker-src 'self'; manifest-src 'self'; "
+    "object-src 'none'; frame-ancestors 'none'; base-uri 'self'"
+)
+
+
+class SecurityHeadersAndCsrfMiddleware:
+    """Pure ASGI wrapper setting security headers and validating POST /api/* Origin/Referer."""
+
+    def __init__(
+        self,
+        app: ASGIApp,
+        *,
+        extra_allowed_hosts: tuple[str, ...] = (),
+    ) -> None:
+        self.app = app
+        self.extra_allowed_hosts = extra_allowed_hosts
+
+    def _apply_security_headers(self, headers: MutableHeaders, *, path: str) -> None:
+        headers["X-Content-Type-Options"] = "nosniff"
+        headers["X-Frame-Options"] = "DENY"
+        headers["Referrer-Policy"] = "no-referrer"
+        headers["Content-Security-Policy"] = STRICT_LOCAL_CSP
+        if path.startswith("/api/"):
+            headers["Cache-Control"] = "no-store"
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        path = str(scope.get("path", ""))
+        method = str(scope.get("method", "GET")).upper()
+        if (
+            method == "POST"
+            and path.startswith("/api/")
+            and not is_allowed_http_origin(
+                Request(scope), extra_allowed_hosts=self.extra_allowed_hosts
+            )
+        ):
+            body = json.dumps({"detail": "Cross-origin POST request forbidden."}).encode("utf-8")
+            hdrs = MutableHeaders()
+            hdrs["Content-Type"] = "application/json"
+            hdrs["Content-Length"] = str(len(body))
+            self._apply_security_headers(hdrs, path=path)
+            await send({"type": "http.response.start", "status": 403, "headers": hdrs.raw})
+            await send({"type": "http.response.body", "body": body, "more_body": False})
+            return
+
+        async def _send_wrapper(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                hdrs = MutableHeaders(scope=message)
+                self._apply_security_headers(hdrs, path=path)
+            await send(message)
+
+        await self.app(scope, receive, _send_wrapper)
 
 
 class LoginPayload(BaseModel):
@@ -178,6 +244,7 @@ def create_app(
 ) -> FastAPI:
     """Build and configure the FastAPI application for the Sushi PWA."""
     config.validate()
+    install_root_redaction_filter(config)
     owns_memory = memory is None
     owns_router = router is None
     owns_stt = stt_client is None
@@ -187,7 +254,10 @@ def create_app(
     memory_store = memory or MemoryStore(
         data_dir=config.data_dir,
         config_dir=config.config_dir,
+        secrets=collect_configured_secrets(config),
     )
+    if memory is not None:
+        memory_store.register_redaction_secrets(collect_configured_secrets(config))
     llm_router = router or LLMRouter(config)
     voice_http = stt_client or httpx.AsyncClient(timeout=30.0)
     rate_limiter = IPRateLimiter(clock=clock)
@@ -321,19 +391,23 @@ def create_app(
     app.state.fast_path = fast_path_router
     app.state.verification_pipeline = active_verification_pipeline
     app.state.antigravity_bridge = active_antigravity_bridge
+    extra_ws_hosts: tuple[str, ...] = ()
+    if config.mode == SushiMode.HYBRID and config.relay_url:
+        relay_netloc = urlparse(config.relay_url).netloc
+        if relay_netloc:
+            extra_ws_hosts = (relay_netloc,)
+
     if config.mode == SushiMode.HYBRID:
         app.add_middleware(
             OriginAuthMiddleware,
             relay_secret=config.relay_secret,
             clock=clock,
         )
+    app.add_middleware(
+        SecurityHeadersAndCsrfMiddleware,
+        extra_allowed_hosts=extra_ws_hosts,
+    )
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
-
-    extra_ws_hosts: tuple[str, ...] = ()
-    if config.mode == SushiMode.HYBRID and config.relay_url:
-        relay_netloc = urlparse(config.relay_url).netloc
-        if relay_netloc:
-            extra_ws_hosts = (relay_netloc,)
 
     def _require_cookie_auth(request: Request) -> None:
         token = request.cookies.get(SESSION_COOKIE_NAME)
@@ -359,21 +433,23 @@ def create_app(
         try:
             fp_res = await fast_path_router.handle(text, session_id=session_id)
         except SafetyError as exc:
-            logger.warning("chat.safety_blocked code=%s err=%s", exc.error_code, exc)
-            memory_store.add_message(session_id, "assistant", exc.message)
+            safe_msg = redact_secrets(exc.message, config=config)
+            logger.warning("chat.safety_blocked code=%s err=%s", exc.error_code, safe_msg)
+            memory_store.add_message(session_id, "assistant", safe_msg)
             yield {
                 "type": "error",
                 "code": exc.error_code.lower(),
-                "message": exc.message,
+                "message": safe_msg,
                 "details": {"message_id": message_id},
             }
             return
         except FastPathError as exc:
-            logger.warning("chat.fast_path_error err=%s", exc)
+            safe_msg = redact_secrets(exc.message, config=config)
+            logger.warning("chat.fast_path_error err=%s", safe_msg)
             yield {
                 "type": "error",
                 "code": exc.error_code.lower(),
-                "message": exc.message,
+                "message": safe_msg,
                 "details": {"message_id": message_id},
             }
             return
@@ -420,11 +496,12 @@ def create_app(
                 last_provider = initial.provider
                 last_model = initial.model
         except (RouterExhaustedError, MidStreamError, BannedModelError) as exc:
-            logger.warning("chat.llm_error code=%s err=%s", type(exc).__name__, exc)
+            safe_err = redact_secrets(str(exc), config=config)
+            logger.warning("chat.llm_error code=%s err=%s", type(exc).__name__, safe_err)
             yield {
                 "type": "error",
                 "code": "llm_error",
-                "message": str(exc),
+                "message": safe_err,
                 "details": {"message_id": message_id},
             }
             return
@@ -633,7 +710,9 @@ def create_app(
         try:
             rec = memory_store.resolve_approval(request_id, decision=payload.decision)
         except ApprovalError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            raise HTTPException(
+                status_code=400, detail=redact_secrets(str(exc), config=config)
+            ) from exc
         event = _resolved_to_event(rec, payload.decision.strip().lower())
         await _broadcast(event)
         return JSONResponse(event)
@@ -686,19 +765,24 @@ def create_app(
         except httpx.HTTPError as exc:
             logger.exception("voice.stt_transport_error")
             raise HTTPException(
-                status_code=502, detail=f"Groq STT request failed: {exc}"
+                status_code=502,
+                detail=redact_secrets(f"Groq STT request failed: {exc}", config=config),
             ) from exc
 
         if groq_res.status_code >= 400:
             raise HTTPException(
                 status_code=502,
-                detail=f"Groq STT error ({groq_res.status_code}): {groq_res.text[:200]}",
+                detail=redact_secrets(
+                    f"Groq STT error ({groq_res.status_code}): {groq_res.text[:200]}",
+                    config=config,
+                ),
             )
         try:
             payload = groq_res.json()
         except ValueError as exc:
             raise HTTPException(
-                status_code=502, detail=f"Invalid Groq STT JSON: {exc}"
+                status_code=502,
+                detail=redact_secrets(f"Invalid Groq STT JSON: {exc}", config=config),
             ) from exc
         text = str(payload.get("text", "")).strip()
         return JSONResponse({"text": text})
@@ -754,12 +838,25 @@ def create_app(
             await websocket.close(code=4401, reason="Query-string secrets forbidden")
             return
 
-        if not is_allowed_ws_origin(websocket, extra_allowed_hosts=extra_ws_hosts):
-            await websocket.close(code=4403, reason="Cross-origin WebSocket forbidden")
-            return
-
         if not config.app_secret:
             await websocket.close(code=4401, reason="Server secret not configured")
+            return
+
+        origin_present = bool(websocket.headers.get("origin", "").strip())
+        cookie_token = websocket.cookies.get(SESSION_COOKIE_NAME)
+        has_valid_cookie = verify_session_token(cookie_token, config.app_secret)
+        if not origin_present and has_valid_cookie:
+            await websocket.close(
+                code=4403, reason="Origin required for cookie-authenticated WebSocket"
+            )
+            return
+
+        if not is_allowed_ws_origin(
+            websocket,
+            extra_allowed_hosts=extra_ws_hosts,
+            allow_empty=not has_valid_cookie,
+        ):
+            await websocket.close(code=4403, reason="Cross-origin WebSocket forbidden")
             return
 
         ip = extract_client_ip(websocket)
@@ -771,8 +868,7 @@ def create_app(
             return
 
         await websocket.accept()
-        cookie_token = websocket.cookies.get(SESSION_COOKIE_NAME)
-        authenticated = verify_session_token(cookie_token, config.app_secret)
+        authenticated = origin_present and has_valid_cookie
 
         ws_tasks: set[asyncio.Task[None]] = set()
         try:
@@ -897,7 +993,7 @@ def create_app(
                             {
                                 "type": "error",
                                 "code": "approval_error",
-                                "message": str(exc),
+                                "message": redact_secrets(str(exc), config=config),
                                 "details": {"request_id": request_id},
                             },
                         )

@@ -19,6 +19,7 @@ from typing import Any
 import httpx
 
 from sushi.core.config import SushiConfig, validate_model_allowed
+from sushi.core.redaction import redact_secrets
 
 logger = logging.getLogger(__name__)
 
@@ -158,12 +159,22 @@ class RouterExhaustedError(RouterError):
 
     def __init__(self, profile: TaskProfile, failures: Sequence[ProviderFailure]) -> None:
         self.profile = profile
-        self.failures = tuple(failures)
+        self.failures = tuple(
+            ProviderFailure(
+                provider=f.provider,
+                model=f.model,
+                status_code=f.status_code,
+                reason=redact_secrets(f.reason),
+            )
+            for f in failures
+        )
         summary = "; ".join(
             f"{f.provider}:{f.model}[{f.status_code or 'err'}]={f.reason}"
             for f in self.failures
         )
-        super().__init__(f"All providers exhausted for profile '{profile.value}': {summary}")
+        super().__init__(
+            redact_secrets(f"All providers exhausted for profile '{profile.value}': {summary}")
+        )
 
 
 class MidStreamError(RouterError):
@@ -706,7 +717,10 @@ class LLMRouter:
 
     def _classify_http_error(self, response: httpx.Response) -> _CandidateAttemptError:
         status = response.status_code
-        snippet = response.text[:240].strip() or f"HTTP {status}"
+        snippet = redact_secrets(
+            response.text[:240].strip() or f"HTTP {status}",
+            config=self._config,
+        )
         if status == 429:
             return _CandidateAttemptError(
                 status_code=status, reason=snippet, rate_limited=True
@@ -740,7 +754,10 @@ class LLMRouter:
         except (httpx.TimeoutException, httpx.TransportError) as exc:
             raise _CandidateAttemptError(
                 status_code=None,
-                reason=f"{type(exc).__name__}: {exc}",
+                reason=redact_secrets(
+                    f"{type(exc).__name__}: {exc}",
+                    config=self._config,
+                ),
                 retryable_transient=True,
             ) from exc
 
@@ -1046,7 +1063,10 @@ class LLMRouter:
                         )
                         break
                     except (httpx.TimeoutException, httpx.TransportError) as exc:
-                        reason = f"{type(exc).__name__}: {exc}"
+                        reason = redact_secrets(
+                            f"{type(exc).__name__}: {exc}",
+                            config=self._config,
+                        )
                         if emitted_any:
                             aborted_after_200 = True
                             raise MidStreamError(

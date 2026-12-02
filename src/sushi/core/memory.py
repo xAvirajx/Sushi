@@ -17,6 +17,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+from sushi.core.redaction import redact_secrets, redact_value
 from sushi.core.router import ChatMessage
 
 logger = logging.getLogger(__name__)
@@ -242,6 +243,7 @@ class MemoryStore:
         config_dir: Path | str = Path("config"),
         root_dir: Path | str | None = None,
         now_fn: Callable[[], datetime] | None = None,
+        secrets: Sequence[str] = (),
     ) -> None:
         self._data_dir = Path(data_dir)
         self._config_dir = Path(config_dir)
@@ -250,6 +252,7 @@ class MemoryStore:
         )
         self._now = now_fn or _utc_now
         self._lock = threading.RLock()
+        self._secrets: tuple[str, ...] = tuple(s for s in secrets if s)
         self._tier1: dict[str, deque[StoredMessage]] = {}
         self._approval_listeners: list[Callable[[ApprovalRecord], None]] = []
 
@@ -261,6 +264,15 @@ class MemoryStore:
         self._conn.row_factory = sqlite3.Row
         self._configure_pragmas()
         self._init_schema()
+
+    def register_redaction_secrets(self, secrets: Sequence[str]) -> None:
+        """Register additional runtime secrets for redaction before SQLite persistence."""
+        with self._lock:
+            merged = list(self._secrets)
+            for item in secrets:
+                if item and item not in merged:
+                    merged.append(item)
+            self._secrets = tuple(merged)
 
     def _bootstrap_user_md(self) -> None:
         user_md = self._data_dir / "USER.md"
@@ -426,6 +438,7 @@ class MemoryStore:
     def add_message(self, session_id: str, role: str, content: str) -> StoredMessage:
         """Persist a turn to Tier-2 SQLite+FTS5 and update the Tier-1 RAM sliding window."""
         now_iso = _format_iso(self._now())
+        safe_content = redact_secrets(content, extra_secrets=self._secrets)
         with self._lock:
             self._ensure_session_unlocked(session_id, now_iso)
             cursor = self._conn.execute(
@@ -433,7 +446,7 @@ class MemoryStore:
                 INSERT INTO messages(session_id, role, content, created_at)
                 VALUES (?, ?, ?, ?)
                 """,
-                (session_id, role, content, now_iso),
+                (session_id, role, safe_content, now_iso),
             )
             self._conn.commit()
             msg = StoredMessage(
@@ -441,7 +454,7 @@ class MemoryStore:
                 session_id=session_id,
                 role=role,
                 content=(
-                    compact_tool_output(content) if role == "tool" else content
+                    compact_tool_output(safe_content) if role == "tool" else safe_content
                 ),
                 created_at=now_iso,
             )
@@ -809,12 +822,13 @@ class MemoryStore:
     def _log_audit_unlocked(
         self, event_type: str, actor: str, payload: dict[str, Any]
     ) -> None:
+        safe_payload = redact_value(payload, extra_secrets=self._secrets)
         self._conn.execute(
             """
             INSERT INTO audit_log(event_type, actor, payload_json, created_at)
             VALUES (?, ?, ?, ?)
             """,
-            (event_type, actor, json.dumps(payload), _format_iso(self._now())),
+            (event_type, actor, json.dumps(safe_payload), _format_iso(self._now())),
         )
 
     def log_audit(
@@ -1122,19 +1136,22 @@ class MemoryStore:
 
             stored_msg: StoredMessage | None = None
             if message_role is not None and message_content:
+                safe_msg_content = redact_secrets(
+                    message_content, extra_secrets=self._secrets
+                )
                 self._ensure_session_unlocked(session_id, now_iso)
                 msg_cursor = self._conn.execute(
                     """
                     INSERT INTO messages(session_id, role, content, created_at)
                     VALUES (?, ?, ?, ?)
                     """,
-                    (session_id, message_role, message_content, now_iso),
+                    (session_id, message_role, safe_msg_content, now_iso),
                 )
                 stored_msg = StoredMessage(
                     message_id=int(msg_cursor.lastrowid or 0),
                     session_id=session_id,
                     role=message_role,
-                    content=message_content,
+                    content=safe_msg_content,
                     created_at=now_iso,
                 )
 
@@ -1189,7 +1206,9 @@ class MemoryStore:
     ) -> VerificationRunRecord:
         """Persist a 4-stage verification run record without touching Tier-3 Markdown."""
         now_iso = _format_iso(self._now())
-        disc_tuple = tuple(str(d) for d in discrepancies)
+        disc_tuple = tuple(
+            redact_secrets(str(d), extra_secrets=self._secrets) for d in discrepancies
+        )
         with self._lock:
             cursor = self._conn.execute(
                 """

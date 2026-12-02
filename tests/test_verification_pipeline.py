@@ -339,7 +339,7 @@ async def test_fast_path_bypasses_verification_and_p99_stays_under_50ms(
         with TestClient(app) as tc:
             login = tc.post("/api/auth/login", json={"secret": "super-secret-pin-123"})
             assert login.status_code == 200
-            with tc.websocket_connect("/ws") as ws:
+            with tc.websocket_connect("/ws", headers={"Origin": "http://testserver"}) as ws:
                 ws.send_json(
                     {"type": "user_message", "session_id": "s1", "text": "time now"}
                 )
@@ -409,7 +409,7 @@ def test_selective_verify_chat_broadcasts_verification_failed_over_ws(
                 "/api/auth/login", json={"secret": "super-secret-pin-123"}
             )
             assert login_res.status_code == 200
-            with tc.websocket_connect("/ws") as ws:
+            with tc.websocket_connect("/ws", headers={"Origin": "http://testserver"}) as ws:
                 ws.send_json(
                     {
                         "type": "user_message",
@@ -546,7 +546,7 @@ def test_verify_chat_buffers_unverified_chunks_and_tracks_attempt2_provider_drif
                 "/api/auth/login", json={"secret": "super-secret-pin-123"}
             )
             assert login_res.status_code == 200
-            with tc.websocket_connect("/ws") as ws:
+            with tc.websocket_connect("/ws", headers={"Origin": "http://testserver"}) as ws:
                 ws.send_json(
                     {
                         "type": "user_message",
