@@ -1,6 +1,6 @@
 [project]
 name = "sushi"
-version = "0.1.0"
+version = "1.0.0"
 description = "Forever-free, open-source portable personal AI agent with Windows 11 local body and 24/7 WhatsApp Cloud API relay"
 readme = "README.md"
 authors = [

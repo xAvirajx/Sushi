@@ -59,15 +59,15 @@
 - Modify: `pyproject.toml`, `src/sushi/core/config.py`, `src/sushi/bridge/models.py`, `src/sushi/bridge/antigravity.py`, `src/sushi/bridge/__init__.py`, `.env.example`
 **Simplicity Check:** `google-antigravity>=0.1.24` stays strictly optional under `[project.optional-dependencies] agy-sdk`; `AgyCliBackend` (`SUSHI_AGY_BACKEND=cli`) remains zero-idle-RAM default unless SDK proves `<= 384 MB` live RSS and justified idle delta.
 
-- [ ] **T3.1 (Red-First SDK & Benchmark Gate Tests):** Create `tests/test_phase5_sdk_benchmark.py` and confirm failure (`NO_PROXY=127.0.0.1,localhost uv run pytest tests/test_phase5_sdk_benchmark.py`) covering:
+- [x] **T3.1 (Red-First SDK & Benchmark Gate Tests):** Create `tests/test_phase5_sdk_benchmark.py` and confirm failure (`NO_PROXY=127.0.0.1,localhost uv run pytest tests/test_phase5_sdk_benchmark.py`) covering:
   - `SushiConfig` parses `SUSHI_AGY_BACKEND=cli|sdk` (default `"cli"`), and `create_antigravity_backend()` returns `AgyCliBackend` for `"cli"` and raises `BridgeUnavailableError` when `"sdk"` is requested without `[agy-sdk]` installed.
   - `AgySdkBackend` enforces `SUSHI_AGY_AUTH_MODE=api_key`, `save_dir` under `data_dir/agy_sdk_sessions`, and Sushi's `validate_workspace_paths()` + `SafetyGate` inside `@hooks.pre_tool_call_decide` (never relying solely on SDK `policy.workspace_only()`), plus deterministic `aclose()` cleanup.
   - `scripts/benchmark_agy_sdk.py` compares idle + peak RSS against `AgyCliBackend` (`0 MB` idle) and raises/exits non-zero with `SDK_RSS_GATE_FAILED` whenever live RSS `> 384 MB` or idle delta is unjustified, emitting a structured decision locking `AgyCliBackend` as default.
-- [ ] **T3.2 (Implement `AgySdkBackend`, Config Selection & `scripts/benchmark_agy_sdk.py`):**
+- [x] **T3.2 (Implement `AgySdkBackend`, Config Selection & `scripts/benchmark_agy_sdk.py`):**
   - Add `[project.optional-dependencies] agy-sdk = ["google-antigravity>=0.1.24"]` to `pyproject.toml`.
   - Add `SdkRssGateError` (`SDK_RSS_GATE_FAILED`) to `src/sushi/bridge/models.py`, `agy_backend` to `src/sushi/core/config.py`, and `.env.example` entries (`SUSHI_AGY_BACKEND=cli`, `SUSHI_BATCH_TIMEOUT_S=900`).
   - Implement `src/sushi/bridge/sdk_backend.py`, wire `create_antigravity_backend()` in `src/sushi/bridge/antigravity.py` + `src/sushi/bridge/__init__.py`, and implement `scripts/benchmark_agy_sdk.py`.
-- [ ] **T3.3 (Slice 3 Gate & Atomic Commit):** Run `NO_PROXY=127.0.0.1,localhost uv run pytest`, `uv run ruff check .`, `uv run mypy src`; commit `feat(bridge): add opt-in AgySdkBackend and <=384MB RSS benchmark gate`.
+- [x] **T3.3 (Slice 3 Gate & Atomic Commit):** Run `NO_PROXY=127.0.0.1,localhost uv run pytest`, `uv run ruff check .`, `uv run mypy src`; commit `feat(bridge): add opt-in AgySdkBackend and <=384MB RSS benchmark gate`.
 
 ---
 
@@ -78,12 +78,12 @@
 - Modify: `pyproject.toml`, `README.md`, `implementationprogress.md`, `lessons.md`, `docs/codebase-map/{GRAPH_REPORT.md,graph.json}`
 **Simplicity Check:** Pure stdlib `agentshield_audit.py` + `verify_phase5.py` reusing `verify_phase4.py` patterns (`NO_PROXY=127.0.0.1,localhost`, `trust_env=False`, zero `torch`, `< 50 ms` p99, `<= 384 MB` live RSS); zero Node/npm scanner deps.
 
-- [ ] **T4.1 (Red-First `AgentShield` & Phase 5 Gate Tests):** Create `tests/test_phase5_verification.py` and confirm failure (`NO_PROXY=127.0.0.1,localhost uv run pytest tests/test_phase5_verification.py`) verifying:
+- [x] **T4.1 (Red-First `AgentShield` & Phase 5 Gate Tests):** Create `tests/test_phase5_verification.py` and confirm failure (`NO_PROXY=127.0.0.1,localhost uv run pytest tests/test_phase5_verification.py`) verifying:
   - `scripts/agentshield_audit.py` detects leaked token patterns in tracked files, `shell=True`/`create_subprocess_shell` AST violations, missing MIT `LICENSE`, non-`1.0.0` version, or harness budget violations.
   - `scripts/verify_phase5.py` CLI parsing (`--live`, `--live-sdk-bench`, `--skip-suite`), `NO_PROXY=127.0.0.1,localhost` + `trust_env=False` loopback checks, `>= 85%` coverage gate, `< 50 ms` fast-path p99, and `<= 384 MB` live RSS ceiling.
-- [ ] **T4.2 (Implement `AgentShield`, `verify_phase5.py`, MIT `LICENSE`, `README.md` & `1.0.0` Bump):**
+- [x] **T4.2 (Implement `AgentShield`, `verify_phase5.py`, MIT `LICENSE`, `README.md` & `1.0.0` Bump):**
   - Implement `scripts/agentshield_audit.py` and `scripts/verify_phase5.py`.
   - Add MIT `LICENSE`, align `README.md` with Phase 1–5 capabilities and CLI commands (`sushi start|status|watchdog|mic-test|batch`), and bump `pyproject.toml` `version = "1.0.0"`.
-- [ ] **T4.3 (Full Gate Verification & Phase 5 Closure):**
+- [x] **T4.3 (Full Gate Verification & Phase 5 Closure):**
   - Run `NO_PROXY=127.0.0.1,localhost uv run python scripts/verify_phase5.py --live`, `uv run python scripts/agentshield_audit.py`, `uv run python scripts/audit_harness_budget.py`, and `uv run python scripts/update_graph.py`.
   - Update `implementationprogress.md` and evidence-gated `lessons.md` (`<= 200` lines), verify clean `git status`, and commit `feat(phase5): add AgentShield audit, verify_phase5 gate, and v1.0.0 release closure`.

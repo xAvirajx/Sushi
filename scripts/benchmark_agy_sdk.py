@@ -158,7 +158,7 @@ def _make_bench_config(tmp_path: Path, **overrides: object) -> SushiConfig:
     (cfg_dir / "USER.md.template").write_text("# USER\nBenchmark", encoding="utf-8")
     defaults: dict[str, object] = {
         "app_secret": "bench-secret",
-        "gemini_api_key": "AIzaSyBenchmarkTestKey12345",
+        "gemini_api_key": "sushi-bench-placeholder-key",
         "data_dir": data_dir,
         "config_dir": cfg_dir,
     }

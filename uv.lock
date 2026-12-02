@@ -1802,7 +1802,7 @@ wheels = [
 
 [[package]]
 name = "sushi"
-version = "0.1.0"
+version = "1.0.0"
 source = { editable = "." }
 dependencies = [
     { name = "comtypes", marker = "sys_platform == 'win32'" },

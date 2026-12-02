@@ -1,7 +1,7 @@
 # Project Sushi (`sushi`) — Implementation Progress
 
-**Current Active Phase:** Phase 4 (`[x]` Complete — Gates 0–6 Passed; Ready for `git push origin main` → Phase 5 Wave 5)
-**Next Action (`NEXT`):** `Push main (git push origin main) -> Phase 5 (Wave 5: Headless Batch Loops, /schedule Hygiene & Optional AgySdkBackend RSS Benchmark)`
+**Current Active Phase:** Phase 5 (`[x]` Gate 4A & Gate 4B Complete — `v1.0.0` Ready for `git push origin main` → Gate 5 ACR / Closure)
+**Next Action (`NEXT`):** `Push main (git push origin main) -> Phase 5 Gate 5 (ACR) & Gate 6 (Closure)`
 
 ---
 
@@ -103,3 +103,11 @@
   - Slice 6 (`343376a`): `scripts/verify_phase4.py` (`--live`, `--live-soak`, `--browser-e2e`, `--skip-suite`) + `tests/test_phase4_verification.py`; final gate passed (`324 passed in 68.25s`, `88.19%` coverage `>= 85%`, `ruff` + `mypy --strict` + `audit_harness_budget.py` clean, `1.046 ms` fast-path p99 `< 50 ms`, accelerated soak `steady_rss=69.72 MB` / `max_wal=3.95 MB` / `max_lag=14.14 ms`, `65.88 MB` live RSS `<= 384 MB`, `agy` `1.5.20`, Realtek mic `44100 Hz`), Graphify map refreshed.
 - [x] Gate 5A/5B (ACR & Hardening, `7c1ef99`, `764b65e`, `2d06c55`) — Enforced WS `Origin`/scheme and POST CSRF checks in `relay/`, remediated Gate 5A security/soak/voice/test findings, and preserved `uvicorn.access` `record.args` tuple in `SecretRedactionFilter`.
 - [x] Gate 6 (Live Verification Handoff & Closure) — Live HP EliteBook 840 G2 hardware verification passed: PWA Red-tier `[Approve]`/`[Deny]` card lifecycle verified, `uv run sushi mic-test` calibrated Realtek mic thresholds (`44100 Hz`), and 72-hour Session 1 soak telemetry tracking ready (`uv run python scripts/soak_runner.py` + `--analyze`); **NEXT:** `Phase 5 (Wave 5: Headless Batch Loops, /schedule Hygiene & Optional AgySdkBackend RSS Benchmark)`.
+
+---
+
+## Phase 5 — Headless Batch Pipeline, Hygiene Cadence, `AgySdkBackend` Gate & `v1.0.0` Polish (`[~]` Gate 4A & Gate 4B Complete)
+- [x] Gate 0–3 (`d5d2627`) — Context Boot, Design Grill, locked `docs/adr/009-headless-batch-pipeline-and-hygiene.md` & ADR-007 Phase 5 addendum, vertical-slice `plan.md` & `tasks.md`.
+- [x] Gate 4A (Slices 1–2, `e889ead`, `b1867b1`, `2ffdc3b`) — Bounded headless batch runner (`src/sushi/bridge/batch.py`, `prompts/batch_manifest.schema.json`, `prompts/batch/default_target.md`, `sushi batch` CLI with 1-target dry-run default), `/schedule` PR-only hygiene templates (`prompts/hygiene/*.md`), `docs/lessons_archive.md`, and `scripts/audit_harness_budget.py` `<= 200`-line `lessons.md` + stale-worktree enforcement.
+- [x] Gate 4B Slice 3 (`11b0209`) — Opt-in `AgySdkBackend` (`src/sushi/bridge/sdk_backend.py`) behind `AntigravityBackend` (`SUSHI_AGY_BACKEND=cli|sdk`, `[project.optional-dependencies] agy-sdk = ["google-antigravity>=0.1.24"]`) with canonical pre-tool path-jail + `SafetyGate` hook and `scripts/benchmark_agy_sdk.py`. Live isolated benchmark of `google-antigravity==0.1.24` measured `+42.95 MB` idle RSS delta on import (`37.33 MB -> 80.27 MB`, `1.95 s` import, `40.8 MiB` wheel) vs. `AgyCliBackend` (`0.00 MB` idle, `37.62 MB` peak), tripping `SDK_RSS_GATE_FAILED` (`> 20 MB` idle delta) and permanently locking `AgyCliBackend` (`SUSHI_AGY_BACKEND=cli`) as default in `docs/adr/007-verification-loop-and-antigravity-bridge.md`.
+- [x] Gate 4B Slice 4 — Stdlib `scripts/agentshield_audit.py`, `scripts/verify_phase5.py` (`--live`, `--live-sdk-bench`, `--skip-suite`, `NO_PROXY`, `trust_env=False`, `>= 85%` cov, `< 50 ms` fast-path, `<= 384 MB` live RSS, 1-target batch dry-run with zero soft-denials), MIT `LICENSE`, `README.md` v1.0.0 alignment, `pyproject.toml` `version = "1.0.0"`, and refreshed Graphify map.

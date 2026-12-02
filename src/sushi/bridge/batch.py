@@ -556,6 +556,10 @@ class BatchRunner:
         self._run_git("worktree", "prune")
         if worktree_path.exists():
             shutil.rmtree(worktree_path, ignore_errors=True)
+        parent_dir = worktree_path.parent
+        if parent_dir.is_dir() and not any(parent_dir.iterdir()):
+            with contextlib.suppress(OSError):
+                parent_dir.rmdir()
 
     def _capture_worktree_diff(self, worktree_path: Path) -> str:
         _, diff_out, _ = self._run_git("diff", "--stat", cwd=worktree_path)
