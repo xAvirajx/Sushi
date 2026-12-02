@@ -421,3 +421,35 @@ async def test_cua_mcp_cross_task_reap_uses_same_owner_task_and_evicts_broken(
         assert bridge2.active_drivers == ("cua-driver",)
     finally:
         mem.close()
+
+
+def test_deferred_tool_discovery_lean_baseline_and_readonly_priority() -> None:
+    """Baseline tool set is lean; discover_tools favors read-only tools & high-signal keywords."""
+    from sushi.body.cua_mcp import discover_tools, get_baseline_tools
+
+    baseline = get_baseline_tools()
+    baseline_names = {t.name for t in baseline}
+    assert len(baseline) <= 8
+    assert {"dom_snapshot", "get_desktop_state", "discover_tools"}.issubset(baseline_names)
+    # Mutating Red/Yellow tools must NOT bloat the baseline prompt schema
+    assert "delete_file" not in baseline_names
+    assert "run_shell" not in baseline_names
+    assert all(t.read_only for t in baseline)
+
+    # Keyword query matching both read-only and mutating file/workspace tools favors read-only first
+    file_matches = discover_tools("workspace file")
+    assert file_matches
+    assert file_matches[0].read_only is True
+    assert file_matches[0].safety_tier == SafetyTier.GREEN
+    assert any(t.name == "delete_file" for t in file_matches)
+
+    # Explicit read-only filter excludes mutating tools completely
+    ro_only = discover_tools("browser", include_mutating=False)
+    assert ro_only
+    assert all(t.read_only for t in ro_only)
+    assert all(t.safety_tier == SafetyTier.GREEN for t in ro_only)
+
+    # High-signal keywords are front-loaded in summary/keywords
+    snap_hits = discover_tools("dom snapshot accessibility")
+    assert snap_hits[0].name == "dom_snapshot"
+    assert snap_hits[0].keywords[0] in {"dom", "snapshot", "accessibility"}

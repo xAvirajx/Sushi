@@ -68,7 +68,9 @@ _TIER0_RED = frozenset(
     }
 )
 
-_TIER1_GREEN = frozenset({"list_tabs", "page_info", "browser_screenshot", "read_dom", "dom_text"})
+_TIER1_GREEN = frozenset(
+    {"list_tabs", "page_info", "browser_screenshot", "read_dom", "dom_text", "dom_snapshot"}
+)
 _TIER1_YELLOW = frozenset({"new_tab", "goto_url", "scroll", "click_at_xy", "type_text"})
 _TIER1_RED = frozenset(
     {"submit", "checkout", "pay", "send", "post", "delete", "file_upload", "file_download_exec"}

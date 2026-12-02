@@ -11,6 +11,7 @@ import tempfile
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Any, Protocol
 from urllib.parse import urlparse
 
@@ -35,6 +36,10 @@ logger = logging.getLogger(__name__)
 
 BOUNDED_HEADLESS_ESTIMATE_MB = 220.0
 DEFAULT_AMBER_COUNTDOWN_S = 3.0
+MAX_INLINE_DOM_EXCERPT_CHARS = 1200
+MAX_SNAPSHOT_DUMP_BYTES = 512 * 1024
+MAX_INTERACTIVE_ELEMENTS = 25
+MAX_RETAINED_SNAPSHOT_FILES = 8
 _BROWSER_EXECUTABLES: tuple[str, ...] = ("msedge", "chrome", "chromium", "google-chrome")
 
 
@@ -104,6 +109,9 @@ class BrowserHarness:
         self._ws: CdpWebSocketProtocol | None = None
         self._spawned_pid: int | None = None
         self._temp_profile_dir: tempfile.TemporaryDirectory[str] | None = None
+        self._snapshot_dir: tempfile.TemporaryDirectory[str] | None = None
+        self._snapshot_files: list[Path] = []
+        self._snapshot_seq = 0
         self._last_used_at: float | None = None
         self._msg_id = 0
         self._lock = asyncio.Lock()
@@ -321,8 +329,43 @@ class BrowserHarness:
 
         return await self._run_gated("page_info", {}, _exec, session_id=session_id)
 
+    def _write_snapshot_artifact(self, payload: dict[str, Any]) -> tuple[Path, int, bool]:
+        if self._snapshot_dir is None:
+            self._snapshot_dir = tempfile.TemporaryDirectory(
+                prefix="sushi_snap_", ignore_cleanup_errors=True
+            )
+        self._snapshot_seq += 1
+        snap_path = Path(self._snapshot_dir.name) / f"snapshot_{self._snapshot_seq}.json"
+        raw_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        truncated = False
+        if len(raw_bytes) > MAX_SNAPSHOT_DUMP_BYTES:
+            truncated = True
+            bounded_payload = dict(payload)
+            raw_text = str(bounded_payload.get("text", ""))
+            # Shrink text so serialized JSON fits within MAX_SNAPSHOT_DUMP_BYTES
+            keep_chars = max(256, MAX_SNAPSHOT_DUMP_BYTES // 2)
+            bounded_payload["text"] = raw_text[:keep_chars]
+            bounded_payload["truncated"] = True
+            raw_bytes = json.dumps(bounded_payload, ensure_ascii=False).encode("utf-8")[
+                :MAX_SNAPSHOT_DUMP_BYTES
+            ]
+        snap_path.write_bytes(raw_bytes)
+        self._snapshot_files.append(snap_path)
+        while len(self._snapshot_files) > MAX_RETAINED_SNAPSHOT_FILES:
+            stale = self._snapshot_files.pop(0)
+            stale.unlink(missing_ok=True)
+        return snap_path, len(raw_bytes), truncated
+
+    def cleanup_snapshots(self) -> None:
+        """Delete temporary file-backed DOM snapshot artifacts."""
+        self._snapshot_files.clear()
+        snap_dir = self._snapshot_dir
+        self._snapshot_dir = None
+        if snap_dir is not None:
+            snap_dir.cleanup()
+
     async def dom_text(self, *, session_id: str = "default") -> ExecutionResult:
-        """Read visible page text via `Runtime.evaluate` (Green)."""
+        """Read bounded visible page text via `Runtime.evaluate`, spilling large text to temp."""
 
         async def _exec() -> Any:
             res = await self._cdp_call(
@@ -332,9 +375,84 @@ class BrowserHarness:
                     "returnByValue": True,
                 },
             )
-            return res.get("result", {}).get("value", res)
+            val = res.get("result", {}).get("value", res)
+            text_val = val if isinstance(val, str) else json.dumps(val, ensure_ascii=False)
+            if len(text_val) <= MAX_INLINE_DOM_EXCERPT_CHARS:
+                return val
+            snap_path, full_bytes, _ = self._write_snapshot_artifact({"text": text_val})
+            return {
+                "excerpt": text_val[:MAX_INLINE_DOM_EXCERPT_CHARS],
+                "snapshot_path": str(snap_path),
+                "full_bytes": full_bytes,
+                "truncated": True,
+            }
 
         return await self._run_gated("dom_text", {}, _exec, session_id=session_id)
+
+    async def dom_snapshot(self, *, session_id: str = "default") -> ExecutionResult:
+        """Capture DOM/interactive tree to a bounded temp file and return a compact summary."""
+
+        async def _exec() -> dict[str, Any]:
+            expr = (
+                "(() => {"
+                "const els = Array.from(document.querySelectorAll("
+                "'a,button,input,select,textarea,[role=\"button\"]')).slice(0, 50).map(el => ({"
+                "tag: el.tagName.toLowerCase(),"
+                "text: (el.innerText || el.value || el.getAttribute('aria-label') || '')"
+                ".trim().slice(0, 80),"
+                "id: el.id || '',"
+                "name: el.getAttribute('name') || '',"
+                "href: el.getAttribute('href') || ''"
+                "}));"
+                "return {"
+                "title: document.title || '',"
+                "url: location.href || '',"
+                "text: document.body ? document.body.innerText : '',"
+                "interactive: els"
+                "};"
+                "})()"
+            )
+            res = await self._cdp_call(
+                "Runtime.evaluate",
+                {"expression": expr, "returnByValue": True},
+            )
+            val = res.get("result", {}).get("value", res)
+            if isinstance(val, dict):
+                title = str(val.get("title", ""))
+                url = str(val.get("url", ""))
+                full_text = str(val.get("text", ""))
+                raw_interactive = val.get("interactive", [])
+                interactive = (
+                    list(raw_interactive)[:MAX_INTERACTIVE_ELEMENTS]
+                    if isinstance(raw_interactive, list)
+                    else []
+                )
+            else:
+                title = ""
+                url = ""
+                full_text = str(val)
+                interactive = []
+
+            snap_path, full_bytes, truncated = self._write_snapshot_artifact(
+                {
+                    "url": url,
+                    "title": title,
+                    "interactive": interactive,
+                    "text": full_text,
+                }
+            )
+            excerpt = full_text[:MAX_INLINE_DOM_EXCERPT_CHARS]
+            return {
+                "url": url,
+                "title": title,
+                "interactive_elements": interactive,
+                "excerpt": excerpt,
+                "snapshot_path": str(snap_path),
+                "full_bytes": full_bytes,
+                "truncated": truncated or len(full_text) > MAX_INLINE_DOM_EXCERPT_CHARS,
+            }
+
+        return await self._run_gated("dom_snapshot", {}, _exec, session_id=session_id)
 
     async def browser_screenshot(self, *, session_id: str = "default") -> ExecutionResult:
         """Capture base64 PNG screenshot via `Page.captureScreenshot` (Green)."""
@@ -472,6 +590,7 @@ class BrowserHarness:
                 self._kill_fn(pid)
             if profile_dir is not None:
                 profile_dir.cleanup()
+            self.cleanup_snapshots()
 
     async def reap_idle(self, *, force: bool = False) -> bool:
         """Close CDP session and kill bounded child when idle >= `SUSHI_BRIDGE_IDLE_TTL_S`."""

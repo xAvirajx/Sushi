@@ -5,8 +5,9 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import re
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
@@ -22,6 +23,7 @@ from sushi.body.safety import (
     ExecutionRequest,
     ExecutionResult,
     SafetyGate,
+    SafetyTier,
 )
 from sushi.core.config import SushiConfig
 
@@ -30,6 +32,301 @@ logger = logging.getLogger(__name__)
 DEFAULT_AMBER_COUNTDOWN_S = 3.0
 PRIMARY_DRIVER = "windows-mcp"
 FALLBACK_DRIVER = "cua-driver"
+_QUERY_TOKEN_RE = re.compile(r"[a-z0-9_]+")
+
+
+@dataclass(frozen=True, slots=True)
+class ToolSchema:
+    """Compact tool metadata with front-loaded keywords and safety/read-only tier."""
+
+    name: str
+    tier_level: int
+    safety_tier: SafetyTier
+    read_only: bool
+    keywords: tuple[str, ...]
+    summary: str
+    parameters: dict[str, str] = field(default_factory=dict)
+    baseline: bool = False
+
+
+_BUILTIN_TOOL_SCHEMAS: tuple[ToolSchema, ...] = (
+    # --- Lean Baseline (Read-Only Core) ---
+    ToolSchema(
+        name="time",
+        tier_level=0,
+        safety_tier=SafetyTier.GREEN,
+        read_only=True,
+        keywords=("time", "clock", "local"),
+        summary="time, clock: read current local system time.",
+        baseline=True,
+    ),
+    ToolSchema(
+        name="system_status",
+        tier_level=0,
+        safety_tier=SafetyTier.GREEN,
+        read_only=True,
+        keywords=("system", "cpu", "ram", "memory", "status"),
+        summary="system, cpu, ram: read CPU and memory usage.",
+        baseline=True,
+    ),
+    ToolSchema(
+        name="page_info",
+        tier_level=1,
+        safety_tier=SafetyTier.GREEN,
+        read_only=True,
+        keywords=("browser", "page", "url", "title", "tab"),
+        summary="browser, page, url: read active tab title and URL.",
+        baseline=True,
+    ),
+    ToolSchema(
+        name="dom_snapshot",
+        tier_level=1,
+        safety_tier=SafetyTier.GREEN,
+        read_only=True,
+        keywords=("dom", "snapshot", "accessibility", "browser", "elements", "page"),
+        summary="dom, snapshot, accessibility: capture file-backed page dump + compact summary.",
+        baseline=True,
+    ),
+    ToolSchema(
+        name="get_desktop_state",
+        tier_level=2,
+        safety_tier=SafetyTier.GREEN,
+        read_only=True,
+        keywords=("desktop", "uia", "windows", "accessibility", "state"),
+        summary="desktop, uia, state: inspect visible Windows desktop UIA tree.",
+        baseline=True,
+    ),
+    ToolSchema(
+        name="discover_tools",
+        tier_level=0,
+        safety_tier=SafetyTier.GREEN,
+        read_only=True,
+        keywords=("discover", "tools", "search", "schema", "capabilities"),
+        summary="discover, tools, schema: search deferred body/MCP tools by keyword.",
+        parameters={"query": "keyword query", "include_mutating": "optional bool"},
+        baseline=True,
+    ),
+    # --- Deferred Read-Only Tools (Favored in Discovery) ---
+    ToolSchema(
+        name="list_tabs",
+        tier_level=1,
+        safety_tier=SafetyTier.GREEN,
+        read_only=True,
+        keywords=("browser", "tabs", "cdp", "list"),
+        summary="browser, tabs: list open CDP page targets.",
+    ),
+    ToolSchema(
+        name="browser_screenshot",
+        tier_level=1,
+        safety_tier=SafetyTier.GREEN,
+        read_only=True,
+        keywords=("browser", "screenshot", "capture", "png"),
+        summary="browser, screenshot: capture PNG screenshot of active CDP tab.",
+    ),
+    ToolSchema(
+        name="list_windows",
+        tier_level=0,
+        safety_tier=SafetyTier.GREEN,
+        read_only=True,
+        keywords=("windows", "desktop", "list", "titles"),
+        summary="windows, list: enumerate visible desktop window titles.",
+    ),
+    ToolSchema(
+        name="read_clipboard",
+        tier_level=0,
+        safety_tier=SafetyTier.GREEN,
+        read_only=True,
+        keywords=("clipboard", "read", "paste", "text"),
+        summary="clipboard, read: inspect current clipboard UTF-16 text.",
+    ),
+    ToolSchema(
+        name="list_workspace",
+        tier_level=0,
+        safety_tier=SafetyTier.GREEN,
+        read_only=True,
+        keywords=("workspace", "file", "list", "directory"),
+        summary="workspace, file, list: inspect files inside jailed workspace directory.",
+    ),
+    ToolSchema(
+        name="read_workspace_file",
+        tier_level=0,
+        safety_tier=SafetyTier.GREEN,
+        read_only=True,
+        keywords=("workspace", "file", "read", "inspect"),
+        summary="workspace, file, read: read a workspace-jailed file.",
+        parameters={"path": "workspace-relative file path"},
+    ),
+    ToolSchema(
+        name="get_volume",
+        tier_level=0,
+        safety_tier=SafetyTier.GREEN,
+        read_only=True,
+        keywords=("volume", "audio", "speaker", "status"),
+        summary="volume, audio: read current master volume percentage.",
+    ),
+    ToolSchema(
+        name="vision_inspect",
+        tier_level=3,
+        safety_tier=SafetyTier.GREEN,
+        read_only=True,
+        keywords=("vision", "screenshot", "ocr", "inspect"),
+        summary="vision, inspect: cloud Gemini Vision read-only screenshot analysis.",
+    ),
+    # --- Deferred Mutating Tools (Yellow / Red Gated) ---
+    ToolSchema(
+        name="goto_url",
+        tier_level=1,
+        safety_tier=SafetyTier.YELLOW,
+        read_only=False,
+        keywords=("browser", "navigate", "url", "open"),
+        summary="browser, navigate: open an http(s) URL in active CDP tab.",
+        parameters={"url": "http or https URL"},
+    ),
+    ToolSchema(
+        name="click_at_xy",
+        tier_level=1,
+        safety_tier=SafetyTier.YELLOW,
+        read_only=False,
+        keywords=("browser", "click", "mouse", "element"),
+        summary="browser, click: click viewport coordinates in active tab.",
+        parameters={"x": "int", "y": "int", "label": "optional element label"},
+    ),
+    ToolSchema(
+        name="type_text",
+        tier_level=1,
+        safety_tier=SafetyTier.YELLOW,
+        read_only=False,
+        keywords=("browser", "type", "input", "text"),
+        summary="browser, type: insert text into focused browser element.",
+        parameters={"text": "input text", "selector": "optional selector"},
+    ),
+    ToolSchema(
+        name="click",
+        tier_level=2,
+        safety_tier=SafetyTier.YELLOW,
+        read_only=False,
+        keywords=("desktop", "click", "uia", "button"),
+        summary="desktop, click, uia: click a desktop control or coordinate.",
+        parameters={"label": "control label", "x": "optional int", "y": "optional int"},
+    ),
+    ToolSchema(
+        name="type",
+        tier_level=2,
+        safety_tier=SafetyTier.YELLOW,
+        read_only=False,
+        keywords=("desktop", "type", "keyboard", "uia"),
+        summary="desktop, type: enter text into a desktop control.",
+        parameters={"text": "text", "target": "optional control name"},
+    ),
+    ToolSchema(
+        name="scroll",
+        tier_level=2,
+        safety_tier=SafetyTier.YELLOW,
+        read_only=False,
+        keywords=("desktop", "scroll", "uia"),
+        summary="desktop, scroll: scroll active desktop control.",
+        parameters={"direction": "up or down", "amount": "scroll steps"},
+    ),
+    ToolSchema(
+        name="hotkey",
+        tier_level=2,
+        safety_tier=SafetyTier.YELLOW,
+        read_only=False,
+        keywords=("desktop", "hotkey", "shortcut", "keyboard"),
+        summary="desktop, hotkey: send desktop key chord.",
+        parameters={"keys": "chord like ctrl+c"},
+    ),
+    ToolSchema(
+        name="create_workspace_item",
+        tier_level=0,
+        safety_tier=SafetyTier.YELLOW,
+        read_only=False,
+        keywords=("workspace", "file", "create", "folder"),
+        summary="workspace, file, create: create non-overwriting file or folder.",
+        parameters={"name": "item name", "kind": "file or folder"},
+    ),
+    ToolSchema(
+        name="delete_file",
+        tier_level=0,
+        safety_tier=SafetyTier.RED,
+        read_only=False,
+        keywords=("workspace", "file", "delete", "remove"),
+        summary="workspace, file, delete: Red-approved regular file deletion.",
+        parameters={"path": "workspace-relative file path"},
+    ),
+    ToolSchema(
+        name="run_shell",
+        tier_level=0,
+        safety_tier=SafetyTier.RED,
+        read_only=False,
+        keywords=("shell", "powershell", "cmd", "command"),
+        summary="shell, command: Red-approved shell execution in workspace.",
+        parameters={"engine": "powershell|cmd|shell", "command": "command text"},
+    ),
+    ToolSchema(
+        name="submit",
+        tier_level=1,
+        safety_tier=SafetyTier.RED,
+        read_only=False,
+        keywords=("browser", "submit", "form", "checkout"),
+        summary="browser, submit: Red-approved browser form submission.",
+        parameters={"selector": "form CSS selector"},
+    ),
+)
+
+
+def get_baseline_tools() -> tuple[ToolSchema, ...]:
+    """Return the lean baseline read-only tool schemas for prompt prefix inclusion."""
+    return tuple(t for t in _BUILTIN_TOOL_SCHEMAS if t.baseline)
+
+
+def discover_tools(
+    query: str = "",
+    *,
+    limit: int = 8,
+    include_mutating: bool = True,
+    extra_tools: Sequence[ToolSchema] = (),
+) -> list[ToolSchema]:
+    """Search deferred tool schemas by keyword, favoring read-only tools by default."""
+    if limit <= 0:
+        return []
+    tokens = _QUERY_TOKEN_RE.findall(query.lower())
+    catalog = [*_BUILTIN_TOOL_SCHEMAS, *extra_tools]
+    candidates = [t for t in catalog if include_mutating or t.read_only]
+
+    scored: list[tuple[int, int, str, ToolSchema]] = []
+    for tool in candidates:
+        name_low = tool.name.lower()
+        kw_list = [k.lower() for k in tool.keywords]
+        summary_low = tool.summary.lower()
+
+        match_score = 0
+        if tokens:
+            for tok in tokens:
+                if tok == name_low or tok in name_low:
+                    match_score += 20
+                if kw_list and kw_list[0] == tok:
+                    match_score += 18
+                elif any(tok == kw or tok in kw for kw in kw_list):
+                    match_score += 12
+                if tok in summary_low:
+                    match_score += 5
+            if match_score == 0:
+                continue
+
+        readonly_bonus = 100 if tool.read_only else 0
+        tier_bonus = (
+            30
+            if tool.safety_tier == SafetyTier.GREEN
+            else 10
+            if tool.safety_tier == SafetyTier.YELLOW
+            else 0
+        )
+        total_score = match_score * 10 + readonly_bonus + tier_bonus
+        scored.append((-total_score, tool.tier_level, tool.name, tool))
+
+    scored.sort(key=lambda item: (item[0], item[1], item[2]))
+    return [item[3] for item in scored[:limit]]
 
 
 class BridgeUnavailableError(RuntimeError):
@@ -205,6 +502,22 @@ class CuaMcpBridge:
     def active_drivers(self) -> tuple[str, ...]:
         """Return currently spawned Tier 2 driver names."""
         return tuple(self._bridges.keys())
+
+    def discover_tools(
+        self,
+        query: str = "",
+        *,
+        limit: int = 8,
+        include_mutating: bool = True,
+        extra_tools: Sequence[ToolSchema] = (),
+    ) -> list[ToolSchema]:
+        """Keyword-search deferred tools without spawning MCP subprocesses."""
+        return discover_tools(
+            query,
+            limit=limit,
+            include_mutating=include_mutating,
+            extra_tools=extra_tools,
+        )
 
     def _assert_interactive_session(self) -> None:
         try:

@@ -482,3 +482,73 @@ async def test_browser_harness_dead_ws_recovery_timeout_and_loopback_validation(
         assert killed == [99991]
     finally:
         mem.close()
+
+
+async def test_browser_harness_file_backed_dom_snapshot_and_cleanup(tmp_path: Path) -> None:
+    """Large DOM snapshots spill to a bounded temp file, return a compact summary, and clean up."""
+    from sushi.body.browser_harness import MAX_INLINE_DOM_EXCERPT_CHARS, BrowserHarness
+
+    mem = _make_memory(tmp_path)
+    try:
+        gate = SafetyGate(mem)
+        cfg = SushiConfig(data_dir=tmp_path / "data", config_dir=tmp_path / "config")
+
+        huge_text = "Header Banner\n" + ("Very long accessibility tree node text. " * 6000)
+        interactive = [
+            {"tag": "button", "text": f"Action {i}", "id": f"btn-{i}"} for i in range(40)
+        ]
+
+        class _HugeDomWs(_FakeCdpWebSocket):
+            async def recv(self) -> str:
+                last = self.sent[-1]
+                if last["method"] == "Runtime.evaluate":
+                    return json.dumps(
+                        {
+                            "id": last["id"],
+                            "result": {
+                                "result": {
+                                    "value": {
+                                        "title": "Massive App",
+                                        "url": "https://app.example.com/dashboard",
+                                        "text": huge_text,
+                                        "interactive": interactive,
+                                    }
+                                }
+                            },
+                        }
+                    )
+                return await super().recv()
+
+        ws = _HugeDomWs()
+        harness = BrowserHarness(
+            config=cfg,
+            safety_gate=gate,
+            http_client_factory=lambda: httpx.AsyncClient(
+                transport=_mock_cdp_transport(reachable=True)
+            ),
+            ws_factory=lambda _url: asyncio.sleep(0, result=ws),
+            amber_countdown_s=0.0,
+        )
+
+        snap_path: Path | None = None
+        async with harness.bounded_session():
+            res = await harness.dom_snapshot()
+            assert res.ok is True
+            assert res.safety_tier == SafetyTier.GREEN
+            out = res.output
+            assert out["url"] == "https://app.example.com/dashboard"
+            assert out["title"] == "Massive App"
+            assert len(out["excerpt"]) <= MAX_INLINE_DOM_EXCERPT_CHARS
+            assert 1 <= len(out["interactive_elements"]) <= 25
+            assert out["full_bytes"] > 10_000
+            snap_path = Path(out["snapshot_path"])
+            assert snap_path.is_file()
+            dumped = json.loads(snap_path.read_text(encoding="utf-8"))
+            assert dumped["title"] == "Massive App"
+            assert len(dumped["text"]) > MAX_INLINE_DOM_EXCERPT_CHARS
+
+        # Bounded session exit must clean up temp snapshot artifacts
+        assert snap_path is not None
+        assert not snap_path.exists()
+    finally:
+        mem.close()
