@@ -82,6 +82,62 @@ class _FakeProcess:
         self.returncode = -9
 
 
+class _StreamReaderFake:
+    def __init__(self, chunks: list[bytes], *, hang_forever: bool = False) -> None:
+        self._chunks = list(chunks)
+        self._idx = 0
+        self._hang = hang_forever
+        self.cancelled = False
+
+    async def read(self, _n: int = 65536) -> bytes:
+        if self._idx >= len(self._chunks):
+            if self._hang:
+                try:
+                    await asyncio.sleep(30.0)
+                except asyncio.CancelledError:
+                    self.cancelled = True
+                    raise
+            return b""
+        chunk = self._chunks[self._idx]
+        self._idx += 1
+        return chunk
+
+
+class _StreamProcess:
+    def __init__(
+        self,
+        stdout_chunks: list[bytes] | _StreamReaderFake,
+        stderr_chunks: list[bytes] | _StreamReaderFake | None = None,
+        *,
+        pid: int = 8899,
+        returncode: int | None = None,
+        stdin: Any = None,
+    ) -> None:
+        self.pid = pid
+        self.returncode: int | None = returncode
+        self.stdout = (
+            stdout_chunks
+            if isinstance(stdout_chunks, _StreamReaderFake)
+            else _StreamReaderFake(stdout_chunks)
+        )
+        self.stderr = (
+            stderr_chunks
+            if isinstance(stderr_chunks, _StreamReaderFake)
+            else _StreamReaderFake(stderr_chunks or [])
+        )
+        self.stdin = stdin
+        self.killed = False
+
+    async def wait(self) -> int:
+        if self.returncode is None:
+            self.returncode = -9 if self.killed else 0
+        return self.returncode
+
+    def kill(self) -> None:
+        self.killed = True
+        self.returncode = -9
+
+
 async def test_agy_cli_backend_executes_stream_json_with_shell_false_and_no_bypass(
     tmp_path: Path,
 ) -> None:
@@ -562,39 +618,6 @@ async def test_agy_stream_oom_cap_large_ndjson_line_and_lifespan_cleanup(
     workspace.mkdir()
     cfg = _make_config(tmp_path)
 
-    class _StreamReaderFake:
-        def __init__(self, chunks: list[bytes]) -> None:
-            self._chunks = list(chunks)
-            self._idx = 0
-
-        async def read(self, _n: int = 65536) -> bytes:
-            if self._idx >= len(self._chunks):
-                return b""
-            chunk = self._chunks[self._idx]
-            self._idx += 1
-            return chunk
-
-    class _StreamProcess:
-        def __init__(
-            self,
-            stdout_chunks: list[bytes],
-            stderr_chunks: list[bytes] | None = None,
-        ) -> None:
-            self.pid = 8899
-            self.returncode: int | None = None
-            self.stdout = _StreamReaderFake(stdout_chunks)
-            self.stderr = _StreamReaderFake(stderr_chunks or [])
-            self.killed = False
-
-        async def wait(self) -> int:
-            if self.returncode is None:
-                self.returncode = -9 if self.killed else 0
-            return self.returncode
-
-        def kill(self) -> None:
-            self.killed = True
-            self.returncode = -9
-
     # 1. >64KiB single JSON line parses cleanly without StreamReader LimitOverrunError
     big_payload = json.dumps({"type": "result", "summary": "x" * 90_000}).encode("utf-8") + b"\n"
 
@@ -875,36 +898,11 @@ async def test_agy_cli_backend_detects_headless_soft_denial_on_exit_zero(
     # Case A: Denial notice in stderr AFTER 2000-byte excerpt cap, exit code 0
     long_stderr = ("INFO startup warning\n" * 150) + "Permission denied: tool write_file blocked\n"
 
-    class _StreamReaderFake:
-        def __init__(self, chunks: list[bytes]) -> None:
-            self._chunks = list(chunks)
-            self._idx = 0
-
-        async def read(self, _n: int = 65536) -> bytes:
-            if self._idx >= len(self._chunks):
-                return b""
-            c = self._chunks[self._idx]
-            self._idx += 1
-            return c
-
-    class _StreamProc:
-        def __init__(self, out: bytes, err: bytes) -> None:
-            self.pid = 5151
-            self.returncode: int | None = None
-            self.stdout = _StreamReaderFake([out])
-            self.stderr = _StreamReaderFake([err])
-
-        async def wait(self) -> int:
-            self.returncode = 0
-            return 0
-
-        def kill(self) -> None:
-            self.returncode = -9
-
-    async def stderr_denial_exec(*_cmd: str, **_kw: Any) -> _StreamProc:
-        return _StreamProc(
-            b'{"type":"result","summary":"Could not modify file."}\n',
-            long_stderr.encode("utf-8"),
+    async def stderr_denial_exec(*_cmd: str, **_kw: Any) -> _StreamProcess:
+        return _StreamProcess(
+            [b'{"type":"result","summary":"Could not modify file."}\n'],
+            [long_stderr.encode("utf-8")],
+            pid=5151,
         )
 
     backend = AgyCliBackend(
@@ -1141,48 +1139,13 @@ async def test_agy_stream_bounds_summary_events_and_cancels_sibling_pump_on_over
     workspace.mkdir()
     cfg = _make_config(tmp_path)
 
-    class _StreamReaderFake:
-        def __init__(self, chunks: list[bytes], *, hang_forever: bool = False) -> None:
-            self._chunks = list(chunks)
-            self._idx = 0
-            self._hang = hang_forever
-            self.cancelled = False
-
-        async def read(self, _n: int = 65536) -> bytes:
-            if self._idx >= len(self._chunks):
-                if self._hang:
-                    try:
-                        await asyncio.sleep(30.0)
-                    except asyncio.CancelledError:
-                        self.cancelled = True
-                        raise
-                return b""
-            c = self._chunks[self._idx]
-            self._idx += 1
-            return c
-
-    class _StreamProc:
-        def __init__(self, out_reader: _StreamReaderFake, err_reader: _StreamReaderFake) -> None:
-            self.pid = 7979
-            self.returncode: int | None = None
-            self.stdout = out_reader
-            self.stderr = err_reader
-
-        async def wait(self) -> int:
-            if self.returncode is None:
-                self.returncode = 0
-            return self.returncode
-
-        def kill(self) -> None:
-            self.returncode = -9
-
     # 1. 2 MiB JSON summary under 4 MiB wire cap must be bounded on DelegationResult/BackendResult
     huge_json = json.dumps({"type": "result", "summary": "Z" * 2_000_000}).encode("utf-8") + b"\n"
     out_r = _StreamReaderFake([huge_json[i : i + 65536] for i in range(0, len(huge_json), 65536)])
     err_r = _StreamReaderFake([])
 
-    async def big_exec(*_c: str, **_kw: Any) -> _StreamProc:
-        return _StreamProc(out_r, err_r)
+    async def big_exec(*_c: str, **_kw: Any) -> _StreamProcess:
+        return _StreamProcess(out_r, err_r, pid=7979)
 
     backend = AgyCliBackend(
         config=cfg,
@@ -1202,8 +1165,8 @@ async def test_agy_stream_bounds_summary_events_and_cancels_sibling_pump_on_over
     flood_chunks = [b"A" * 524_288 for _ in range(10)]
     hang_err = _StreamReaderFake([], hang_forever=True)
 
-    async def overflow_exec(*_c: str, **_kw: Any) -> _StreamProc:
-        return _StreamProc(_StreamReaderFake(flood_chunks), hang_err)
+    async def overflow_exec(*_c: str, **_kw: Any) -> _StreamProcess:
+        return _StreamProcess(_StreamReaderFake(flood_chunks), hang_err, pid=7979)
 
     backend_overflow = AgyCliBackend(
         config=cfg,
@@ -1614,34 +1577,10 @@ async def test_agy_cli_backend_plain_stdout_denial_usage_metadata_and_wedged_std
     cfg = _make_config(tmp_path)
 
     # 1. Plain-text stdout soft-denial on exit_code=0 (streamed and non-streamed)
-    class _StreamReaderFake:
-        def __init__(self, chunks: list[bytes]) -> None:
-            self._chunks = list(chunks)
-            self._idx = 0
-
-        async def read(self, _n: int = 65536) -> bytes:
-            if self._idx >= len(self._chunks):
-                return b""
-            c = self._chunks[self._idx]
-            self._idx += 1
-            return c
-
-    class _StreamProc:
-        def __init__(self, out: bytes, err: bytes = b"") -> None:
-            self.pid = 3131
-            self.returncode: int | None = None
-            self.stdout = _StreamReaderFake([out])
-            self.stderr = _StreamReaderFake([err])
-
-        async def wait(self) -> int:
-            self.returncode = 0
-            return 0
-
-        def kill(self) -> None:
-            self.returncode = -9
-
-    async def plain_denial_exec(*_c: str, **_kw: Any) -> _StreamProc:
-        return _StreamProc(b"Permission denied: tool edit_file blocked\n")
+    async def plain_denial_exec(*_c: str, **_kw: Any) -> _StreamProcess:
+        return _StreamProcess(
+            [b"Permission denied: tool edit_file blocked\n"], pid=3131
+        )
 
     denial_backend = AgyCliBackend(
         config=cfg,
@@ -1726,17 +1665,8 @@ async def test_agy_cli_backend_plain_stdout_denial_usage_metadata_and_wedged_std
         def close(self) -> None:
             return None
 
-    class _WedgedProc(_StreamProc):
-        def __init__(self) -> None:
-            super().__init__(b"")
-            self.pid = 4545
-            self.stdin = _WedgedStdin()
-
-        async def wait(self) -> int:
-            return -9 if self.returncode == -9 else 0
-
-    async def wedged_exec(*_c: str, **_kw: Any) -> _WedgedProc:
-        return _WedgedProc()
+    async def wedged_exec(*_c: str, **_kw: Any) -> _StreamProcess:
+        return _StreamProcess([], pid=4545, stdin=_WedgedStdin())
 
     wedged_backend = AgyCliBackend(
         config=cfg,
@@ -1767,13 +1697,6 @@ async def test_agy_cli_backend_handles_stdin_oserror_on_early_exit_and_oversized
     workspace.mkdir()
     cfg = _make_config(tmp_path)
 
-    class _StreamReaderFake:
-        def __init__(self, chunks: list[bytes]) -> None:
-            self._chunks = list(chunks)
-
-        async def read(self, _n: int = 65536) -> bytes:
-            return self._chunks.pop(0) if self._chunks else b""
-
     closed = False
 
     class _BrokenPipeStdin:
@@ -1787,22 +1710,14 @@ async def test_agy_cli_backend_handles_stdin_oserror_on_early_exit_and_oversized
             nonlocal closed
             closed = True
 
-    class _EarlyExitProc:
-        def __init__(self) -> None:
-            self.pid = 4646
-            self.returncode: int | None = 0
-            self.stdin = _BrokenPipeStdin()
-            self.stdout = _StreamReaderFake([])
-            self.stderr = _StreamReaderFake([b"Error: permission denied for tool\n"])
-
-        async def wait(self) -> int:
-            return 0
-
-        def kill(self) -> None:
-            self.returncode = -9
-
-    async def pipe_oserr_exec(*_c: str, **_kw: Any) -> _EarlyExitProc:
-        return _EarlyExitProc()
+    async def pipe_oserr_exec(*_c: str, **_kw: Any) -> _StreamProcess:
+        return _StreamProcess(
+            [],
+            [b"Error: permission denied for tool\n"],
+            pid=4646,
+            returncode=0,
+            stdin=_BrokenPipeStdin(),
+        )
 
     pipe_backend = AgyCliBackend(
         config=cfg,
@@ -1875,4 +1790,142 @@ async def test_agy_cli_backend_handles_stdin_oserror_on_early_exit_and_oversized
     assert res_retry.error_code == "VERIFICATION_CIRCUIT_OPEN"
     assert observed_formats[0] == "json"
     assert "stream-json" in observed_formats[1:]
+
+
+async def test_agy_cli_backend_preflight_cancel_kills_proc_and_nested_tool_result_denials(
+    tmp_path: Path,
+) -> None:
+    """F-04/F-06/F-14: Preflight cancel kills tree; nested tool_result denials fail."""
+    workspace = tmp_path / "repo"
+    workspace.mkdir()
+    cfg = _make_config(tmp_path)
+
+    # 1. Cancellation during agy --version preflight MUST kill proc tree (F-04)
+    preflight_entered = asyncio.Event()
+    killed_preflight: list[int] = []
+
+    class _HangVersionProc(_FakeProcess):
+        async def communicate(self) -> tuple[bytes, bytes]:
+            preflight_entered.set()
+            await asyncio.sleep(5.0)
+            return (b"", b"")
+
+    async def hang_version_exec(*_c: str, **_kw: Any) -> _HangVersionProc:
+        return _HangVersionProc(pid=6161)
+
+    backend_v = AgyCliBackend(
+        config=cfg,
+        which_fn=lambda _n: "/usr/bin/agy",
+        version_exec=hang_version_exec,
+        rss_fn=lambda _pid: 100.0,
+        kill_fn=lambda pid: killed_preflight.append(pid) or True,
+    )
+    t = asyncio.create_task(
+        backend_v.execute(
+            DelegationRequest(prompt="Plan", workspace_root=workspace),
+            resolved_root=workspace.resolve(),
+            timeout_s=5.0,
+        )
+    )
+    await asyncio.wait_for(preflight_entered.wait(), timeout=2.0)
+    t.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await t
+    assert 6161 in killed_preflight
+    assert len(backend_v._active_procs) == 0
+
+    # 2. Nested tool_result denial & JSON result.error without is_error=true (F-06)
+    nested_stream = (
+        json.dumps(
+            {
+                "type": "user",
+                "message": {
+                    "content": [
+                        {
+                            "type": "tool_result",
+                            "is_error": True,
+                            "content": "Permission denied: blocked by sandbox",
+                        }
+                    ]
+                },
+            }
+        ).encode("utf-8")
+        + b"\n"
+    )
+
+    async def nested_exec(*_c: str, **_kw: Any) -> _FakeProcess:
+        return _FakeProcess(returncode=0, stdout=nested_stream)
+
+    b_nested = AgyCliBackend(
+        config=cfg,
+        which_fn=lambda _n: "/usr/bin/agy",
+        subprocess_exec=nested_exec,
+        rss_fn=lambda _pid: 100.0,
+    )
+    res_nested = await b_nested.execute(
+        DelegationRequest(prompt="Edit", workspace_root=workspace, output_format="stream-json"),
+        resolved_root=workspace.resolve(),
+        timeout_s=5.0,
+    )
+    assert res_nested.ok is False
+    assert res_nested.error_code == "BRIDGE_SOFT_DENIAL"
+
+    json_err = json.dumps(
+        {
+            "type": "result",
+            "subtype": "error_during_execution",
+            "error": "Tool write_file requires user approval",
+        }
+    ).encode("utf-8")
+
+    async def json_err_exec(*_c: str, **_kw: Any) -> _FakeProcess:
+        return _FakeProcess(returncode=0, stdout=json_err)
+
+    b_json = AgyCliBackend(
+        config=cfg,
+        which_fn=lambda _n: "/usr/bin/agy",
+        subprocess_exec=json_err_exec,
+        rss_fn=lambda _pid: 100.0,
+    )
+    res_json = await b_json.execute(
+        DelegationRequest(prompt="Edit", workspace_root=workspace, output_format="json"),
+        resolved_root=workspace.resolve(),
+        timeout_s=5.0,
+    )
+    assert res_json.ok is False
+    assert res_json.error_code == "BRIDGE_SOFT_DENIAL"
+
+    # 3. Cancellation during main execution calls kill_fn exactly once (F-14)
+    exec_entered = asyncio.Event()
+    kill_calls: list[int] = []
+
+    class _CancelProc(_FakeProcess):
+        async def communicate(self) -> tuple[bytes, bytes]:
+            exec_entered.set()
+            await asyncio.sleep(5.0)
+            return (b"", b"")
+
+    async def cancel_exec(*_c: str, **_kw: Any) -> _CancelProc:
+        return _CancelProc(pid=7272)
+
+    b_cancel = AgyCliBackend(
+        config=cfg,
+        which_fn=lambda _n: "/usr/bin/agy",
+        subprocess_exec=cancel_exec,
+        rss_fn=lambda _pid: 100.0,
+        kill_fn=lambda pid: kill_calls.append(pid) or True,
+    )
+    task = asyncio.create_task(
+        b_cancel.execute(
+            DelegationRequest(prompt="Run", workspace_root=workspace),
+            resolved_root=workspace.resolve(),
+            timeout_s=5.0,
+        )
+    )
+    await asyncio.wait_for(exec_entered.wait(), timeout=2.0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert kill_calls == [7272]
+
 

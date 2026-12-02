@@ -23,7 +23,6 @@ from sushi.body.os_primitives import resolve_safe_executable
 from sushi.body.safety import ExecutionRequest, SafetyError, SafetyGate, SafetyTier
 from sushi.body.watchdog import kill_proc_tree, process_tree_rss_mb
 from sushi.bridge.models import (
-    BridgeAuthError,
     BridgeBusyError,
     BridgeError,
     BridgeMemoryBudgetError,
@@ -38,10 +37,12 @@ from sushi.bridge.models import (
 from sushi.bridge.safety_guard import (
     GitCommandRunner,
     capture_git_diff_stat,
+    check_agy_rss_headroom,
     classify_delegation_tier,
     inspect_git_state,
     is_protected_path,
     isolate_dirty_paths,
+    validate_agy_auth_and_key,
     validate_delegation_flags,
     validate_workspace_paths,
 )
@@ -96,8 +97,91 @@ _TIER_RANK: dict[SafetyTier, int] = {
 }
 
 
-class _StreamOverflowError(Exception):
-    """Internal marker raised when subprocess stdout/stderr exceeds memory cap."""
+def _close_proc_transports(proc: Any) -> None:
+    transport = getattr(proc, "_transport", None)
+    if transport is not None and hasattr(transport, "close"):
+        with contextlib.suppress(Exception):
+            transport.close()
+
+
+class StreamOverflowError(Exception):
+    """Raised when subprocess stdout/stderr exceeds the bounded RAM safety cap."""
+
+
+_StreamOverflowError = StreamOverflowError
+
+
+def _exceeds_cli_prompt_limit(prompt: str) -> bool:
+    """Return True if UTF-8 char length or UTF-16LE code-unit length exceeds CLI budget."""
+    if len(prompt) > _MAX_CLI_PROMPT_CHARS:
+        return True
+    return (len(prompt.encode("utf-16-le")) // 2) > _MAX_CLI_PROMPT_CHARS
+
+
+async def read_process_streams_bounded(
+    proc: Any,
+    *,
+    max_bytes: int = MAX_PROCESS_OUTPUT_BYTES,
+    stdin_payload: bytes | None = None,
+) -> tuple[bytes, bytes]:
+    """Read subprocess stdout/stderr in 64 KiB chunks under a strict combined byte cap."""
+    has_streams = hasattr(getattr(proc, "stdout", None), "read") and hasattr(
+        getattr(proc, "stderr", None), "read"
+    )
+    if not has_streams:
+        comm_coro = (
+            proc.communicate(input=stdin_payload)
+            if stdin_payload is not None
+            else proc.communicate()
+        )
+        raw_out, raw_err = await comm_coro
+        out_b = raw_out or b""
+        err_b = raw_err or b""
+        if len(out_b) + len(err_b) > max_bytes:
+            raise StreamOverflowError("Subprocess stdout/stderr exceeded RAM safety cap.")
+        return out_b, err_b
+
+    total_bytes = 0
+    out_chunks: list[bytes] = []
+    err_chunks: list[bytes] = []
+
+    async def _pump(stream: Any, target: list[bytes]) -> None:
+        nonlocal total_bytes
+        while True:
+            chunk = await stream.read(_READ_CHUNK_BYTES)
+            if not chunk:
+                break
+            total_bytes += len(chunk)
+            if total_bytes > max_bytes:
+                raise StreamOverflowError("Subprocess stdout/stderr exceeded RAM safety cap.")
+            target.append(chunk)
+
+    async def _feed_stdin() -> None:
+        if stdin_payload is None or getattr(proc, "stdin", None) is None:
+            return
+        try:
+            proc.stdin.write(stdin_payload)
+            await proc.stdin.drain()
+        except TimeoutError:
+            raise
+        except (BrokenPipeError, ConnectionResetError, OSError) as exc:
+            logger.debug("bridge.cli_stdin_closed_early error=%s", exc)
+        finally:
+            try:
+                proc.stdin.close()
+            except OSError as exc:
+                logger.debug("bridge.cli_stdin_close_error error=%s", exc)
+
+    try:
+        async with asyncio.TaskGroup() as tg:
+            tg.create_task(_feed_stdin())
+            tg.create_task(_pump(proc.stdout, out_chunks))
+            tg.create_task(_pump(proc.stderr, err_chunks))
+    except* StreamOverflowError as eg:
+        raise eg.exceptions[0] from eg
+
+    await proc.wait()
+    return b"".join(out_chunks), b"".join(err_chunks)
 
 
 @dataclass(frozen=True, slots=True)
@@ -223,29 +307,92 @@ def _bound_event_value(value: Any, *, max_chars: int = MAX_EVENT_SUMMARY_CHARS) 
 
 def _extract_event_denials(parsed: dict[str, Any]) -> list[str]:
     denials: list[str] = []
-    for key in ("permission_denials", "denied_tools"):
-        raw = parsed.get(key)
-        if isinstance(raw, list):
-            for item in raw:
-                if isinstance(item, dict):
-                    tool = str(item.get("tool") or item.get("name") or "tool")
-                    reason = str(item.get("reason") or item.get("message") or "permission denied")
-                    denials.append(f"{tool}: {reason}")
-                elif item is not None and str(item).strip():
-                    denials.append(str(item).strip())
-        elif raw:
-            denials.append(str(raw).strip())
-    if parsed.get("permission_denied") is True or str(parsed.get("status", "")).lower() in {
-        "denied",
-        "permission_denied",
-        "blocked",
-    }:
-        denials.append(str(parsed.get("message") or parsed.get("error") or "permission denied"))
-    if parsed.get("is_error") is True or str(parsed.get("type", "")).lower() == "error":
-        msg = str(parsed.get("result") or parsed.get("message") or parsed.get("error") or "")
-        if msg and _SOFT_DENIAL_RE.search(msg):
-            denials.append(msg.strip())
-    return denials
+
+    def _collect_from_error_payload(val: Any, depth: int) -> None:
+        if depth > 6 or val is None:
+            return
+        if isinstance(val, str):
+            text = val.strip()
+            if text and _SOFT_DENIAL_RE.search(text):
+                denials.append(text)
+        elif isinstance(val, list):
+            for item in val[:64]:
+                _collect_from_error_payload(item, depth + 1)
+        elif isinstance(val, dict):
+            msg = (
+                val.get("message")
+                or val.get("error")
+                or val.get("reason")
+                or val.get("content")
+                or val.get("text")
+            )
+            if isinstance(msg, str) and msg.strip() and _SOFT_DENIAL_RE.search(msg):
+                denials.append(msg.strip())
+            for v in list(val.values())[:64]:
+                _collect_from_error_payload(v, depth + 1)
+
+    def _visit(node: Any, depth: int) -> None:
+        if depth > 6:
+            return
+        if isinstance(node, list):
+            for item in node[:64]:
+                _visit(item, depth + 1)
+            return
+        if not isinstance(node, dict):
+            return
+
+        for key in ("permission_denials", "denied_tools"):
+            raw = node.get(key)
+            if isinstance(raw, list):
+                for item in raw:
+                    if isinstance(item, dict):
+                        tool = str(item.get("tool") or item.get("name") or "tool")
+                        reason = str(
+                            item.get("reason") or item.get("message") or "permission denied"
+                        )
+                        denials.append(f"{tool}: {reason}")
+                    elif item is not None and str(item).strip():
+                        denials.append(str(item).strip())
+            elif raw:
+                denials.append(str(raw).strip())
+
+        if node.get("permission_denied") is True or str(node.get("status", "")).lower() in {
+            "denied",
+            "permission_denied",
+            "blocked",
+        }:
+            denials.append(str(node.get("message") or node.get("error") or "permission denied"))
+
+        node_type = str(node.get("type", "")).lower()
+        node_subtype = str(node.get("subtype", "")).lower()
+        has_error_signal = (
+            node.get("is_error") is True
+            or node_type == "error"
+            or node_subtype.startswith("error")
+            or bool(node.get("error"))
+            or bool(node.get("errors"))
+        )
+        if has_error_signal:
+            for field in (
+                "result",
+                "message",
+                "error",
+                "errors",
+                "content",
+                "text",
+                "reason",
+                "detail",
+            ):
+                _collect_from_error_payload(node.get(field), depth + 1)
+
+        for key, value in list(node.items())[:64]:
+            if key not in {"permission_denials", "denied_tools"} and isinstance(
+                value, (dict, list)
+            ):
+                _visit(value, depth + 1)
+
+    _visit(parsed, 0)
+    return list(dict.fromkeys(denials))[:8]
 
 
 def _scan_soft_denials_in_text(text: str) -> list[str]:
@@ -466,22 +613,12 @@ class AgyCliBackend:
         self._kill_fn = kill_fn or kill_proc_tree
         self._environ = environ
         self._active_procs: set[Any] = set()
+        self._killed_proc_ids: set[int] = set()
         self._spawn_lock = asyncio.Lock()
         self._version_cache: dict[str, str] = {}
 
     def _build_child_env(self) -> tuple[dict[str, str], str]:
-        auth_mode = self._config.agy_auth_mode.strip().lower()
-        if auth_mode not in {"api_key", "consumer_override"}:
-            raise BridgeAuthError(
-                f"Invalid SUSHI_AGY_AUTH_MODE='{self._config.agy_auth_mode}'. "
-                "Expected 'api_key' or 'consumer_override'."
-            )
-        api_key = self._config.gemini_api_key.strip()
-        if auth_mode == "api_key" and not api_key:
-            raise BridgeAuthError(
-                "GEMINI_API_KEY is required when SUSHI_AGY_AUTH_MODE=api_key "
-                "(consumer-plan agy login wrapping is disabled)."
-            )
+        auth_mode, api_key = validate_agy_auth_and_key(self._config)
         source = os.environ if self._environ is None else self._environ
         extra = {"GEMINI_API_KEY": api_key} if auth_mode == "api_key" else None
         return scrub_child_env(source, extra_allowed=extra), api_key
@@ -510,16 +647,43 @@ class AgyCliBackend:
             spawn_kwargs["creationflags"] = _CREATE_NO_WINDOW
 
         proc: Any = None
+        cleaned_async = False
         try:
             proc = await runner(exe_path, "--version", **spawn_kwargs)
             self._active_procs.add(proc)
-            raw_out, raw_err = await asyncio.wait_for(proc.communicate(), timeout=5.0)
+            raw_out, raw_err = await asyncio.wait_for(
+                read_process_streams_bounded(proc, max_bytes=MAX_PROCESS_OUTPUT_BYTES),
+                timeout=5.0,
+            )
+        except StreamOverflowError as exc:
+            if proc is not None:
+                cleaned_async = True
+                await self._terminate_proc_async(proc)
+                if hasattr(proc, "wait"):
+                    with contextlib.suppress(Exception):
+                        await asyncio.wait_for(proc.wait(), timeout=2.0)
+            raise BridgeMemoryBudgetError(
+                f"Antigravity CLI '{exe_path} --version' output exceeded "
+                "4 MiB RAM safety cap (tree killed)."
+            ) from exc
         except TimeoutError as exc:
             if proc is not None:
+                cleaned_async = True
                 await self._terminate_proc_async(proc)
+                if hasattr(proc, "wait"):
+                    with contextlib.suppress(Exception):
+                        await asyncio.wait_for(proc.wait(), timeout=2.0)
             raise BridgeUnavailableError(
                 f"Antigravity CLI '{exe_path} --version' preflight timed out."
             ) from exc
+        except asyncio.CancelledError:
+            if proc is not None:
+                cleaned_async = True
+                await self._terminate_proc_async(proc)
+                if hasattr(proc, "wait"):
+                    with contextlib.suppress(Exception):
+                        await asyncio.wait_for(proc.wait(), timeout=2.0)
+            raise
         except OSError as exc:
             raise BridgeUnavailableError(
                 f"Antigravity CLI '{exe_path} --version' preflight failed: {exc}"
@@ -527,6 +691,9 @@ class AgyCliBackend:
         finally:
             if proc is not None:
                 self._active_procs.discard(proc)
+                if not cleaned_async and getattr(proc, "returncode", None) is None:
+                    self._terminate_proc(proc)
+                self._killed_proc_ids.discard(id(proc))
 
         rc = int(proc.returncode if proc.returncode is not None else 1)
         out_str = redact_secrets(
@@ -549,35 +716,39 @@ class AgyCliBackend:
         return version
 
     def _check_rss_headroom(self) -> None:
-        current_rss = float(self._rss_fn(os.getpid()))
-        free_mb = float(self._config.max_ram_mb) - current_rss
-        required_mb = float(self._config.agy_min_free_mb)
-        if free_mb < required_mb:
-            raise BridgeMemoryBudgetError(
-                f"Insufficient RAM headroom to spawn Antigravity CLI: "
-                f"rss={current_rss:.1f} MB, cap={self._config.max_ram_mb} MB, "
-                f"free={free_mb:.1f} MB < required {required_mb:.1f} MB."
-            )
+        check_agy_rss_headroom(self._config, self._rss_fn, label="Antigravity CLI")
 
     def _terminate_proc(self, proc: Any) -> None:
-        pid = getattr(proc, "pid", None)
-        if isinstance(pid, int) and pid > 0:
-            self._kill_fn(pid)
+        proc_id = id(proc)
+        if proc_id not in self._killed_proc_ids:
+            self._killed_proc_ids.add(proc_id)
+            pid = getattr(proc, "pid", None)
+            if isinstance(pid, int) and pid > 0:
+                self._kill_fn(pid)
         if getattr(proc, "returncode", None) is None and hasattr(proc, "kill"):
             with contextlib.suppress(ProcessLookupError, OSError):
                 proc.kill()
+        _close_proc_transports(proc)
 
     async def _terminate_proc_async(self, proc: Any) -> None:
-        pid = getattr(proc, "pid", None)
-        if isinstance(pid, int) and pid > 0:
-            try:
-                await asyncio.shield(asyncio.to_thread(self._kill_fn, pid))
-            except asyncio.CancelledError:
-                self._terminate_proc(proc)
-                raise
+        proc_id = id(proc)
+        if proc_id not in self._killed_proc_ids:
+            self._killed_proc_ids.add(proc_id)
+            pid = getattr(proc, "pid", None)
+            if isinstance(pid, int) and pid > 0:
+                try:
+                    await asyncio.shield(asyncio.to_thread(self._kill_fn, pid))
+                except asyncio.CancelledError:
+                    if getattr(proc, "returncode", None) is None and hasattr(proc, "kill"):
+                        with contextlib.suppress(ProcessLookupError, OSError):
+                            proc.kill()
+                    _close_proc_transports(proc)
+                    raise
         if getattr(proc, "returncode", None) is None and hasattr(proc, "kill"):
             with contextlib.suppress(ProcessLookupError, OSError):
                 proc.kill()
+        _close_proc_transports(proc)
+        await asyncio.sleep(0)
 
     async def aclose(self) -> None:
         """Terminate any in-flight subprocesses cleanly during server shutdown."""
@@ -587,6 +758,7 @@ class AgyCliBackend:
                 with contextlib.suppress(Exception):
                     await asyncio.wait_for(proc.wait(), timeout=2.0)
             self._active_procs.discard(proc)
+            self._killed_proc_ids.discard(id(proc))
 
     async def _read_streamed_output(
         self,
@@ -825,7 +997,7 @@ class AgyCliBackend:
             environ=self._environ,
         )
 
-        use_stdin_prompt = len(request.prompt) > _MAX_CLI_PROMPT_CHARS
+        use_stdin_prompt = _exceeds_cli_prompt_limit(request.prompt)
         if use_stdin_prompt and request.output_format != "stream-json":
             raise BridgeSafetyError(
                 "Prompt exceeds safe Windows CLI length limit for --output-format json."
@@ -982,6 +1154,8 @@ class AgyCliBackend:
                     and getattr(proc, "returncode", None) is None
                 ):
                     self._terminate_proc(proc)
+                if proc is not None:
+                    self._killed_proc_ids.discard(id(proc))
 
         exit_code = int(proc.returncode if proc.returncode is not None else 1)
         summary = redact_secrets(summary, extra_secrets=(api_key,), config=self._config)
@@ -1294,7 +1468,7 @@ class AntigravityBridge:
                 )
                 attempt_output_format: Literal["stream-json", "json"] = (
                     "stream-json"
-                    if len(repair_prompt) > _MAX_CLI_PROMPT_CHARS
+                    if _exceeds_cli_prompt_limit(repair_prompt)
                     and request.output_format != "stream-json"
                     else request.output_format
                 )

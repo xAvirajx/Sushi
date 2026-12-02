@@ -603,3 +603,57 @@ def test_unscoped_accept_edits_on_clean_repo_requires_red_approval(tmp_path: Pat
         target_paths=(Path("src/app.py"),),
     )
     assert classify_delegation_tier(scoped_req, git_state=clean_git) == SafetyTier.YELLOW
+
+
+def test_path_jail_8_3_prefix_posix_backslash_and_utf16_prompt_cap(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """F-10: 8.3 prefix expansion, POSIX backslash normalization, and UTF-16 CLI length cap."""
+    import asyncio
+    from pathlib import PurePosixPath
+
+    import sushi.body.path_jail as pj_mod
+    from sushi.bridge import AgyCliBackend
+    from sushi.core.config import SushiConfig
+
+    # 1. Workspace path using an 8.3 alias prefix when leaf doesn't exist yet
+    ws_long = tmp_path / "runneradmin" / "nonexistent_ws"
+    short_target = tmp_path / "RUNNER~1" / "nonexistent_ws" / "SKILLS~1" / "evil.py"
+    monkeypatch.setattr(
+        pj_mod,
+        "expand_windows_short_path",
+        lambda p: Path(str(p).replace("RUNNER~1", "runneradmin")),
+    )
+    with pytest.raises(BridgeSafetyError):
+        validate_workspace_paths(ws_long, (short_target,))
+
+    # 2. POSIX Path does not split '\', so check_windows_path_hygiene must still catch '\..'
+    with pytest.raises(pj_mod.PathJailViolation):
+        pj_mod.check_windows_path_hygiene(
+            PurePosixPath("src\\..\\outside.txt"),  # type: ignore[arg-type]
+            "src\\..\\outside.txt",
+            workspace_root=tmp_path,
+        )
+
+    # 3. Astral emojis (>16k chars => >32k UTF-16 units) must trigger stdin/stream-json guard
+    cfg = SushiConfig(
+        gemini_api_key="AIzaSyUtf16CapTestKey12345",
+        data_dir=tmp_path / "data",
+        config_dir=tmp_path / "config",
+    )
+    backend = AgyCliBackend(cfg, which_fn=lambda _n: "/usr/bin/agy", rss_fn=lambda _p: 100.0)
+    astral_prompt = "\U0001f600" * 18_000  # 18k codepoints, 36k UTF-16 code units
+    with pytest.raises(BridgeSafetyError, match="CLI length limit"):
+        asyncio.run(
+            backend.execute(
+                DelegationRequest(
+                    prompt=astral_prompt,
+                    workspace_root=tmp_path,
+                    output_format="json",
+                ),
+                resolved_root=tmp_path.resolve(),
+                timeout_s=5.0,
+            )
+        )
+

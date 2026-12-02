@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import subprocess
 import sys
 from collections.abc import Callable, Sequence
@@ -22,8 +23,15 @@ from sushi.body.path_jail import (
     reject_symlink_or_junction_components,
 )
 from sushi.body.safety import SafetyTier
-from sushi.bridge.models import BridgeSafetyError, DelegationMode, DelegationRequest
-from sushi.core.config import BannedModelError, validate_model_allowed
+from sushi.body.watchdog import process_tree_rss_mb
+from sushi.bridge.models import (
+    BridgeAuthError,
+    BridgeMemoryBudgetError,
+    BridgeSafetyError,
+    DelegationMode,
+    DelegationRequest,
+)
+from sushi.core.config import BannedModelError, SushiConfig, validate_model_allowed
 
 logger = logging.getLogger(__name__)
 
@@ -405,3 +413,39 @@ def classify_delegation_tier(
                 return SafetyTier.RED
 
     return SafetyTier.YELLOW
+
+
+def validate_agy_auth_and_key(config: SushiConfig) -> tuple[str, str]:
+    """Validate `agy_auth_mode` and return `(normalized_auth_mode, api_key)`."""
+    auth_mode = config.agy_auth_mode.strip().lower()
+    if auth_mode not in {"api_key", "consumer_override"}:
+        raise BridgeAuthError(
+            f"Invalid SUSHI_AGY_AUTH_MODE='{config.agy_auth_mode}'. "
+            "Expected 'api_key' or 'consumer_override'."
+        )
+    api_key = config.gemini_api_key.strip()
+    if auth_mode == "api_key" and not api_key:
+        raise BridgeAuthError(
+            "GEMINI_API_KEY is required when SUSHI_AGY_AUTH_MODE=api_key "
+            "(consumer-plan wrapping is disabled)."
+        )
+    return auth_mode, api_key
+
+
+def check_agy_rss_headroom(
+    config: SushiConfig,
+    rss_fn: Callable[[int], float] | None = None,
+    *,
+    label: str = "Antigravity",
+) -> None:
+    """Enforce `max_ram_mb - current_rss >= agy_min_free_mb` headroom."""
+    measure = rss_fn or process_tree_rss_mb
+    current_rss = float(measure(os.getpid()))
+    free_mb = float(config.max_ram_mb) - current_rss
+    required_mb = float(config.agy_min_free_mb)
+    if free_mb < required_mb:
+        raise BridgeMemoryBudgetError(
+            f"Insufficient RAM headroom for {label}: "
+            f"rss={current_rss:.1f} MB, cap={config.max_ram_mb} MB, "
+            f"free={free_mb:.1f} MB < required {required_mb:.1f} MB."
+        )

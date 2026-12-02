@@ -6,15 +6,15 @@ import asyncio
 import contextlib
 import importlib
 import importlib.util
+import inspect
 import json
 import logging
-import os
+import sys
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
 from sushi.body.safety import ExecutionRequest, SafetyGate, SafetyTier
-from sushi.body.watchdog import process_tree_rss_mb
 from sushi.bridge.antigravity import (
     _TIER_RANK,
     BackendExecutionResult,
@@ -22,8 +22,7 @@ from sushi.bridge.antigravity import (
     _validate_conversation_id,
 )
 from sushi.bridge.models import (
-    BridgeAuthError,
-    BridgeMemoryBudgetError,
+    BridgeError,
     BridgeSafetyError,
     BridgeTimeoutError,
     BridgeUnavailableError,
@@ -31,7 +30,9 @@ from sushi.bridge.models import (
     DelegationRequest,
 )
 from sushi.bridge.safety_guard import (
+    check_agy_rss_headroom,
     is_protected_path,
+    validate_agy_auth_and_key,
     validate_delegation_flags,
     validate_workspace_paths,
 )
@@ -83,19 +84,46 @@ _SHELL_TOOL_NAMES = frozenset(
         "shell",
     }
 )
-_PATH_ARG_KEYS = (
-    "AbsolutePath",
-    "TargetFile",
-    "DirectoryPath",
-    "SearchPath",
-    "path",
-    "file_path",
-    "target_path",
-    "destination",
-    "source",
-    "cwd",
+_PATH_ARG_KEYS = frozenset(
+    {
+        "absolutepath",
+        "targetfile",
+        "directorypath",
+        "searchpath",
+        "path",
+        "file_path",
+        "filepath",
+        "target_path",
+        "target_file",
+        "target",
+        "file",
+        "filename",
+        "destination",
+        "source",
+        "src",
+        "dst",
+        "dest",
+        "cwd",
+        "directory",
+        "dir",
+        "root",
+    }
 )
-_PATH_LIST_ARG_KEYS = ("paths", "target_paths")
+_PATH_LIST_ARG_KEYS = frozenset({"paths", "target_paths", "files", "targets"})
+_NON_PATH_TEXT_KEYS = frozenset(
+    {
+        "content",
+        "replacement",
+        "text",
+        "command",
+        "query",
+        "patch",
+        "diff",
+        "prompt",
+        "body",
+        "code",
+    }
+)
 
 
 def _default_sdk_loader() -> Any:
@@ -113,16 +141,37 @@ def _extract_tool_paths(args: Mapping[str, Any], canonical_path: str | None) -> 
     paths: list[Path] = []
     if canonical_path and canonical_path.strip():
         paths.append(Path(canonical_path.strip()))
-    for key in _PATH_ARG_KEYS:
-        raw = args.get(key)
-        if isinstance(raw, str) and raw.strip():
-            paths.append(Path(raw.strip()))
-    for key in _PATH_LIST_ARG_KEYS:
-        raw_list = args.get(key)
-        if isinstance(raw_list, (list, tuple)):
-            for item in raw_list:
-                if isinstance(item, str) and item.strip():
+
+    def _visit(obj: Any, depth: int, *, in_path_list: bool = False) -> None:
+        if depth > 6:
+            return
+        if isinstance(obj, Mapping):
+            for raw_k, raw_v in list(obj.items())[:64]:
+                key_low = str(raw_k).strip().lower()
+                if key_low in _NON_PATH_TEXT_KEYS:
+                    continue
+                if key_low in _PATH_ARG_KEYS:
+                    if isinstance(raw_v, str) and raw_v.strip():
+                        paths.append(Path(raw_v.strip()))
+                    elif isinstance(raw_v, (Mapping, list, tuple)):
+                        _visit(raw_v, depth + 1, in_path_list=True)
+                elif key_low in _PATH_LIST_ARG_KEYS:
+                    if isinstance(raw_v, (list, tuple)):
+                        for item in raw_v[:64]:
+                            if isinstance(item, str) and item.strip():
+                                paths.append(Path(item.strip()))
+                            elif isinstance(item, (Mapping, list, tuple)):
+                                _visit(item, depth + 1, in_path_list=True)
+                elif isinstance(raw_v, (Mapping, list, tuple)):
+                    _visit(raw_v, depth + 1, in_path_list=False)
+        elif isinstance(obj, (list, tuple)):
+            for item in list(obj)[:64]:
+                if in_path_list and isinstance(item, str) and item.strip():
                     paths.append(Path(item.strip()))
+                elif isinstance(item, (Mapping, list, tuple)):
+                    _visit(item, depth + 1, in_path_list=in_path_list)
+
+    _visit(args, 0)
     return paths
 
 
@@ -137,7 +186,11 @@ class AgySdkBackend:
         sdk_loader: Callable[[], Any] | None = None,
         rss_fn: Callable[[int], float] | None = None,
     ) -> None:
-        if sdk_loader is None and importlib.util.find_spec("google.antigravity") is None:
+        if (
+            sdk_loader is None
+            and "google.antigravity" not in sys.modules
+            and importlib.util.find_spec("google.antigravity") is None
+        ):
             raise BridgeUnavailableError(
                 "Optional dependency 'google-antigravity>=0.1.24' is not installed. "
                 "Install with `uv sync --extra agy-sdk` or keep SUSHI_AGY_BACKEND=cli."
@@ -145,35 +198,17 @@ class AgySdkBackend:
         self._config = config
         self._safety_gate = safety_gate
         self._sdk_loader = sdk_loader or _default_sdk_loader
-        self._rss_fn = rss_fn or process_tree_rss_mb
+        self._rss_fn = rss_fn
         self._exec_lock = asyncio.Lock()
         self._active_agents: set[Any] = set()
+        self._closed = False
 
     def _validate_auth_and_key(self) -> str:
-        auth_mode = self._config.agy_auth_mode.strip().lower()
-        if auth_mode not in {"api_key", "consumer_override"}:
-            raise BridgeAuthError(
-                f"Invalid SUSHI_AGY_AUTH_MODE='{self._config.agy_auth_mode}'. "
-                "Expected 'api_key' or 'consumer_override'."
-            )
-        api_key = self._config.gemini_api_key.strip()
-        if auth_mode == "api_key" and not api_key:
-            raise BridgeAuthError(
-                "GEMINI_API_KEY is required when SUSHI_AGY_AUTH_MODE=api_key "
-                "(consumer-plan wrapping is disabled)."
-            )
+        _, api_key = validate_agy_auth_and_key(self._config)
         return api_key
 
     def _check_rss_headroom(self) -> None:
-        current_rss = float(self._rss_fn(os.getpid()))
-        free_mb = float(self._config.max_ram_mb) - current_rss
-        required_mb = float(self._config.agy_min_free_mb)
-        if free_mb < required_mb:
-            raise BridgeMemoryBudgetError(
-                f"Insufficient RAM headroom for AgySdkBackend: "
-                f"rss={current_rss:.1f} MB, cap={self._config.max_ram_mb} MB, "
-                f"free={free_mb:.1f} MB < required {required_mb:.1f} MB."
-            )
+        check_agy_rss_headroom(self._config, self._rss_fn, label="AgySdkBackend")
 
     def _evaluate_tool_call(
         self,
@@ -199,6 +234,26 @@ class AgySdkBackend:
             return (
                 False,
                 f"Tool '{tool_name}' blocked in plan mode.",
+            )
+
+        is_known_safe = (
+            normalized_tool in _READ_ONLY_TOOL_NAMES
+            or normalized_tool in _REVERSIBLE_EDIT_TOOL_NAMES
+        )
+        if not is_known_safe and safety_tier != SafetyTier.RED:
+            return (
+                False,
+                f"Tool '{tool_name}' blocked: unrecognized tool requires RED approval.",
+            )
+
+        if (
+            normalized_tool in _REVERSIBLE_EDIT_TOOL_NAMES
+            and request.mode is not DelegationMode.ACCEPT_EDITS
+            and safety_tier != SafetyTier.RED
+        ):
+            return (
+                False,
+                f"Tool '{tool_name}' blocked outside accept-edits mode.",
             )
 
         candidate_paths = _extract_tool_paths(args, canonical_path)
@@ -271,6 +326,7 @@ class AgySdkBackend:
 
     async def aclose(self) -> None:
         """Close any active SDK agent sessions cleanly during bridge shutdown."""
+        self._closed = True
         for agent in list(self._active_agents):
             with contextlib.suppress(Exception):
                 await self._close_agent(agent)
@@ -293,6 +349,9 @@ class AgySdkBackend:
             )
         conv_id = _validate_conversation_id(request.conversation_id)
         validate_delegation_flags(request.extra_args)
+
+        if self._closed:
+            raise BridgeUnavailableError("AgySdkBackend has been closed.")
 
         response_schema: dict[str, Any] | None = None
         if request.json_schema_path is not None:
@@ -368,26 +427,47 @@ class AgySdkBackend:
 
         async with self._exec_lock:
             self._check_rss_headroom()
-            agent = agent_cls(agent_cfg)
-            self._active_agents.add(agent)
+            outer_agent = agent_cls(agent_cfg)
+            active_agent: Any = outer_agent
+            self._active_agents.add(outer_agent)
             entered = False
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + effective_timeout
+
+            def _remaining() -> float:
+                rem = deadline - loop.time()
+                if rem <= 0:
+                    raise TimeoutError("Antigravity SDK execution deadline exceeded.")
+                return rem
+
             try:
-                if hasattr(agent, "__aenter__"):
-                    agent = await agent.__aenter__()
+                if hasattr(outer_agent, "__aenter__"):
+                    entered_agent = await asyncio.wait_for(
+                        outer_agent.__aenter__(),
+                        timeout=_remaining(),
+                    )
                     entered = True
+                    if entered_agent is not None and entered_agent is not outer_agent:
+                        active_agent = entered_agent
+                        self._active_agents.add(entered_agent)
                 response = await asyncio.wait_for(
-                    agent.chat(request.prompt),
-                    timeout=effective_timeout,
+                    active_agent.chat(request.prompt),
+                    timeout=_remaining(),
                 )
                 text_attr = getattr(response, "text", None)
                 if callable(text_attr):
-                    raw_summary = await text_attr()
+                    text_res = text_attr()
+                    raw_summary = (
+                        await asyncio.wait_for(text_res, timeout=_remaining())
+                        if inspect.isawaitable(text_res)
+                        else str(text_res)
+                    )
                 elif isinstance(text_attr, str):
                     raw_summary = text_attr
                 else:
                     raw_summary = str(response)
 
-                out_conv_id = getattr(agent, "conversation_id", None)
+                out_conv_id = getattr(active_agent, "conversation_id", None)
                 if not isinstance(out_conv_id, str) or not out_conv_id.strip():
                     out_conv_id = conv_id
                 else:
@@ -403,14 +483,39 @@ class AgySdkBackend:
                 raise BridgeTimeoutError(
                     f"Antigravity SDK timed out after {effective_timeout:.2f}s."
                 ) from exc
+            except BridgeError:
+                raise
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                safe_err = redact_secrets(
+                    str(exc), extra_secrets=(api_key,), config=self._config
+                )
+                raise BridgeUnavailableError(
+                    f"Antigravity SDK execution failed: {safe_err}"
+                ) from exc
             finally:
                 try:
-                    if entered and hasattr(agent, "__aexit__"):
-                        await asyncio.shield(agent.__aexit__(None, None, None))
+                    if entered and hasattr(active_agent, "__aexit__"):
+                        await asyncio.shield(active_agent.__aexit__(None, None, None))
+                    elif entered and hasattr(outer_agent, "__aexit__"):
+                        await asyncio.shield(outer_agent.__aexit__(None, None, None))
                     else:
-                        await asyncio.shield(self._close_agent(agent))
+                        await asyncio.shield(self._close_agent(active_agent))
+                        if active_agent is not outer_agent:
+                            await asyncio.shield(self._close_agent(outer_agent))
+                except asyncio.CancelledError:
+                    raise
+                except Exception as close_exc:
+                    logger.warning(
+                        "bridge.sdk_close_failed error=%s",
+                        redact_secrets(
+                            str(close_exc), extra_secrets=(api_key,), config=self._config
+                        ),
+                    )
                 finally:
-                    self._active_agents.discard(agent)
+                    self._active_agents.discard(active_agent)
+                    self._active_agents.discard(outer_agent)
 
         summary = redact_secrets(str(raw_summary), extra_secrets=(api_key,), config=self._config)
         redacted_denials = tuple(

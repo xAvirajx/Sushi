@@ -356,7 +356,9 @@ async def test_agy_sdk_backend_timeout_aclose_and_bridge_integration(tmp_path: P
         mem.close()
 
 
-def test_benchmark_agy_sdk_enforces_384mb_and_idle_delta_gate() -> None:
+def test_benchmark_agy_sdk_enforces_384mb_and_idle_delta_gate(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """benchmark_agy_sdk.py raises SDK_RSS_GATE_FAILED on >384 MB or unjustified idle delta."""
     from sushi.bridge import SdkRssGateError
 
@@ -365,7 +367,7 @@ def test_benchmark_agy_sdk_enforces_384mb_and_idle_delta_gate() -> None:
     spec = importlib.util.spec_from_file_location("benchmark_agy_sdk", script)
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
-    sys.modules["benchmark_agy_sdk"] = mod
+    monkeypatch.setitem(sys.modules, "benchmark_agy_sdk", mod)
     spec.loader.exec_module(mod)
 
     # 1. Over 384 MB live RSS -> raises SdkRssGateError (SDK_RSS_GATE_FAILED) & locks CLI
@@ -441,3 +443,212 @@ def test_benchmark_agy_sdk_enforces_384mb_and_idle_delta_gate() -> None:
     fail_payload = json.loads(fail_proc.stdout)
     assert fail_payload["default_backend"] == "cli"
     assert fail_payload["error_code"] == "SDK_RSS_GATE_FAILED"
+
+
+async def test_agy_sdk_backend_fails_closed_without_safety_gate_and_catches_nested_path_keys(
+    tmp_path: Path,
+) -> None:
+    """F-03: AgySdkBackend fails closed when safety_gate=None and checks nested/alias path keys."""
+    from sushi.bridge import AgySdkBackend
+
+    workspace = tmp_path / "repo"
+    workspace.mkdir()
+    outside = tmp_path / "outside.txt"
+    outside.write_text("secret", encoding="utf-8")
+
+    cfg = _make_config(tmp_path, agy_backend="sdk")
+    sdk_mod, state = _make_fake_sdk_module(
+        tool_calls_to_fire=[
+            {"name": "run_in_terminal", "args": {"command": "whoami"}},
+            {"name": "apply_patch", "args": {"patch": "..."}},
+            {"name": "edit_file", "args": {"options": {"file": str(outside.resolve())}}},
+        ]
+    )
+    backend_no_gate = AgySdkBackend(
+        cfg,
+        safety_gate=None,
+        sdk_loader=lambda: sdk_mod,
+        rss_fn=lambda _pid: 100.0,
+    )
+    res_plan = await backend_no_gate.execute(
+        DelegationRequest(prompt="Inspect", workspace_root=workspace, mode=DelegationMode.PLAN),
+        resolved_root=workspace.resolve(),
+        timeout_s=10.0,
+        safety_tier=SafetyTier.GREEN,
+    )
+    assert res_plan.ok is False
+    assert res_plan.error_code == "BRIDGE_SOFT_DENIAL"
+    assert len(state["hook_decisions"]) == 3
+    assert all(allow is False for _, allow, _ in state["hook_decisions"])
+
+    # Nested protected path (.env) with SafetyGate must also be blocked
+    mem = MemoryStore(data_dir=cfg.data_dir, config_dir=cfg.config_dir, root_dir=tmp_path)
+    gate = SafetyGate(mem)
+    try:
+        nested_mod, nested_state = _make_fake_sdk_module(
+            tool_calls_to_fire=[
+                {"name": "edit_file", "args": {"nested": {"file": ".env"}}},
+            ]
+        )
+        backend_gated = AgySdkBackend(
+            cfg,
+            safety_gate=gate,
+            sdk_loader=lambda: nested_mod,
+            rss_fn=lambda _pid: 100.0,
+        )
+        res_edit = await backend_gated.execute(
+            DelegationRequest(
+                prompt="Edit", workspace_root=workspace, mode=DelegationMode.ACCEPT_EDITS
+            ),
+            resolved_root=workspace.resolve(),
+            timeout_s=10.0,
+            safety_tier=SafetyTier.YELLOW,
+        )
+        assert res_edit.ok is False
+        assert nested_state["hook_decisions"][0][1] is False
+    finally:
+        gate.close()
+        mem.close()
+
+
+async def test_agy_sdk_backend_aenter_handle_tracking_timeout_and_aexit_error_preservation(
+    tmp_path: Path,
+) -> None:
+    """F-05: Track __aenter__ handles, bound __aenter__, keep timeout, block post-aclose."""
+    from types import SimpleNamespace
+
+    from sushi.bridge import AgySdkBackend
+
+    workspace = tmp_path / "repo"
+    workspace.mkdir()
+    cfg = _make_config(tmp_path, agy_backend="sdk")
+
+    # 1. Distinct handle returned by __aenter__ + raising __aexit__ on timeout
+    inner_closed = 0
+
+    class _InnerAgent:
+        conversation_id = "inner-conv-1"
+
+        async def chat(self, _prompt: str) -> Any:
+            return SimpleNamespace(text="ok", usage=None)
+
+        async def __aexit__(self, *_a: object) -> None:
+            nonlocal inner_closed
+            inner_closed += 1
+
+    class _OuterWrapper:
+        def __init__(self, _cfg: Any) -> None:
+            pass
+
+        async def __aenter__(self) -> _InnerAgent:
+            return _InnerAgent()
+
+    sdk_distinct, _ = _make_fake_sdk_module()
+    sdk_distinct.Agent = _OuterWrapper  # type: ignore[attr-defined]
+    b1 = AgySdkBackend(cfg, sdk_loader=lambda: sdk_distinct, rss_fn=lambda _p: 100.0)
+    res = await b1.execute(
+        DelegationRequest(prompt="Plan", workspace_root=workspace),
+        resolved_root=workspace.resolve(),
+        timeout_s=5.0,
+    )
+    assert res.ok is True
+    assert inner_closed == 1
+    assert len(b1._active_agents) == 0
+
+    # 2. Hung __aenter__ must raise BridgeTimeoutError (not hang forever)
+    class _HungEnterAgent:
+        def __init__(self, _cfg: Any) -> None:
+            pass
+
+        async def __aenter__(self) -> _HungEnterAgent:
+            await asyncio.sleep(5.0)
+            return self
+
+        async def __aexit__(self, *_a: object) -> None:
+            return None
+
+    sdk_hung, _ = _make_fake_sdk_module()
+    sdk_hung.Agent = _HungEnterAgent  # type: ignore[attr-defined]
+    b2 = AgySdkBackend(cfg, sdk_loader=lambda: sdk_hung, rss_fn=lambda _p: 100.0)
+    with pytest.raises(BridgeTimeoutError):
+        await b2.execute(
+            DelegationRequest(prompt="Hang", workspace_root=workspace),
+            resolved_root=workspace.resolve(),
+            timeout_s=0.05,
+        )
+    assert len(b2._active_agents) == 0
+
+    # 3. __aexit__ raising during chat TimeoutError must NOT mask BridgeTimeoutError
+    class _CrashExitAgent:
+        def __init__(self, _cfg: Any) -> None:
+            pass
+
+        async def __aenter__(self) -> _CrashExitAgent:
+            return self
+
+        async def chat(self, _prompt: str) -> Any:
+            await asyncio.sleep(5.0)
+            return SimpleNamespace(text="never")
+
+        async def __aexit__(self, *_a: object) -> None:
+            raise RuntimeError("cleanup boom")
+
+    sdk_crash, _ = _make_fake_sdk_module()
+    sdk_crash.Agent = _CrashExitAgent  # type: ignore[attr-defined]
+    b3 = AgySdkBackend(cfg, sdk_loader=lambda: sdk_crash, rss_fn=lambda _p: 100.0)
+    with pytest.raises(BridgeTimeoutError):
+        await b3.execute(
+            DelegationRequest(prompt="Crash exit", workspace_root=workspace),
+            resolved_root=workspace.resolve(),
+            timeout_s=0.05,
+        )
+    assert len(b3._active_agents) == 0
+
+    # 4. aclose() prevents future execute() calls
+    await b3.aclose()
+    with pytest.raises(BridgeUnavailableError):
+        await b3.execute(
+            DelegationRequest(prompt="After close", workspace_root=workspace),
+            resolved_root=workspace.resolve(),
+            timeout_s=5.0,
+        )
+
+
+async def test_benchmark_agy_sdk_closes_real_backend_on_error_and_verifies_timeout_cleanup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """F-12: _measure_live_sdk_backend closes real_backend on error and checks timeout cleanup."""
+    import sushi.bridge.sdk_backend as sdk_mod_pkg
+
+    script = REPO_ROOT / "scripts" / "benchmark_agy_sdk.py"
+    spec = importlib.util.spec_from_file_location("benchmark_agy_sdk_f12", script)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    with monkeypatch.context() as mp:
+        mp.setitem(sys.modules, "benchmark_agy_sdk_f12", mod)
+        spec.loader.exec_module(mod)
+
+        fake_sdk, fake_state = _make_fake_sdk_module(delay_s=5.0)
+        mp.setitem(sys.modules, "google.antigravity", fake_sdk)
+        mp.setenv("GEMINI_API_KEY", "AIzaSyBenchTestKey123456")
+
+        closed_backends = 0
+        orig_aclose = sdk_mod_pkg.AgySdkBackend.aclose
+
+        async def tracked_aclose(self: Any) -> None:
+            nonlocal closed_backends
+            closed_backends += 1
+            await orig_aclose(self)
+
+        mp.setattr(sdk_mod_pkg.AgySdkBackend, "aclose", tracked_aclose)
+
+        # Force real_backend.execute to fail with BridgeTimeoutError; real_backend must still close
+        async def fail_exec(*_a: Any, **_kw: Any) -> Any:
+            raise BridgeTimeoutError("proxy timeout")
+
+        mp.setattr(sdk_mod_pkg.AgySdkBackend, "execute", fail_exec)
+        with pytest.raises(BridgeTimeoutError):
+            await mod._measure_live_sdk_backend(30.0)
+        assert closed_backends >= 2  # both idle backend and real_backend closed in finally
+        _ = fake_state
+

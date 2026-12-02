@@ -253,9 +253,9 @@ def _relative_segments_for_8_3_check(
         return raw_path.expanduser().relative_to(workspace_root.expanduser()).parts
     except ValueError:
         try:
-            return raw_path.expanduser().resolve(strict=False).relative_to(
-                workspace_root.expanduser().resolve(strict=False)
-            ).parts
+            exp_raw = expand_windows_short_path(raw_path.expanduser()).resolve(strict=False)
+            exp_ws = expand_windows_short_path(workspace_root.expanduser()).resolve(strict=False)
+            return exp_raw.relative_to(exp_ws).parts
         except ValueError:
             return ()
 
@@ -281,7 +281,11 @@ def check_windows_path_hygiene(
             f"Drive-relative path '{raw_label}' is disallowed outside explicit workspace jail.",
         )
     parts = raw_path.parts[1:] if raw_path.anchor else raw_path.parts
-    for part in parts:
+    norm_body = raw_str.replace("\\", "/")
+    if len(norm_body) >= 2 and norm_body[1] == ":" and norm_body[0].isalpha():
+        norm_body = norm_body[2:]
+    extra_parts = [p for p in norm_body.split("/") if p]
+    for part in dict.fromkeys((*parts, *extra_parts)):
         if part == "..":
             raise PathJailViolation(
                 "WORKSPACE_ESCAPE",
@@ -305,13 +309,14 @@ def check_windows_path_hygiene(
             )
 
     for rel_part in _relative_segments_for_8_3_check(raw_path, workspace_root):
-        if rel_part in {"", "."}:
-            continue
-        if is_windows_8_3_short_name(rel_part):
-            raise PathJailViolation(
-                "INVALID_NAME",
-                f"Path '{raw_label}' uses disallowed Windows 8.3 short-name alias '{rel_part}'.",
-            )
+        for seg in rel_part.replace("\\", "/").split("/"):
+            if seg in {"", "."}:
+                continue
+            if is_windows_8_3_short_name(seg):
+                raise PathJailViolation(
+                    "INVALID_NAME",
+                    f"Path '{raw_label}' uses disallowed Windows 8.3 short-name alias '{seg}'.",
+                )
 
 
 def reject_symlink_or_junction_components(
