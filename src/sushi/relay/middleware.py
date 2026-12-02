@@ -15,6 +15,19 @@ ORIGIN_TIMESTAMP_HEADER = "X-Sushi-Origin-Timestamp"
 ORIGIN_SIGNATURE_HEADER = "X-Sushi-Origin-Signature"
 MAX_ORIGIN_SKEW_SECONDS = 60
 MAX_ORIGIN_BODY_BYTES = 11 * 1024 * 1024  # 11 MB (covers 10 MB voice + multipart framing)
+_TRUE_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1"})
+_PROXY_FORWARDING_HEADERS = frozenset(
+    {
+        "x-forwarded-for",
+        "x-forwarded-host",
+        "x-forwarded-proto",
+        "x-real-ip",
+        "cf-connecting-ip",
+        "forwarded",
+        "tailscale-user-login",
+        "via",
+    }
+)
 
 
 def sign_origin_headers(
@@ -79,6 +92,27 @@ def verify_origin_headers(
     return True, "ok"
 
 
+def _is_direct_true_loopback(scope: Scope) -> bool:
+    """Return True only for direct 127.0.0.1/::1 clients with no proxy or origin headers."""
+    client = scope.get("client")
+    if not isinstance(client, (tuple, list)) or not client:
+        return False
+    client_host = str(client[0]).strip().lower()
+    if client_host not in _TRUE_LOOPBACK_HOSTS:
+        return False
+
+    raw_headers: list[tuple[bytes, bytes]] = scope.get("headers", [])
+    origin_ts_bytes = ORIGIN_TIMESTAMP_HEADER.lower().encode("ascii")
+    origin_sig_bytes = ORIGIN_SIGNATURE_HEADER.lower().encode("ascii")
+    for name, value in raw_headers:
+        low_name = name.decode("latin-1").strip().lower()
+        if low_name in _PROXY_FORWARDING_HEADERS:
+            return False
+        if name.lower() in (origin_ts_bytes, origin_sig_bytes) and value.strip():
+            return False
+    return True
+
+
 def _extract_header(scope: Scope, target_name: str) -> str | None:
     target_bytes = target_name.lower().encode("ascii")
     raw_headers: list[tuple[bytes, bytes]] = scope.get("headers", [])
@@ -126,6 +160,10 @@ class OriginAuthMiddleware:
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         scope_type = scope.get("type")
         if scope_type not in ("http", "websocket"):
+            await self.app(scope, receive, send)
+            return
+
+        if _is_direct_true_loopback(scope):
             await self.app(scope, receive, send)
             return
 

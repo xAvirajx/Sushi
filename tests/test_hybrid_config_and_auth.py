@@ -389,3 +389,82 @@ def test_hybrid_signed_http_sse_chat_voice_and_ws_proxy_succeed(
             assert ws.receive_json() == {"type": "pong"}
     finally:
         memory.close()
+
+
+def test_hybrid_allows_direct_true_loopback_with_app_secret_but_blocks_proxied_or_external(
+    tmp_path: Path,
+) -> None:
+    """Bug 3: Direct 127.0.0.1/::1 without proxy headers loads PWA; proxied/external get 401."""
+    client_v4, memory = _make_hybrid_test_app(tmp_path)
+    try:
+        app = client_v4.app
+
+        # 1. Direct IPv4 loopback (127.0.0.1) without proxy headers loads /, static, and logs in
+        direct_v4 = TestClient(app, base_url="http://localhost:8090", client=("127.0.0.1", 51234))
+        assert direct_v4.get("/").status_code == 200
+        assert direct_v4.get("/api/health").status_code == 200
+        login_res = direct_v4.post(
+            "/api/auth/login",
+            json={"secret": "super-secret-pin-123"},
+            headers={"Origin": "http://localhost:8090"},
+        )
+        assert login_res.status_code == 200
+        assert direct_v4.get("/api/auth/me").status_code == 200
+        session_cookie = direct_v4.cookies.get("sushi_session")
+        assert session_cookie
+        with direct_v4.websocket_connect(
+            "/ws",
+            headers={
+                "Host": "localhost:8090",
+                "Origin": "http://localhost:8090",
+                "Cookie": f"sushi_session={session_cookie}",
+            },
+        ) as ws:
+            ws.send_json({"type": "ping"})
+            assert ws.receive_json() == {"type": "pong"}
+
+        # 2. Direct IPv6 loopback (::1) without proxy headers also works
+        direct_v6 = TestClient(app, base_url="http://localhost:8090", client=("::1", 51235))
+        assert direct_v6.get("/").status_code == 200
+        assert (
+            direct_v6.post(
+                "/api/auth/login",
+                json={"secret": "super-secret-pin-123"},
+                headers={"Origin": "http://localhost:8090"},
+            ).status_code
+            == 200
+        )
+
+        # 3. Loopback WITH spoofed/proxy forwarding headers MUST return 401 without origin auth
+        for proxy_hdrs in (
+            {"X-Forwarded-For": "203.0.113.5"},
+            {"CF-Connecting-IP": "203.0.113.5"},
+            {"Forwarded": "for=203.0.113.5;proto=https"},
+            {"X-Forwarded-Host": "sushi.example.com"},
+            {"Tailscale-User-Login": "user@example.com"},
+        ):
+            r_home = direct_v4.get("/", headers=proxy_hdrs)
+            assert r_home.status_code == 401, f"Expected 401 for {proxy_hdrs}"
+            r_login = direct_v4.post(
+                "/api/auth/login",
+                json={"secret": "super-secret-pin-123"},
+                headers={"Origin": "http://localhost:8090", **proxy_hdrs},
+            )
+            assert r_login.status_code == 401, f"Expected 401 login for {proxy_hdrs}"
+
+        # 4. External non-loopback client IP without origin headers MUST return 401
+        ext_client = TestClient(
+            app, base_url="http://localhost:8090", client=("198.51.100.7", 40000)
+        )
+        assert ext_client.get("/").status_code == 401
+        assert (
+            ext_client.post(
+                "/api/auth/login",
+                json={"secret": "super-secret-pin-123"},
+                headers={"Origin": "http://localhost:8090"},
+            ).status_code
+            == 401
+        )
+    finally:
+        memory.close()
+
