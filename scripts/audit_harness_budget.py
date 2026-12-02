@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import argparse
 import math
 import sys
+from collections.abc import Sequence
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 AGENTS_MAX_LINES = 60
+LESSONS_MAX_LINES = 200
+LESSONS_MAX_BYTES = 25 * 1024
 DESCRIPTION_MAX_CHARS = 1024
 ANTIGRAVITY_TOKEN_GUARDRAIL = 20_000
 WORKFLOW_SKILLS = frozenset(
@@ -43,12 +47,50 @@ def _parse_frontmatter(text: str) -> tuple[dict[str, str], str, str]:
     return fields, "\n".join(fm_lines), body
 
 
-def main() -> int:
-    """Audit AGENTS.md, CLAUDE.md, .claude/rules/, and repo skills against budget guardrails."""
+def _find_stale_worktrees(repo_root: Path) -> list[str]:
+    worktrees_dir = repo_root / ".sushi" / "worktrees"
+    if not worktrees_dir.is_dir():
+        return []
+    stale: list[str] = []
+    for batch_dir in sorted(worktrees_dir.iterdir()):
+        if not batch_dir.is_dir():
+            stale.append(batch_dir.relative_to(worktrees_dir).as_posix())
+            continue
+        children = sorted(batch_dir.iterdir())
+        if not children:
+            stale.append(batch_dir.relative_to(worktrees_dir).as_posix())
+            continue
+        for child in children:
+            stale.append(child.relative_to(worktrees_dir).as_posix())
+    return stale
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Audit AGENTS.md, CLAUDE.md, lessons.md, skills, and stale batch worktrees."
+    )
+    parser.add_argument(
+        "--repo-root",
+        type=Path,
+        default=REPO_ROOT,
+        help="Target repository root to audit (defaults to repo root).",
+    )
+    parser.add_argument(
+        "--fail-on-stale-worktrees",
+        action="store_true",
+        help="Return non-zero if stale directories exist inside .sushi/worktrees/.",
+    )
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """Audit AGENTS.md, CLAUDE.md, lessons.md, .claude/rules/, skills, and .sushi/worktrees/."""
+    args = _build_parser().parse_args(list(argv) if argv is not None else None)
+    repo_root: Path = args.repo_root.expanduser().resolve()
     errors: list[str] = []
 
-    agents_path = REPO_ROOT / "AGENTS.md"
-    claude_path = REPO_ROOT / "CLAUDE.md"
+    agents_path = repo_root / "AGENTS.md"
+    claude_path = repo_root / "CLAUDE.md"
     if not agents_path.is_file():
         errors.append("Missing AGENTS.md")
         agents_text = ""
@@ -61,13 +103,31 @@ def main() -> int:
     if not claude_path.is_file() or claude_path.read_text(encoding="utf-8") != agents_text:
         errors.append("CLAUDE.md is missing or out of parity with AGENTS.md.")
 
-    rules_dir = REPO_ROOT / ".claude" / "rules"
+    lessons_path = repo_root / "lessons.md"
+    lessons_lines = 0
+    lessons_bytes = 0
+    if not lessons_path.is_file():
+        errors.append("Missing lessons.md")
+    else:
+        raw_lessons = lessons_path.read_bytes()
+        lessons_bytes = len(raw_lessons)
+        lessons_lines = len(raw_lessons.decode("utf-8").splitlines())
+        if lessons_lines > LESSONS_MAX_LINES:
+            errors.append(
+                f"lessons.md has {lessons_lines} lines (must be <= {LESSONS_MAX_LINES})."
+            )
+        if lessons_bytes > LESSONS_MAX_BYTES:
+            errors.append(
+                f"lessons.md is {lessons_bytes} bytes (must be <= {LESSONS_MAX_BYTES} / 25 KB)."
+            )
+
+    rules_dir = repo_root / ".claude" / "rules"
     rules_chars = 0
     rule_files = sorted(rules_dir.glob("*.md")) if rules_dir.is_dir() else []
     for rf in rule_files:
         rules_chars += len(rf.read_text(encoding="utf-8"))
 
-    skill_roots = (REPO_ROOT / ".claude" / "skills", REPO_ROOT / ".agents" / "skills")
+    skill_roots = (repo_root / ".claude" / "skills", repo_root / ".agents" / "skills")
     total_fm_chars = 0
     skill_reports: list[str] = []
 
@@ -75,7 +135,7 @@ def main() -> int:
         if not root.is_dir():
             continue
         for skill_md in sorted(root.glob("*/SKILL.md")):
-            rel = skill_md.relative_to(REPO_ROOT).as_posix()
+            rel = skill_md.relative_to(repo_root).as_posix()
             text = skill_md.read_text(encoding="utf-8")
             fields, raw_fm, body = _parse_frontmatter(text)
             if not raw_fm:
@@ -109,7 +169,7 @@ def main() -> int:
                 f"desc={len(desc)} chars"
             )
 
-    hooks_json = REPO_ROOT / ".agents" / "hooks.json"
+    hooks_json = repo_root / ".agents" / "hooks.json"
     hooks_chars = len(hooks_json.read_text(encoding="utf-8")) if hooks_json.is_file() else 0
 
     always_loaded_chars = len(agents_text) + total_fm_chars + hooks_chars
@@ -122,8 +182,19 @@ def main() -> int:
             f"Total repo harness tokens ({total_repo_tok}) >= {ANTIGRAVITY_TOKEN_GUARDRAIL}."
         )
 
+    stale_worktrees = _find_stale_worktrees(repo_root)
+    if stale_worktrees and args.fail_on_stale_worktrees:
+        errors.append(
+            f"Stale .sushi/worktrees/ entries detected ({len(stale_worktrees)}): "
+            + ", ".join(stale_worktrees)
+        )
+
     print(f"AGENTS.md lines: {agents_lines} (< {AGENTS_MAX_LINES})")
     print(f"AGENTS.md chars: {len(agents_text)} (~{_estimate_tokens(len(agents_text))} tok)")
+    print(
+        f"lessons.md: {lessons_lines} lines (<= {LESSONS_MAX_LINES}), "
+        f"{lessons_bytes} bytes (<= {LESSONS_MAX_BYTES})"
+    )
     print(
         f".claude/rules/ ({len(rule_files)} files): "
         f"{rules_chars} chars (~{_estimate_tokens(rules_chars)} tok)"
@@ -139,6 +210,13 @@ def main() -> int:
         f"Total repo customization budget: {total_repo_tok:,} / {ANTIGRAVITY_TOKEN_GUARDRAIL:,} "
         f"tok ({ANTIGRAVITY_TOKEN_GUARDRAIL - total_repo_tok:,} tok headroom)"
     )
+    if stale_worktrees:
+        print(
+            f"WARNING: Stale .sushi/worktrees/ entries ({len(stale_worktrees)}): "
+            + ", ".join(stale_worktrees)
+        )
+    else:
+        print(".sushi/worktrees/: clean (0 stale entries)")
 
     if errors:
         for err in errors:

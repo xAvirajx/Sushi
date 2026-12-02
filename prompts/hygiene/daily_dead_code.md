@@ -1,0 +1,1 @@
+On a fresh `hygiene/<date>-dead-code` PR branch (never push directly to `main`), identify and remove unreachable or dead Python code verified by `uv run ruff check .`, `uv run mypy src`, and `uv run pytest`.

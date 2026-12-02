@@ -1,0 +1,1 @@
+On a fresh `hygiene/<date>-expired-flags` PR branch (never push directly to `main`), audit stale feature flags or retired config toggles against `spec.md` and clean them up with `uv run pytest` green.

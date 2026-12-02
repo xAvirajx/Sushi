@@ -1,0 +1,1 @@
+On a fresh `hygiene/<date>-stale-worktrees` PR branch (never push directly to `main`), prune stale temporary directories strictly inside `.sushi/worktrees/` only (never touching other worktrees or `"D:\sushi-v1-archive"`) and verify `scripts/audit_harness_budget.py`.
