@@ -289,6 +289,23 @@ def test_secret_redaction_filter_split_args_post_install_handlers_and_stack_info
     flt.filter(record)
     assert "stackLeakToken999" not in str(record.stack_info)
 
+    # uvicorn.access AccessFormatter unpacks the 5-tuple record.args; filter must preserve it
+    from uvicorn.logging import AccessFormatter
+
+    access_rec = logging.LogRecord(
+        name="uvicorn.access",
+        level=logging.INFO,
+        pathname=__file__,
+        lineno=1,
+        msg='%s - "%s %s HTTP/%s" %d',
+        args=("127.0.0.1:60800", "GET", "/ws?secret=uvicornSecret999", "1.1", 403),
+        exc_info=None,
+    )
+    assert flt.filter(access_rec) is True
+    formatted_access = AccessFormatter(use_colors=False).format(access_rec)
+    assert "uvicornSecret999" not in formatted_access
+    assert "403" in formatted_access
+
 
 async def test_verification_pipeline_alerts_and_ws_scrub_secrets(tmp_path: Path) -> None:
     """VerificationPipeline redacts exception discrepancies in ntfy alerts and WS broadcasts."""

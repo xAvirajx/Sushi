@@ -228,26 +228,33 @@ class SecretRedactionFilter(logging.Filter):
         return args
 
     def filter(self, record: logging.LogRecord) -> bool:
-        """Scrub formatted record message, stack_info, and exception text in place."""
-        if record.args:
+        """Scrub record msg/args (plus boundary-spanning secrets), stack_info, and exc_info."""
+        orig_msg = record.msg
+        scrubbed_msg = (
+            self._scrub_text(orig_msg)
+            if isinstance(orig_msg, str)
+            else self._scrub_text(str(orig_msg))
+        )
+        scrubbed_args = self._scrub_args(record.args) if record.args else record.args
+        record.msg = scrubbed_msg
+        record.args = scrubbed_args
+
+        is_uvicorn_access = (
+            record.name == "uvicorn.access"
+            and isinstance(scrubbed_args, tuple)
+            and len(scrubbed_args) == 5
+        )
+        if scrubbed_args and not is_uvicorn_access:
             try:
-                formatted = record.getMessage()
+                pre_render = scrubbed_msg % scrubbed_args
             except (TypeError, ValueError):
-                record.msg = (
-                    self._scrub_text(record.msg)
-                    if isinstance(record.msg, str)
-                    else self._scrub_text(str(record.msg))
-                )
-                record.args = self._scrub_args(record.args)
-            else:
-                record.msg = self._scrub_text(formatted)
-                record.args = None
-        else:
-            record.msg = (
-                self._scrub_text(record.msg)
-                if isinstance(record.msg, str)
-                else self._scrub_text(str(record.msg))
-            )
+                pre_render = ""
+            if pre_render:
+                post_render = self._scrub_text(pre_render)
+                if post_render != pre_render:
+                    record.msg = post_render
+                    record.args = None
+
         if record.stack_info:
             record.stack_info = self._scrub_text(str(record.stack_info))
         if record.exc_info and not record.exc_text:
