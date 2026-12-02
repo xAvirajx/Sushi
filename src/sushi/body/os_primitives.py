@@ -8,10 +8,13 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 from collections.abc import Callable, Mapping
 from ctypes import wintypes
 from pathlib import Path
 from typing import Any
+
+import psutil
 
 from sushi.body.path_jail import (
     PathJailViolation,
@@ -24,6 +27,151 @@ logger = logging.getLogger(__name__)
 
 _IS_WIN = sys.platform == "win32"
 _CREATE_NO_WINDOW = 0x08000000 if _IS_WIN else 0
+_SW_SHOW = 5
+_SW_RESTORE = 9
+_VK_MENU = 0x12
+_INPUT_KEYBOARD = 1
+_KEYEVENTF_EXTENDEDKEY = 0x0001
+_KEYEVENTF_KEYUP = 0x0002
+_KEYEVENTF_UNICODE = 0x0004
+_IGNORED_WINDOW_TITLES = frozenset({"Default IME", "MSCTFIME UI", "Program Manager"})
+
+_EXTENDED_VKS = frozenset({0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x2D, 0x2E, 0x5B, 0x5C})
+_MODIFIER_VKS: dict[str, int] = {
+    "ctrl": 0x11,
+    "control": 0x11,
+    "win": 0x5B,
+    "lwin": 0x5B,
+    "rwin": 0x5C,
+    "alt": 0x12,
+    "shift": 0x10,
+}
+_KEY_VKS: dict[str, int] = {
+    **_MODIFIER_VKS,
+    "space": 0x20,
+    "enter": 0x0D,
+    "return": 0x0D,
+    "tab": 0x09,
+    "esc": 0x1B,
+    "escape": 0x1B,
+    "backspace": 0x08,
+    "delete": 0x2E,
+    "del": 0x2E,
+    "insert": 0x2D,
+    "home": 0x24,
+    "end": 0x23,
+    "pageup": 0x21,
+    "pagedown": 0x22,
+    "left": 0x25,
+    "up": 0x26,
+    "right": 0x27,
+    "down": 0x28,
+    **{f"f{i}": 0x6F + i for i in range(1, 13)},
+}
+
+_APP_TITLE_HINTS: dict[str, tuple[str, ...]] = {
+    "notepad": ("notepad",),
+    "calc": ("calculator",),
+    "calculator": ("calculator",),
+    "explorer": ("file explorer", "explorer"),
+    "file explorer": ("file explorer", "explorer"),
+    "paint": ("paint",),
+    "mspaint": ("paint",),
+    "edge": ("microsoft edge", "edge"),
+    "msedge": ("microsoft edge", "edge"),
+    "chrome": ("google chrome", "chrome"),
+    "code": ("visual studio code",),
+    "vscode": ("visual studio code",),
+    "terminal": ("terminal", "powershell", "command prompt"),
+    "wt": ("terminal", "powershell", "command prompt"),
+    "spotify": ("spotify",),
+    "taskmgr": ("task manager",),
+    "task manager": ("task manager",),
+}
+
+
+class _MOUSEINPUT(ctypes.Structure):
+    _fields_ = [
+        ("dx", wintypes.LONG),
+        ("dy", wintypes.LONG),
+        ("mouseData", wintypes.DWORD),
+        ("dwFlags", wintypes.DWORD),
+        ("time", wintypes.DWORD),
+        ("dwExtraInfo", ctypes.c_size_t),
+    ]
+
+
+class _KEYBDINPUT(ctypes.Structure):
+    _fields_ = [
+        ("wVk", wintypes.WORD),
+        ("wScan", wintypes.WORD),
+        ("dwFlags", wintypes.DWORD),
+        ("time", wintypes.DWORD),
+        ("dwExtraInfo", ctypes.c_size_t),
+    ]
+
+
+class _HARDWAREINPUT(ctypes.Structure):
+    _fields_ = [
+        ("uMsg", wintypes.DWORD),
+        ("wParamL", wintypes.WORD),
+        ("wParamH", wintypes.WORD),
+    ]
+
+
+class _INPUT_UNION(ctypes.Union):
+    _fields_ = [
+        ("mi", _MOUSEINPUT),
+        ("ki", _KEYBDINPUT),
+        ("hi", _HARDWAREINPUT),
+    ]
+
+
+class _INPUT(ctypes.Structure):
+    _fields_ = [("type", wintypes.DWORD), ("union", _INPUT_UNION)]
+
+
+_WIN32_BOUND = False
+
+
+def _configure_win32_apis() -> tuple[Any, Any]:
+    """Bind explicit 64-bit ctypes argtypes/restype on user32 & kernel32 once."""
+    global _WIN32_BOUND
+    user32 = ctypes.windll.user32
+    kernel32 = ctypes.windll.kernel32
+    if not _WIN32_BOUND:
+        wnd_enum_proc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        user32.EnumWindows.argtypes = [wnd_enum_proc, wintypes.LPARAM]
+        user32.EnumWindows.restype = wintypes.BOOL
+        user32.IsWindowVisible.argtypes = [wintypes.HWND]
+        user32.IsWindowVisible.restype = wintypes.BOOL
+        user32.IsIconic.argtypes = [wintypes.HWND]
+        user32.IsIconic.restype = wintypes.BOOL
+        user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+        user32.ShowWindow.restype = wintypes.BOOL
+        user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+        user32.GetWindowTextLengthW.restype = ctypes.c_int
+        user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+        user32.GetWindowTextW.restype = ctypes.c_int
+        user32.GetWindowThreadProcessId.argtypes = [
+            wintypes.HWND,
+            ctypes.POINTER(wintypes.DWORD),
+        ]
+        user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+        user32.GetForegroundWindow.argtypes = []
+        user32.GetForegroundWindow.restype = wintypes.HWND
+        user32.BringWindowToTop.argtypes = [wintypes.HWND]
+        user32.BringWindowToTop.restype = wintypes.BOOL
+        user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+        user32.SetForegroundWindow.restype = wintypes.BOOL
+        user32.AttachThreadInput.argtypes = [wintypes.DWORD, wintypes.DWORD, wintypes.BOOL]
+        user32.AttachThreadInput.restype = wintypes.BOOL
+        user32.SendInput.argtypes = [wintypes.UINT, ctypes.c_void_p, ctypes.c_int]
+        user32.SendInput.restype = wintypes.UINT
+        kernel32.GetCurrentThreadId.argtypes = []
+        kernel32.GetCurrentThreadId.restype = wintypes.DWORD
+        _WIN32_BOUND = True
+    return user32, kernel32
 
 # Static allowlist for fast, safe app launch without WMI or Start-Menu scans
 APP_ALLOWLIST: dict[str, str] = {
@@ -261,8 +409,10 @@ def launch_allowlisted_app(
     *,
     popen_fn: Callable[..., Any] | None = None,
     which_fn: Callable[[str], str | None] | None = None,
+    focus_fn: Callable[..., str | None] | None = None,
+    focus_timeout_s: float = 4.0,
 ) -> str:
-    """Launch a static-allowlisted application using `shell=False`."""
+    """Launch a static-allowlisted application using `shell=False` and bring it to front."""
     key = app_alias.strip().lower()
     exe_name = APP_ALLOWLIST.get(key)
     if exe_name is None:
@@ -279,7 +429,7 @@ def launch_allowlisted_app(
         )
     spawner = popen_fn or subprocess.Popen
     try:
-        spawner(
+        proc = spawner(
             [resolved],
             shell=False,
             env=scrub_child_env(),
@@ -293,16 +443,38 @@ def launch_allowlisted_app(
         raise OSPrimitiveError(
             "LAUNCH_FAILED", f"Failed to launch '{app_alias}' ({resolved}): {exc}"
         ) from exc
+
+    raw_pid = getattr(proc, "pid", None)
+    pid = raw_pid if isinstance(raw_pid, int) and not isinstance(raw_pid, bool) else None
+
+    focused_title: str | None = None
+    if focus_fn is not None:
+        focused_title = focus_fn(
+            pid=pid,
+            app_alias=key,
+            exe_name=exe_name,
+            timeout_s=focus_timeout_s,
+        )
+    elif popen_fn is None:
+        focused_title = focus_launched_app(
+            pid=pid,
+            app_alias=key,
+            exe_name=exe_name,
+            timeout_s=focus_timeout_s,
+        )
+
+    if focused_title:
+        return f"Launched {app_alias} ({exe_name}) and focused window '{focused_title}'."
     return f"Launched {app_alias} ({exe_name})."
 
 
-def _default_enum_windows() -> list[tuple[int, str]]:
+def _default_enum_windows_with_pid() -> list[tuple[int, str, int]]:
     if not _IS_WIN:
         raise OSPrimitiveError(
             "UNSUPPORTED_PLATFORM", "Window enumeration is only available on Windows."
         )
-    user32 = ctypes.windll.user32
-    windows: list[tuple[int, str]] = []
+    user32, _kernel32 = _configure_win32_apis()
+    windows: list[tuple[int, str, int]] = []
     wnd_enum_proc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
 
     def _callback(hwnd: int, _lparam: int) -> bool:
@@ -314,8 +486,10 @@ def _default_enum_windows() -> list[tuple[int, str]]:
         buf = ctypes.create_unicode_buffer(length + 1)
         user32.GetWindowTextW(hwnd, buf, length + 1)
         title = buf.value.strip()
-        if title and title not in {"Default IME", "MSCTFIME UI", "Program Manager"}:
-            windows.append((int(hwnd), title))
+        if title and title not in _IGNORED_WINDOW_TITLES:
+            pid_dword = wintypes.DWORD(0)
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid_dword))
+            windows.append((int(hwnd), title, int(pid_dword.value)))
         return True
 
     if not user32.EnumWindows(wnd_enum_proc(_callback), 0):
@@ -323,18 +497,152 @@ def _default_enum_windows() -> list[tuple[int, str]]:
     return windows
 
 
+def _default_enum_windows() -> list[tuple[int, str]]:
+    return [(hwnd, title) for hwnd, title, _pid in _default_enum_windows_with_pid()]
+
+
+def _force_hwnd_foreground(
+    hwnd: int,
+    *,
+    user32: Any | None = None,
+    kernel32: Any | None = None,
+) -> bool:
+    """Restore minimized HWND and elevate to foreground past Windows focus-stealing locks."""
+    if not _IS_WIN and user32 is None:
+        return False
+    if hwnd <= 0:
+        return False
+
+    if user32 is None or kernel32 is None:
+        win_u32, win_k32 = _configure_win32_apis()
+        u32 = user32 or win_u32
+        k32 = kernel32 or win_k32
+    else:
+        u32 = user32
+        k32 = kernel32
+
+    if u32.IsIconic(hwnd):
+        u32.ShowWindow(hwnd, _SW_RESTORE)
+    else:
+        u32.ShowWindow(hwnd, _SW_SHOW)
+    u32.BringWindowToTop(hwnd)
+    if u32.SetForegroundWindow(hwnd):
+        return True
+
+    # Background-process foreground lock fallback: harmless VK_MENU keyup + AttachThreadInput
+    alt_release = _INPUT(
+        type=_INPUT_KEYBOARD,
+        union=_INPUT_UNION(
+            ki=_KEYBDINPUT(wVk=_VK_MENU, wScan=0, dwFlags=_KEYEVENTF_KEYUP, time=0, dwExtraInfo=0)
+        ),
+    )
+    u32.SendInput(1, ctypes.byref(alt_release), ctypes.sizeof(_INPUT))
+
+    fg_hwnd = int(u32.GetForegroundWindow() or 0)
+    fg_tid = int(u32.GetWindowThreadProcessId(fg_hwnd, None) or 0) if fg_hwnd else 0
+    cur_tid = int(k32.GetCurrentThreadId() or 0)
+
+    attached = False
+    try:
+        if fg_tid and cur_tid and fg_tid != cur_tid:
+            attached = bool(u32.AttachThreadInput(cur_tid, fg_tid, 1))
+        if u32.IsIconic(hwnd):
+            u32.ShowWindow(hwnd, _SW_RESTORE)
+        u32.BringWindowToTop(hwnd)
+        return bool(u32.SetForegroundWindow(hwnd))
+    finally:
+        if attached:
+            u32.AttachThreadInput(cur_tid, fg_tid, 0)
+
+
+def _default_process_name(pid: int) -> str:
+    if pid <= 0:
+        return ""
+    try:
+        return str(psutil.Process(pid).name()).strip().lower()
+    except (psutil.NoSuchProcess, psutil.AccessDenied, OSError):
+        return ""
+
+
+def focus_launched_app(
+    *,
+    pid: int | None = None,
+    app_alias: str = "",
+    exe_name: str = "",
+    title_hint: str = "",
+    timeout_s: float = 4.0,
+    poll_interval_s: float = 0.1,
+    enum_windows_with_pid_fn: Callable[[], list[tuple[int, str, int]]] | None = None,
+    activate_hwnd_fn: Callable[[int], bool] | None = None,
+    proc_name_fn: Callable[[int], str] | None = None,
+    clock: Callable[[], float] | None = None,
+    sleep_fn: Callable[[float], None] | None = None,
+) -> str | None:
+    """Poll briefly for a newly launched or existing app window and force it to foreground."""
+    if not _IS_WIN and enum_windows_with_pid_fn is None and activate_hwnd_fn is None:
+        return None
+
+    bounded_timeout = max(0.0, min(float(timeout_s), 10.0))
+    step = max(0.02, min(float(poll_interval_s), 0.5))
+    enumerator = enum_windows_with_pid_fn or _default_enum_windows_with_pid
+    activator = activate_hwnd_fn or _force_hwnd_foreground
+    get_proc_name = proc_name_fn or _default_process_name
+    now_fn = clock or time.monotonic
+    sleeper = sleep_fn or time.sleep
+
+    alias_low = app_alias.strip().casefold()
+    exe_low = exe_name.strip().casefold()
+    hints = list(_APP_TITLE_HINTS.get(alias_low, ()))
+    if title_hint.strip():
+        hints.insert(0, title_hint.strip().casefold())
+    if alias_low and alias_low not in hints:
+        hints.append(alias_low)
+    if exe_low.endswith(".exe") and exe_low[:-4] not in hints:
+        hints.append(exe_low[:-4])
+
+    deadline = now_fn() + bounded_timeout
+    while True:
+        try:
+            windows = enumerator()
+        except OSPrimitiveError:
+            windows = []
+
+        matched: tuple[int, str] | None = None
+        if pid is not None and pid > 0:
+            for hwnd, title, win_pid in windows:
+                if win_pid == pid:
+                    matched = (hwnd, title)
+                    break
+
+        if matched is None and exe_low:
+            for hwnd, title, win_pid in windows:
+                if get_proc_name(win_pid) == exe_low:
+                    matched = (hwnd, title)
+                    break
+
+        if matched is None and hints:
+            for hwnd, title, _win_pid in windows:
+                title_low = title.casefold()
+                if any(h in title_low for h in hints):
+                    matched = (hwnd, title)
+                    break
+
+        if matched is not None:
+            hwnd, title = matched
+            if activator(hwnd):
+                return title
+
+        if now_fn() >= deadline:
+            return None
+        sleeper(step)
+
+
 def _default_activate_hwnd(hwnd: int) -> bool:
     if not _IS_WIN:
         raise OSPrimitiveError(
             "UNSUPPORTED_PLATFORM", "Window activation is only available on Windows."
         )
-    user32 = ctypes.windll.user32
-    if user32.IsIconic(hwnd):
-        user32.ShowWindow(hwnd, 9)  # SW_RESTORE
-    else:
-        user32.ShowWindow(hwnd, 5)  # SW_SHOW
-    user32.BringWindowToTop(hwnd)
-    return bool(user32.SetForegroundWindow(hwnd))
+    return _force_hwnd_foreground(hwnd)
 
 
 def list_windows(
@@ -603,3 +911,108 @@ def write_clipboard(
 def get_system_environment_tag() -> str:
     """Return active OS label for diagnostic metadata."""
     return f"{sys.platform}:{os.name}"
+
+
+def _resolve_vk(token: str) -> int:
+    clean = token.strip().lower()
+    if clean in _KEY_VKS:
+        return _KEY_VKS[clean]
+    if len(clean) == 1 and clean.isalnum():
+        return ord(clean.upper())
+    raise OSPrimitiveError("INVALID_HOTKEY", f"Unsupported hotkey token '{token}'.")
+
+
+def _default_win32_send_vk(vk: int, key_up: bool) -> None:
+    if not _IS_WIN:
+        raise OSPrimitiveError(
+            "UNSUPPORTED_PLATFORM", "Win32 SendInput is only available on Windows."
+        )
+    user32, _k32 = _configure_win32_apis()
+    flags = _KEYEVENTF_KEYUP if key_up else 0
+    if vk in _EXTENDED_VKS:
+        flags |= _KEYEVENTF_EXTENDEDKEY
+    inp = _INPUT(
+        type=_INPUT_KEYBOARD,
+        union=_INPUT_UNION(
+            ki=_KEYBDINPUT(wVk=vk, wScan=0, dwFlags=flags, time=0, dwExtraInfo=0)
+        ),
+    )
+    sent = int(user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(_INPUT)))
+    if sent != 1:
+        raise OSPrimitiveError("SENDINPUT_FAILED", f"SendInput failed for vk=0x{vk:02X}.")
+
+
+def _default_win32_send_unicode_char(code_unit: int, key_up: bool) -> None:
+    if not _IS_WIN:
+        raise OSPrimitiveError(
+            "UNSUPPORTED_PLATFORM", "Win32 SendInput is only available on Windows."
+        )
+    user32, _k32 = _configure_win32_apis()
+    flags = _KEYEVENTF_UNICODE | (_KEYEVENTF_KEYUP if key_up else 0)
+    inp = _INPUT(
+        type=_INPUT_KEYBOARD,
+        union=_INPUT_UNION(
+            ki=_KEYBDINPUT(wVk=0, wScan=code_unit, dwFlags=flags, time=0, dwExtraInfo=0)
+        ),
+    )
+    sent = int(user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(_INPUT)))
+    if sent != 1:
+        raise OSPrimitiveError(
+            "SENDINPUT_FAILED", f"SendInput Unicode failed for code_unit=0x{code_unit:04X}."
+        )
+
+
+def send_win32_hotkey(
+    keys: str,
+    *,
+    key_event_fn: Callable[[int, bool], None] | None = None,
+) -> str:
+    """Synthesize a Win32 keyboard hotkey chord with guaranteed key-release in `finally:`."""
+    emitter = key_event_fn or _default_win32_send_vk
+    tokens = [tok.strip().lower() for tok in keys.split("+") if tok.strip()]
+    if not tokens:
+        raise OSPrimitiveError("INVALID_HOTKEY", f"Empty hotkey specification '{keys}'.")
+    vks = [_resolve_vk(tok) for tok in tokens]
+    modifiers = [vk for tok, vk in zip(tokens, vks, strict=True) if tok in _MODIFIER_VKS]
+    regulars = [vk for tok, vk in zip(tokens, vks, strict=True) if tok not in _MODIFIER_VKS]
+
+    pressed_mods: list[int] = []
+    pressed_regulars: list[int] = []
+    try:
+        for mod_vk in modifiers:
+            emitter(mod_vk, False)
+            pressed_mods.append(mod_vk)
+        for key_vk in regulars:
+            emitter(key_vk, False)
+            pressed_regulars.append(key_vk)
+            emitter(key_vk, True)
+            pressed_regulars.pop()
+    finally:
+        for key_vk in reversed(pressed_regulars):
+            try:
+                emitter(key_vk, True)
+            except Exception as exc:
+                logger.warning("os_primitives.key_release_failed vk=0x%02X err=%s", key_vk, exc)
+        for mod_vk in reversed(pressed_mods):
+            try:
+                emitter(mod_vk, True)
+            except Exception as exc:
+                logger.warning("os_primitives.mod_release_failed vk=0x%02X err=%s", mod_vk, exc)
+    return f"Sent hotkey '{keys}'."
+
+
+def send_win32_text(
+    text: str,
+    *,
+    unicode_event_fn: Callable[[int, bool], None] | None = None,
+) -> str:
+    """Type Unicode text into the foreground window via Win32 `KEYEVENTF_UNICODE`."""
+    if not text:
+        raise OSPrimitiveError("INVALID_TEXT", "Text to type cannot be empty.")
+    emitter = unicode_event_fn or _default_win32_send_unicode_char
+    utf16 = text.encode("utf-16-le")
+    for idx in range(0, len(utf16), 2):
+        code_unit = int.from_bytes(utf16[idx : idx + 2], "little")
+        emitter(code_unit, False)
+        emitter(code_unit, True)
+    return f"Typed {len(text)} character(s)."

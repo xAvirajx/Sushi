@@ -15,8 +15,12 @@ from mcp import ClientSession, StdioServerParameters, stdio_client
 
 from sushi.body.os_primitives import (
     OSPrimitiveError,
+    _force_hwnd_foreground,
+    focus_window_by_title,
     list_windows,
     resolve_safe_executable,
+    send_win32_hotkey,
+    send_win32_text,
 )
 from sushi.body.safety import (
     DEFAULT_DESKTOP_APPROVAL_TTL_S,
@@ -488,18 +492,22 @@ class CuaMcpBridge:
         safety_gate: SafetyGate,
         which_fn: Callable[[str], str | None] | None = None,
         enum_windows_fn: Callable[[], list[tuple[int, str]]] | None = None,
+        force_foreground_fn: Callable[[int], bool] | None = None,
         session_factory: Callable[[str, str], Awaitable[McpSessionProtocol]] | None = None,
         clock: Callable[[], float] | None = None,
         amber_countdown_s: float = DEFAULT_AMBER_COUNTDOWN_S,
+        win32_keyboard_fallback: bool = False,
     ) -> None:
         self._config = config
         self._safety_gate = safety_gate
         self._which = which_fn
         self._enum_windows = enum_windows_fn
+        self._force_foreground = force_foreground_fn
         self._session_factory = session_factory or _default_session_factory
         self._clock = clock or time.monotonic
         self._idle_ttl_s = float(config.bridge_idle_ttl_s)
         self._amber_countdown_s = amber_countdown_s
+        self._win32_keyboard_fallback = win32_keyboard_fallback
         self._bridges: dict[str, _ActiveBridge] = {}
         self._lock = asyncio.Lock()
 
@@ -576,14 +584,39 @@ class CuaMcpBridge:
         except Exception as exc:
             logger.warning("cua_mcp.evict_close_failed driver=%s err=%s", driver, exc)
 
+    def _ensure_foreground_target(self, action: UiaAction) -> None:
+        """Focus requested target window/HWND before sending Tier 2 GUI input."""
+        if action.tool_name not in {"click", "type", "scroll", "hotkey"}:
+            return
+        activator = self._force_foreground or _force_hwnd_foreground
+        window_title = str(
+            action.args.get("window_title") or action.args.get("target_window") or ""
+        ).strip()
+        if window_title:
+            focus_window_by_title(
+                window_title,
+                enum_windows_fn=self._enum_windows,
+                activate_hwnd_fn=activator,
+            )
+            return
+        raw_hwnd = action.args.get("hwnd")
+        if isinstance(raw_hwnd, int) and raw_hwnd > 0:
+            activator(raw_hwnd)
+
     async def _dispatch_to_driver(self, action: UiaAction) -> Any:
         self._assert_interactive_session()
+        self._ensure_foreground_target(action)
+        driver_args = {
+            k: v
+            for k, v in action.args.items()
+            if k not in {"window_title", "target_window", "hwnd"}
+        }
         errors: dict[str, str] = {}
         async with self._lock:
             for driver in self._driver_order(action.prefer_driver):
                 try:
                     bridge = await self._get_or_spawn(driver)
-                    result = await bridge.session.call_tool(action.tool_name, action.args)
+                    result = await bridge.session.call_tool(action.tool_name, driver_args)
                     bridge.last_used_at = self._clock()
                     return result
                 except (
@@ -605,6 +638,15 @@ class CuaMcpBridge:
                     if type(exc).__name__ in {"BrokenResourceError", "ClosedResourceError"}:
                         await self._evict_bridge(driver)
                     errors[driver] = str(exc)
+
+        if self._win32_keyboard_fallback and action.tool_name in {"hotkey", "type"}:
+            if action.tool_name == "hotkey":
+                keys = str(driver_args.get("keys") or "")
+                msg = await asyncio.to_thread(send_win32_hotkey, keys)
+                return {"driver": "win32-sendinput", "tool": "hotkey", "content": [msg], "ok": True}
+            text = str(driver_args.get("text") or "")
+            msg = await asyncio.to_thread(send_win32_text, text)
+            return {"driver": "win32-sendinput", "tool": "type", "content": [msg], "ok": True}
 
         raise BridgeUnavailableError(
             f"All Tier 2 drivers failed for '{action.tool_name}' "
@@ -646,6 +688,7 @@ class CuaMcpBridge:
         label: str = "",
         x: int | None = None,
         y: int | None = None,
+        window_title: str = "",
         session_id: str = "default",
         abort_event: asyncio.Event | None = None,
     ) -> ExecutionResult:
@@ -657,6 +700,8 @@ class CuaMcpBridge:
             args["x"] = x
         if y is not None:
             args["y"] = y
+        if window_title:
+            args["window_title"] = window_title
         return await self.execute(
             UiaAction(tool_name="click", args=args, session_id=session_id),
             abort_event=abort_event,
@@ -667,6 +712,7 @@ class CuaMcpBridge:
         text: str,
         *,
         target: str = "",
+        window_title: str = "",
         session_id: str = "default",
         abort_event: asyncio.Event | None = None,
     ) -> ExecutionResult:
@@ -674,6 +720,8 @@ class CuaMcpBridge:
         args: dict[str, Any] = {"text": text}
         if target:
             args["target"] = target
+        if window_title:
+            args["window_title"] = window_title
         return await self.execute(
             UiaAction(tool_name="type", args=args, session_id=session_id),
             abort_event=abort_event,
@@ -684,13 +732,17 @@ class CuaMcpBridge:
         *,
         direction: str = "down",
         amount: int = 3,
+        window_title: str = "",
         session_id: str = "default",
     ) -> ExecutionResult:
         """Scroll the active desktop control (Yellow)."""
+        args: dict[str, Any] = {"direction": direction, "amount": amount}
+        if window_title:
+            args["window_title"] = window_title
         return await self.execute(
             UiaAction(
                 tool_name="scroll",
-                args={"direction": direction, "amount": amount},
+                args=args,
                 session_id=session_id,
             )
         )
@@ -699,12 +751,16 @@ class CuaMcpBridge:
         self,
         keys: str,
         *,
+        window_title: str = "",
         session_id: str = "default",
         abort_event: asyncio.Event | None = None,
     ) -> ExecutionResult:
         """Send a desktop hotkey combination (Yellow, or Red if destructive)."""
+        args: dict[str, Any] = {"keys": keys}
+        if window_title:
+            args["window_title"] = window_title
         return await self.execute(
-            UiaAction(tool_name="hotkey", args={"keys": keys}, session_id=session_id),
+            UiaAction(tool_name="hotkey", args=args, session_id=session_id),
             abort_event=abort_event,
         )
 

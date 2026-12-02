@@ -997,3 +997,170 @@ def test_os_primitives_blocks_ntfs_junction_and_expanded_sensitive_paths(tmp_pat
             junc_skills.unlink(missing_ok=True)
             junc_out.unlink(missing_ok=True)
 
+
+def test_win32_foreground_unlock_minimized_restore_and_non_win_noop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """_force_hwnd_foreground restores minimized windows, unlocks on 0, and is safe on non-Win."""
+    import ctypes
+
+    import sushi.body.os_primitives as osp_mod
+
+    # Win64 SendInput struct layout guard
+    if ctypes.sizeof(ctypes.c_void_p) == 8:
+        assert ctypes.sizeof(osp_mod._INPUT) == 40
+
+    # Non-Windows safe no-op (must NOT raise)
+    monkeypatch.setattr(osp_mod, "_IS_WIN", False)
+    assert osp_mod._force_hwnd_foreground(12345) is False
+
+    # Mocked Win32 user32/kernel32: minimized window + SetForegroundWindow initially returns 0
+    calls: list[tuple[Any, ...]] = []
+    set_fg_results = iter([0, 1])
+
+    class _FakeUser32:
+        def IsIconic(self, hwnd: int) -> int:
+            calls.append(("IsIconic", hwnd))
+            return 1
+
+        def ShowWindow(self, hwnd: int, cmd: int) -> int:
+            calls.append(("ShowWindow", hwnd, cmd))
+            return 1
+
+        def BringWindowToTop(self, hwnd: int) -> int:
+            calls.append(("BringWindowToTop", hwnd))
+            return 1
+
+        def SetForegroundWindow(self, hwnd: int) -> int:
+            res = next(set_fg_results)
+            calls.append(("SetForegroundWindow", hwnd, res))
+            return res
+
+        def GetForegroundWindow(self) -> int:
+            return 999
+
+        def GetWindowThreadProcessId(self, hwnd: int, _pid_ptr: Any) -> int:
+            calls.append(("GetWindowThreadProcessId", hwnd))
+            return 777
+
+        def AttachThreadInput(self, attach: int, attach_to: int, f_attach: int) -> int:
+            calls.append(("AttachThreadInput", attach, attach_to, bool(f_attach)))
+            return 1
+
+        def SendInput(self, count: int, inputs: Any, size: int) -> int:
+            calls.append(("SendInput", count, size))
+            return count
+
+    class _FakeKernel32:
+        def GetCurrentThreadId(self) -> int:
+            return 555
+
+    monkeypatch.setattr(osp_mod, "_IS_WIN", True)
+    ok = osp_mod._force_hwnd_foreground(
+        4242,
+        user32=_FakeUser32(),
+        kernel32=_FakeKernel32(),
+    )
+    assert ok is True
+    assert ("ShowWindow", 4242, 9) in calls  # SW_RESTORE == 9
+    assert ("SendInput", 1, ctypes.sizeof(osp_mod._INPUT)) in calls
+    assert ("AttachThreadInput", 555, 777, True) in calls
+    assert ("AttachThreadInput", 555, 777, False) in calls
+    assert ("SetForegroundWindow", 4242, 0) in calls
+    assert ("SetForegroundWindow", 4242, 1) in calls
+
+
+def test_focus_launched_app_bounded_poll_and_launch_focus_integration(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """focus_launched_app polls with bounded timeout, matches PID/alias, and never hangs."""
+    import sushi.body.os_primitives as osp_mod
+
+    monkeypatch.setattr(osp_mod, "_IS_WIN", True)
+
+    # 1. Window appears on 3rd poll by matching spawned PID
+    poll_count = [0]
+    activated: list[int] = []
+    now_box = [0.0]
+
+    def _enum_late() -> list[tuple[int, str, int]]:
+        poll_count[0] += 1
+        if poll_count[0] < 3:
+            return [(10, "Chrome", 100)]
+        return [(10, "Chrome", 100), (202, "Untitled - Notepad", 4321)]
+
+    focused = osp_mod.focus_launched_app(
+        pid=4321,
+        app_alias="notepad",
+        exe_name="notepad.exe",
+        timeout_s=2.0,
+        poll_interval_s=0.1,
+        enum_windows_with_pid_fn=_enum_late,
+        activate_hwnd_fn=lambda hwnd: activated.append(hwnd) or True,
+        clock=lambda: now_box[0],
+        sleep_fn=lambda dt: now_box.__setitem__(0, now_box[0] + dt),
+    )
+    assert focused == "Untitled - Notepad"
+    assert activated == [202]
+    assert poll_count[0] == 3
+
+    # 2. Timeout expires cleanly without hanging when window never appears
+    now_box[0] = 0.0
+    timed_out = osp_mod.focus_launched_app(
+        pid=9999,
+        app_alias="notepad",
+        exe_name="notepad.exe",
+        timeout_s=0.35,
+        poll_interval_s=0.1,
+        enum_windows_with_pid_fn=lambda: [(10, "Chrome", 100)],
+        activate_hwnd_fn=lambda _hwnd: True,
+        clock=lambda: now_box[0],
+        sleep_fn=lambda dt: now_box.__setitem__(0, now_box[0] + dt),
+    )
+    assert timed_out is None
+    assert now_box[0] >= 0.35
+
+    # 3. launch_allowlisted_app passes spawned PID into focus helper when focus_fn provided
+    seen_focus: list[dict[str, Any]] = []
+    out = osp_mod.launch_allowlisted_app(
+        "spotify",
+        popen_fn=lambda *_a, **_kw: type("P", (), {"pid": 8888})(),
+        which_fn=lambda n: f"C:\\Apps\\{n}",
+        focus_fn=lambda **kw: seen_focus.append(kw) or "Spotify",
+    )
+    assert "focused" in out.lower()
+    assert seen_focus and seen_focus[0]["pid"] == 8888
+    assert seen_focus[0]["app_alias"] == "spotify"
+
+
+def test_send_win32_hotkey_and_text_emit_expected_events_and_release_modifiers() -> None:
+    """send_win32_hotkey releases modifiers on failure and send_win32_text emits UTF-16 pairs."""
+    from sushi.body.os_primitives import OSPrimitiveError, send_win32_hotkey, send_win32_text
+
+    events: list[tuple[int, bool]] = []
+    out_hk = send_win32_hotkey("ctrl+k", key_event_fn=lambda vk, up: events.append((vk, up)))
+    assert "ctrl+k" in out_hk
+    # Ctrl down (0x11, False), K down (0x4B, False), K up (0x4B, True), Ctrl up (0x11, True)
+    assert events == [(0x11, False), (0x4B, False), (0x4B, True), (0x11, True)]
+
+    # Release guarantee when regular key fails
+    rel_events: list[tuple[int, bool]] = []
+
+    def _fail_k(vk: int, up: bool) -> None:
+        rel_events.append((vk, up))
+        if vk == 0x4B and not up:
+            raise RuntimeError("boom")
+
+    with pytest.raises(RuntimeError, match="boom"):
+        send_win32_hotkey("ctrl+k", key_event_fn=_fail_k)
+    assert (0x11, True) in rel_events
+
+    with pytest.raises(OSPrimitiveError, match="Unsupported hotkey"):
+        send_win32_hotkey("ctrl+nonexistentkey", key_event_fn=lambda *_a: None)
+
+    uni_events: list[tuple[int, bool]] = []
+    out_txt = send_win32_text("hi", unicode_event_fn=lambda cu, up: uni_events.append((cu, up)))
+    assert "2 character" in out_txt
+    assert uni_events == [(ord("h"), False), (ord("h"), True), (ord("i"), False), (ord("i"), True)]
+
+

@@ -626,12 +626,18 @@ class FastPathRouter:
                     reply="",
                     start_ns=start_ns,
                 )
+            launch_fn = self._handlers.launch_app_fn
+            exec_launch: Callable[[], Any] = (
+                (lambda: asyncio.to_thread(launch_fn, app_name))
+                if launch_fn is launch_allowlisted_app
+                else (lambda: launch_fn(app_name))
+            )
             tier, msg = await self._run_gated(
                 tool_name="launch_app",
                 args={"app": app_name},
                 session_id=session_id,
                 summary=f"Launch allowlisted app '{app_name}'",
-                fn=lambda: self._handlers.launch_app_fn(app_name),
+                fn=exec_launch,
             )
             return self._result(
                 matched=True,
@@ -653,12 +659,18 @@ class FastPathRouter:
                     reply="",
                     start_ns=start_ns,
                 )
+            focus_fn = self._handlers.focus_window_fn
+            exec_focus: Callable[[], Any] = (
+                (lambda: asyncio.to_thread(focus_fn, title_query))
+                if focus_fn is focus_window_by_title
+                else (lambda: focus_fn(title_query))
+            )
             tier, focused_title = await self._run_gated(
                 tool_name="focus_window",
                 args={"title": title_query},
                 session_id=session_id,
                 summary=f"Focus window '{title_query}'",
-                fn=lambda: self._handlers.focus_window_fn(title_query),
+                fn=exec_focus,
             )
             return self._result(
                 matched=True,

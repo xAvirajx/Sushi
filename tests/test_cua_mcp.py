@@ -453,3 +453,60 @@ def test_deferred_tool_discovery_lean_baseline_and_readonly_priority() -> None:
     snap_hits = discover_tools("dom snapshot accessibility")
     assert snap_hits[0].name == "dom_snapshot"
     assert snap_hits[0].keywords[0] in {"dom", "snapshot", "accessibility"}
+
+
+async def test_cua_mcp_forces_foreground_before_gui_actions_and_fails_on_missing_window(
+    tmp_path: Path,
+) -> None:
+    """CuaMcpBridge focuses target window before click/type/hotkey so it never hits wrong app."""
+    from sushi.body.cua_mcp import CuaMcpBridge
+    from sushi.body.os_primitives import OSPrimitiveError
+
+    mem = _make_memory(tmp_path)
+    try:
+        gate = SafetyGate(mem)
+        cfg = SushiConfig(data_dir=tmp_path / "data", config_dir=tmp_path / "config")
+        events: list[str] = []
+
+        class _OrderedSession(_FakeMcpSession):
+            async def call_tool(
+                self, name: str, arguments: dict[str, Any] | None = None
+            ) -> dict[str, Any]:
+                events.append(f"mcp:{name}")
+                return await super().call_tool(name, arguments)
+
+        sess = _OrderedSession("windows-mcp")
+
+        async def _factory(_driver: str, _cmd: str) -> _FakeMcpSession:
+            return sess
+
+        def _fake_activate(hwnd: int) -> bool:
+            events.append(f"focus:{hwnd}")
+            return True
+
+        bridge = CuaMcpBridge(
+            config=cfg,
+            safety_gate=gate,
+            which_fn=lambda name: f"C:\\mock\\{name}.exe",
+            enum_windows_fn=lambda: [(101, "Chrome"), (202, "Spotify Premium")],
+            force_foreground_fn=_fake_activate,
+            session_factory=_factory,
+            amber_countdown_s=0.0,
+        )
+
+        res = await bridge.type_text("baby wow", window_title="Spotify")
+        assert res.ok is True
+        assert events == ["focus:202", "mcp:type"]
+
+        events.clear()
+        res_hk = await bridge.hotkey("ctrl+k", window_title="Spotify")
+        assert res_hk.ok is True
+        assert events == ["focus:202", "mcp:hotkey"]
+
+        # If requested target window is missing, fail BEFORE invoking MCP keystrokes
+        with pytest.raises(OSPrimitiveError, match="No visible window"):
+            await bridge.hotkey("ctrl+k", window_title="MissingApp")
+        assert events == ["focus:202", "mcp:hotkey"]
+    finally:
+        mem.close()
+
