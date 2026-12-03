@@ -13,6 +13,7 @@ import shutil
 import sys
 import time
 from collections.abc import Awaitable, Callable
+from ctypes import wintypes
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -53,6 +54,8 @@ _TRACEBACK_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 _PRIVACY_CLIPBOARD_FORMATS: tuple[str, ...] = (
     "ExcludeClipboardContentFromMonitorProcessing",
     "CanIncludeInClipboardHistory",
+    "Clipboard Viewer Ignore",
+    "CanUploadDataToCloud",
 )
 
 
@@ -87,14 +90,30 @@ def _match_traceback(text: str) -> str | None:
     return None
 
 
+def _default_clipboard_sequence_number() -> int:
+    if not _IS_WIN:
+        return 0
+    user32 = ctypes.windll.user32
+    fn = user32.GetClipboardSequenceNumber
+    fn.argtypes = []
+    fn.restype = wintypes.DWORD
+    return int(fn() or 0)
+
+
 def _has_privacy_clipboard_format() -> bool:
     """Return True if the Windows clipboard carries privacy/exclusion metadata."""
     if not _IS_WIN:
         return False
     user32 = ctypes.windll.user32
+    reg_fn = user32.RegisterClipboardFormatW
+    avail_fn = user32.IsClipboardFormatAvailable
+    reg_fn.argtypes = [wintypes.LPCWSTR]
+    reg_fn.restype = wintypes.UINT
+    avail_fn.argtypes = [wintypes.UINT]
+    avail_fn.restype = wintypes.BOOL
     for fmt_name in _PRIVACY_CLIPBOARD_FORMATS:
-        fmt_id = int(user32.RegisterClipboardFormatW(fmt_name))
-        if fmt_id and int(user32.IsClipboardFormatAvailable(fmt_id)):
+        fmt_id = int(reg_fn(fmt_name) or 0)
+        if fmt_id and int(avail_fn(fmt_id)):
             return True
     return False
 
@@ -107,7 +126,7 @@ def read_clipboard_if_allowed(*, max_chars: int = DEFAULT_MAX_CLIPBOARD_CHARS) -
     from sushi.body.os_primitives import OSPrimitiveError, read_clipboard
 
     try:
-        raw = read_clipboard()
+        raw = read_clipboard(max_chars=max_chars, blocked_formats=_PRIVACY_CLIPBOARD_FORMATS)
     except OSPrimitiveError as exc:
         logger.debug("proactive_monitor.clipboard_read_skipped err=%s", exc)
         return None
@@ -129,6 +148,7 @@ class ProactiveMonitor:
         max_clipboard_chars: int = DEFAULT_MAX_CLIPBOARD_CHARS,
         disk_usage_fn: Callable[[str | Path], Any] | None = None,
         clipboard_reader_fn: Callable[[], str | None] | None = None,
+        clipboard_seq_fn: Callable[[], int] | None = None,
         alert_fn: Callable[[str, str], Awaitable[None] | None] | None = None,
         pwa_emit_fn: Callable[[dict[str, Any]], Awaitable[None] | None] | None = None,
         clock: Callable[[], float] | None = None,
@@ -142,6 +162,14 @@ class ProactiveMonitor:
         self._max_clipboard_chars = max(64, int(max_clipboard_chars))
         self._disk_usage_fn = disk_usage_fn or shutil.disk_usage
         self._clipboard_reader_fn = clipboard_reader_fn
+        default_seq_fn = (
+            _default_clipboard_sequence_number
+            if clipboard_reader_fn is None and _IS_WIN
+            else None
+        )
+        self._clipboard_seq_fn = (
+            clipboard_seq_fn if clipboard_seq_fn is not None else default_seq_fn
+        )
         self._alert_fn = alert_fn
         self._pwa_emit_fn = pwa_emit_fn
         self._clock = clock or time.monotonic
@@ -149,6 +177,8 @@ class ProactiveMonitor:
         self._last_disk_alert_at: float | None = None
         self._disk_was_low: bool = False
         self._last_traceback_hash: str | None = None
+        self._last_seen_hash: str | None = None
+        self._last_clipboard_seq: int | None = None
         self._clip_task: asyncio.Task[None] | None = None
         self._stop_event: asyncio.Event | None = None
 
@@ -262,6 +292,12 @@ class ProactiveMonitor:
         if not self.clipboard_watch_enabled:
             return None
 
+        if self._clipboard_seq_fn is not None:
+            cur_seq = int(self._clipboard_seq_fn())
+            if cur_seq > 0 and self._last_clipboard_seq == cur_seq:
+                return None
+            self._last_clipboard_seq = cur_seq
+
         if self._clipboard_reader_fn is not None:
             raw = self._clipboard_reader_fn()
         else:
@@ -271,8 +307,9 @@ class ProactiveMonitor:
 
         bounded = raw[: self._max_clipboard_chars]
         content_hash = hashlib.sha256(bounded.encode("utf-8", errors="ignore")).hexdigest()[:16]
-        if content_hash == self._last_traceback_hash:
+        if content_hash in {self._last_seen_hash, self._last_traceback_hash}:
             return None
+        self._last_seen_hash = content_hash
 
         redacted = redact_secrets(bounded, config=self._config)
         lang = _match_traceback(redacted)

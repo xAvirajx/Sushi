@@ -81,6 +81,25 @@ _PEM_PRIVATE_KEY_RE = re.compile(
     r"-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----[\s\S]*?-----END (?:[A-Z0-9 ]+ )?PRIVATE KEY-----"
     r"|-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----"
 )
+_URL_USERINFO_RE = re.compile(
+    r"((?:https?|postgres(?:ql)?|mysql|redis|mongodb(?:\+srv)?|amqp|ftp)://[^:\s/@]+:)([^@\s/]+)(@)",
+    re.IGNORECASE,
+)
+_EXTRA_TOKEN_PREFIX_RE = re.compile(
+    r"\b(?:"
+    r"(?:ghp|gho|ghu|ghs|ghr)_[0-9A-Za-z]{16,}"
+    r"|github_pat_[0-9A-Za-z_]{20,}"
+    r"|(?:AKIA|ASIA|AROA|AIDA)[0-9A-Z]{16}"
+    r"|xox[baprs]-[0-9A-Za-z-]{10,}"
+    r"|eyJ[0-9A-Za-z_-]{8,}\.[0-9A-Za-z_-]{8,}\.[0-9A-Za-z_-]{8,}"
+    r")\b"
+)
+_ENV_ASSIGN_SECRET_RE = re.compile(
+    r"(?im)^(\s*(?:[A-Z][A-Z0-9_]*(?:KEY|SECRET|TOKEN|PASS(?:WORD)?|PWD|AUTH|CREDENTIAL)[A-Z0-9_]*|DATABASE_URL|REDIS_URL)\s*=\s*['\"]?)([^\r\n'\"#\s]+)"
+)
+_INLINE_CRED_RE = re.compile(
+    r"(?i)\b((?:password|passwd|pwd|otp|passcode)\s*(?:[:=]|is)\s*['\"]?)([^\s'\",;]{4,})"
+)
 
 _EXCEPTION_FORMATTER = logging.Formatter()
 _FILTER_LOCK = threading.RLock()
@@ -134,12 +153,16 @@ def redact_secrets(
             out = out.replace(f"{server}/{topic}", f"{server}/{REDACTED}")
 
     out = _NTFY_URL_RE.sub(rf"\1{REDACTED}", out)
+    out = _URL_USERINFO_RE.sub(rf"\1{REDACTED}\3", out)
     out = _AUTH_BEARER_RE.sub(rf"\1{REDACTED}", out)
     out = _BARE_BEARER_RE.sub(rf"\1{REDACTED}", out)
     out = _API_HEADER_RE.sub(rf"\1{REDACTED}", out)
     out = _QUERY_SECRET_RE.sub(rf"\1{REDACTED}", out)
     out = _PEM_PRIVATE_KEY_RE.sub(REDACTED, out)
+    out = _ENV_ASSIGN_SECRET_RE.sub(rf"\1{REDACTED}", out)
+    out = _INLINE_CRED_RE.sub(rf"\1{REDACTED}", out)
     out = _KNOWN_TOKEN_PREFIX_RE.sub(REDACTED, out)
+    out = _EXTRA_TOKEN_PREFIX_RE.sub(REDACTED, out)
 
     for secret in _gather_secrets(extra_secrets=extra_secrets, config=config):
         if secret in out:

@@ -168,8 +168,32 @@ def _configure_win32_apis() -> tuple[Any, Any]:
         user32.AttachThreadInput.restype = wintypes.BOOL
         user32.SendInput.argtypes = [wintypes.UINT, ctypes.c_void_p, ctypes.c_int]
         user32.SendInput.restype = wintypes.UINT
+        user32.OpenClipboard.argtypes = [wintypes.HWND]
+        user32.OpenClipboard.restype = wintypes.BOOL
+        user32.EmptyClipboard.argtypes = []
+        user32.EmptyClipboard.restype = wintypes.BOOL
+        user32.CloseClipboard.argtypes = []
+        user32.CloseClipboard.restype = wintypes.BOOL
+        user32.GetClipboardData.argtypes = [wintypes.UINT]
+        user32.GetClipboardData.restype = wintypes.HGLOBAL
+        user32.SetClipboardData.argtypes = [wintypes.UINT, wintypes.HGLOBAL]
+        user32.SetClipboardData.restype = wintypes.HGLOBAL
+        user32.RegisterClipboardFormatW.argtypes = [wintypes.LPCWSTR]
+        user32.RegisterClipboardFormatW.restype = wintypes.UINT
+        user32.IsClipboardFormatAvailable.argtypes = [wintypes.UINT]
+        user32.IsClipboardFormatAvailable.restype = wintypes.BOOL
         kernel32.GetCurrentThreadId.argtypes = []
         kernel32.GetCurrentThreadId.restype = wintypes.DWORD
+        kernel32.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
+        kernel32.GlobalAlloc.restype = wintypes.HGLOBAL
+        kernel32.GlobalFree.argtypes = [wintypes.HGLOBAL]
+        kernel32.GlobalFree.restype = wintypes.HGLOBAL
+        kernel32.GlobalLock.argtypes = [wintypes.HGLOBAL]
+        kernel32.GlobalLock.restype = ctypes.c_void_p
+        kernel32.GlobalUnlock.argtypes = [wintypes.HGLOBAL]
+        kernel32.GlobalUnlock.restype = wintypes.BOOL
+        kernel32.GlobalSize.argtypes = [wintypes.HGLOBAL]
+        kernel32.GlobalSize.restype = ctypes.c_size_t
         _WIN32_BOUND = True
     return user32, kernel32
 
@@ -825,25 +849,41 @@ def set_mute(muted: bool, *, endpoint_factory: Callable[[], Any] | None = None) 
     return muted
 
 
-def _default_read_clipboard() -> str:
+def _default_read_clipboard(
+    *,
+    max_chars: int | None = None,
+    blocked_formats: tuple[str, ...] = (),
+) -> str:
     if not _IS_WIN:
         raise OSPrimitiveError(
             "UNSUPPORTED_PLATFORM", "Win32 clipboard is only available on Windows."
         )
     cf_unicode_text = 13
-    user32 = ctypes.windll.user32
-    kernel32 = ctypes.windll.kernel32
+    user32, kernel32 = _configure_win32_apis()
     if not user32.OpenClipboard(None):
         raise OSPrimitiveError("CLIPBOARD_OPEN_FAILED", "Could not open Windows clipboard.")
     try:
+        # Atomically verify privacy exclusion formats under the clipboard lock (no TOCTOU).
+        for fmt_name in blocked_formats:
+            fmt_id = int(user32.RegisterClipboardFormatW(fmt_name) or 0)
+            if fmt_id and int(user32.IsClipboardFormatAvailable(fmt_id)):
+                return ""
         handle = user32.GetClipboardData(cf_unicode_text)
         if not handle:
             return ""
+        raw_bytes = int(kernel32.GlobalSize(handle) or 0)
         ptr = kernel32.GlobalLock(handle)
         if not ptr:
             raise OSPrimitiveError("CLIPBOARD_LOCK_FAILED", "Could not lock clipboard memory.")
         try:
-            return str(ctypes.wstring_at(ptr))
+            if max_chars is not None and max_chars > 0 and raw_bytes > 0:
+                byte_cap = min(raw_bytes, (max_chars + 1) * 2)
+                raw = ctypes.string_at(ptr, byte_cap)
+                if len(raw) % 2:
+                    raw = raw[:-1]
+                return raw.decode("utf-16-le", errors="ignore").split("\0", 1)[0][:max_chars]
+            text = str(ctypes.wstring_at(ptr))
+            return text[:max_chars] if (max_chars is not None and max_chars > 0) else text
         finally:
             kernel32.GlobalUnlock(handle)
     finally:
@@ -857,8 +897,7 @@ def _default_write_clipboard(text: str) -> None:
         )
     cf_unicode_text = 13
     gmem_moveable = 0x0002
-    user32 = ctypes.windll.user32
-    kernel32 = ctypes.windll.kernel32
+    user32, kernel32 = _configure_win32_apis()
     encoded = (text + "\0").encode("utf-16-le")
     if not user32.OpenClipboard(None):
         raise OSPrimitiveError("CLIPBOARD_OPEN_FAILED", "Could not open Windows clipboard.")
@@ -882,11 +921,18 @@ def _default_write_clipboard(text: str) -> None:
         user32.CloseClipboard()
 
 
-def read_clipboard(*, reader_fn: Callable[[], str] | None = None) -> str:
-    """Read UTF-16 text from the system clipboard."""
-    reader = reader_fn or _default_read_clipboard
+def read_clipboard(
+    *,
+    reader_fn: Callable[[], str] | None = None,
+    max_chars: int | None = None,
+    blocked_formats: tuple[str, ...] = (),
+) -> str:
+    """Read UTF-16 text from the system clipboard (optionally capped at `max_chars`)."""
     try:
-        return reader()
+        if reader_fn is not None:
+            raw = reader_fn()
+            return raw[:max_chars] if (max_chars is not None and max_chars > 0) else raw
+        return _default_read_clipboard(max_chars=max_chars, blocked_formats=blocked_formats)
     except OSPrimitiveError:
         raise
     except Exception as exc:

@@ -98,6 +98,31 @@ class _HeadlessOverlayBackend:
         del hwnd
 
 
+_SM_XVIRTUALSCREEN = 76
+_SM_YVIRTUALSCREEN = 77
+_SM_CXVIRTUALSCREEN = 78
+_WNDPROC_TYPE = ctypes.WINFUNCTYPE(
+    ctypes.c_ssize_t, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM
+)
+
+
+class _WNDCLASSEXW(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.UINT),
+        ("style", wintypes.UINT),
+        ("lpfnWndProc", _WNDPROC_TYPE),
+        ("cbClsExtra", ctypes.c_int),
+        ("cbWndExtra", ctypes.c_int),
+        ("hInstance", wintypes.HMODULE),
+        ("hIcon", wintypes.HICON),
+        ("hCursor", wintypes.HANDLE),
+        ("hbrBackground", wintypes.HBRUSH),
+        ("lpszMenuName", wintypes.LPCWSTR),
+        ("lpszClassName", wintypes.LPCWSTR),
+        ("hIconSm", wintypes.HICON),
+    ]
+
+
 class _Win32LayeredOverlayBackend:
     """Pure `ctypes` Win32 click-through layered amber border window (< 1 MB RAM)."""
 
@@ -109,8 +134,79 @@ class _Win32LayeredOverlayBackend:
         self._u32 = ctypes.windll.user32
         self._g32 = ctypes.windll.gdi32
         self._k32 = ctypes.windll.kernel32
+        self._bind_win32_types()
         self._brushes: dict[int, int] = {}
         self._classes: dict[int, str] = {}
+
+    def _bind_win32_types(self) -> None:
+        u32 = self._u32
+        g32 = self._g32
+        k32 = self._k32
+        k32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
+        k32.GetModuleHandleW.restype = wintypes.HMODULE
+        g32.CreateSolidBrush.argtypes = [wintypes.DWORD]
+        g32.CreateSolidBrush.restype = wintypes.HBRUSH
+        g32.DeleteObject.argtypes = [wintypes.HGDIOBJ]
+        g32.DeleteObject.restype = wintypes.BOOL
+        u32.RegisterClassExW.argtypes = [ctypes.POINTER(_WNDCLASSEXW)]
+        u32.RegisterClassExW.restype = wintypes.ATOM
+        u32.UnregisterClassW.argtypes = [wintypes.LPCWSTR, wintypes.HMODULE]
+        u32.UnregisterClassW.restype = wintypes.BOOL
+        u32.GetSystemMetrics.argtypes = [ctypes.c_int]
+        u32.GetSystemMetrics.restype = ctypes.c_int
+        u32.CreateWindowExW.argtypes = [
+            wintypes.DWORD,
+            wintypes.LPCWSTR,
+            wintypes.LPCWSTR,
+            wintypes.DWORD,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            wintypes.HWND,
+            wintypes.HMENU,
+            wintypes.HMODULE,
+            wintypes.LPVOID,
+        ]
+        u32.CreateWindowExW.restype = wintypes.HWND
+        u32.SetLayeredWindowAttributes.argtypes = [
+            wintypes.HWND,
+            wintypes.DWORD,
+            wintypes.BYTE,
+            wintypes.DWORD,
+        ]
+        u32.SetLayeredWindowAttributes.restype = wintypes.BOOL
+        u32.DefWindowProcW.argtypes = [
+            wintypes.HWND,
+            wintypes.UINT,
+            wintypes.WPARAM,
+            wintypes.LPARAM,
+        ]
+        u32.DefWindowProcW.restype = ctypes.c_ssize_t
+        u32.PostQuitMessage.argtypes = [ctypes.c_int]
+        u32.PostQuitMessage.restype = None
+        u32.SetTimer.argtypes = [wintypes.HWND, ctypes.c_size_t, wintypes.UINT, ctypes.c_void_p]
+        u32.SetTimer.restype = ctypes.c_size_t
+        u32.GetMessageW.argtypes = [
+            ctypes.POINTER(wintypes.MSG),
+            wintypes.HWND,
+            wintypes.UINT,
+            wintypes.UINT,
+        ]
+        u32.GetMessageW.restype = ctypes.c_int
+        u32.TranslateMessage.argtypes = [ctypes.POINTER(wintypes.MSG)]
+        u32.TranslateMessage.restype = wintypes.BOOL
+        u32.DispatchMessageW.argtypes = [ctypes.POINTER(wintypes.MSG)]
+        u32.DispatchMessageW.restype = ctypes.c_ssize_t
+        u32.PostMessageW.argtypes = [
+            wintypes.HWND,
+            wintypes.UINT,
+            wintypes.WPARAM,
+            wintypes.LPARAM,
+        ]
+        u32.PostMessageW.restype = wintypes.BOOL
+        u32.DestroyWindow.argtypes = [wintypes.HWND]
+        u32.DestroyWindow.restype = wintypes.BOOL
 
     def create_overlay_window(
         self,
@@ -129,33 +225,13 @@ class _Win32LayeredOverlayBackend:
         bg_brush = g32.CreateSolidBrush(_rgb_to_colorref(color_rgb))
         cls_name = f"{self._CLASS_NAME}_{threading.get_ident()}"
 
-        wndproc_type = ctypes.WINFUNCTYPE(
-            ctypes.c_ssize_t, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM
-        )
-
         def _wndproc(hwnd: int, msg: int, wparam: int, lparam: int) -> int:
             if msg in (WM_CLOSE, WM_DESTROY):
                 u32.PostQuitMessage(0)
                 return 0
             return int(u32.DefWindowProcW(hwnd, msg, wparam, lparam))
 
-        self._wndproc_ref = wndproc_type(_wndproc)
-
-        class _WNDCLASSEXW(ctypes.Structure):
-            _fields_ = [
-                ("cbSize", wintypes.UINT),
-                ("style", wintypes.UINT),
-                ("lpfnWndProc", wndproc_type),
-                ("cbClsExtra", ctypes.c_int),
-                ("cbWndExtra", ctypes.c_int),
-                ("hInstance", wintypes.HINSTANCE),
-                ("hIcon", wintypes.HICON),
-                ("hCursor", wintypes.HANDLE),
-                ("hbrBackground", wintypes.HBRUSH),
-                ("lpszMenuName", wintypes.LPCWSTR),
-                ("lpszClassName", wintypes.LPCWSTR),
-                ("hIconSm", wintypes.HICON),
-            ]
+        self._wndproc_ref = _WNDPROC_TYPE(_wndproc)
 
         wc = _WNDCLASSEXW()
         wc.cbSize = ctypes.sizeof(_WNDCLASSEXW)
@@ -165,17 +241,18 @@ class _Win32LayeredOverlayBackend:
         wc.lpszClassName = cls_name
         u32.RegisterClassExW(ctypes.byref(wc))
 
-        screen_w = int(u32.GetSystemMetrics(0) or 1920)
-        screen_h = int(u32.GetSystemMetrics(1) or 1080)
+        virt_x = int(u32.GetSystemMetrics(_SM_XVIRTUALSCREEN) or 0)
+        virt_y = int(u32.GetSystemMetrics(_SM_YVIRTUALSCREEN) or 0)
+        virt_w = int(u32.GetSystemMetrics(_SM_CXVIRTUALSCREEN) or u32.GetSystemMetrics(0) or 1920)
         hwnd = int(
             u32.CreateWindowExW(
                 ex_style,
                 cls_name,
                 "Sushi Amber Consent",
                 WS_POPUP | WS_VISIBLE,
-                0,
-                0,
-                screen_w,
+                virt_x,
+                virt_y,
+                max(1, virt_w),
                 4,
                 None,
                 None,
@@ -193,7 +270,6 @@ class _Win32LayeredOverlayBackend:
         u32.SetLayeredWindowAttributes(hwnd, _rgb_to_colorref(_TRANSPARENT_KEY_RGB), 220, LWA_ALPHA)
         self._brushes[hwnd] = int(bg_brush)
         self._classes[hwnd] = cls_name
-        del screen_h
         return hwnd
 
     def pump_until_closed(

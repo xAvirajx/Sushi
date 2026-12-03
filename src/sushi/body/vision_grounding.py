@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import ctypes
 import inspect
 import io
@@ -15,10 +16,15 @@ import sys
 from collections.abc import Awaitable, Callable
 from ctypes import wintypes
 from dataclasses import dataclass
-from typing import Any, Literal, Protocol
+from typing import TYPE_CHECKING, Any, Literal, Protocol
 
+from sushi.body.safety import ExecutionRequest, SafetyError, SafetyGate, SafetyTier
 from sushi.core.config import SushiConfig, validate_model_allowed
 from sushi.core.router import ChatMessage, ImagePart, LLMRouter, TaskProfile
+
+if TYPE_CHECKING:
+    from sushi.body.consent_overlay import ConsentOverlayProtocol
+    from sushi.body.user_control import UserControlMonitor
 
 logger = logging.getLogger(__name__)
 
@@ -141,6 +147,8 @@ class VisionGroundingResult:
 class GdiCaptureBackendProtocol(Protocol):
     """Minimal Win32 GDI interface for PrintWindow capture and deterministic cleanup."""
 
+    def is_iconic(self, hwnd: int) -> bool: ...
+
     def get_window_rect(self, hwnd: int) -> tuple[int, int, int, int]: ...
 
     def get_dpi_for_window(self, hwnd: int) -> int: ...
@@ -197,6 +205,8 @@ class _Win32GdiCaptureBackend:
         self._g32 = ctypes.windll.gdi32
         self._u32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
         self._u32.GetWindowRect.restype = wintypes.BOOL
+        self._u32.IsIconic.argtypes = [wintypes.HWND]
+        self._u32.IsIconic.restype = wintypes.BOOL
         self._u32.GetWindowDC.argtypes = [wintypes.HWND]
         self._u32.GetWindowDC.restype = wintypes.HDC
         self._u32.ReleaseDC.argtypes = [wintypes.HWND, wintypes.HDC]
@@ -223,6 +233,9 @@ class _Win32GdiCaptureBackend:
             wintypes.UINT,
         ]
         self._g32.GetDIBits.restype = ctypes.c_int
+
+    def is_iconic(self, hwnd: int) -> bool:
+        return bool(self._u32.IsIconic(hwnd))
 
     def get_window_rect(self, hwnd: int) -> tuple[int, int, int, int]:
         rect = wintypes.RECT()
@@ -276,16 +289,41 @@ class _Win32GdiCaptureBackend:
         rows = int(self._g32.GetDIBits(hdc, hbmp, 0, height, buf, ctypes.byref(bmi), 0))
         if rows <= 0:
             raise VisionGroundingError("GetDIBits failed to read captured window bitmap.")
-        raw = buf.raw
-        if stride == width * 3:
-            bgr = raw
+        row_bytes = width * 3
+        rgb = bytearray(row_bytes * height)
+        view = memoryview(buf)
+        if stride == row_bytes:
+            rgb[0::3] = view[2::3]
+            rgb[1::3] = view[1::3]
+            rgb[2::3] = view[0::3]
         else:
-            bgr = b"".join(raw[y * stride : y * stride + width * 3] for y in range(height))
-        rgb = bytearray(len(bgr))
-        rgb[0::3] = bgr[2::3]
-        rgb[1::3] = bgr[1::3]
-        rgb[2::3] = bgr[0::3]
+            for y in range(height):
+                src_off = y * stride
+                dst_off = y * row_bytes
+                row_slice = view[src_off : src_off + row_bytes]
+                rgb[dst_off : dst_off + row_bytes : 3] = row_slice[2::3]
+                rgb[dst_off + 1 : dst_off + row_bytes : 3] = row_slice[1::3]
+                rgb[dst_off + 2 : dst_off + row_bytes : 3] = row_slice[0::3]
+        view.release()
+        del buf
         return bytes(rgb)
+
+
+def _query_monitor_dpi_scale(left: int, top: int) -> float:
+    if not _IS_WIN:
+        return 1.0
+    try:
+        u32 = ctypes.windll.user32
+        get_sys_dpi = getattr(u32, "GetDpiForSystem", None)
+        if get_sys_dpi is not None:
+            get_sys_dpi.argtypes = []
+            get_sys_dpi.restype = wintypes.UINT
+            dpi = int(get_sys_dpi() or 96)
+            return max(1.0, float(dpi) / 96.0)
+    except OSError:
+        pass
+    del left, top
+    return 1.0
 
 
 def enable_per_monitor_v2_dpi(
@@ -356,22 +394,38 @@ def _encode_rgb_bounded(
     """Lazy-import Pillow to downscale `<= max_edge_px` and cap encoded bytes `<= max_bytes`."""
     from PIL import Image
 
+    Image.preinit()
+    if "JPEG" not in Image.SAVE:
+        import importlib
+
+        from PIL import JpegImagePlugin
+
+        importlib.reload(JpegImagePlugin)
+
     if width <= 0 or height <= 0:
         raise VisionGroundingError(f"Invalid capture dimensions {width}x{height}.")
     img = Image.frombytes("RGB", (width, height), rgb)
-    if max(width, height) > max_edge_px:
-        scale = max_edge_px / float(max(width, height))
-        new_w = max(1, int(round(width * scale)))
-        new_h = max(1, int(round(height * scale)))
-        img = img.resize((new_w, new_h), Image.Resampling.LANCZOS)
-    out_w, out_h = img.size
+    resized_img: Image.Image | None = None
+    try:
+        active_img = img
+        if max(width, height) > max_edge_px:
+            scale = max_edge_px / float(max(width, height))
+            new_w = max(1, int(round(width * scale)))
+            new_h = max(1, int(round(height * scale)))
+            resized_img = img.resize((new_w, new_h), Image.Resampling.LANCZOS)
+            active_img = resized_img
+        out_w, out_h = active_img.size
 
-    for quality in (82, 68, 52, 38):
-        buf = io.BytesIO()
-        img.save(buf, format="JPEG", quality=quality, optimize=True)
-        data = buf.getvalue()
-        if len(data) <= max_bytes:
-            return ("image/jpeg", data, out_w, out_h)
+        for quality in (82, 68, 52, 38):
+            with io.BytesIO() as buf:
+                active_img.save(buf, format="JPEG", quality=quality, optimize=True)
+                data = buf.getvalue()
+            if len(data) <= max_bytes:
+                return ("image/jpeg", data, out_w, out_h)
+    finally:
+        if resized_img is not None:
+            resized_img.close()
+        img.close()
 
     raise VisionGroundingError(
         f"Captured image exceeded max byte cap ({max_bytes} bytes) even after JPEG compression."
@@ -549,6 +603,10 @@ class VisionGroundingEngine:
         click_fn: Callable[[int, int], Awaitable[None] | None] | None = None,
         dpi_awareness_fn: Callable[[], bool] | None = None,
         foreground_title_fn: Callable[[], tuple[str, int]] | None = None,
+        safety_gate: SafetyGate | None = None,
+        consent_overlay: ConsentOverlayProtocol | None = None,
+        user_control_monitor: UserControlMonitor | None = None,
+        amber_countdown_s: float | None = None,
         max_edge_px: int = DEFAULT_MAX_EDGE_PX,
         max_image_bytes: int = DEFAULT_MAX_IMAGE_BYTES,
     ) -> None:
@@ -560,10 +618,17 @@ class VisionGroundingEngine:
         self._click_fn = click_fn
         self._dpi_awareness_fn = dpi_awareness_fn or enable_per_monitor_v2_dpi
         self._foreground_title_fn = foreground_title_fn or _default_foreground_window_info
+        self._safety_gate = safety_gate
+        self._consent_overlay = consent_overlay
+        self._user_control_monitor = user_control_monitor
+        self._amber_countdown_s = float(
+            config.amber_countdown_s if amber_countdown_s is None else amber_countdown_s
+        )
         self._max_edge_px = max_edge_px
         self._max_image_bytes = max_image_bytes
         self._steps_used = 0
         self._dpi_initialized = False
+        self._dpi_awareness_ok = True
 
     @property
     def steps_used(self) -> int:
@@ -576,7 +641,10 @@ class VisionGroundingEngine:
 
     def _ensure_dpi(self) -> None:
         if not self._dpi_initialized:
-            self._dpi_awareness_fn()
+            ok = bool(self._dpi_awareness_fn())
+            self._dpi_awareness_ok = ok
+            if not ok and _IS_WIN:
+                logger.warning("vision_grounding.dpi_awareness_unavailable_falling_back")
             self._dpi_initialized = True
 
     def _check_privacy(self, window_title: str) -> tuple[str, int]:
@@ -629,7 +697,17 @@ class VisionGroundingEngine:
         if backend is None:
             backend = _Win32GdiCaptureBackend()
 
+        is_iconic_fn = getattr(backend, "is_iconic", None)
+        if callable(is_iconic_fn) and is_iconic_fn(hwnd):
+            raise VisionGroundingError(
+                f"Window hwnd={hwnd} is minimized (iconic); cannot capture pixels safely."
+            )
+
         left, top, right, bottom = backend.get_window_rect(hwnd)
+        if right <= left or bottom <= top or (left <= -32000 and top <= -32000):
+            raise VisionGroundingError(
+                f"Window hwnd={hwnd} has minimized or empty bounds {(left, top, right, bottom)}."
+            )
         cap_w = max(1, right - left)
         cap_h = max(1, bottom - top)
         dpi = backend.get_dpi_for_window(hwnd)
@@ -681,8 +759,12 @@ class VisionGroundingEngine:
 
         with mss.mss() as sct:
             monitors = sct.monitors
-            idx = monitor_id if 0 <= monitor_id < len(monitors) else 0
-            mon = monitors[idx]
+            if monitor_id < 0 or monitor_id >= len(monitors):
+                max_idx = max(0, len(monitors) - 1)
+                raise VisionGroundingError(
+                    f"Invalid monitor_id={monitor_id}; available monitors=0..{max_idx}."
+                )
+            mon = monitors[monitor_id]
             shot = sct.grab(mon)
             cap_w = int(shot.width)
             cap_h = int(shot.height)
@@ -690,13 +772,14 @@ class VisionGroundingEngine:
             top = int(mon.get("top", 0))
             rgb = bytes(shot.rgb)
 
+        dpi_scale = _query_monitor_dpi_scale(left, top)
         return self._finalize_frame(
             rgb,
             cap_w,
             cap_h,
             left=left,
             top=top,
-            dpi_scale=1.0,
+            dpi_scale=dpi_scale,
             monitor_id=monitor_id,
             window_title=window_title,
             hwnd=0,
@@ -792,8 +875,9 @@ class VisionGroundingEngine:
         monitor_id: int = 1,
         profile: TaskProfile = TaskProfile.FAST,
         model_override: str | None = None,
+        session_id: str = "default",
     ) -> VisionGroundingResult:
-        """Capture `before`, ground & click target, re-capture `after`, and verify UI delta."""
+        """Capture `before`, gate & click grounded target, re-capture `after`, and verify delta."""
         if model_override:
             validate_model_allowed(model_override)
         self._check_privacy(window_title)
@@ -812,15 +896,64 @@ class VisionGroundingEngine:
             profile=profile,
             model_override=model_override,
         )
-        self._steps_used += 1
 
-        click_impl = self._click_fn
-        if click_impl is None:
-            await asyncio.to_thread(_default_win32_mouse_click, target.x, target.y)
+        req = ExecutionRequest(
+            tool_name="vision_click",
+            tier_level=3,
+            args={
+                "label": target.label,
+                "window_title": window_title or before.window_title,
+                "x": target.x,
+                "y": target.y,
+                "hwnd": before.hwnd,
+            },
+            session_id=session_id,
+            source="vision_grounding",
+            summary=f"Tier 3 Vision click '{target.label}' at ({target.x}, {target.y})",
+        )
+
+        async def _perform_click() -> None:
+            with (
+                self._user_control_monitor.suppress_synthetic_input(
+                    next_cursor=(target.x, target.y)
+                )
+                if self._user_control_monitor is not None
+                else contextlib.nullcontext()
+            ):
+                if self._click_fn is None:
+                    await asyncio.to_thread(_default_win32_mouse_click, target.x, target.y)
+                else:
+                    res = self._click_fn(target.x, target.y)
+                    if inspect.isawaitable(res):
+                        await res
+
+        if self._safety_gate is not None:
+            await self._safety_gate.gate_and_execute(
+                req,
+                _perform_click,
+                countdown_s=self._amber_countdown_s,
+                consent_overlay=self._consent_overlay,
+                user_control_monitor=self._user_control_monitor,
+            )
         else:
-            res = click_impl(target.x, target.y)
-            if inspect.isawaitable(res):
-                await res
+            req_tier = SafetyGate.classify_request(req)
+            if self._click_fn is None or req_tier == SafetyTier.RED:
+                raise SafetyError(
+                    "SAFETY_GATE_REQUIRED",
+                    "Tier 3 Vision hardware or Red-tier clicks require an active SafetyGate.",
+                )
+            if self._user_control_monitor is not None:
+                ev = await self._user_control_monitor.poll_once()
+                if ev is not None:
+                    from sushi.body.user_control import UserControlInterruptError
+
+                    raise UserControlInterruptError(
+                        f"USER_CONTROL_TAKEN ({ev.reason}) aborted Vision click.",
+                        event=ev,
+                    )
+            await _perform_click()
+
+        self._steps_used += 1
 
         after = self.capture(hwnd=hwnd, window_title=window_title, monitor_id=monitor_id)
         verified_delta = after.data_b64 != before.data_b64

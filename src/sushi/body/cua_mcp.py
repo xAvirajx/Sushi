@@ -678,23 +678,34 @@ class CuaMcpBridge:
 
     async def _dispatch_to_driver(self, action: UiaAction) -> Any:
         self._assert_interactive_session()
-        self._ensure_foreground_target(action)
         driver_args = {
             k: v
             for k, v in action.args.items()
             if k not in {"window_title", "target_window", "hwnd"}
         }
-        errors: dict[str, str] = {}
-        async with self._lock:
-            for driver in self._driver_order(action.prefer_driver):
-                if driver == PRIMARY_DRIVER:
-                    WindowsMcpAdapter.assert_tool_allowed(action.tool_name)
-                try:
-                    if driver == PRIMARY_DRIVER and self._windows_mcp_adapter is not None:
-                        return await self._windows_mcp_adapter.call_tool(
-                            action.tool_name, driver_args
-                        )
-                    bridge = await self._get_or_spawn(driver)
+        next_cursor: tuple[int, int] | None = None
+        if action.tool_name == "click":
+            raw_cx = driver_args.get("x")
+            raw_cy = driver_args.get("y")
+            if (
+                isinstance(raw_cx, int)
+                and not isinstance(raw_cx, bool)
+                and isinstance(raw_cy, int)
+                and not isinstance(raw_cy, bool)
+            ):
+                next_cursor = (raw_cx, raw_cy)
+
+        with (
+            self._user_control_monitor.suppress_synthetic_input(next_cursor=next_cursor)
+            if self._user_control_monitor is not None
+            else contextlib.nullcontext()
+        ):
+            self._ensure_foreground_target(action)
+            errors: dict[str, str] = {}
+            async with self._lock:
+                for driver in self._driver_order(action.prefer_driver):
+                    if driver == PRIMARY_DRIVER:
+                        WindowsMcpAdapter.assert_tool_allowed(action.tool_name)
                     if (
                         driver == FALLBACK_DRIVER
                         and self.cua_degraded
@@ -702,66 +713,81 @@ class CuaMcpBridge:
                         and action.tool_name in {"click", "hotkey", "type"}
                     ):
                         break
-                    result = await bridge.session.call_tool(action.tool_name, driver_args)
-                    bridge.last_used_at = self._clock()
-                    return result
-                except (
-                    BridgeUnavailableError,
-                    TimeoutError,
-                    OSError,
-                    EOFError,
-                    ConnectionError,
-                ) as exc:
-                    await self._evict_bridge(driver)
-                    errors[driver] = str(exc)
-                except Exception as exc:
-                    logger.warning(
-                        "cua_mcp.driver_call_failed driver=%s tool=%s err=%s",
-                        driver,
-                        action.tool_name,
-                        exc,
-                    )
-                    if type(exc).__name__ in {"BrokenResourceError", "ClosedResourceError"}:
+                    try:
+                        if driver == PRIMARY_DRIVER and self._windows_mcp_adapter is not None:
+                            return await self._windows_mcp_adapter.call_tool(
+                                action.tool_name, driver_args
+                            )
+                        bridge = await self._get_or_spawn(driver)
+                        if (
+                            driver == FALLBACK_DRIVER
+                            and self.cua_degraded
+                            and self._win32_keyboard_fallback
+                            and action.tool_name in {"click", "hotkey", "type"}
+                        ):
+                            break
+                        result = await bridge.session.call_tool(action.tool_name, driver_args)
+                        bridge.last_used_at = self._clock()
+                        return result
+                    except (
+                        BridgeUnavailableError,
+                        TimeoutError,
+                        OSError,
+                        EOFError,
+                        ConnectionError,
+                    ) as exc:
                         await self._evict_bridge(driver)
-                    errors[driver] = str(exc)
-
-        if self._win32_keyboard_fallback and action.tool_name in {"click", "hotkey", "type"}:
-            if action.tool_name == "click":
-                raw_x = driver_args.get("x")
-                raw_y = driver_args.get("y")
-                if isinstance(raw_x, int) and isinstance(raw_y, int):
-                    with (
-                        self._user_control_monitor.suppress_synthetic_input(
-                            next_cursor=(raw_x, raw_y)
+                        errors[driver] = str(exc)
+                    except Exception as exc:
+                        logger.warning(
+                            "cua_mcp.driver_call_failed driver=%s tool=%s err=%s",
+                            driver,
+                            action.tool_name,
+                            exc,
                         )
-                        if self._user_control_monitor is not None
-                        else contextlib.nullcontext()
+                        if type(exc).__name__ in {"BrokenResourceError", "ClosedResourceError"}:
+                            await self._evict_bridge(driver)
+                        errors[driver] = str(exc)
+
+            if self._win32_keyboard_fallback and action.tool_name in {"click", "hotkey", "type"}:
+                if action.tool_name == "click":
+                    raw_x = driver_args.get("x")
+                    raw_y = driver_args.get("y")
+                    if (
+                        isinstance(raw_x, int)
+                        and not isinstance(raw_x, bool)
+                        and isinstance(raw_y, int)
+                        and not isinstance(raw_y, bool)
                     ):
                         msg = await asyncio.to_thread(self._win32_mouse_click_fn, raw_x, raw_y)
+                        return {
+                            "driver": "win32-sendinput",
+                            "tool": "click",
+                            "content": [msg],
+                            "ok": True,
+                        }
+                    raise BridgeUnavailableError(
+                        "Invalid Win32 fallback click coordinates; expected non-bool integers.",
+                        details={"args": driver_args},
+                    )
+                if action.tool_name == "hotkey":
+                    keys = str(driver_args.get("keys") or "")
+                    msg = await asyncio.to_thread(send_win32_hotkey, keys)
                     return {
                         "driver": "win32-sendinput",
-                        "tool": "click",
+                        "tool": "hotkey",
                         "content": [msg],
                         "ok": True,
                     }
-            if action.tool_name == "hotkey":
-                keys = str(driver_args.get("keys") or "")
-                with (
-                    self._user_control_monitor.suppress_synthetic_input()
-                    if self._user_control_monitor is not None
-                    else contextlib.nullcontext()
-                ):
-                    msg = await asyncio.to_thread(send_win32_hotkey, keys)
-                return {"driver": "win32-sendinput", "tool": "hotkey", "content": [msg], "ok": True}
-            if action.tool_name == "type":
-                text = str(driver_args.get("text") or "")
-                with (
-                    self._user_control_monitor.suppress_synthetic_input()
-                    if self._user_control_monitor is not None
-                    else contextlib.nullcontext()
-                ):
+                if action.tool_name == "type":
+                    text = str(driver_args.get("text") or "")
                     msg = await asyncio.to_thread(send_win32_text, text)
-                return {"driver": "win32-sendinput", "tool": "type", "content": [msg], "ok": True}
+                    return {
+                        "driver": "win32-sendinput",
+                        "tool": "type",
+                        "content": [msg],
+                        "ok": True,
+                    }
 
         raise BridgeUnavailableError(
             f"All Tier 2 drivers failed for '{action.tool_name}' "

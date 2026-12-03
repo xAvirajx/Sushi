@@ -92,6 +92,7 @@ _TIER2_YELLOW = frozenset({"click", "type", "scroll", "hotkey"})
 _TIER2_RED = frozenset({"elevated_uac", "os_settings", "terminal_input"})
 
 _TIER3_GREEN = frozenset({"vision_inspect", "vision_read", "analyze_screenshot"})
+_TIER3_YELLOW = frozenset({"vision_click"})
 
 _SENSITIVE_PATH_RE = re.compile(
     r"(?:^|[\\/])\.\.(?:[\\/]|$)"
@@ -342,7 +343,12 @@ def is_reversible_action(request: ExecutionRequest) -> bool:
                 return False
         return True
     if tier == 3:
-        return tool in _TIER3_GREEN
+        if tool in _TIER3_GREEN:
+            return True
+        if tool in _TIER3_YELLOW:
+            arg_blob = _arg_text(args, "label", "target", "window_title")
+            return not _matches_red_pattern(_UIA_RED_ARG_RE, arg_blob)
+        return False
     return False
 
 
@@ -530,8 +536,32 @@ class SafetyGate:
         if tier == 3:
             if tool in _TIER3_GREEN:
                 return SafetyTier.GREEN
+            if tool in _TIER3_YELLOW:
+                arg_blob = _arg_text(args, "label", "target", "window_title")
+                if _matches_red_pattern(_UIA_RED_ARG_RE, arg_blob):
+                    return SafetyTier.RED
+                return SafetyTier.YELLOW
             return SafetyTier.RED
 
+        return SafetyTier.RED
+
+    @staticmethod
+    def classify_request(request: ExecutionRequest) -> SafetyTier:
+        """Pure classification helper for standalone Tier 3 / preview safety checks."""
+        tier = int(request.tier_level)
+        tool = request.tool_name.strip().lower()
+        args = request.args or {}
+        if not is_reversible_action(request):
+            return SafetyTier.RED
+        if tier == 3:
+            if tool in _TIER3_GREEN:
+                return SafetyTier.GREEN
+            if tool in _TIER3_YELLOW:
+                arg_blob = _arg_text(args, "label", "target", "window_title")
+                if _matches_red_pattern(_UIA_RED_ARG_RE, arg_blob):
+                    return SafetyTier.RED
+                return SafetyTier.YELLOW
+            return SafetyTier.RED
         return SafetyTier.RED
 
     async def _emit(
@@ -580,6 +610,13 @@ class SafetyGate:
         user_control_monitor: UserControlMonitor | None = None,
     ) -> ExecutionResult:
         """Enforce Green/Yellow/Red safety policy around `executor`."""
+        if self._user_control_active:
+            from sushi.body.user_control import UserControlInterruptError
+
+            raise UserControlInterruptError(
+                "USER_CONTROL active: automated execution halted until user resumes control.",
+                event=self._last_user_control_event,
+            )
         effective_ttl = (
             self._default_ttl_seconds if ttl_seconds is None else float(ttl_seconds)
         )
@@ -638,7 +675,7 @@ class SafetyGate:
             async def _run_yellow_countdown_and_exec() -> Any:
                 if countdown_s > 0.0:
                     if consent_overlay is not None:
-                        consent_overlay.show(summary, countdown_s)
+                        await asyncio.to_thread(consent_overlay.show, summary, countdown_s)
                     try:
                         if effective_abort is not None:
                             if effective_abort.is_set():
@@ -652,7 +689,7 @@ class SafetyGate:
                             await asyncio.sleep(countdown_s)
                     finally:
                         if consent_overlay is not None:
-                            consent_overlay.close()
+                            await asyncio.to_thread(consent_overlay.close)
 
                 out = await self._invoke_executor(executor)
                 if (

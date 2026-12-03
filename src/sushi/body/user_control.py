@@ -119,6 +119,7 @@ class UserControlMonitor:
         self._abort_event: asyncio.Event | None = None
         self._triggered_event: UserControlEvent | None = None
         self._expected_cursor: tuple[int, int] = (0, 0)
+        self._last_cursor: tuple[int, int] = (0, 0)
         self._baseline_input_ms: int = 0
         self._synthetic_depth: int = 0
         self._task_id: str = ""
@@ -151,6 +152,7 @@ class UserControlMonitor:
                 self._expected_cursor = (int(next_cursor[0]), int(next_cursor[1]))
             else:
                 self._expected_cursor = self._get_cursor_pos()
+            self._last_cursor = self._expected_cursor
             self._baseline_input_ms = self._get_last_input_ms()
 
     async def _trip(self, reason: UserControlReason, *, delta_px: float = 0.0) -> None:
@@ -201,7 +203,8 @@ class UserControlMonitor:
             return self._triggered_event
 
         if self._synthetic_depth == 0:
-            cur_x, cur_y = self._get_cursor_pos()
+            cur_pos = self._get_cursor_pos()
+            cur_x, cur_y = cur_pos
             exp_x, exp_y = self._expected_cursor
             delta_px = math.hypot(cur_x - exp_x, cur_y - exp_y)
             if delta_px > self._deadzone_px:
@@ -210,8 +213,12 @@ class UserControlMonitor:
 
             cur_input_ms = int(self._get_last_input_ms())
             if cur_input_ms != self._baseline_input_ms:
-                await self._trip("keyboard_input", delta_px=0.0)
-                return self._triggered_event
+                if cur_pos != self._last_cursor:
+                    self._last_cursor = cur_pos
+                    self._baseline_input_ms = cur_input_ms
+                else:
+                    await self._trip("keyboard_input", delta_px=0.0)
+                    return self._triggered_event
 
         return None
 
@@ -233,6 +240,7 @@ class UserControlMonitor:
         self._task_id = task_id
         self._abort_event = abort_event or asyncio.Event()
         self._expected_cursor = self._get_cursor_pos()
+        self._last_cursor = self._expected_cursor
         self._baseline_input_ms = self._get_last_input_ms()
         if self._poll_task is None or self._poll_task.done():
             self._poll_task = asyncio.create_task(self._poll_loop())

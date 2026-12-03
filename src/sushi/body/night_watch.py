@@ -7,16 +7,17 @@ import ctypes
 import inspect
 import logging
 import os
-import shutil
 import subprocess
 import sys
 import time
 from collections.abc import Awaitable, Callable
+from ctypes import wintypes
 from dataclasses import dataclass
 from typing import Any
 
 import httpx
 
+from sushi.body.os_primitives import resolve_safe_executable
 from sushi.channels.urgent_alerts import AlertDeliveryError, send_urgent_alert
 from sushi.core.config import SushiConfig
 from sushi.core.redaction import redact_secrets
@@ -61,7 +62,10 @@ def _win32_set_thread_execution_state(flags: int) -> int:
     if not _IS_WIN:
         logger.debug("night_watch.exec_state_noop platform=%s flags=%#x", sys.platform, flags)
         return flags
-    result = int(ctypes.windll.kernel32.SetThreadExecutionState(flags))
+    k32 = ctypes.windll.kernel32
+    k32.SetThreadExecutionState.argtypes = [wintypes.DWORD]
+    k32.SetThreadExecutionState.restype = wintypes.DWORD
+    result = int(k32.SetThreadExecutionState(flags))
     if result == 0:
         raise NightWatchError(f"SetThreadExecutionState({flags:#x}) returned 0.")
     return result
@@ -72,8 +76,11 @@ def _win32_turn_display_off() -> bool:
     if not _IS_WIN:
         logger.debug("night_watch.display_off_noop platform=%s", sys.platform)
         return False
+    u32 = ctypes.windll.user32
+    u32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+    u32.PostMessageW.restype = wintypes.BOOL
     ok = int(
-        ctypes.windll.user32.PostMessageW(
+        u32.PostMessageW(
             _HWND_BROADCAST,
             _WM_SYSCOMMAND,
             _SC_MONITORPOWER,
@@ -89,12 +96,14 @@ def _win32_turn_display_off() -> bool:
 def _resolve_rundll32(override: str | None = None) -> str:
     if override:
         return override
-    found = shutil.which("rundll32.exe")
-    if found:
-        return found
-    windir = os.environ.get("WINDIR", r"C:\Windows")
+    windir = os.environ.get("WINDIR") or os.environ.get("SYSTEMROOT") or r"C:\Windows"
     candidate = os.path.join(windir, "System32", "rundll32.exe")
-    return candidate if os.path.exists(candidate) else "rundll32.exe"
+    if os.path.exists(candidate):
+        return candidate
+    safe_hit = resolve_safe_executable("rundll32.exe")
+    if safe_hit:
+        return safe_hit
+    return "rundll32.exe"
 
 
 def _default_lock_workstation_cmd(
@@ -198,9 +207,9 @@ class NightWatchController:
             self.state.active = False
             self.state.ended_at = self._clock()
             self._restore_sleep_state()
-            await self._push_completion_summary()
             if self.lock_on_exit:
                 self.state.locked_on_exit = self._invoke_lock()
+            await self._push_completion_summary()
         return False
 
     def _restore_sleep_state(self) -> None:
