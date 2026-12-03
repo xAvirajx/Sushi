@@ -1,7 +1,7 @@
 # Project Sushi (`sushi`) — Implementation Progress
 
-**Current Active Phase:** Phases 0–5 COMPLETE (`[x]` Gate 6 Closure — `v1.0.0` Ready for `git push origin main` & optional `v1.0.0` tag)
-**Next Action (`NEXT`):** `Manual git push origin main (and optional git tag v1.0.0) in normal Windows PowerShell`
+**Current Active Phase:** Phase 6 — Universal GUI, Tier 3 Cloud Vision, Verification v2 & Night Watch (`[x]` Gates 0–3 Complete — Ready for Gate 4A Chat 2)
+**Next Action (`NEXT`):** `Manual git push origin main in normal Windows PowerShell, then start Chat 2 for Phase 6 Gate 4A (Slices 1–2)`
 
 ---
 
@@ -113,3 +113,12 @@
 - [x] Gate 4B Slice 4 — Stdlib `scripts/agentshield_audit.py`, `scripts/verify_phase5.py` (`--live`, `--live-sdk-bench`, `--skip-suite`, `NO_PROXY`, `trust_env=False`, `>= 85%` cov, `< 50 ms` fast-path, `<= 384 MB` live RSS, 1-target batch dry-run with zero soft-denials), MIT `LICENSE`, `README.md` v1.0.0 alignment, `pyproject.toml` `version = "1.0.0"`, and refreshed Graphify map.
 - [x] Gate 5 (ACR) — Hardened `BatchRunner` worktree parent-directory pruning and `monkeypatch.context()` scoping in `test_phase5_verification.py` (`audit_harness_budget.py` clean).
 - [x] Gate 6 (Live Verification & Final Handoff) — Final baseline verified (`379 passed in 136.35s`, `88%` coverage `>= 85%`, `ruff` + `mypy --strict` + `audit_harness_budget.py` + `agentshield_audit.py` clean, `0.041 ms` p50 / `1.436 ms` p99 fast-path `< 50 ms`, `66.22 MB` live RSS `<= 384 MB`, 1-target batch dry-run PASSED with 0 soft-denials & clean worktree, `AgyCliBackend` locked as `SUSHI_AGY_BACKEND=cli` default); **Project Sushi `v1.0.0` (Phases 0–5) COMPLETE.**
+
+---
+
+## Phase 6 — Universal GUI, Tier 3 Cloud Vision, Verification Loop v2 & Night Watch (`[ ]` In Progress — Gates 0–3 Complete)
+- [x] Gate 0 — Context Boot & Read-Only Recon (`389 passed in 127.80s`, `ruff` + `mypy --strict` clean, HEAD `7a1c03a`)
+- [x] Gate 1 — Relentless Design Grill (Rounds 1–2, `Q1–Q10` resolved across Tier 3 DPI/privacy capture, `Windows-MCP` + Cua cursor probe, Win32 Amber overlay + non-Admin `USER_CONTROL`, Verification v2 collectors/Visual VLM Critic/Attempt-3 tier-shift/PWA Escalation Card, `Night Watch`, and lazy-import packaging)
+- [x] Gate 2 — Locked [ADR 010](docs/adr/010-universal-gui-vision-verification-v2-and-night-watch.md), `spec.md`, `design.md`, `GLOSSARY.md`, `.env.example` (`009` retained for Phase 5)
+- [x] Gate 3 — Vertical-slice `plan.md` & `tasks.md` (`speckit-analyze` + `gstack-plan-eng-review` passed; Part A Gate 4A Slices 1–2 strictly file-disjoint, Part B Gate 4B Slices 3–4)
+- [ ] **NEXT:** `Gate 4A (Chat 2): Implement Slices 1–2 (VisionGroundingEngine + WindowsMcpAdapter, Cua probe, ConsentOverlay & UserControlMonitor)`

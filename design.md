@@ -444,3 +444,66 @@ Per [ADR 009](docs/adr/009-headless-batch-pipeline-and-hygiene.md) and the Phase
 - **`AgySdkBackend` (`src/sushi/bridge/sdk_backend.py`, `scripts/benchmark_agy_sdk.py`):** Optional `[project.optional-dependencies] agy-sdk` (`google-antigravity>=0.1.24`), selected by `SUSHI_AGY_BACKEND=cli|sdk` (default `cli`). Wraps `LocalAgentConfig(api_key=..., save_dir=...)` with Sushi's `validate_workspace_paths()` + `SafetyGate` inside `@hooks.pre_tool_call_decide`. Locked out automatically on `SDK_RSS_GATE_FAILED`.
 - **`AgentShield` & `v1.0.0` Gate (`scripts/agentshield_audit.py`, `scripts/verify_phase5.py`):** Zero-dependency AST/secret/tracked-file/hook/budget check + MIT `LICENSE` + `README.md` v1.0.0 alignment + `pyproject.toml` `version = "1.0.0"` on Gate 6 closure.
 - **Phase 5 Environment Variables (`.env.example`):** `SUSHI_AGY_BACKEND=cli`, `SUSHI_BATCH_TIMEOUT_S=900`.
+
+---
+
+## 13. Phase 6 Universal GUI, Tier 3 Cloud Vision, Verification Loop v2 & Night Watch Contracts
+
+Per [ADR 010](docs/adr/010-universal-gui-vision-verification-v2-and-night-watch.md), Phase 6 extends `src/sushi/body/`, `src/sushi/core/router.py`, `src/sushi/verification/`, and `src/sushi/server/` while keeping `0.00 MB` idle RSS delta via lazy imports and lazy subprocess spawning.
+
+### Module Layouts (`src/sushi/body/`, `src/sushi/verification/`, `src/sushi/core/`, `src/sushi/server/`)
+```text
+src/sushi/body/
+├── vision_grounding.py   # VisionGroundingEngine: PrintWindow/mss capture, Per-Monitor v2 DPI mapping, privacy blocklist, verify-after-click
+├── consent_overlay.py    # ConsentOverlay: pure ctypes Win32 WS_EX_LAYERED|TRANSPARENT|TOPMOST amber edge countdown (< 1 MB)
+├── user_control.py       # UserControlMonitor: active-only 40 ms GetLastInputInfo/GetCursorPos/VK_ESCAPE takeover poll
+├── night_watch.py        # NightWatchController: SetThreadExecutionState + try/finally ES_CONTINUOUS reset & LockWorkStation
+├── proactive_monitor.py  # ProactiveMonitor: opt-in privacy-filtered clipboard traceback watcher + disk low-water check
+├── cua_mcp.py            # Updated: windows-mcp --exclude-tools PowerShell,Registry + Cua synthetic cursor probe + Win32 SendInput fallback
+└── watchdog.py           # Updated: 60s shutil.disk_usage() low-water alert hook
+
+src/sushi/verification/
+├── collectors.py         # Lazy openpyxl (.xlsx formula/error), pypdf (.pdf text), httpx (HTTP 200), sha256 directory diff collectors
+├── critic.py             # Updated: Visual VLM Critic (before.png vs after.png, cross-provider guard, PASS|PATCH|ESCALATE)
+├── escalation.py         # EscalationWaiter: 120s fail-closed asyncio.Event waiter for [Retry with Hint] / [Take Over] / [Abort]
+├── models.py             # Updated: ImagePart, VisualCriticVerdict, EscalationTicket, CollectorEvidence
+└── pipeline.py           # Updated: Attempt-3 Execution Pyramid tier-shift + EscalationWaiter + WS verification_escalated
+```
+
+### Typed Dataclasses, Protocols & Error Codes
+- **Multimodal Router (`src/sushi/core/router.py`):**
+  - `ImagePart(mime_type: Literal["image/png", "image/jpeg"], data_b64: str, detail: Literal["low", "high"] = "high")`
+  - `ChatMessage(..., images: tuple[ImagePart, ...] = ())` — `_build_gemini_body()` emits `inlineData`; OpenRouter builder emits `image_url` (`data:...;base64,...`); `get_provider_capabilities()` enforces `supports_vision=True` (`gemini`, `openrouter` only).
+- **Tier 3 Vision & Live UX (`src/sushi/body/`):**
+  - `VisionTarget(x: int, y: int, width: int, height: int, confidence: float, label: str, monitor_id: int = 1, dpi_scale: float = 1.0)`
+  - `VisionGroundingResult(ok: bool, target: VisionTarget | None, before_b64: str, after_b64: str | None, steps_used: int, verified_delta: bool)`
+  - `ConsentOverlayProtocol` (`show(label: str, countdown_s: float) -> None`, `close() -> None`)
+  - `UserControlEvent(reason: Literal["escape_key", "cursor_divergence", "keyboard_input", "pwa_takeover"], delta_px: float, timestamp: str)`
+  - `NightWatchState(active: bool, started_at: str | None, lock_on_exit: bool, execution_state_set: bool)`
+  - `ClipboardTracebackEvent(signature: str, excerpt: str, captured_at: str)` (always post-`redact_secrets()`, max 8 KB)
+  - `DiskUsageStatus(path: str, free_mb: float, total_mb: float, low_water: bool)`
+- **Verification Loop v2 (`src/sushi/verification/`):**
+  - `VisualVerdictAction = Literal["PASS", "PATCH", "ESCALATE"]`
+  - `VisualCriticVerdict(action: VisualVerdictAction, confidence: float, unmet_criteria: tuple[str, ...], weakest_assumptions: tuple[str, ...], retry_hint: str, critic_provider: str, critic_model: str)`
+  - `EscalationTicket(ticket_id: str, task_id: str, session_id: str, reason: str, attempt: int, tier_level: int, unmet_criteria: tuple[str, ...], weakest_assumptions: tuple[str, ...], expires_at: str)`
+- **Phase 6 Typed Errors:**
+  - `VisionPrivacyBlockedError` (`VISION_PRIVACY_BLOCKED`)
+  - `VisionStepLimitError` (`VISION_STEP_LIMIT_EXCEEDED`)
+  - `VisionGroundingError` (`VISION_GROUNDING_FAILED`)
+  - `UserControlInterruptError` (`USER_CONTROL_TAKEN`)
+  - `EscalationTimeoutError` (`ESCALATION_TIMEOUT_FAIL_CLOSED`)
+  - `NightWatchError` (`NIGHT_WATCH_FAILED`)
+
+### WebSocket & HTTP Escalation Schemas (`src/sushi/server/app.py`, `app.js`)
+- **Server → Client WS Events:**
+  - `{"type": "verification_escalated", "ticket_id": str, "task_id": str, "session_id": str, "reason": str, "attempt": int, "tier_level": int, "unmet_criteria": list[str], "weakest_assumptions": list[str], "confidence": float, "ttl_s": float, "expires_at": str, "actions": ["retry_hint", "take_over", "abort"]}`
+  - `{"type": "escalation_resolved", "ticket_id": str, "decision": "retry_hint" | "take_over" | "abort" | "expired"}`
+  - `{"type": "user_control_changed", "state": "USER_CONTROL" | "AUTOMATED", "reason": str, "task_id": str}`
+- **Client → Server WS + HTTP Fallback:**
+  - WS: `{"type": "escalation_response", "ticket_id": str, "decision": "retry_hint" | "take_over" | "abort", "hint": str}`
+  - HTTP: `POST /api/verifications/{ticket_id}/respond` (same cookie auth + CSRF `Origin`/`Referer` enforcement as `/api/approvals/{request_id}`).
+
+### Async Lifecycle & Cleanup Guarantees
+- **Zero-Leak Cleanup:** `EscalationWaiter.close()` wakes all pending `asyncio.Event` waiters fail-closed (`abort`) on `create_app()` lifespan shutdown; `ConsentOverlay` and `UserControlMonitor` run in bounded `try/finally` blocks guaranteeing Win32 HWND destruction and task cancellation on error/takeover.
+- **Crash-Safe Power & Privacy Invariants:** `NightWatchController` sets `ES_CONTINUOUS | ES_SYSTEM_REQUIRED` (auto-cleared by Windows kernel on process death) and explicitly clears `ES_CONTINUOUS` + invokes `LockWorkStation()` (`shell=False`) in `finally`; `ProactiveMonitor` checks Windows clipboard privacy formats before reading and scrubs via `redact_secrets()` before pattern matching.
+- **Phase 6 Environment Variables (`.env.example`):** `SUSHI_VISION_MAX_STEPS=5`, `SUSHI_AMBER_COUNTDOWN_S=3.0`, `SUSHI_NIGHT_WATCH_LOCK_ON_EXIT=true`, `SUSHI_CLIPBOARD_WATCH_ENABLED=false`, `SUSHI_DISK_LOW_MB=1024`.
