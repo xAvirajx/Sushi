@@ -10,7 +10,9 @@ import inspect
 import json
 import logging
 import sys
+import time
 import uuid
+from collections import deque
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
@@ -67,6 +69,7 @@ from sushi.connectors.gmail import GmailConnector
 from sushi.connectors.google_oauth import GoogleOAuthClient
 from sushi.core.config import (
     BannedModelError,
+    SecurityPolicyError,
     SushiConfig,
     SushiMode,
     validate_model_allowed,
@@ -336,6 +339,7 @@ def create_app(
     llm_router = router or LLMRouter(config)
     voice_http = stt_client or httpx.AsyncClient(timeout=30.0)
     rate_limiter = IPRateLimiter(clock=clock)
+    trigger_rate_window: deque[float] = deque()
     active_sockets: set[WebSocket] = set()
     socket_locks: dict[WebSocket, asyncio.Lock] = {}
     all_ws_tasks: set[asyncio.Task[None]] = set()
@@ -589,6 +593,9 @@ def create_app(
             await _run_cleanup_step("local_triggers.stop", active_local_triggers.stop)
             await _run_cleanup_step("personal_cron.stop", active_personal_cron.stop)
             await _run_cleanup_step("urgent_cascade.aclose", active_urgent_cascade.aclose)
+            await _run_cleanup_step("gmail.aclose", active_gmail_connector.aclose)
+            await _run_cleanup_step("calendar.aclose", active_calendar_connector.aclose)
+            await _run_cleanup_step("google_oauth.aclose", active_google_oauth.aclose)
             await _run_cleanup_step("mcp_hub.aclose", active_mcp_hub.aclose)
             if active_wake_worker is not None:
                 await _run_cleanup_step("wake_worker.stop", active_wake_worker.stop)
@@ -652,10 +659,16 @@ def create_app(
     app.state.socket_locks = socket_locks
     app.state.ws_tasks = all_ws_tasks
     if config.mode == SushiMode.HYBRID:
+        twilio_paths = (
+            ("/api/twilio/twiml", "/api/twilio/gather")
+            if config.twilio_auth_token.strip()
+            else ()
+        )
         app.add_middleware(
             OriginAuthMiddleware,
             relay_secret=config.relay_secret,
             clock=clock,
+            allow_signed_webhook_paths=twilio_paths,
         )
     app.add_middleware(
         SecurityHeadersAndCsrfMiddleware,
@@ -1039,6 +1052,7 @@ def create_app(
             goal=text,
             safety_tier=spec_tier,
             critical=critical,
+            tool_calls=tuple(o.tool for o in tool_history),
             generator_provider=last_provider,
             generator_model=last_model,
         )
@@ -1178,6 +1192,21 @@ def create_app(
         ]
         return JSONResponse({"approvals": items})
 
+    async def _resolve_approval_and_skill_draft(
+        request_id: str,
+        *,
+        decision: str,
+    ) -> ApprovalRecord:
+        for draft in memory_store.list_skill_drafts(status="pending"):
+            if draft.approval_request_id == request_id:
+                await asyncio.to_thread(
+                    active_skill_distiller.resolve_draft_approval,
+                    draft.draft_id,
+                    decision=decision,
+                )
+                return memory_store.resolve_approval(request_id, decision=decision)
+        return memory_store.resolve_approval(request_id, decision=decision)
+
     @app.post("/api/approvals/{request_id}")
     async def resolve_approval_http(
         request_id: str, request: Request
@@ -1185,18 +1214,13 @@ def create_app(
         _require_cookie_auth(request)
         payload = await _read_json_payload(request, ApprovalDecisionPayload)
         try:
-            rec = memory_store.resolve_approval(request_id, decision=payload.decision)
-        except ApprovalError as exc:
+            rec = await _resolve_approval_and_skill_draft(
+                request_id, decision=payload.decision
+            )
+        except (ApprovalError, SecurityPolicyError) as exc:
             raise HTTPException(
                 status_code=400, detail=redact_secrets(str(exc), config=config)
             ) from exc
-        if rec.action == "skill_write":
-            for draft in memory_store.list_skill_drafts(status="pending"):
-                if draft.approval_request_id == rec.request_id:
-                    active_skill_distiller.resolve_draft_approval(
-                        draft.draft_id, decision=payload.decision
-                    )
-                    break
         event = _resolved_to_event(rec, payload.decision.strip().lower())
         await _broadcast(event)
         return JSONResponse(event)
@@ -1270,6 +1294,13 @@ def create_app(
                 status_code=403,
                 detail="Local trigger webhook requires direct loopback access.",
             )
+        now_ts = clock() if clock is not None else time.time()
+        while trigger_rate_window and (now_ts - trigger_rate_window[0]) > 60.0:
+            trigger_rate_window.popleft()
+        if len(trigger_rate_window) >= 60:
+            raise HTTPException(status_code=429, detail="Local trigger rate limit exceeded.")
+        trigger_rate_window.append(now_ts)
+
         configured_secret = config.local_trigger_secret.strip()
         if not configured_secret:
             raise HTTPException(
@@ -1298,6 +1329,22 @@ def create_app(
                 chunks.append(chunk)
         raw_bytes = b"".join(chunks)
 
+        ts_raw = request.headers.get("x-sushi-trigger-timestamp")
+        sig_payload = raw_bytes
+        if ts_raw is not None:
+            try:
+                req_ts = int(ts_raw.strip())
+            except ValueError as exc:
+                raise HTTPException(
+                    status_code=401, detail="Invalid trigger timestamp."
+                ) from exc
+            if abs(int(now_ts) - req_ts) > 300:
+                raise HTTPException(
+                    status_code=401,
+                    detail="Trigger timestamp outside allowed replay window.",
+                )
+            sig_payload = f"{req_ts}.".encode() + raw_bytes
+
         provided_secret = request.headers.get("x-sushi-trigger-secret", "").strip()
         provided_sig = request.headers.get("x-sushi-trigger-signature", "").strip().lower()
         if provided_sig.startswith("sha256="):
@@ -1307,7 +1354,7 @@ def create_app(
             provided_secret and verify_app_secret(provided_secret, configured_secret)
         )
         expected_sig = hmac.new(
-            configured_secret.encode("utf-8"), raw_bytes, hashlib.sha256
+            configured_secret.encode("utf-8"), sig_payload, hashlib.sha256
         ).hexdigest()
         sig_ok = bool(provided_sig and hmac.compare_digest(provided_sig, expected_sig))
         if not (secret_ok or sig_ok):
@@ -1393,8 +1440,10 @@ def create_app(
         alert_id = (
             request.query_params.get("alert_id")
             or params.get("alert_id")
-            or "urgent"
+            or ""
         ).strip()
+        if not alert_id:
+            raise HTTPException(status_code=400, detail="Missing alert_id.")
         summary = f"Alert {alert_id} requires confirmation."
         for rec in memory_store.list_pending_approvals():
             if rec.request_id == alert_id:
@@ -1411,21 +1460,47 @@ def create_app(
         alert_id = (
             request.query_params.get("alert_id")
             or params.get("alert_id")
-            or "urgent"
+            or ""
         ).strip()
+        call_sid = str(params.get("CallSid", "")).strip()
+        if not alert_id or not call_sid:
+            raise HTTPException(status_code=400, detail="Missing alert_id or CallSid.")
+
         digits = params.get("Digits", "")
         decision_status, xml_body = build_gather_response_twiml(digits, alert_id=alert_id)
+        if decision_status in {"acknowledged", "aborted"} and not memory_store.claim_trigger_dedup(
+            f"twilio_gather:{call_sid}:{alert_id}", source="twilio"
+        ):
+            logger.warning(
+                "twilio.gather_replay_blocked call_sid=%s alert_id=%s",
+                call_sid,
+                alert_id,
+            )
+            return Response(
+                content=(
+                    '<?xml version="1.0" encoding="UTF-8"?>'
+                    '<Response><Say voice="alice">'
+                    "This call decision was already recorded.</Say></Response>"
+                ),
+                media_type="application/xml",
+            )
+
         if decision_status == "acknowledged":
             await active_urgent_cascade.acknowledge(alert_id, tier="twilio")
             try:
-                resolved = memory_store.resolve_approval(alert_id, decision="approve")
-            except ApprovalError as exc:
+                resolved = await _resolve_approval_and_skill_draft(
+                    alert_id, decision="approve"
+                )
+            except (ApprovalError, SecurityPolicyError) as exc:
                 logger.debug("twilio.gather_no_matching_approval alert_id=%s err=%s", alert_id, exc)
             else:
                 await _broadcast(_resolved_to_event(resolved, "approve"))
         elif decision_status == "aborted":
             memory_store.record_urgent_call(
-                alert_id=alert_id, tier="twilio", status="aborted"
+                alert_id=alert_id,
+                tier="twilio",
+                status="aborted",
+                provider_sid=call_sid,
             )
             await _broadcast(
                 {
@@ -1436,8 +1511,10 @@ def create_app(
                 }
             )
             try:
-                resolved = memory_store.resolve_approval(alert_id, decision="deny")
-            except ApprovalError as exc:
+                resolved = await _resolve_approval_and_skill_draft(
+                    alert_id, decision="deny"
+                )
+            except (ApprovalError, SecurityPolicyError) as exc:
                 logger.debug("twilio.gather_no_matching_approval alert_id=%s err=%s", alert_id, exc)
             else:
                 await _broadcast(_resolved_to_event(resolved, "deny"))
@@ -1733,10 +1810,10 @@ def create_app(
                     request_id = str(msg.get("request_id", ""))
                     decision = str(msg.get("decision", "")).strip().lower()
                     try:
-                        resolved = memory_store.resolve_approval(
+                        resolved = await _resolve_approval_and_skill_draft(
                             request_id, decision=decision
                         )
-                    except ApprovalError as exc:
+                    except (ApprovalError, SecurityPolicyError) as exc:
                         await _send_ws_json(
                             websocket,
                             {
@@ -1747,13 +1824,6 @@ def create_app(
                             },
                         )
                         continue
-                    if resolved.action == "skill_write":
-                        for draft in memory_store.list_skill_drafts(status="pending"):
-                            if draft.approval_request_id == resolved.request_id:
-                                active_skill_distiller.resolve_draft_approval(
-                                    draft.draft_id, decision=decision
-                                )
-                                break
                     await _broadcast(_resolved_to_event(resolved, decision))
                     continue
 

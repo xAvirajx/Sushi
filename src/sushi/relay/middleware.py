@@ -6,7 +6,7 @@ import hashlib
 import hmac
 import json
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from typing import Any
 
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
@@ -148,6 +148,7 @@ class OriginAuthMiddleware:
         clock: Callable[[], float] | None = None,
         max_body_bytes: int = MAX_ORIGIN_BODY_BYTES,
         max_skew_seconds: int = MAX_ORIGIN_SKEW_SECONDS,
+        allow_signed_webhook_paths: Collection[str] = (),
     ) -> None:
         if not relay_secret:
             raise ValueError("OriginAuthMiddleware requires a non-empty relay_secret.")
@@ -156,6 +157,7 @@ class OriginAuthMiddleware:
         self._clock = clock or time.time
         self._max_body_bytes = max_body_bytes
         self._max_skew_seconds = max_skew_seconds
+        self._allow_signed_webhook_paths = frozenset(allow_signed_webhook_paths)
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         scope_type = scope.get("type")
@@ -171,6 +173,15 @@ class OriginAuthMiddleware:
         raw_qs = bytes(scope.get("query_string", b"")).decode("latin-1")
         path_and_query = f"{path}?{raw_qs}" if raw_qs else path
         method = str(scope.get("method", "GET")).upper()
+
+        if (
+            scope_type == "http"
+            and method == "POST"
+            and path in self._allow_signed_webhook_paths
+            and _extract_header(scope, "x-twilio-signature") is not None
+        ):
+            await self.app(scope, receive, send)
+            return
 
         ts_hdr = _extract_header(scope, ORIGIN_TIMESTAMP_HEADER)
         sig_hdr = _extract_header(scope, ORIGIN_SIGNATURE_HEADER)

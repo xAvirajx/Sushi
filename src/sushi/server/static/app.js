@@ -773,6 +773,8 @@ function connectWebSocket() {
         `Urgent alert (${data.tier}): ${data.status} [${data.alert_id}]`,
         "Alerts"
       );
+    } else if (data.type === "morning_brief") {
+      appendMessage("assistant", String(data.text || ""), "Morning Brief");
     } else if (data.type === "error") {
       if (data.details && data.details.message_id) {
         streamingBubbles.delete(data.details.message_id);
