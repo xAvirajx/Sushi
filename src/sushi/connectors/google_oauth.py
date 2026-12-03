@@ -90,10 +90,24 @@ class GoogleOAuthClient:
         self._account = account.strip() or "default"
         self._token_store: TokenStoreProtocol = token_store or KeyringTokenStore()
         self._http_client = http_client
+        self._owned_http_client: httpx.AsyncClient | None = None
         self._config = config
         self._scopes = tuple(scopes)
         self._access_token: str = ""
         self._expires_at: float = 0.0
+
+    def _get_http_client(self) -> httpx.AsyncClient:
+        if self._http_client is not None:
+            return self._http_client
+        if self._owned_http_client is None or self._owned_http_client.is_closed:
+            self._owned_http_client = httpx.AsyncClient(timeout=20.0)
+        return self._owned_http_client
+
+    async def aclose(self) -> None:
+        """Close the internally managed HTTP client pool if allocated."""
+        if self._owned_http_client is not None and not self._owned_http_client.is_closed:
+            await self._owned_http_client.aclose()
+        self._owned_http_client = None
 
     @property
     def is_configured(self) -> bool:
@@ -197,24 +211,19 @@ class GoogleOAuthClient:
         self._token_store.delete_token(KEYRING_SERVICE_GOOGLE, self._account)
 
     async def _post_token(self, form: dict[str, str]) -> dict[str, Any]:
-        owns_client = self._http_client is None
-        http = self._http_client or httpx.AsyncClient(timeout=20.0)
+        http = self._get_http_client()
         try:
-            try:
-                resp = await http.post(GOOGLE_TOKEN_URL, data=form, timeout=20.0)
-            except httpx.HTTPError as exc:
-                msg = redact_secrets(f"Google OAuth HTTP error: {exc}", config=self._config)
-                raise GoogleOAuthError(msg) from exc
-            if resp.status_code >= 400:
-                msg = redact_secrets(
-                    f"Google OAuth error ({resp.status_code}): {resp.text[:200]}",
-                    config=self._config,
-                )
-                raise GoogleOAuthError(msg)
-            parsed = resp.json()
-            if not isinstance(parsed, dict):
-                raise GoogleOAuthError("Google OAuth token response is not a JSON object.")
-            return parsed
-        finally:
-            if owns_client:
-                await http.aclose()
+            resp = await http.post(GOOGLE_TOKEN_URL, data=form, timeout=20.0)
+        except httpx.HTTPError as exc:
+            msg = redact_secrets(f"Google OAuth HTTP error: {exc}", config=self._config)
+            raise GoogleOAuthError(msg) from exc
+        if resp.status_code >= 400:
+            msg = redact_secrets(
+                f"Google OAuth error ({resp.status_code}): {resp.text[:200]}",
+                config=self._config,
+            )
+            raise GoogleOAuthError(msg)
+        parsed = resp.json()
+        if not isinstance(parsed, dict):
+            raise GoogleOAuthError("Google OAuth token response is not a JSON object.")
+        return parsed

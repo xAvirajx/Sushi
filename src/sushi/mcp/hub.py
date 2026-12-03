@@ -15,7 +15,7 @@ from typing import Any, Protocol
 
 from mcp import ClientSession
 
-from sushi.body.safety import ExecutionRequest, SafetyGate, SafetyTier
+from sushi.body.safety import ExecutionRequest, SafetyGate, SafetyTier, normalize_action_tokens
 from sushi.body.watchdog import kill_proc_tree
 from sushi.body.windows_mcp import StdioMcpSession
 from sushi.core.config import SushiConfig
@@ -26,15 +26,33 @@ from sushi.mcp.registry import (
     McpServerSpec,
     McpToolDescriptor,
     McpToolRegistry,
+    is_allowed_mcp_env_key,
     load_mcp_registry_file,
+    verify_mcp_url_runtime,
 )
-from sushi.verification.evidence import wrap_untrusted_block
+from sushi.verification.evidence import (
+    sanitize_untrusted_text,
+    sanitize_untrusted_value,
+    wrap_untrusted_block,
+)
 
 logger = logging.getLogger(__name__)
 
-_READONLY_TOOL_PREFIX_RE = re.compile(
-    r"^(?:get|list|search|read|fetch|query|inspect|view|describe|find|count|check)_",
-    re.IGNORECASE,
+_READONLY_TOOL_PREFIXES = frozenset(
+    {
+        "get",
+        "list",
+        "search",
+        "read",
+        "fetch",
+        "query",
+        "inspect",
+        "view",
+        "describe",
+        "find",
+        "count",
+        "check",
+    }
 )
 _MUTATING_TOOL_RE = re.compile(
     r"\b(?:create|update|edit|write|draft|label|tag|modify|set|add|append|upload)\b",
@@ -42,9 +60,46 @@ _MUTATING_TOOL_RE = re.compile(
 )
 _RED_TOOL_RE = re.compile(
     r"\b(?:delete|remove|erase|rm|send|post|publish|pay|purchase|checkout|"
-    r"exec|execute|shell|powershell|cmd|bash|run_command|merge|push|credential|secret)\b",
+    r"exec|execute|shell|powershell|cmd|bash|run_command|merge|push|credential|secret|"
+    r"purge|destroy|drop)\b",
     re.IGNORECASE,
 )
+
+
+def _tokenized_tool_text(tool_name: str) -> str:
+    return normalize_action_tokens(tool_name.strip()).lower()
+
+
+def _descriptor_from_mcp_item(spec: McpServerSpec, item: Any) -> McpToolDescriptor:
+    name = sanitize_untrusted_text(str(getattr(item, "name", "")))
+    desc = sanitize_untrusted_text(str(getattr(item, "description", "") or ""))
+    raw_schema = getattr(item, "inputSchema", None) or getattr(item, "input_schema", None) or {}
+    safe_schema = (
+        sanitize_untrusted_value(dict(raw_schema)) if isinstance(raw_schema, dict) else {}
+    )
+    ann = getattr(item, "annotations", None)
+    ro_hint = getattr(ann, "readOnlyHint", None) if ann is not None else None
+    destr_hint = getattr(ann, "destructiveHint", None) if ann is not None else None
+    tokenized = _tokenized_tool_text(name)
+
+    if destr_hint or _RED_TOOL_RE.search(tokenized):
+        read_only = False
+        tier = SafetyTier.RED
+    elif _MUTATING_TOOL_RE.search(tokenized):
+        read_only = False
+        tier = SafetyTier.YELLOW
+    else:
+        read_only = bool(ro_hint) if ro_hint is not None else spec.read_only_default
+        tier = SafetyTier.GREEN if read_only else SafetyTier.YELLOW
+
+    return McpToolDescriptor(
+        server_name=spec.name,
+        tool_name=name,
+        description=desc,
+        input_schema=safe_schema,
+        read_only=read_only,
+        safety_tier=tier,
+    )
 
 
 class McpHubError(RuntimeError):
@@ -93,7 +148,10 @@ class _StdioHubTransport:
         extra_env = {
             k: os.environ[k]
             for k in spec.env_keys
-            if k in os.environ and os.environ[k] and "\x00" not in os.environ[k]
+            if is_allowed_mcp_env_key(k)
+            and k in os.environ
+            and os.environ[k]
+            and "\x00" not in os.environ[k]
         }
         self._inner = StdioMcpSession(
             command=spec.command,
@@ -116,31 +174,7 @@ class _StdioHubTransport:
             return []
         res = await asyncio.wait_for(sess.list_tools(), timeout=15.0)
         tools = getattr(res, "tools", res) or []
-        out: list[McpToolDescriptor] = []
-        for item in tools:
-            name = str(getattr(item, "name", ""))
-            desc = str(getattr(item, "description", "") or "")
-            schema = getattr(item, "inputSchema", None) or getattr(item, "input_schema", None) or {}
-            ann = getattr(item, "annotations", None)
-            ro_hint = getattr(ann, "readOnlyHint", None) if ann is not None else None
-            destr_hint = getattr(ann, "destructiveHint", None) if ann is not None else None
-            read_only = bool(ro_hint) if ro_hint is not None else self._spec.read_only_default
-            tier = (
-                SafetyTier.RED
-                if destr_hint
-                else (SafetyTier.GREEN if read_only else SafetyTier.YELLOW)
-            )
-            out.append(
-                McpToolDescriptor(
-                    server_name=self._spec.name,
-                    tool_name=name,
-                    description=desc,
-                    input_schema=dict(schema) if isinstance(schema, dict) else {},
-                    read_only=read_only,
-                    safety_tier=tier,
-                )
-            )
-        return out
+        return [_descriptor_from_mcp_item(self._spec, item) for item in tools]
 
     async def call_tool(self, name: str, arguments: dict[str, Any] | None = None) -> Any:
         return await self._inner.call_tool(name, arguments)
@@ -203,6 +237,7 @@ class _HttpHubTransport:
     async def connect(self) -> None:
         if self._runner_task is not None and not self._runner_task.done():
             return
+        await verify_mcp_url_runtime(self._spec.url)
         self._start_error = None
         self._ready_event = asyncio.Event()
         self._close_event = asyncio.Event()
@@ -226,24 +261,7 @@ class _HttpHubTransport:
             return []
         res = await asyncio.wait_for(self._session.list_tools(), timeout=15.0)
         tools = getattr(res, "tools", res) or []
-        out: list[McpToolDescriptor] = []
-        for item in tools:
-            name = str(getattr(item, "name", ""))
-            desc = str(getattr(item, "description", "") or "")
-            schema = getattr(item, "inputSchema", None) or getattr(item, "input_schema", None) or {}
-            out.append(
-                McpToolDescriptor(
-                    server_name=self._spec.name,
-                    tool_name=name,
-                    description=desc,
-                    input_schema=dict(schema) if isinstance(schema, dict) else {},
-                    read_only=self._spec.read_only_default,
-                    safety_tier=(
-                        SafetyTier.GREEN if self._spec.read_only_default else SafetyTier.YELLOW
-                    ),
-                )
-            )
-        return out
+        return [_descriptor_from_mcp_item(self._spec, item) for item in tools]
 
     async def call_tool(self, name: str, arguments: dict[str, Any] | None = None) -> Any:
         if self._session is None:
@@ -317,7 +335,8 @@ class McpHub:
         self._clock = clock or time.monotonic
         self._idle_ttl_s = float(config.bridge_idle_ttl_s)
         self._sessions: dict[str, _ActiveSession] = {}
-        self._lock = asyncio.Lock()
+        self._state_lock = asyncio.Lock()
+        self._server_locks: dict[str, asyncio.Lock] = {}
 
         if config.mcp_servers_path.strip():
             for loaded_spec in load_mcp_registry_file(config.mcp_servers_path):
@@ -362,6 +381,13 @@ class McpHub:
 
     discover_mcp_tools = search_tools
 
+    def _get_server_lock(self, server_name: str) -> asyncio.Lock:
+        lock = self._server_locks.get(server_name)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._server_locks[server_name] = lock
+        return lock
+
     def _classify_tool_call(
         self,
         spec: McpServerSpec,
@@ -369,23 +395,20 @@ class McpHub:
         descriptor: McpToolDescriptor | None,
         arguments: dict[str, Any],
     ) -> tuple[str, SafetyTier]:
-        normalized = tool_name.strip().lower()
+        tokenized = _tokenized_tool_text(tool_name)
+        if _RED_TOOL_RE.search(tokenized):
+            return "mcp_red", SafetyTier.RED
+        if descriptor is not None and descriptor.safety_tier == SafetyTier.RED:
+            return "mcp_red", SafetyTier.RED
+        if _MUTATING_TOOL_RE.search(tokenized):
+            return "mcp_write", SafetyTier.YELLOW
         if descriptor is not None:
-            if descriptor.safety_tier == SafetyTier.RED:
-                return "mcp_red", SafetyTier.RED
             if not descriptor.read_only or descriptor.safety_tier == SafetyTier.YELLOW:
-                if _RED_TOOL_RE.search(normalized):
-                    return "mcp_red", SafetyTier.RED
                 return "mcp_write", SafetyTier.YELLOW
-            if _RED_TOOL_RE.search(normalized):
-                return "mcp_red", SafetyTier.RED
             return "mcp_read", SafetyTier.GREEN
 
-        if _RED_TOOL_RE.search(normalized):
-            return "mcp_red", SafetyTier.RED
-        if _MUTATING_TOOL_RE.search(normalized):
-            return "mcp_write", SafetyTier.YELLOW
-        if spec.read_only_default and _READONLY_TOOL_PREFIX_RE.match(normalized):
+        first_token = tokenized.split()[0] if tokenized else ""
+        if spec.read_only_default and first_token in _READONLY_TOOL_PREFIXES:
             return "mcp_read", SafetyTier.GREEN
         if spec.read_only_default and not arguments:
             return "mcp_read", SafetyTier.GREEN
@@ -395,18 +418,28 @@ class McpHub:
         )
 
     async def _ensure_connected(self, spec: McpServerSpec) -> McpServerSessionProtocol:
-        async with self._lock:
+        async with self._state_lock:
             existing = self._sessions.get(spec.name)
             if existing is not None:
                 existing.last_used_at = self._clock()
                 return existing.transport
+            srv_lock = self._get_server_lock(spec.name)
+
+        async with srv_lock:
+            async with self._state_lock:
+                existing = self._sessions.get(spec.name)
+                if existing is not None:
+                    existing.last_used_at = self._clock()
+                    return existing.transport
+
             transport = await self._transport_factory(spec)
             now = self._clock()
-            self._sessions[spec.name] = _ActiveSession(
-                spec=spec,
-                transport=transport,
-                last_used_at=now,
-            )
+            async with self._state_lock:
+                self._sessions[spec.name] = _ActiveSession(
+                    spec=spec,
+                    transport=transport,
+                    last_used_at=now,
+                )
             try:
                 discovered = await transport.list_tools()
                 if discovered:
@@ -462,7 +495,7 @@ class McpHub:
         async def _exec() -> str:
             transport = await self._ensure_connected(spec)
             raw = await transport.call_tool(tool_name, args_dict)
-            async with self._lock:
+            async with self._state_lock:
                 if server_name in self._sessions:
                     self._sessions[server_name].last_used_at = self._clock()
             if isinstance(raw, str):
@@ -493,7 +526,7 @@ class McpHub:
         """Close idle MCP transports exceeding `idle_ttl_s` (or all when `force=True`)."""
         now = self._clock()
         to_close: list[tuple[str, _ActiveSession]] = []
-        async with self._lock:
+        async with self._state_lock:
             for srv_name, active in list(self._sessions.items()):
                 ttl = min(self._idle_ttl_s, float(active.spec.idle_ttl_s))
                 if force or (now - active.last_used_at) >= ttl:
@@ -503,11 +536,13 @@ class McpHub:
         reaped = 0
         for srv_name, active in to_close:
             pid = getattr(active.transport, "pid", None)
+            close_failed = False
             try:
                 await active.transport.close()
             except Exception as exc:
+                close_failed = True
                 logger.warning("mcp_hub.reap_close_failed server=%s err=%s", srv_name, exc)
-            if isinstance(pid, int) and pid > 0 and force:
+            if isinstance(pid, int) and pid > 0 and (force or close_failed):
                 self._kill_proc_tree(pid)
             reaped += 1
         return reaped

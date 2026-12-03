@@ -52,7 +52,21 @@ class CalendarConnector:
         self._oauth = oauth_client
         self._token_provider = access_token_provider
         self._http_client = http_client
+        self._owned_http_client: httpx.AsyncClient | None = None
         self._config = config
+
+    def _get_http_client(self) -> httpx.AsyncClient:
+        if self._http_client is not None:
+            return self._http_client
+        if self._owned_http_client is None or self._owned_http_client.is_closed:
+            self._owned_http_client = httpx.AsyncClient(timeout=20.0)
+        return self._owned_http_client
+
+    async def aclose(self) -> None:
+        """Close the internally managed HTTP client pool if allocated."""
+        if self._owned_http_client is not None and not self._owned_http_client.is_closed:
+            await self._owned_http_client.aclose()
+        self._owned_http_client = None
 
     @property
     def is_configured(self) -> bool:
@@ -79,31 +93,26 @@ class CalendarConnector:
         token = await self._get_token()
         url = f"{CALENDAR_API_BASE}{path}"
         headers = {"Authorization": f"Bearer {token}"}
-        owns_client = self._http_client is None
-        http = self._http_client or httpx.AsyncClient(timeout=20.0)
+        http = self._get_http_client()
         try:
-            try:
-                resp = await http.request(
-                    method, url, headers=headers, params=params, json=json_body, timeout=20.0
+            resp = await http.request(
+                method, url, headers=headers, params=params, json=json_body, timeout=20.0
+            )
+        except httpx.HTTPError as exc:
+            raise CalendarConnectorError(
+                redact_secrets(f"Calendar HTTP error: {exc}", config=self._config)
+            ) from exc
+        if resp.status_code >= 400:
+            raise CalendarConnectorError(
+                redact_secrets(
+                    f"Calendar API error ({resp.status_code}): {resp.text[:200]}",
+                    config=self._config,
                 )
-            except httpx.HTTPError as exc:
-                raise CalendarConnectorError(
-                    redact_secrets(f"Calendar HTTP error: {exc}", config=self._config)
-                ) from exc
-            if resp.status_code >= 400:
-                raise CalendarConnectorError(
-                    redact_secrets(
-                        f"Calendar API error ({resp.status_code}): {resp.text[:200]}",
-                        config=self._config,
-                    )
-                )
-            if resp.status_code == 204 or not resp.content:
-                return {}
-            parsed = resp.json()
-            return dict(parsed) if isinstance(parsed, dict) else {}
-        finally:
-            if owns_client:
-                await http.aclose()
+            )
+        if resp.status_code == 204 or not resp.content:
+            return {}
+        parsed = resp.json()
+        return dict(parsed) if isinstance(parsed, dict) else {}
 
     def _to_event(self, raw: dict[str, Any]) -> CalendarEvent:
         raw_start = raw.get("start")

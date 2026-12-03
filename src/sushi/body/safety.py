@@ -247,6 +247,9 @@ def _normalize_tokens(text: str) -> str:
     return _TOKEN_SEP_RE.sub(" ", split_camel)
 
 
+normalize_action_tokens = _normalize_tokens
+
+
 def _normalize_hotkey(raw: str) -> str:
     return "+".join(tok.strip().lower() for tok in raw.split("+") if tok.strip())
 

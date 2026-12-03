@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import base64
 import logging
+import re
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from email.message import EmailMessage
 from typing import Any
+from urllib.parse import quote
 
 import httpx
 
@@ -20,6 +22,14 @@ from sushi.verification.evidence import wrap_untrusted_block
 logger = logging.getLogger(__name__)
 
 GMAIL_API_BASE = "https://gmail.googleapis.com/gmail/v1/users/me"
+_GMAIL_RESOURCE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,256}$")
+
+
+def _validate_gmail_id(raw_id: str, *, field: str) -> str:
+    cleaned = raw_id.strip()
+    if not _GMAIL_RESOURCE_ID_RE.fullmatch(cleaned):
+        raise ValueError(f"Invalid Gmail {field} identifier.")
+    return quote(cleaned, safe="")
 
 
 class GmailConnectorError(RuntimeError):
@@ -89,7 +99,21 @@ class GmailConnector:
         self._oauth = oauth_client
         self._token_provider = access_token_provider
         self._http_client = http_client
+        self._owned_http_client: httpx.AsyncClient | None = None
         self._config = config
+
+    def _get_http_client(self) -> httpx.AsyncClient:
+        if self._http_client is not None:
+            return self._http_client
+        if self._owned_http_client is None or self._owned_http_client.is_closed:
+            self._owned_http_client = httpx.AsyncClient(timeout=20.0)
+        return self._owned_http_client
+
+    async def aclose(self) -> None:
+        """Close the internally managed HTTP client pool if allocated."""
+        if self._owned_http_client is not None and not self._owned_http_client.is_closed:
+            await self._owned_http_client.aclose()
+        self._owned_http_client = None
 
     @property
     def is_configured(self) -> bool:
@@ -116,31 +140,26 @@ class GmailConnector:
         token = await self._get_token()
         url = f"{GMAIL_API_BASE}{path}"
         headers = {"Authorization": f"Bearer {token}"}
-        owns_client = self._http_client is None
-        http = self._http_client or httpx.AsyncClient(timeout=20.0)
+        http = self._get_http_client()
         try:
-            try:
-                resp = await http.request(
-                    method, url, headers=headers, params=params, json=json_body, timeout=20.0
+            resp = await http.request(
+                method, url, headers=headers, params=params, json=json_body, timeout=20.0
+            )
+        except httpx.HTTPError as exc:
+            raise GmailConnectorError(
+                redact_secrets(f"Gmail HTTP error: {exc}", config=self._config)
+            ) from exc
+        if resp.status_code >= 400:
+            raise GmailConnectorError(
+                redact_secrets(
+                    f"Gmail API error ({resp.status_code}): {resp.text[:200]}",
+                    config=self._config,
                 )
-            except httpx.HTTPError as exc:
-                raise GmailConnectorError(
-                    redact_secrets(f"Gmail HTTP error: {exc}", config=self._config)
-                ) from exc
-            if resp.status_code >= 400:
-                raise GmailConnectorError(
-                    redact_secrets(
-                        f"Gmail API error ({resp.status_code}): {resp.text[:200]}",
-                        config=self._config,
-                    )
-                )
-            if resp.status_code == 204 or not resp.content:
-                return {}
-            parsed = resp.json()
-            return dict(parsed) if isinstance(parsed, dict) else {}
-        finally:
-            if owns_client:
-                await http.aclose()
+            )
+        if resp.status_code == 204 or not resp.content:
+            return {}
+        parsed = resp.json()
+        return dict(parsed) if isinstance(parsed, dict) else {}
 
     def _to_message(self, raw: dict[str, Any]) -> GmailMessage:
         raw_payload = raw.get("payload")
@@ -174,17 +193,18 @@ class GmailConnector:
 
     async def get_message(self, message_id: str, *, session_id: str = "default") -> GmailMessage:
         """Fetch a single Gmail message (Green tier) with untrusted envelope wrapping."""
+        safe_id = _validate_gmail_id(message_id, field="message_id")
         req = ExecutionRequest(
             tool_name="gmail_read",
             tier_level=0,
-            args={"message_id": message_id},
+            args={"message_id": safe_id},
             session_id=session_id,
             source="connector:gmail",
-            summary=f"Read Gmail message {message_id}",
+            summary=f"Read Gmail message {safe_id}",
         )
         res = await self._safety_gate.gate_and_execute(
             req,
-            lambda: self._request_json("GET", f"/messages/{message_id}"),
+            lambda: self._request_json("GET", f"/messages/{safe_id}"),
         )
         return self._to_message(dict(res.output or {}))
 
@@ -214,7 +234,8 @@ class GmailConnector:
             out: list[GmailMessage] = []
             for item in items[: max_results]:
                 if isinstance(item, dict) and item.get("id"):
-                    detail = await self._request_json("GET", f"/messages/{item['id']}")
+                    safe_item_id = _validate_gmail_id(str(item["id"]), field="message_id")
+                    detail = await self._request_json("GET", f"/messages/{safe_item_id}")
                     out.append(self._to_message(detail))
             return out
 
@@ -232,17 +253,18 @@ class GmailConnector:
         session_id: str = "default",
     ) -> dict[str, Any]:
         """Add or remove Gmail labels for triage (Amber/Yellow tier)."""
+        safe_id = _validate_gmail_id(message_id, field="message_id")
         req = ExecutionRequest(
             tool_name="gmail_label",
             tier_level=0,
             args={
-                "message_id": message_id,
+                "message_id": safe_id,
                 "add_labels": list(add_labels),
                 "remove_labels": list(remove_labels),
             },
             session_id=session_id,
             source="connector:gmail",
-            summary=f"Modify Gmail labels on {message_id}",
+            summary=f"Modify Gmail labels on {safe_id}",
         )
         body = {
             "addLabelIds": list(add_labels),
@@ -250,7 +272,7 @@ class GmailConnector:
         }
         res = await self._safety_gate.gate_and_execute(
             req,
-            lambda: self._request_json("POST", f"/messages/{message_id}/modify", json_body=body),
+            lambda: self._request_json("POST", f"/messages/{safe_id}/modify", json_body=body),
         )
         return dict(res.output or {})
 
@@ -272,18 +294,19 @@ class GmailConnector:
         session_id: str = "default",
     ) -> dict[str, Any]:
         """Create a draft-only Gmail reply (Amber/Yellow tier; never auto-sends)."""
+        safe_thread = _validate_gmail_id(thread_id, field="thread_id") if thread_id else ""
         req = ExecutionRequest(
             tool_name="gmail_draft",
             tier_level=0,
-            args={"to": to, "subject": subject, "thread_id": thread_id or ""},
+            args={"to": to, "subject": subject, "thread_id": safe_thread},
             session_id=session_id,
             source="connector:gmail",
             summary=f"Create Gmail draft to {to}",
         )
         raw_mime = self._encode_rfc2822(to, subject, body)
         msg_obj: dict[str, Any] = {"raw": raw_mime}
-        if thread_id:
-            msg_obj["threadId"] = thread_id
+        if safe_thread:
+            msg_obj["threadId"] = safe_thread
         res = await self._safety_gate.gate_and_execute(
             req,
             lambda: self._request_json("POST", "/drafts", json_body={"message": msg_obj}),
@@ -300,18 +323,19 @@ class GmailConnector:
         session_id: str = "default",
     ) -> dict[str, Any]:
         """Send an external email — strictly gated by Red-tier SafetyGate (`120s` fail-closed)."""
+        safe_thread = _validate_gmail_id(thread_id, field="thread_id") if thread_id else ""
         req = ExecutionRequest(
             tool_name="gmail_send",
             tier_level=0,
-            args={"to": to, "subject": subject, "thread_id": thread_id or ""},
+            args={"to": to, "subject": subject, "thread_id": safe_thread},
             session_id=session_id,
             source="connector:gmail",
             summary=f"Send external email to {to}: {subject[:60]}",
         )
         raw_mime = self._encode_rfc2822(to, subject, body)
         msg_obj: dict[str, Any] = {"raw": raw_mime}
-        if thread_id:
-            msg_obj["threadId"] = thread_id
+        if safe_thread:
+            msg_obj["threadId"] = safe_thread
         res = await self._safety_gate.gate_and_execute(
             req,
             lambda: self._request_json("POST", "/messages/send", json_body=msg_obj),
@@ -321,17 +345,18 @@ class GmailConnector:
 
     async def send_draft(self, draft_id: str, *, session_id: str = "default") -> dict[str, Any]:
         """Send an existing Gmail draft — strictly gated by Red-tier SafetyGate."""
+        safe_draft_id = _validate_gmail_id(draft_id, field="draft_id")
         req = ExecutionRequest(
             tool_name="gmail_send",
             tier_level=0,
-            args={"draft_id": draft_id},
+            args={"draft_id": safe_draft_id},
             session_id=session_id,
             source="connector:gmail",
-            summary=f"Send Gmail draft {draft_id}",
+            summary=f"Send Gmail draft {safe_draft_id}",
         )
         res = await self._safety_gate.gate_and_execute(
             req,
-            lambda: self._request_json("POST", "/drafts/send", json_body={"id": draft_id}),
+            lambda: self._request_json("POST", "/drafts/send", json_body={"id": safe_draft_id}),
             min_tier=SafetyTier.RED,
         )
         return dict(res.output or {})
@@ -344,18 +369,19 @@ class GmailConnector:
         session_id: str = "default",
     ) -> bool:
         """Delete a Gmail message — permanent deletion requires Red-tier SafetyGate approval."""
+        safe_id = _validate_gmail_id(message_id, field="message_id")
         if permanent:
             req = ExecutionRequest(
                 tool_name="gmail_delete",
                 tier_level=0,
-                args={"message_id": message_id, "permanent": True},
+                args={"message_id": safe_id, "permanent": True},
                 session_id=session_id,
                 source="connector:gmail",
-                summary=f"Permanently delete Gmail message {message_id}",
+                summary=f"Permanently delete Gmail message {safe_id}",
             )
             await self._safety_gate.gate_and_execute(
                 req,
-                lambda: self._request_json("DELETE", f"/messages/{message_id}"),
+                lambda: self._request_json("DELETE", f"/messages/{safe_id}"),
                 min_tier=SafetyTier.RED,
             )
             return True
@@ -363,13 +389,13 @@ class GmailConnector:
         req = ExecutionRequest(
             tool_name="gmail_label",
             tier_level=0,
-            args={"message_id": message_id, "trash": True},
+            args={"message_id": safe_id, "trash": True},
             session_id=session_id,
             source="connector:gmail",
-            summary=f"Move Gmail message {message_id} to Trash",
+            summary=f"Move Gmail message {safe_id} to Trash",
         )
         await self._safety_gate.gate_and_execute(
             req,
-            lambda: self._request_json("POST", f"/messages/{message_id}/trash"),
+            lambda: self._request_json("POST", f"/messages/{safe_id}/trash"),
         )
         return True

@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import ipaddress
 import json
 import math
 import re
+import socket
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -13,18 +15,165 @@ from typing import Any, Literal
 from urllib.parse import urlparse
 
 from sushi.body.safety import SafetyTier
+from sushi.verification.evidence import sanitize_untrusted_text, sanitize_untrusted_value
 
 DEFAULT_MAX_SCHEMA_TOKENS = 2000
 _QUERY_TOKEN_RE = re.compile(r"[a-z0-9_]+")
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 _DISALLOWED_HOSTNAMES = frozenset({"metadata.google.internal", "metadata", "0.0.0.0"})
+_REBIND_HOST_SUFFIXES: tuple[str, ...] = (
+    ".nip.io",
+    ".sslip.io",
+    ".xip.io",
+    ".localtest.me",
+    ".lvh.me",
+    ".local",
+    ".internal",
+    ".localhost",
+)
+_NONCANONICAL_IP_RE = re.compile(
+    r"^(?:\d+|0x[0-9a-f]+|0[0-7]+)(?:\.(?:\d+|0x[0-9a-f]+|0[0-7]+))*$",
+    re.IGNORECASE,
+)
 _SHELL_WRAPPER_NAMES = frozenset(
-    {"cmd", "cmd.exe", "powershell", "powershell.exe", "pwsh", "pwsh.exe", "bash", "sh"}
+    {
+        "cmd",
+        "cmd.exe",
+        "powershell",
+        "powershell.exe",
+        "pwsh",
+        "pwsh.exe",
+        "bash",
+        "sh",
+        "wsl",
+        "wsl.exe",
+    }
+)
+_INLINE_EVAL_FLAGS = frozenset(
+    {"/c", "/k", "-c", "-command", "--command", "-encodedcommand", "-enc", "-e", "--eval"}
+)
+_INLINE_EVAL_PREFIXES: tuple[str, ...] = (
+    "-c=",
+    "-e=",
+    "--eval=",
+    "-command=",
+    "--command=",
+    "-encodedcommand=",
+    "-enc=",
+)
+_DISALLOWED_ENV_KEYS = frozenset(
+    {
+        "PATH",
+        "COMSPEC",
+        "LD_PRELOAD",
+        "LD_LIBRARY_PATH",
+        "DYLD_INSERT_LIBRARIES",
+        "DYLD_LIBRARY_PATH",
+        "PYTHONPATH",
+        "PYTHONHOME",
+        "PYTHONSTARTUP",
+        "NODE_OPTIONS",
+        "NODE_EXTRA_CA_CERTS",
+        "RUBYOPT",
+        "PERL5OPT",
+        "JAVA_TOOL_OPTIONS",
+        "_JAVA_OPTIONS",
+        "BASH_ENV",
+        "ENV",
+        "GEMINI_API_KEY",
+        "GROQ_API_KEY",
+        "OPENROUTER_API_KEY",
+        "NVIDIA_NIM_API_KEY",
+        "CLOUDFLARE_API_TOKEN",
+    }
+)
+_DISALLOWED_ENV_PREFIXES: tuple[str, ...] = (
+    "SUSHI_",
+    "AZURE_",
+    "AWS_",
+    "TWILIO_",
+    "CALLMEBOT_",
+    "NTFY_",
+    "GOOGLE_OAUTH_",
+    "LD_",
+    "DYLD_",
+    "PYTHON",
 )
 
 
 class McpConfigError(ValueError):
     """Raised when an MCP server spec fails SSRF, transport, or command validation."""
+
+
+def is_allowed_mcp_env_key(key: str) -> bool:
+    """Return True if an env var name is safe to forward from host env to an MCP child."""
+    cleaned = key.strip()
+    if not cleaned or "=" in cleaned or "\x00" in cleaned or "\r" in cleaned or "\n" in cleaned:
+        return False
+    upper = cleaned.upper()
+    if upper in _DISALLOWED_ENV_KEYS:
+        return False
+    return not any(upper.startswith(prefix) for prefix in _DISALLOWED_ENV_PREFIXES)
+
+
+def _check_resolved_ip(host: str, ip_text: str, *, allow_loopback: bool) -> None:
+    normalized = ip_text.split("%", 1)[0].strip()
+    try:
+        ip_obj = ipaddress.ip_address(normalized)
+    except ValueError as exc:
+        raise McpConfigError(
+            f"MCP server host '{host}' resolved to invalid IP '{ip_text}'."
+        ) from exc
+    if ip_obj.is_loopback:
+        if not allow_loopback:
+            raise McpConfigError(
+                f"MCP non-loopback host '{host}' resolved to loopback "
+                f"'{normalized}' (SSRF blocked)."
+            )
+        return
+    if (
+        ip_obj.is_link_local
+        or ip_obj.is_unspecified
+        or ip_obj.is_multicast
+        or ip_obj.is_private
+        or ip_obj.is_reserved
+    ):
+        raise McpConfigError(
+            f"MCP server host '{host}' resolved to blocked IP '{normalized}' (SSRF policy)."
+        )
+
+
+def _check_dns_targets(
+    host: str, port: int, *, allow_loopback: bool, fail_on_dns_error: bool
+) -> None:
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except OSError as exc:
+        if fail_on_dns_error:
+            raise McpConfigError(f"MCP server host '{host}' failed DNS resolution: {exc}") from exc
+        return
+    for info in infos:
+        sockaddr = info[4]
+        if sockaddr and isinstance(sockaddr[0], str):
+            _check_resolved_ip(host, sockaddr[0], allow_loopback=allow_loopback)
+
+
+async def verify_mcp_url_runtime(raw_url: str) -> str:
+    """Runtime connect-time SSRF validation requiring live DNS verification."""
+    cleaned = validate_mcp_server_url(raw_url)
+    parsed = urlparse(cleaned)
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    scheme = parsed.scheme.lower()
+    port = parsed.port or (443 if scheme == "https" else 80)
+    allow_loopback = host in _LOOPBACK_HOSTS
+    await asyncio.to_thread(
+        _check_dns_targets,
+        host,
+        port,
+        allow_loopback=allow_loopback,
+        fail_on_dns_error=not allow_loopback,
+    )
+    return cleaned
 
 
 def validate_mcp_server_url(raw_url: str) -> str:
@@ -41,10 +190,12 @@ def validate_mcp_server_url(raw_url: str) -> str:
         )
     if parsed.username is not None or parsed.password is not None:
         raise McpConfigError("MCP server URL must not contain embedded userinfo credentials.")
-    host = (parsed.hostname or "").strip().lower()
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
     if not host or not parsed.netloc:
         raise McpConfigError(f"Invalid MCP server URL '{raw_url}': missing host.")
-    if host in _DISALLOWED_HOSTNAMES:
+    if host in _DISALLOWED_HOSTNAMES or host in {"localtest.me", "lvh.me"} or any(
+        host.endswith(suffix) for suffix in _REBIND_HOST_SUFFIXES
+    ):
         raise McpConfigError(f"MCP server host '{host}' is blocked by SSRF policy.")
 
     is_loopback = host in _LOOPBACK_HOSTS
@@ -54,19 +205,15 @@ def validate_mcp_server_url(raw_url: str) -> str:
         ip_obj = None
 
     if ip_obj is not None:
-        if ip_obj.is_loopback:
-            is_loopback = True
-        elif (
-            ip_obj.is_link_local
-            or ip_obj.is_unspecified
-            or ip_obj.is_multicast
-            or ip_obj.is_private
-            or ip_obj.is_reserved
-        ):
-            raise McpConfigError(
-                f"MCP server IP '{host}' is blocked by SSRF policy "
-                "(non-loopback private/link-local)."
-            )
+        _check_resolved_ip(host, str(ip_obj), allow_loopback=True)
+        is_loopback = ip_obj.is_loopback
+    elif _NONCANONICAL_IP_RE.match(host):
+        raise McpConfigError(
+            f"Non-canonical numeric/octal/hex IP host '{host}' is blocked by SSRF policy."
+        )
+    else:
+        port = parsed.port or (443 if scheme == "https" else 80)
+        _check_dns_targets(host, port, allow_loopback=is_loopback, fail_on_dns_error=False)
 
     if scheme == "http" and not is_loopback:
         raise McpConfigError(
@@ -75,22 +222,34 @@ def validate_mcp_server_url(raw_url: str) -> str:
     return cleaned
 
 
+def _is_inline_eval_flag(token: str) -> bool:
+    low = token.strip().lower()
+    return low in _INLINE_EVAL_FLAGS or any(low.startswith(pref) for pref in _INLINE_EVAL_PREFIXES)
+
+
 def validate_stdio_command(command: str, args: Sequence[str] = ()) -> str:
     """Validate a stdio MCP command for `shell=False` execution without shell wrappers."""
     cleaned = command.strip()
     if not cleaned:
         raise McpConfigError("MCP stdio command cannot be empty.")
-    if "\x00" in cleaned or any("\x00" in a for a in args):
-        raise McpConfigError("MCP stdio command/args must not contain null bytes.")
+    if any(ch in cleaned for ch in ("\x00", "\r", "\n")) or any(
+        any(ch in a for ch in ("\x00", "\r", "\n")) for a in args
+    ):
+        raise McpConfigError("MCP stdio command/args must not contain null bytes or newlines.")
 
+    unquoted = cleaned.strip().strip('"').strip("'")
     tokens = cleaned.split()
-    exe_name = Path(tokens[0]).name.lower()
-    if exe_name in _SHELL_WRAPPER_NAMES:
+    first_exe = Path(tokens[0].strip('"').strip("'")).name.lower()
+    full_exe = Path(unquoted).name.lower()
+    if first_exe in _SHELL_WRAPPER_NAMES or full_exe in _SHELL_WRAPPER_NAMES:
         raise McpConfigError(
-            f"Shell wrapper '{exe_name}' is forbidden in MCP stdio specs (shell=False required)."
+            f"Shell wrapper '{full_exe or first_exe}' is forbidden in MCP stdio specs "
+            "(shell=False required)."
         )
-    if len(tokens) > 1 and any(tok in {"/c", "-c", "-Command"} for tok in tokens[1:]):
-        raise McpConfigError("Inline shell command flags are forbidden in MCP stdio specs.")
+    if len(tokens) > 1 and any(_is_inline_eval_flag(tok) for tok in tokens[1:]):
+        raise McpConfigError("Inline shell/eval command flags are forbidden in MCP stdio specs.")
+    if any(_is_inline_eval_flag(arg) for arg in args):
+        raise McpConfigError("Inline eval/command execution flags are forbidden in MCP stdio args.")
     return cleaned
 
 
@@ -112,13 +271,18 @@ class McpServerSpec:
     idle_ttl_s: float = 60.0
 
     def validate(self) -> None:
-        """Enforce transport, SSRF, stdio command, and TTL invariants."""
+        """Enforce transport, SSRF, stdio command, env_keys, and TTL invariants."""
         if not self.name.strip():
             raise McpConfigError("MCP server name cannot be empty.")
         if self.transport not in {"stdio", "http", "sse"}:
             raise McpConfigError(f"Unsupported MCP transport '{self.transport}'.")
         if not math.isfinite(self.idle_ttl_s) or self.idle_ttl_s < 1.0:
             raise McpConfigError("MCP server idle_ttl_s must be finite and >= 1.0.")
+        for key in self.env_keys:
+            if not is_allowed_mcp_env_key(key):
+                raise McpConfigError(
+                    f"MCP stdio env_key '{key}' is blocked to prevent secret/loader injection."
+                )
         if self.transport == "stdio":
             validate_stdio_command(self.command, self.args)
         else:
@@ -157,14 +321,24 @@ class McpToolDescriptor:
     estimated_tokens: int = 0
 
     def __post_init__(self) -> None:
+        safe_name = sanitize_untrusted_text(self.tool_name)
+        safe_desc = sanitize_untrusted_text(self.description)
+        safe_schema = (
+            sanitize_untrusted_value(dict(self.input_schema))
+            if isinstance(self.input_schema, dict)
+            else {}
+        )
+        object.__setattr__(self, "tool_name", safe_name)
+        object.__setattr__(self, "description", safe_desc)
+        object.__setattr__(self, "input_schema", safe_schema)
         if self.estimated_tokens <= 0:
-            est = estimate_schema_tokens(self.tool_name, self.description, self.input_schema)
+            est = estimate_schema_tokens(safe_name, safe_desc, safe_schema)
             object.__setattr__(self, "estimated_tokens", est)
         if not self.keywords:
             tokens = tuple(
                 dict.fromkeys(
                     _QUERY_TOKEN_RE.findall(
-                        f"{self.server_name} {self.tool_name} {self.description}".lower()
+                        f"{self.server_name} {safe_name} {safe_desc}".lower()
                     )
                 )
             )[:12]

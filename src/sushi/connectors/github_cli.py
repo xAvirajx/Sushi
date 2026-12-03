@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import os
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
@@ -42,7 +43,15 @@ async def _default_gh_runner(
         stderr=asyncio.subprocess.PIPE,
         env=env,
     )
-    stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=30.0)
+    try:
+        stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=30.0)
+    except BaseException:
+        if proc.returncode is None:
+            with contextlib.suppress(ProcessLookupError, OSError):
+                proc.kill()
+        with contextlib.suppress(Exception):
+            await asyncio.wait_for(proc.wait(), timeout=2.0)
+        raise
     return (
         int(proc.returncode or 0),
         stdout_b.decode("utf-8", errors="replace"),

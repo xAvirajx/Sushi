@@ -196,6 +196,9 @@ def _sanitize_nested(value: Any) -> Any:
     return value
 
 
+sanitize_untrusted_value = _sanitize_nested
+
+
 def wrap_untrusted_block(
     source: str,
     raw_text: str,
