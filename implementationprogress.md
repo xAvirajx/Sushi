@@ -1,7 +1,7 @@
 # Project Sushi (`sushi`) — Implementation Progress
 
-**Current Active Phase:** Phase 6 — Universal GUI, Tier 3 Cloud Vision, Verification v2 & Night Watch (`[x]` Complete — Gates 0–6)
-**Next Action (`NEXT`):** `Open Phase 7 — Daily Jarvis Brain (General MCP Hub, Personal Cron, ₹0 Urgent Calls, Approval-Gated Self-Learning & Privacy Router Guard)`
+**Current Active Phase:** Phase 7 — Daily Jarvis Brain (`MCP Hub`, `Personal Cron`, `₹0 Urgent Calls`, `Self-Learning` & `Privacy Guard`) (`[~]` Gates 0–3 Complete)
+**Next Action (`NEXT`):** `Phase 7 Gate 4A (Chat 2: Slices 1–2 — McpHub, sushi-os-mcp, Personal Connectors, PersonalCronEngine & LocalTriggerEngine)`
 
 ---
 
@@ -129,4 +129,9 @@
   - Slice 4: Added `NightWatchController` (`src/sushi/body/night_watch.py`: Session 1 `SetThreadExecutionState`, optional display-off, `try/finally` restoration + PWA/`ntfy` summary + `Rundll32.exe` lock with `shell=False`), `ProactiveMonitor` (`src/sushi/body/proactive_monitor.py`: deduplicated `shutil.disk_usage` alerts + opt-in privacy-filtered redacted clipboard traceback detector), 60s `WatchdogSupervisor` disk hook, `sushi night-watch` CLI, opt-in server lifespan wiring, and `scripts/verify_phase6.py --live` (`tests/test_night_watch.py`, `tests/test_proactive_monitor.py`, `tests/test_phase6_verification.py`).
 - [x] Gate 5 (ACR, `56cb6fc`, `5e51973`, `23a93a4`) — Hardened Win64 `ctypes`, `SafetyGate`, `Cua/MCP`, `NightWatchController`, `VisionGroundingEngine`, fenced VLM feedback, bounded `openpyxl`/`pypdf` collectors, and enforced `RED`/VLM gates with Gate 5B regression tests.
 - [x] Gate 6 (Live Hardware Closure & Handoff) — Live Windows Session 1 hardware verification and `uv run python scripts/verify_phase6.py --live` PASSED (`441 passed in 387.06s`, `85.53%` coverage `>= 85%`, `ruff` + `mypy --strict` clean, `6.544 ms` fast-path p99 `< 50 ms`, `122.18 MiB` live RSS `<= 384 MiB`, `0.00 MB` lazy-import idle delta, zero `torch`/`torchaudio`); Graphify map refreshed (`3884 nodes, 9869 edges, 208 communities`).
-- [x] **NEXT:** `Phase 7 (Daily Jarvis Brain — General MCP Hub, Personal Cron, ₹0 Urgent Calls, Approval-Gated Self-Learning & Privacy Router Guard)`
+## Phase 7 — Daily Jarvis Brain (`MCP Hub`, `Personal Cron`, `₹0 Urgent Calls`, `Self-Learning` & `Privacy Guard`) (`[~]` In Progress — Gates 0–3 Complete)
+- [x] Gate 0 — Context Boot & Read-Only Recon (`440 passed, 1 timing flake`, `ruff` + `mypy --strict` clean, HEAD `468cd05`, Phase 6 live RSS `122.18 MiB`)
+- [x] Gate 1 — Relentless Design Grill (Rounds 1–3 resolved 12 architectural forks across lazy `McpHub` + BM25 discovery, DPAPI OAuth, draft-only Gmail, `PersonalCronEngine` catch-up + local `npx n8n` webhook, CallMeBot/Twilio `+1`->`+91` cascade, `SkillDistiller` static scan, 3-layer `MemoryStore`, `PrivacyRouterGuard`, and runtime `SKILL.md` pack)
+- [x] Gate 2 — Locked [ADR 011](docs/adr/011-mcp-hub-personal-cron-urgent-calls-self-learning-and-privacy.md) *(numbered `011` because `010` is occupied by Phase 6)*, `spec.md`, `design.md`, `GLOSSARY.md`, and `.env.example`
+- [x] Gate 3 — Vertical-slice `plan.md` & `tasks.md` (`speckit-analyze` + `gstack-plan-eng-review` passed; Part A Gate 4A Slices 1–2 strictly file-disjoint, Part B Gate 4B Slices 3–4)
+- [ ] **NEXT:** `Gate 4A (Chat 2: Slices 1–2 — McpHub, sushi-os-mcp, Personal Connectors, PersonalCronEngine & LocalTriggerEngine)`

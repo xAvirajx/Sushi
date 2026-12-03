@@ -507,3 +507,69 @@ src/sushi/verification/
 - **Zero-Leak Cleanup:** `EscalationWaiter.close()` wakes all pending `asyncio.Event` waiters fail-closed (`abort`) on `create_app()` lifespan shutdown; `ConsentOverlay` and `UserControlMonitor` run in bounded `try/finally` blocks guaranteeing Win32 HWND destruction and task cancellation on error/takeover.
 - **Crash-Safe Power & Privacy Invariants:** `NightWatchController` sets `ES_CONTINUOUS | ES_SYSTEM_REQUIRED` (auto-cleared by Windows kernel on process death) and explicitly clears `ES_CONTINUOUS` + invokes `LockWorkStation()` (`shell=False`) in `finally`; `ProactiveMonitor` checks Windows clipboard privacy formats before reading and scrubs via `redact_secrets()` before pattern matching.
 - **Phase 6 Environment Variables (`.env.example`):** `SUSHI_VISION_MAX_STEPS=5`, `SUSHI_AMBER_COUNTDOWN_S=3.0`, `SUSHI_NIGHT_WATCH_LOCK_ON_EXIT=true`, `SUSHI_CLIPBOARD_WATCH_ENABLED=false`, `SUSHI_DISK_LOW_MB=1024`.
+
+---
+
+## 14. Phase 7 Daily Jarvis Brain Contracts (`MCP Hub`, `Cron`, `Urgent Calls`, `Self-Learning`, `Privacy Guard`)
+
+Per [ADR 011](docs/adr/011-mcp-hub-personal-cron-urgent-calls-self-learning-and-privacy.md), Phase 7 adds modular runtime subsystems under `src/sushi/mcp/`, `src/sushi/connectors/`, `src/sushi/scheduler/`, `src/sushi/learning/`, `src/sushi/core/privacy_guard.py`, and extensions to `channels/urgent_alerts.py`, `core/memory.py`, `core/router.py`, and `server/app.py` with `0.00 MB` idle RSS overhead when unconfigured.
+
+### Module Structure (`src/sushi/`)
+```text
+src/sushi/mcp/
+├── __init__.py           # Public exports (McpHub, McpServerSpec, McpToolDescriptor, ...)
+├── hub.py                # Lazy stdio/HTTP McpHub, 60s idle reap, untrusted envelope wrapping
+├── registry.py           # Deferred keyword/BM25 discover_mcp_tools() + schema token budget cap
+└── os_mcp_server.py      # Thin FastMCP stdio server (sushi mcp-os) delegating to os_primitives.py + SafetyGate
+
+src/sushi/connectors/
+├── __init__.py
+├── google_oauth.py       # Google OAuth2 Desktop PKCE + Windows Credential Manager (keyring/DPAPI) token store
+├── gmail.py              # httpx Gmail adapter (strictly draft-only YELLOW default; send/delete RED)
+├── calendar.py           # httpx Google Calendar read/event adapter
+├── github_cli.py         # gh CLI wrapper (shell=False, scrub_child_env(), read-only/PR-draft default)
+└── canva.py              # Lazy Canva HTTP/OAuth MCP adapter (disabled when unconfigured)
+
+src/sushi/scheduler/
+├── __init__.py
+├── personal_cron.py      # PersonalCronEngine: SQLite cron_jobs, NL schedules, TELOS Drift Audit, 4h catch-up policy
+├── morning_brief.py      # 8:30 AM Daily Morning Brief assembler (Calendar + Gmail + pending tasks)
+└── local_triggers.py     # LocalTriggerEngine: 1–5 min Gmail/Calendar polling, spam/newsletter rules, 7-min reply buffer
+
+src/sushi/learning/
+├── __init__.py
+├── skill_scanner.py      # Static skill security scanner (shell/network/secret/injection checks + <1024 desc + negative triggers)
+└── skill_distiller.py    # SkillDistiller: Stage-3 PASS hook (>=2 steps/repeats) -> skill_drafts -> Red SafetyGate -> skills/ + git
+
+src/sushi/core/
+├── privacy_guard.py      # PrivacyRouterGuard: regex + Shannon entropy + [private] classifier -> Azure Foundry / fail-closed
+├── router.py             # Updated: Azure AI Foundry + Cloudflare Workers AI privacy adapters + PrivacyRouterGuard pre-dispatch check
+└── memory.py             # Updated: 3-layer search/timeline/get_observations + MEMORY.md (2,200) & USER.md (1,375) char caps
+```
+
+### SQLite Schema Migrations (`src/sushi/core/memory.py`)
+1. **`cron_jobs`:** `job_id TEXT PRIMARY KEY`, `name TEXT NOT NULL`, `cron_expr TEXT NOT NULL`, `prompt TEXT NOT NULL`, `catch_up_missed INTEGER NOT NULL DEFAULT 0`, `enabled INTEGER NOT NULL DEFAULT 1`, `last_run_at TEXT`, `next_run_at TEXT NOT NULL`, `last_status TEXT`, `created_at TEXT NOT NULL`.
+2. **`trigger_rules` & `trigger_queue`:**
+   - `trigger_rules`: `rule_id TEXT PRIMARY KEY`, `source TEXT NOT NULL` (`gmail` | `calendar` | `webhook`), `match_json TEXT NOT NULL`, `action TEXT NOT NULL` (`quarantine_spam` | `label_newsletter` | `draft_reply`), `buffer_minutes INTEGER NOT NULL DEFAULT 0`, `enabled INTEGER NOT NULL DEFAULT 1`.
+   - `trigger_queue`: `item_id TEXT PRIMARY KEY`, `source_msg_id TEXT UNIQUE NOT NULL`, `rule_id TEXT NOT NULL`, `draft_payload_json TEXT NOT NULL`, `ready_at TEXT NOT NULL`, `status TEXT NOT NULL` (`buffered` | `ready` | `dispatched` | `cancelled`), `created_at TEXT NOT NULL`.
+3. **`skill_drafts` (paired with `pending_approvals`):** `draft_id TEXT PRIMARY KEY`, `skill_name TEXT NOT NULL`, `skill_path TEXT NOT NULL`, `description TEXT NOT NULL`, `content_md TEXT NOT NULL`, `scan_passed INTEGER NOT NULL`, `scan_findings_json TEXT NOT NULL`, `approval_request_id TEXT`, `status TEXT NOT NULL` (`pending` | `approved` | `denied` | `rejected_scan`), `created_at TEXT NOT NULL`.
+4. **`urgent_call_log`:** `call_id TEXT PRIMARY KEY`, `alert_id TEXT NOT NULL`, `tier TEXT NOT NULL` (`ntfy` | `callmebot` | `twilio`), `status TEXT NOT NULL` (`sent` | `acknowledged` | `escalated` | `blocked_cap` | `failed`), `provider_sid TEXT`, `created_at TEXT NOT NULL`.
+5. **`memory_observations` + `memory_observations_fts`:** `obs_id INTEGER PRIMARY KEY AUTOINCREMENT`, `session_id TEXT NOT NULL`, `kind TEXT NOT NULL` (`tool` | `verification` | `fact` | `decision`), `title TEXT NOT NULL`, `summary TEXT NOT NULL`, `full_text TEXT NOT NULL`, `token_est INTEGER NOT NULL`, `created_at TEXT NOT NULL` (with FTS5 virtual table + insert/delete triggers for 3-layer `search` → `timeline` → `get_observations`).
+
+### Protocols, REST & WebSocket Schemas
+- **Protocols:**
+  - `McpTransportProtocol` (`call_tool(server, name, args) -> str`, `list_tools(server) -> list[McpToolDescriptor]`, `aclose() -> None`)
+  - `TokenStoreProtocol` (`get_token(service, account) -> str | None`, `set_token(service, account, secret) -> None`, `delete_token(service, account) -> None`)
+  - `CallChannelProtocol` (`dispatch(alert_id, title, message) -> CallAttemptResult`)
+- **New REST Endpoints (`src/sushi/server/app.py`):**
+  - `POST /api/webhooks/local-trigger`: Loopback + constant-time `X-Sushi-Trigger-Secret` / `X-Sushi-Trigger-Signature` validation; accepts `{source, event_type, payload}` wrapped in `<untrusted_evidence nonce="...">` and routes to `LocalTriggerEngine`.
+  - `POST /api/alerts/{alert_id}/ack`: Cookie/CSRF-authenticated acknowledgment cancelling pending `60s` Tier 2 Twilio escalation.
+  - `POST /api/twilio/twiml` & `POST /api/twilio/gather`: Validated strictly via `X-Twilio-Signature` HMAC-SHA1 against `TWILIO_AUTH_TOKEN`; emits TwiML `<Say>`/`<Gather numDigits="1">` and records `acknowledged` in `urgent_call_log`.
+- **New WebSocket Events:**
+  - `{"type": "privacy_blocked", "session_id": str, "categories": list[str], "redacted_preview": str, "actions": ["retry_redacted", "cancel"]}`
+  - `{"type": "skill_draft_proposed", "draft_id": str, "request_id": str, "skill_name": str, "description": str, "scan_passed": bool}`
+  - `{"type": "urgent_call_status", "alert_id": str, "tier": "ntfy"|"callmebot"|"twilio", "status": str}`
+
+### Async Lifecycle & Shutdown Cleanup (`server/app.py` `lifespan`)
+- On startup: initializes `McpHub` (`0` spawned servers), `PersonalCronEngine`, `LocalTriggerEngine` (inactive if OAuth unconfigured), and `UrgentCallCascade`.
+- On shutdown (`try/finally`): cancels cron/trigger background tasks (`await asyncio.gather(..., return_exceptions=True)`), cancels any active `60s` Twilio escalation timers, and calls `await mcp_hub.aclose()` to terminate all lazy child MCP process trees deterministically.

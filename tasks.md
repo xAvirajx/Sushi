@@ -1,90 +1,79 @@
-# Phase 6 Tasks — Universal GUI, Tier 3 Cloud Vision, Verification Loop v2 & Night Watch
+# Phase 7 Tasks — Daily Jarvis Brain (`MCP Hub`, `Personal Cron`, `₹0 Urgent Calls`, `Self-Learning` & `Privacy Guard`)
 
-**Rule:** Strict Red-first TDD (`tests/` written and verified failing before implementation in every slice). Zero `except: pass`, zero `shell=True`, `ruff check .` + `mypy src` (`--strict`) clean, `>= 85%` coverage, `NO_PROXY=127.0.0.1,localhost` + `trust_env=False` for loopback tests, `0.00 MB` idle lazy-import RSS delta, and zero regression on the `389` Phase 1A–5 tests.
+**Rule:** Strict Red-first TDD (`tests/` written and verified failing before implementation in every slice). Zero `except: pass`, zero `shell=True`, `ruff check .` + `mypy src` (`--strict`) clean, `>= 85%` coverage, `NO_PROXY=127.0.0.1,localhost` + `trust_env=False` for loopback tests, `0.00 MB` idle RSS delta when unconfigured, `<= 384 MB` live RSS (`500 MB` hard cap), `< 50 ms` fast-path p99, and zero regressions on Phase 1A–6 tests.
 
 ---
 
-# Part A — Visual Eyes & Safe Interactive Hands (Gate 4A / Chat 2: Slices 1–2)
+# Part A — External Tool Hub & Native ₹0 Automation Engine (Gate 4A / Chat 2: Slices 1–2)
 
 > **Parallel Execution Declaration:** Slice 1 and Slice 2 file surfaces are **100% strictly disjoint (`0` shared files)**. Chat 2 may execute Slice 1 and Slice 2 concurrently in isolated worktrees (`share` mode) and merge cleanly.
 
-## Slice 1 — Tier 3 Cloud Vision Grounding, DPI Mapping & Multimodal Router
-**Dependencies:** Phase 5 baseline (`389 passed`).
+## Slice 1 — `McpHub`, `sushi-os-mcp` & Personal App Connectors
+**Dependencies:** Phase 6 baseline (`440+ passed`).
 **Exact Files Touched:**
-- Create: `src/sushi/body/vision_grounding.py`, `tests/test_vision_grounding.py`
-- Modify: `src/sushi/core/router.py`, `src/sushi/core/config.py`, `pyproject.toml`, `uv.lock`
-**Simplicity Check:** Pure-Python `mss` + Win32 `ctypes` `PrintWindow(PW_RENDERFULLCONTENT=2)` + lazy-imported `Pillow` resize (`0.00 MB` idle); zero `torch`, zero local OmniParser v2, zero WGC Rust wheels.
+- Create: `src/sushi/mcp/{__init__,hub,registry,os_mcp_server}.py`, `src/sushi/connectors/{__init__,google_oauth,gmail,calendar,github_cli,canva}.py`, `tests/test_phase7_mcp_and_connectors.py`
+- Modify: `src/sushi/core/config.py`, `src/sushi/__init__.py`, `pyproject.toml`
+**Simplicity Check:** Thin `FastMCP` wrapper over `os_primitives.py` (`0` duplicated OS logic); `httpx` REST + `gh` CLI (`shell=False`) instead of Node MCP bloat; Windows Credential Manager (DPAPI) via lazy `keyring`.
 
-- [x] **T1.1 (Red-First Vision & Multimodal Router Tests):** Created `tests/test_vision_grounding.py` and confirmed Red-first failure (`18 failed`) covering:
-  - `SushiConfig` parses Phase 6 defaults/overrides (`SUSHI_VISION_MAX_STEPS=5`, `SUSHI_AMBER_COUNTDOWN_S=3.0`, `SUSHI_NIGHT_WATCH_LOCK_ON_EXIT=true`, `SUSHI_CLIPBOARD_WATCH_ENABLED=false`, `SUSHI_DISK_LOW_MB=1024`) and rejects out-of-range bounds.
-  - `LLMRouter` encodes `ChatMessage.images` (`ImagePart`) into Gemini `inlineData` and OpenRouter `image_url` payloads while rejecting image payloads on non-vision providers (`groq`, `nvidia_nim`, `cloudflare`, `bedrock`).
-  - `VisionGroundingEngine` enables Per-Monitor v2 DPI awareness (`SetProcessDpiAwarenessContext(-4)`), maps `[0..1000]` normalized coords accurately across `100%/125%/150%` DPI and negative/offset multi-monitor coordinates, prefers `PrintWindow` for target HWND with `mss` monitor fallback, enforces `VISION_PRIVACY_BLOCKED` on sensitive window titles (`1Password`, `Bitwarden`, `KeePass`, `.env`, `Windows Security`, etc.), enforces `VISION_STEP_LIMIT_EXCEEDED`, executes verify-after-click (`before_b64` vs `after_b64`), and verifies `mss`/`PIL` are NOT imported at module import time.
-- [x] **T1.2 (Config, Multimodal Router & Dependencies):**
-  - Added `mss>=10.0.0` and `pillow>=11.0.0` to `[project.dependencies]` in `pyproject.toml` (strictly lazy-imported).
-  - Added Phase 6 validated config fields to `src/sushi/core/config.py`.
-  - Added `ImagePart` and `ChatMessage.images` serialization (`_build_gemini_body()` `inlineData`, OpenRouter `image_url`) to `src/sushi/core/router.py`.
-- [x] **T1.3 (Implement `src/sushi/body/vision_grounding.py`):**
-  - Implemented `VisionTarget`, `VisionGroundingResult`, `VisionPrivacyBlockedError`, `VisionStepLimitError`, `VisionGroundingError`, `VisionGroundingEngine` (`capture()`, `ground_target()`, `ground_and_act()`, `pyramid_escalate_tier3()`), `try/finally` GDI handle cleanup, and sensitive-window blocklist.
-- [x] **T1.4 (Slice 1 Gate & Atomic Commit):** `NO_PROXY=127.0.0.1,localhost uv run pytest tests/test_vision_grounding.py tests/test_router.py tests/test_config.py` (`78 passed`), `uv run ruff check .`, `uv run mypy src` clean; committed `d2b7d7b` (`feat(body): add Tier 3 cloud vision grounding fallback and DPI mapping`).
+- [ ] **T1.1 (Red-First MCP Hub, `sushi-os-mcp` & Connectors Tests):** Create `tests/test_phase7_mcp_and_connectors.py` and confirm Red-first failure covering:
+  - `SushiConfig` parses Phase 7 config defaults/overrides (`SUSHI_MCP_SERVERS_PATH`, `GOOGLE_OAUTH_CLIENT_ID`, `CANVA_MCP_URL`, `SUSHI_CRON_ENABLED`, `SUSHI_MORNING_BRIEF_CRON`, `SUSHI_TRIGGER_POLL_INTERVAL_S`, `SUSHI_REPLY_BUFFER_MINUTES`, `SUSHI_LOCAL_TRIGGER_SECRET`, `SUSHI_ALERT_ESCALATION_S`, `SUSHI_TWILIO_MAX_PER_HOUR`, `SUSHI_TWILIO_MAX_PER_DAY`, `SUSHI_PUBLIC_BASE_URL`, `SUSHI_PRIVACY_GUARD_ENABLED`, `SUSHI_PRIVACY_ALLOW_CF`, `AZURE_FOUNDRY_*`) and fails closed on `+91` `TWILIO_FROM_NUMBER`.
+  - `McpHub` + `registry.py` do NOT spawn servers on init (`0` idle processes), spawn lazily on first `call_tool()`, reap after `idle_ttl_s`, enforce `discover_mcp_tools(query, top_k=5, max_schema_tokens=2000)` token budget cap, default external tools to `SafetyTier.GREEN` read-only, wrap external outputs in `<untrusted_evidence nonce="...">`, and reap all child trees on `aclose()`.
+  - `os_mcp_server.py` (`sushi mcp-os`) registers `os_primitives.py` actions behind `SafetyGate` without duplicating OS logic.
+  - `google_oauth.py` stores/reads tokens via Credential Manager / `TokenStoreProtocol` (never disk plaintext `token.json`); `gmail.py` creates drafts (`SafetyTier.YELLOW`) and forces send/delete through `SafetyTier.RED` (`120s` fail-closed); `calendar.py` reads/lists upcoming events; `github_cli.py` executes `gh` with `shell=False` + `scrub_child_env()`; `canva.py` stays disabled (`0 MB`) when `CANVA_MCP_URL` is unset.
+- [ ] **T1.2 (Config, CLI & Dependencies):** Add Phase 7 fields + `+91` Twilio From validation to `src/sushi/core/config.py`, `sushi mcp-os` subcommand to `src/sushi/__init__.py`, and `keyring` (strictly lazy-imported) to `pyproject.toml`.
+- [ ] **T1.3 (Implement `src/sushi/mcp/` & `src/sushi/connectors/`):** Implement `hub.py`, `registry.py`, `os_mcp_server.py`, `google_oauth.py`, `gmail.py`, `calendar.py`, `github_cli.py`, and `canva.py`.
+- [ ] **T1.4 (Slice 1 Gate & Atomic Commit):** Run `NO_PROXY=127.0.0.1,localhost uv run pytest tests/test_phase7_mcp_and_connectors.py tests/test_config.py`, `uv run ruff check .`, `uv run mypy src`; commit `feat(mcp): add lazy McpHub, sushi-os-mcp, and personal app connectors`.
 
 ---
 
-## Slice 2 — `WindowsMcpAdapter`, Cua Cursor Probe, `ConsentOverlay` & `USER_CONTROL` Takeover
-**Dependencies:** Phase 5 baseline (`389 passed`). *(Disjoint from Slice 1.)*
+## Slice 2 — `PersonalCronEngine`, `LocalTriggerEngine`, `MorningBrief` & Local `npx n8n` Webhook
+**Dependencies:** Phase 6 baseline (`440+ passed`). *(Disjoint from Slice 1.)*
 **Exact Files Touched:**
-- Create: `src/sushi/body/windows_mcp.py`, `src/sushi/body/consent_overlay.py`, `src/sushi/body/user_control.py`, `tests/test_windows_mcp_and_takeover.py`
-- Modify: `src/sushi/body/cua_mcp.py`, `src/sushi/body/safety.py`, `src/sushi/body/__init__.py`
-**Simplicity Check:** Pure `ctypes` Win32 click-through layered border (`< 1 MB`), active-only `40 ms` polling with `state & 0x8000` (zero global hooks, zero Admin), lazy `windows-mcp --exclude-tools PowerShell,Registry` + `60s` idle reap.
+- Create: `src/sushi/scheduler/{__init__,personal_cron,local_triggers,morning_brief}.py`, `tests/test_phase7_scheduler_and_triggers.py`
+- Modify: `src/sushi/core/memory.py`, `src/sushi/server/app.py`
+**Simplicity Check:** Pure-Python `asyncio` scheduler + SQLite `cron_jobs`/`trigger_rules`/`trigger_queue` inside `sushi.db`; zero Docker Desktop, zero paid Cloud n8n, strictly separate from Phase 5 `prompts/hygiene/`.
 
-- [x] **T2.1 (Red-First Tier 2 & Live UX Tests):** Created `tests/test_windows_mcp_and_takeover.py` and confirmed Red-first failure (`4 failed`) covering:
-  - `WindowsMcpAdapter` builds `windows-mcp serve --transport stdio --exclude-tools PowerShell,Registry` (`shell=False`, `scrub_child_env()`, `60s` idle reap) and blocks shell/registry tool invocations.
-  - `CuaMcpBridge` runs post-spawn synthetic cursor probe (`GetCursorPos` delta check for `trycua/cua#8031` silent no-op): on no-op, marks `cua-driver` degraded and falls back cleanly to Win32 `SendInput`.
-  - `ConsentOverlay` creates/destroys pure Win32 layered click-through border (`WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW`) deterministically in `try/finally` without blocking the asyncio loop or leaking handles.
-  - `UserControlMonitor` triggers `UserControlInterruptError` (`USER_CONTROL_TAKEN`) on `VK_ESCAPE` (`state & 0x8000`, ignoring sticky `0x0001` bit) or physical `GetCursorPos` divergence (`> 15 px`) / `GetLastInputInfo()` delta, cancels cleanly in `finally` (`0` leaked tasks), and wires into `CuaMcpBridge` + `SafetyGate` (`USER_CONTROL` state hook).
-- [x] **T2.2 (Implement `windows_mcp.py`, `consent_overlay.py`, `user_control.py` & Wire `cua_mcp.py` / `safety.py`):**
-  - Implemented `WindowsMcpAdapter` in `src/sushi/body/windows_mcp.py`.
-  - Implemented `ConsentOverlayProtocol` and `Win32ConsentOverlay` (`ConsentOverlay`) in `src/sushi/body/consent_overlay.py`.
-  - Implemented `UserControlEvent`, `UserControlInterruptError`, and `UserControlMonitor` in `src/sushi/body/user_control.py`.
-  - Wired Cua synthetic cursor probe + `WindowsMcpAdapter` + `ConsentOverlay` + `UserControlMonitor` into `src/sushi/body/cua_mcp.py`, `USER_CONTROL` cancellation/state into `src/sushi/body/safety.py`, and lazy exports in `src/sushi/body/__init__.py`.
-- [x] **T2.3 (Slice 2 Gate & Atomic Commit):** `NO_PROXY=127.0.0.1,localhost uv run pytest` (`413 passed in 133.06s`), `uv run ruff check .`, `uv run mypy src` clean, zero `torch`/`torchaudio`; committed `09f3dab` (`feat(body): add Windows-MCP adapter, amber consent overlay, and USER_CONTROL takeover`).
+- [ ] **T2.1 (Red-First Scheduler & Trigger Engine Tests):** Create `tests/test_phase7_scheduler_and_triggers.py` and confirm Red-first failure covering:
+  - Idempotent SQLite migrations in `MemoryStore` (`cron_jobs`, `trigger_rules`, `trigger_queue`) survive existing `sushi.db` upgrade with zero data loss.
+  - `PersonalCronEngine` parses natural-language schedules (e.g., `"every weekday at 8:30am"`, `"monthly on the 1st"`), runs `8:30 AM` Morning Brief (`morning_brief.py`) and monthly **TELOS Drift Audit** against `SOUL.md`/`USER.md`, fires `catch_up_missed=True` jobs once on simulated sleep/wake within `4h`, and skips standard missed jobs.
+  - `LocalTriggerEngine` applies deterministic spam quarantine & newsletter whitelist rules, creates draft-only Gmail replies (never auto-sends), stages the **7-minute reply buffer** in `trigger_queue`, and skips polling cleanly when OAuth is unconfigured (`0 MB`).
+  - `POST /api/webhooks/local-trigger` rejects missing/invalid `X-Sushi-Trigger-Secret` (`401`/`403`), wraps accepted `npx n8n` payloads in `<untrusted_evidence nonce="...">`, and lifespan shutdown cancels all scheduler/trigger tasks (`0` leaked tasks).
+- [ ] **T2.2 (Implement Migrations, `src/sushi/scheduler/` & Webhook/Lifespan):** Add SQLite tables/CRUD to `src/sushi/core/memory.py`, implement `personal_cron.py`, `morning_brief.py`, and `local_triggers.py`, and wire `POST /api/webhooks/local-trigger` + `lifespan` start/stop in `src/sushi/server/app.py`.
+- [ ] **T2.3 (Slice 2 Gate & Atomic Commit):** Run `NO_PROXY=127.0.0.1,localhost uv run pytest tests/test_phase7_scheduler_and_triggers.py tests/test_memory.py tests/test_server.py`, `uv run ruff check .`, `uv run mypy src`; commit `feat(scheduler): add native PersonalCronEngine, LocalTriggerEngine, and local webhook bridge`.
 
 ---
 
-# Part B — Generalized Verification v2, Night Watch, Proactive Monitor & Live Gate (Gate 4B / Chat 3: Slices 3–4)
+# Part B — Urgent Calls, Privacy Router, Self-Learning, Runtime Skills & Live Gate (Gate 4B / Chat 3: Slices 3–4)
 
-## Slice 3 — Verification Loop v2 (Collectors, Visual VLM Critic, Pyramid Tier-Shift & PWA Escalation Card)
+## Slice 3 — 3-Tier Urgent Calling Cascade (`+91` Compliant) & `PrivacyRouterGuard`
 **Dependencies:** Slices 1–2 complete.
 **Exact Files Touched:**
-- Create: `src/sushi/verification/collectors.py`, `src/sushi/verification/escalation.py`, `tests/test_phase6_verification_v2.py`
-- Modify: `pyproject.toml`, `src/sushi/verification/{models,evidence,critic,pipeline,__init__}.py`, `src/sushi/server/app.py`, `src/sushi/server/static/{app.js,styles.css,sw.js}`
-**Simplicity Check:** Lazy-imported `openpyxl` + `pypdf` (`0.00 MB` idle); reuses `SafetyGate`'s `asyncio.Event` waiter pattern and existing `<untrusted_evidence nonce="...">` XML boundary; zero CDN/build pipeline in PWA.
+- Create: `src/sushi/core/privacy_guard.py`, `tests/test_phase7_urgent_calls_and_privacy.py`
+- Modify: `src/sushi/channels/urgent_alerts.py`, `src/sushi/core/router.py`, `src/sushi/core/memory.py`, `src/sushi/server/app.py`
+**Simplicity Check:** Pure `httpx` CallMeBot + Twilio REST/TwiML (zero heavy `twilio` SDK bloat), stdlib `hmac` `X-Twilio-Signature` check, deterministic regex + Shannon-entropy PII classifier (`< 1 ms`).
 
-- [x] **T3.1 (Red-First Verification v2 & Escalation Card Tests):** Created `tests/test_verification_v2.py` and `tests/test_pwa_escalation_card.py`, confirmed Red-first failure (`8 failed`) covering:
-  - Lazy `.xlsx` collector catches `#REF!`, `#VALUE!`, `#NAME?`, `#DIV/0!`, `#N/A` via `openpyxl`; `.pdf` collector verifies non-empty text via `pypdf`; directory diff detects file additions/checksum changes; HTTP collector verifies `200` status; `openpyxl`/`pypdf` are NOT imported at module import time.
-  - Untrusted-data envelope wraps scraped `.xlsx`/`.pdf`/HTTP/DOM/OCR text inside nonce `<untrusted_evidence nonce="...">` tags and blocks prompt injection.
-  - Stage 3 Visual VLM Critic (`before.png` vs `after.png`) enforces strict `generator_provider != critic_provider` (never Gemini grading Gemini), parses `VisualCriticVerdict` (`PASS | PATCH | ESCALATE`, `unmet_criteria`, `weakest_assumptions`, `confidence`), and fails closed (`CRITIC_UNAVAILABLE`) on `RouterExhaustedError` or malformed JSON.
-  - Stage 4 triggers automatic Execution Pyramid tier-shift on Attempt 3 for `GREEN`/`YELLOW` (`RED` halts Attempt 1), emits WS `verification_escalated`, and tests `[Retry with Hint]`, `[Take Over]` (`USER_CONTROL`), `[Abort]`, and `120s` fail-closed timeout via both WS `escalation_response` and `POST /api/verifications/{ticket_id}/respond` (with CSRF/cookie checks and zero leaked tasks on shutdown).
-- [x] **T3.2 (Implement Collectors, Visual VLM Critic, EscalationWaiter, Tier-Shift & PWA Card):**
-  - Added `openpyxl>=3.1.5` and `pypdf>=5.1.0` to `[project.dependencies]` in `pyproject.toml` (strictly lazy-imported).
-  - Implemented `src/sushi/verification/collectors.py` and `src/sushi/verification/escalation.py`, updated `models.py`, `evidence.py`, `checks.py`, `critic.py`, `pipeline.py`, and `__init__.py`.
-  - Wired `EscalationWaiter`, WS `verification_escalated` / `escalation_response` / `user_control_changed`, `POST /api/verifications/{ticket_id}/respond`, and lifespan `close()` in `src/sushi/server/app.py`.
-  - Added interactive dark-mode Escalation Card UI (`[Retry with Hint]`, hint input, `[Take Over]`, `[Abort]`, countdown, duplicate-click lock) to `src/sushi/server/static/{app.js,styles.css}` and bumped `sw.js` cache to `sushi-pwa-shell-v4`.
-- [x] **T3.3 (Slice 3 Gate & Atomic Commit):** Ran `NO_PROXY=127.0.0.1,localhost uv run pytest`, `uv run ruff check .`, `uv run mypy src` (`57 passed` verification/PWA tests); committed `bb93b98` (`feat(verification): add non-code evidence collectors, visual VLM critic, and PWA escalation card`).
+- [ ] **T3.1 (Red-First Urgent Cascade & Privacy Guard Tests):** Create `tests/test_phase7_urgent_calls_and_privacy.py` and confirm Red-first failure covering:
+  - `UrgentCallCascade` fires Tier 1A (`ntfy` P5) + Tier 1B (CallMeBot Telegram Voice Call, `<= 256` chars, URL-encoded, `?user=`/`?text=` redacted in logs/errors) in parallel.
+  - Escalation timer fires Tier 2 Twilio (`<Say>` + `<Gather numDigits="1">`) after `60s` ONLY when unacknowledged and configured; cancels cleanly when `POST /api/alerts/{id}/ack` or TwiML digit `1` arrives; rejects `+91` `TWILIO_FROM_NUMBER` fail-closed; validates `X-Twilio-Signature`; enforces `3/hr` & `10/day` rate limits in `urgent_call_log`.
+  - `PrivacyRouterGuard` detects `[private]`, PAN, Aadhaar, card/bank numbers, passwords, and high-entropy/prefix API keys before `LLMRouter` dispatch; blocks Google AI Studio (`gemini`) free keys; routes to opt-in Azure AI Foundry (or opted-in Cloudflare Workers AI); fails closed (`PrivacyBlockedError` + WS `privacy_blocked` redacted-retry prompt) when unconfigured.
+- [ ] **T3.2 (Implement `privacy_guard.py`, Urgent Cascade & Router/Server Wiring):** Add `urgent_call_log` migration to `memory.py`, implement `UrgentCallCascade` in `urgent_alerts.py`, implement `privacy_guard.py` + Azure Foundry / CF privacy routing in `router.py`, and add `/api/alerts/{id}/ack`, `/api/twilio/{twiml,gather}`, and `privacy_blocked`/`urgent_call_status` WS handlers in `app.py`.
+- [ ] **T3.3 (Slice 3 Gate & Atomic Commit):** Run `NO_PROXY=127.0.0.1,localhost uv run pytest tests/test_phase7_urgent_calls_and_privacy.py tests/test_router.py`, `uv run ruff check .`, `uv run mypy src`; commit `feat(alerts,privacy): add 3-tier CallMeBot/Twilio cascade and PrivacyRouterGuard`.
 
 ---
 
-## Slice 4 — `NightWatchController`, `ProactiveMonitor`, Lifespan Wiring & `scripts/verify_phase6.py`
+## Slice 4 — `SkillDistiller`, 3-Layer Progressive Memory, Runtime Skill Pack & `verify_phase7.py`
 **Dependencies:** Slices 1–3 complete.
 **Exact Files Touched:**
-- Create: `src/sushi/body/night_watch.py`, `src/sushi/body/proactive_monitor.py`, `scripts/verify_phase6.py`, `tests/test_night_watch.py`, `tests/test_proactive_monitor.py`, `tests/test_phase6_verification.py`
-- Modify: `src/sushi/body/watchdog.py`, `src/sushi/body/__init__.py`, `src/sushi/server/app.py`, `src/sushi/__init__.py`, `tasks.md`, `implementationprogress.md`, `lessons.md`, `docs/codebase-map/{GRAPH_REPORT.md,graph.json}`
-**Simplicity Check:** Pure `ctypes` `SetThreadExecutionState` + `Rundll32.exe user32.dll,LockWorkStation` (`shell=False`, zero `powercfg`), `shutil.disk_usage()` stdlib check, opt-in privacy-filtered clipboard poll (`SUSHI_CLIPBOARD_WATCH_ENABLED=false`).
+- Create: `src/sushi/learning/{__init__,skill_distiller,skill_scanner}.py`, `skills/runtime/{outskill-analyst,outskill-acr,fabric-extract-wisdom,fabric-analyze-claims,fabric-secure-by-design,fabric-rate-content,fabric-youtube-transcript}/SKILL.md`, `scripts/verify_phase7.py`, `tests/test_phase7_learning_memory_and_gate.py`
+- Modify: `src/sushi/core/memory.py`, `src/sushi/verification/pipeline.py`, `src/sushi/server/app.py`, `src/sushi/server/static/{app.js,styles.css,sw.js}`, `implementationprogress.md`, `lessons.md`, `docs/codebase-map/{GRAPH_REPORT.md,graph.json}`
+**Simplicity Check:** Deterministic stdlib static security scanner + SQLite FTS5 `memory_observations` (zero ChromaDB/embeddings), `SKILL.md` markdown modules (`0 MB` idle).
 
-- [x] **T4.1 (Red-First Night Watch, Proactive Monitor & Phase 6 Gate Tests):** Created `tests/test_night_watch.py`, `tests/test_proactive_monitor.py`, and `tests/test_phase6_verification.py` and confirmed Red-first collection failure before implementation.
-- [x] **T4.2 (Implement `night_watch.py`, `proactive_monitor.py`, Watchdog/CLI/Lifespan Wiring & `verify_phase6.py`):**
-  - Implemented `src/sushi/body/night_watch.py` and `src/sushi/body/proactive_monitor.py`.
-  - Wired 60s disk-space check in `src/sushi/body/watchdog.py`, lazy exports in `src/sushi/body/__init__.py`, opt-in lifespan startup/shutdown cleanup in `src/sushi/server/app.py`, and `sushi night-watch` CLI subcommand in `src/sushi/__init__.py`.
-  - Implemented `scripts/verify_phase6.py` (`--live`, `NO_PROXY=127.0.0.1,localhost`, `trust_env=False`, `>= 85%` coverage, `< 50 ms` fast-path p99, `<= 384 MB` live RSS, `0.00 MB` lazy-import gate, Phase 6 adversarial suite).
-- [x] **T4.3 (Full Gate Verification & Phase 6 Closure):**
-  - Ran `NO_PROXY=127.0.0.1,localhost uv run python scripts/verify_phase6.py --live` (`430 passed`, `85.12%` coverage, `ruff` + `mypy src` clean, `fast_path p99=1.75ms`, `live_rss=120.32 MiB`, adversarial suite passed, zero `torch`), `audit_harness_budget.py`, `agentshield_audit.py`, and `update_graph.py`.
-  - Updated `tasks.md`, `implementationprogress.md`, and `lessons.md` (`<= 200` lines), ready for atomic Slice 4 commit & Gate 5 ACR.
+- [ ] **T4.1 (Red-First Self-Learning, 3-Layer Memory, Skills & Phase 7 Gate Tests):** Create `tests/test_phase7_learning_memory_and_gate.py` and confirm Red-first failure covering:
+  - `SkillDistiller` ignores single-step trivial Stage 3 `PASS` tasks, drafts `SKILL.md` only on `>= 2` tool calls or repeated workflows, passes/fails `skill_scanner.py` (blocks `shell=True`/subprocess, unexpected HTTP exfil, secret reads, prompt injection, `>= 1,024` char descriptions, missing `"Don't use for..."` negative triggers), and gates disk write + Git commit behind `SafetyTier.RED` (`skills.write_approval: true`).
+  - `MemoryStore` v2 implements `search(query, limit)` → `timeline(anchor_id, before, after)` → `get_observations(ids)`, enforces `MEMORY.md <= 2,200` chars and `USER.md <= 1,375` chars while preserving byte-identical `build_static_prefix()` prompt caching, and blocks unapproved Tier-3 writes (`memory.write_approval: true`).
+  - All 7 `skills/runtime/*/SKILL.md` files pass frontmatter, `< 1,024`-char description, negative-trigger, and static security scan validation.
+- [ ] **T4.2 (Implement `src/sushi/learning/`, `MemoryStore` v2, Runtime Skills, PWA Card & `verify_phase7.py`):**
+  - Implement `skill_scanner.py` and `skill_distiller.py`; wire Stage 3 `PASS` hook in `verification/pipeline.py`.
+  - Add `skill_drafts` + `memory_observations` FTS5 3-layer API and `2,200`/`1,375` char caps to `memory.py`; wire `skill_draft_proposed` + `privacy_blocked` PWA cards (`sw.js` `sushi-pwa-shell-v5`) in `app.py` / `static/`.
+  - Author the 7 curated `skills/runtime/*/SKILL.md` modules and `scripts/verify_phase7.py` (`--live`, `NO_PROXY`, `trust_env=False`, `>= 85%` cov, `< 50 ms` fast-path p99, `<= 384 MB` live RSS, `0.00 MB` unconfigured idle delta, Phase 7 adversarial checks).
+- [ ] **T4.3 (Full Gate Verification & Phase 7 Closure):** Run `NO_PROXY=127.0.0.1,localhost uv run python scripts/verify_phase7.py --live`, `audit_harness_budget.py`, `agentshield_audit.py`, and `update_graph.py`; update `tasks.md`, `implementationprogress.md`, and `lessons.md` (`<= 200` lines), and commit atomically.

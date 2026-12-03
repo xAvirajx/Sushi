@@ -235,3 +235,43 @@ Project Sushi is a forever-free, open-source portable personal AI agent combinin
   - Verification v2 catches `#REF!`/`#DIV/0!` XLSX errors and empty PDFs, rejects untrusted injection payloads in `<untrusted_evidence nonce="...">`, enforces strict cross-provider `VisualCriticVerdict` (`PASS`/`PATCH`/`ESCALATE`), triggers Attempt-3 tier-shift, and executes PWA `[Retry with Hint]` / `[Take Over]` / `[Abort]` + `120s` fail-closed expiry cleanly with zero leaked tasks.
   - `NightWatchController` always resets `SetThreadExecutionState` and locks the workstation on normal exit and simulated exceptions; `ProactiveMonitor` skips excluded/password clipboard formats, redacts secrets before traceback inspection, and alerts on disk `< SUSHI_DISK_LOW_MB`.
   - `NO_PROXY=127.0.0.1,localhost uv run pytest` (`>= 85%` coverage), `uv run ruff check .`, `uv run mypy src` (`--strict`), `audit_harness_budget.py`, and `agentshield_audit.py` all pass.
+
+---
+
+## Phase 7 — Daily Jarvis Brain: MCP Hub, Personal Cron, ₹0 Urgent Calls, Self-Learning & Privacy Guard (`SPEC LOCKED`)
+
+### Functional Requirements
+1. **General MCP Hub, `sushi-os-mcp` & Personal Connectors (`src/sushi/mcp/`, `src/sushi/connectors/`, [ADR 011](docs/adr/011-mcp-hub-personal-cron-urgent-calls-self-learning-and-privacy.md)):**
+   - **`McpHub` (`hub.py`, `registry.py`):** Manages stdio and HTTP MCP servers lazily (`0.00 MB` idle RSS, `60s` idle reap via `SUSHI_BRIDGE_IDLE_TTL_S`, `shell=False`, `scrub_child_env()`, `kill_proc_tree()`). Exposes keyword/BM25 `discover_mcp_tools(query, top_k=5)` + schema token cap so only top-K schemas enter prompt context (preventing eager schema token bloat), defaults external tools to read-only `SafetyTier.GREEN` unless gated by `SafetyGate`, and wraps all external MCP outputs in `<untrusted_evidence nonce="...">`.
+   - **`sushi-os-mcp` (`os_mcp_server.py`):** Thin `FastMCP` stdio wrapper (`uv run sushi mcp-os`) delegating 100% to `os_primitives.py` + `SafetyGate` with zero duplicated logic and `0 MB` idle RAM.
+   - **Personal App Connectors (`src/sushi/connectors/`):**
+     - **Gmail & Google Calendar (`gmail.py`, `calendar.py`, `google_oauth.py`):** Lightweight `httpx` REST adapters + Google OAuth2 PKCE storing refresh tokens in Windows Credential Manager (DPAPI) via `keyring`. Gmail replies are strictly **draft-only** (`SafetyTier.YELLOW`); sending external emails or permanently deleting emails requires `SafetyTier.RED` (`120s` fail-closed approval).
+     - **GitHub (`github_cli.py`):** `gh` CLI wrapper (`shell=False`, `scrub_child_env()`) defaulting to read-only queries and PR/issue drafts.
+     - **Canva (`canva.py`):** Lazy HTTP/OAuth MCP adapter disabled (`0 MB` RAM) when unconfigured.
+
+2. **Native ₹0 Personal Agentic Cron & Local Trigger Engine (`src/sushi/scheduler/`):**
+   - **`PersonalCronEngine` (`personal_cron.py`, `morning_brief.py`):** SQLite-backed `cron_jobs` table inside `sushi.db` (strictly separate from Phase 5 `prompts/hygiene/` dev PR branches). Supports `8:30 AM` Daily Morning Brief, custom natural-language schedules, and weekly/monthly **TELOS Drift Audit** against `SOUL.md`/`USER.md`. Sleep/reboot policy skips missed runs by default except `catch_up_missed=True` jobs (e.g., Morning Brief), which fire once on wake within a `4h` window.
+   - **`LocalTriggerEngine` (`local_triggers.py`):** Pure-Python `asyncio` poller (`1–5 min` Gmail/Calendar interval when OAuth configured; `0 MB` when unconfigured) executing deterministic spam quarantine, newsletter whitelisting, draft-only reply generation, and an optional **7-minute reply buffer** queued in SQLite `trigger_rules`/`trigger_queue`.
+   - **Local `npx n8n` Webhook Bridge (`server/app.py`):** Exposes `POST /api/webhooks/local-trigger` (loopback + constant-time `SUSHI_LOCAL_TRIGGER_SECRET` HMAC/header validation) for optional local `npx n8n` workflows (zero Docker Desktop, zero paid Cloud n8n).
+
+3. **3-Tier Urgent Phone Calling Cascade (`+91` TRAI/Twilio Compliant, `src/sushi/channels/urgent_alerts.py`):**
+   - **Tier 1A + Tier 1B Parallel Dispatch:** Fires `ntfy` Priority 5 (Tier 1A) and ₹0 **CallMeBot Telegram Voice Call** (`CALLMEBOT_TELEGRAM_USER`, 256-char URL-encoded TTS, secret-redacted URLs/logs, Tier 1B) simultaneously.
+   - **Opt-In Tier 2 Twilio Voice + 60s Escalation:** Disabled when `TWILIO_*` is unset. If unacknowledged after `60s` (`asyncio` timer) AND configured, dispatches Twilio Programmable Voice (`<Say>` + `<Gather numDigits="1">` TwiML). Enforces `+1` US caller ID (fails closed on `+91` `TWILIO_FROM_NUMBER` per Twilio India block), `X-Twilio-Signature` HMAC-SHA1 verification on callback endpoints, and `3/hr` + `10/day` rate limits persisted in `urgent_call_log`.
+
+4. **Approval-Gated Self-Learning (`SKILL.md`) & 3-Layer Progressive Memory (`src/sushi/learning/`, `src/sushi/core/memory.py`):**
+   - **`SkillDistiller` (`distiller.py`):** Triggers strictly after Stage 3 Verification `PASS` on multi-step (`>= 2` tool calls) or repeated (`>= 2` runs) tasks. Drafts `agentskills.io` `SKILL.md` (`< 1,024`-char description + `"Don't use for..."` negative triggers), runs a **static security scanner** (blocking shell/subprocess payloads, unexpected network exfiltration, credential reads, prompt injection), stores drafts in `skill_drafts`, and requires `SafetyTier.RED` approval (`SUSHI_SKILLS_WRITE_APPROVAL=true`) before writing to `skills/` and recording in Git.
+   - **3-Layer Progressive Memory (`MemoryStore`):** Adds `search(query, limit)` → `timeline(anchor_id, before, after)` → `get_observations(ids)` over SQLite `memory_observations` + FTS5; enforces `MEMORY.md <= 2,200` chars and `USER.md <= 1,375` chars preserving byte-identical `build_static_prefix()` prompt caching, gated by `SUSHI_MEMORY_WRITE_APPROVAL=true`.
+
+5. **Privacy/PII Router Guard, Opt-In Enterprise Tiers & Curated Runtime Skills:**
+   - **`PrivacyRouterGuard` (`src/sushi/core/privacy_guard.py`, `router.py`):** Pre-dispatch deterministic regex + Shannon-entropy + `[private]` tag classifier blocking secrets, bank/card/PAN/Aadhaar/financial PII, and `[private]` prompts from Google AI Studio free keys. Routes sensitive turns to opt-in **Azure AI Foundry** (`AZURE_FOUNDRY_*`) or explicitly opted-in **Cloudflare Workers AI** (`SUSHI_PRIVACY_ALLOW_CF=true`); otherwise **fails closed** (`PrivacyBlockedError`) and offers a redacted-retry card in the PWA.
+   - **Runtime Skill Pack (`skills/runtime/`):** Ships `outskill-analyst`, `outskill-acr`, `fabric-extract-wisdom`, `fabric-analyze-claims`, `fabric-secure-by-design`, `fabric-rate-content`, and `fabric-youtube-transcript` as zero-RAM `SKILL.md` modules.
+
+### Non-Functional Requirements & Acceptance Gate (`scripts/verify_phase7.py`)
+- **Memory & Latency:** Total live RSS `<= 384 MB` (`500 MB` hard watchdog cap); `0.00 MB` idle delta when external MCP/OAuth/Twilio/Azure are unconfigured; `< 50 ms` fast-path p99 preserved; zero `torch`/`torchaudio`; zero Docker Desktop; `₹0` default; strictly `shell=False`.
+- **Red-Capable Acceptance Criteria:**
+  - `McpHub` rejects eager server loading, returns only top-K tools from `discover_mcp_tools()`, reaps idle processes within `60s`, wraps external payloads in `<untrusted_evidence nonce="...">`, and forces Gmail sends/deletes through `SafetyTier.RED`.
+  - `PersonalCronEngine` fires `catch_up_missed=True` jobs once within `4h` after simulated sleep/wake, skips standard missed jobs, stages the 7-min reply buffer, and rejects unauthenticated `POST /api/webhooks/local-trigger` calls (`401`/`403`).
+  - `UrgentCallCascade` fires `ntfy` + CallMeBot (never leaking secrets in URLs/logs), escalates to Twilio after `60s` only if unacknowledged, rejects `+91` `TWILIO_FROM_NUMBER` fail-closed, validates `X-Twilio-Signature`, and enforces `3/hr` + `10/day` call caps.
+  - `SkillDistiller` ignores single-step trivial tasks, catches unsafe patterns in static scan, requires `SafetyTier.RED` approval (`skills.write_approval=true`), and `MemoryStore` enforces `search` → `timeline` → `get_observations` + `2,200`/`1,375` char caps.
+  - `PrivacyRouterGuard` blocks `[private]`/PAN/Aadhaar/API-key prompts from reaching `gemini` free keys (routing to Azure Foundry when configured or failing closed with `PrivacyBlockedError` when unconfigured).
+  - `NO_PROXY=127.0.0.1,localhost uv run pytest` (`>= 85%` coverage), `uv run ruff check .`, `uv run mypy src` (`--strict`), `audit_harness_budget.py`, and `agentshield_audit.py` all pass.
