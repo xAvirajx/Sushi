@@ -1,7 +1,7 @@
 # Project Sushi (`sushi`) — Implementation Progress
 
-**Current Active Phase:** Phase 6 — Universal GUI, Tier 3 Cloud Vision, Verification v2 & Night Watch (`[x]` Gate 4A Slices 1–2 Complete — Ready for Gate 4B Chat 3)
-**Next Action (`NEXT`):** `Open Chat 3 for Phase 6 Gate 4B (Slices 3–4: Verification v2, Night Watch, Proactive Monitor & verify_phase6.py)`
+**Current Active Phase:** Phase 6 — Universal GUI, Tier 3 Cloud Vision, Verification v2 & Night Watch (`[x]` Complete — Gates 0–6)
+**Next Action (`NEXT`):** `Open Phase 7 — Daily Jarvis Brain (General MCP Hub, Personal Cron, ₹0 Urgent Calls, Approval-Gated Self-Learning & Privacy Router Guard)`
 
 ---
 
@@ -116,7 +116,7 @@
 
 ---
 
-## Phase 6 — Universal GUI, Tier 3 Cloud Vision, Verification Loop v2 & Night Watch (`[ ]` In Progress — Gate 4A–4B Complete)
+## Phase 6 — Universal GUI, Tier 3 Cloud Vision, Verification Loop v2 & Night Watch (`[x]` Complete — Gates 0–6)
 - [x] Gate 0 — Context Boot & Read-Only Recon (`389 passed in 127.80s`, `ruff` + `mypy --strict` clean, HEAD `7a1c03a`)
 - [x] Gate 1 — Relentless Design Grill (Rounds 1–2, `Q1–Q10` resolved across Tier 3 DPI/privacy capture, `Windows-MCP` + Cua cursor probe, Win32 Amber overlay + non-Admin `USER_CONTROL`, Verification v2 collectors/Visual VLM Critic/Attempt-3 tier-shift/PWA Escalation Card, `Night Watch`, and lazy-import packaging)
 - [x] Gate 2 — Locked [ADR 010](docs/adr/010-universal-gui-vision-verification-v2-and-night-watch.md), `spec.md`, `design.md`, `GLOSSARY.md`, `.env.example` (`009` retained for Phase 5)
@@ -127,4 +127,6 @@
 - [x] Gate 4B (Chat 3: Slices 3–4) — Verification v2, Escalation Card, Night Watch, Proactive Monitor & Phase 6 Live Gate complete (`430 passed in 418.44s`, `85.12%` coverage `>= 85%`, `ruff` + `mypy --strict` + `audit_harness_budget.py` + `agentshield_audit.py` clean, `1.75 ms` fast-path p99 `< 50 ms`, `120.32 MiB` live RSS `<= 384 MiB`, zero `torch`/`torchaudio`, `0.00 MB` lazy-import idle delta):
   - Slice 3 (`bb93b98`): Added lazy-imported `openpyxl`/`pypdf` non-code collectors (`src/sushi/verification/collectors.py`, `evidence.py`), nonce-delimited `<untrusted_evidence>` wrapping (`wrap_untrusted_block()`), cross-provider `VisualVlmCritic` (`PASS | PATCH | ESCALATE`), Stage 4 Attempt-3 Execution Pyramid tier-shift + `EscalationWaiter` (`src/sushi/verification/escalation.py`, `120s` fail-closed TTL), HTTP/WS escalation routes (`GET /api/verifications/pending`, `POST /api/verifications/{ticket_id}/respond`), and dark-mode PWA Escalation Card (`sw.js` `sushi-pwa-shell-v4`), verified by `tests/test_verification_v2.py` & `tests/test_pwa_escalation_card.py`.
   - Slice 4: Added `NightWatchController` (`src/sushi/body/night_watch.py`: Session 1 `SetThreadExecutionState`, optional display-off, `try/finally` restoration + PWA/`ntfy` summary + `Rundll32.exe` lock with `shell=False`), `ProactiveMonitor` (`src/sushi/body/proactive_monitor.py`: deduplicated `shutil.disk_usage` alerts + opt-in privacy-filtered redacted clipboard traceback detector), 60s `WatchdogSupervisor` disk hook, `sushi night-watch` CLI, opt-in server lifespan wiring, and `scripts/verify_phase6.py --live` (`tests/test_night_watch.py`, `tests/test_proactive_monitor.py`, `tests/test_phase6_verification.py`).
-- [ ] **NEXT:** `Gate 5 (Chat 4): Run Phase 6 Adversarial Code Review (ACR) across Slices 1–4 before final Gate 6 closure.`
+- [x] Gate 5 (ACR, `56cb6fc`, `5e51973`, `23a93a4`) — Hardened Win64 `ctypes`, `SafetyGate`, `Cua/MCP`, `NightWatchController`, `VisionGroundingEngine`, fenced VLM feedback, bounded `openpyxl`/`pypdf` collectors, and enforced `RED`/VLM gates with Gate 5B regression tests.
+- [x] Gate 6 (Live Hardware Closure & Handoff) — Live Windows Session 1 hardware verification and `uv run python scripts/verify_phase6.py --live` PASSED (`441 passed in 387.06s`, `85.53%` coverage `>= 85%`, `ruff` + `mypy --strict` clean, `6.544 ms` fast-path p99 `< 50 ms`, `122.18 MiB` live RSS `<= 384 MiB`, `0.00 MB` lazy-import idle delta, zero `torch`/`torchaudio`); Graphify map refreshed (`3884 nodes, 9869 edges, 208 communities`).
+- [x] **NEXT:** `Phase 7 (Daily Jarvis Brain — General MCP Hub, Personal Cron, ₹0 Urgent Calls, Approval-Gated Self-Learning & Privacy Router Guard)`
