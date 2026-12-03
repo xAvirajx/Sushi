@@ -573,3 +573,120 @@ src/sushi/core/
 ### Async Lifecycle & Shutdown Cleanup (`server/app.py` `lifespan`)
 - On startup: initializes `McpHub` (`0` spawned servers), `PersonalCronEngine`, `LocalTriggerEngine` (inactive if OAuth unconfigured), and `UrgentCallCascade`.
 - On shutdown (`try/finally`): cancels cron/trigger background tasks (`await asyncio.gather(..., return_exceptions=True)`), cancels any active `60s` Twilio escalation timers, and calls `await mcp_hub.aclose()` to terminate all lazy child MCP process trees deterministically.
+
+---
+
+## 15. Phase 8 Native Desktop Presence, Realtime Voice & Chrome/Edge MV3 Side-Panel Contracts
+
+Per [ADR 012](docs/adr/012-native-desktop-presence-realtime-voice-and-sidepanel.md), Phase 8 adds `src/sushi/presence/`, extends `src/sushi/voice/` and `src/sushi/server/`, and ships `extensions/sushi-sidepanel/` while enforcing `<= 384 MB` integrated RSS (`500 MB` hard cap), `< 50 ms` fast-path p99, zero `torch`, and Anti-ThisBash Red-tier isolation.
+
+### Module Layout (`src/sushi/presence/`, `src/sushi/voice/`, `extensions/sushi-sidepanel/`)
+```text
+src/sushi/presence/
+├── __init__.py           # Public exports (TrayController, PresencePill, PresenceState, NativeRedModal)
+├── dpi_and_dll.py        # Per-Monitor v2 DPI init + Win11 25H2 os.add_dll_directory() & onnxruntime.dll preflight
+├── tray.py               # TrayController: Shell_NotifyIconW, TaskbarCreated recovery, menu actions, 6-digit pairing UI
+├── pill.py               # PresencePill: pure ctypes UpdateLayeredWindow BGRA pill + WS_EX_NOACTIVATE + native EDIT bar
+└── red_modal.py          # Native Windows 11 Session 1 SafetyTier.RED topmost modal (Approve/Deny, unreachable from DOM)
+
+src/sushi/voice/
+├── audio_bus.py          # AudioBus & miniaudio PlaybackDevice output + <30 ms BargeInEvent ring-buffer flush
+├── wakeword.py           # WakeWordEngine: zero-sklearn 3-stage ONNX runner (melspectrogram -> embedding -> hey_sushi.onnx)
+├── reaper.py             # IdleModelReaper: mutual-exclusion STT<->TTS manager + 60-90s idle worker termination
+├── stt_engine.py         # OfflineSttEngine client + stt_worker.py ephemeral subprocess (faster-whisper tiny.en INT8)
+├── tts_engine.py         # LocalTtsEngine client + tts_worker.py ephemeral subprocess (piper-tts / optional kokoro-onnx)
+├── live_session.py       # LiveVoiceSession: google-genai gemini-3.8-live WSS, anti-echo VAD, SafetyGate tools, 1 FPS share
+├── clap_vad.py           # Updated: VoiceWakeWorker delegates mic stream & SileroVadGate upstream gating into AudioBus
+└── wispr_bridge.py       # Updated: replaces _EphemeralTkCapturePill with PresencePill native EDIT + wispr->groq->local_whisper
+
+extensions/sushi-sidepanel/
+├── manifest.json         # MV3 minimal perms ["sidePanel","activeTab","scripting","storage"], pinned key, default_path
+├── service-worker.js     # setPanelBehavior({openPanelOnActionClick:true}), isolated-world DOM scrubber, origin tracking
+├── sidepanel.html        # Zero-build UI shell (strict CSP script-src 'self', connect-src http/ws://127.0.0.1:8090)
+├── sidepanel.css         # Compact Green/Amber/Red status, 4s Amber countdown bar, Phase 6 escalation & Read-Only Red cards
+└── sidepanel.js          # chrome.storage.local Bearer/WS-auth client, safe textContent DOM renderer, SidePanelBridge events
+```
+
+### Protocols, Dataclasses & Typed Errors
+- **Protocols (`typing.Protocol`):**
+  - `TrayControllerProtocol`: `start() -> None`, `stop() -> None`, `set_state(state: PresenceState, detail: str = "") -> None`, `show_pairing_code(code: str, ttl_s: float) -> None`, `show_alert(title: str, message: str) -> None`.
+  - `PresencePillProtocol`: `show_state(state: PresenceState, label: str = "") -> None`, `request_dictation_focus(timeout_s: float) -> str`, `hide_input() -> None`, `close() -> None`.
+  - `AudioBusProtocol`: `subscribe_mic(consumer: str) -> AsyncIterator[bytes]`, `set_mode(mode: AudioBusMode) -> None`, `play_pcm(chunks: AsyncIterator[bytes], *, sample_rate: int, cancel_event: asyncio.Event) -> None`, `trigger_barge_in(reason: str) -> BargeInEvent`.
+  - `WakeWordEngineProtocol`: `process_speech_pcm(pcm_int16: bytes) -> WakeDetection | None`, `is_model_loaded: bool`.
+  - `OfflineSttEngineProtocol`: `transcribe(wav_bytes: bytes, *, language: str = "en") -> str`, `unload() -> None`.
+  - `LocalTtsEngineProtocol`: `synthesize_stream(text: str, *, cancel_event: asyncio.Event) -> AsyncIterator[PcmChunk]`, `unload() -> None`.
+  - `LiveVoiceSessionProtocol`: `start(config: LiveSessionConfig) -> None`, `stop() -> None`, `set_screen_share(enabled: bool) -> None`, `interrupt() -> None`.
+  - `SidePanelBridgeProtocol`: `dispatch_dom_context(tab_id: int, url: str, envelope: str) -> None`, `execute_amber_action(action: AmberBrowserAction) -> ToolCallOutcome`.
+- **Dataclasses & Enums:**
+  - `PresenceState(StrEnum)`: `IDLE`, `LISTENING`, `THINKING`, `SPEAKING`, `APPROVAL_NEEDED`, `OFFLINE_ERROR`.
+  - `AudioBusMode(StrEnum)`: `PASSIVE_WAKE`, `ACTIVE_STT`, `GEMINI_LIVE`, `MUTED`.
+  - `BargeInEvent(reason: Literal["vad_speech", "double_clap", "hotkey", "pill_stop"], timestamp: float, flushed_ms: float)`.
+  - `PairingTicket(code: str, expires_at: str, attempts: int)` (6-digit code, `120s` TTL, `5`-attempt lockout via `IPRateLimiter`).
+  - `SidePanelDomPayload(tab_id: int, origin: str, url: str, title: str, text_excerpt: str, truncated: bool)` (max `16,384` chars).
+- **Phase 8 Typed Errors:**
+  - `OrtShadowingError` (`WIN11_ORT_DLL_SHADOWED`)
+  - `SpeechWorkerError` (`SPEECH_WORKER_FAILED`)
+  - `LiveVoiceError` (`GEMINI_LIVE_UNAVAILABLE`)
+  - `SidePanelOriginError` (`SIDEPANEL_ORIGIN_FORBIDDEN`)
+  - `ThisBashApprovalRejectedError` (`RED_APPROVAL_BROWSER_FORBIDDEN` — HTTP `403` when `chrome-extension://` attempts Red `[Approve]`)
+
+### REST & WebSocket API Contracts (`src/sushi/server/app.py`, `127.0.0.1:8090`)
+- **Transport & Security Invariants:**
+  - **Host Check:** Reject any HTTP/WS request where `Host` != `127.0.0.1:8090` (unless `SUSHI_MODE=hybrid` trusted Funnel host) with `403`.
+  - **Auth Strategy:** Loopback extension requests authenticate with `Authorization: Bearer <SUSHI_APP_SECRET>` on HTTP and first-frame `{"type": "auth", "secret": "<SUSHI_APP_SECRET>"}` on `/ws` (zero cookies, zero query-string secrets). `Origin` must match `chrome-extension://<SUSHI_EXTENSION_ID>` when `Origin` carries `chrome-extension://`.
+  - **Anti-ThisBash Gate:** `POST /api/approvals/{request_id}` and WS `approval_response` with `decision="approve"` check request origin/client-plane: any `chrome-extension://` caller receives `403` / `RED_APPROVAL_BROWSER_FORBIDDEN` (`"deny"` remains allowed).
+- **New/Extended REST Endpoints:**
+  - `POST /api/presence/pair/claim`: Unauthenticated loopback-only (`127.0.0.1` + valid `chrome-extension://` Origin + `IPRateLimiter`) endpoint accepting `{"code": "123456"}` → returns `{"secret": str, "extension_id": str}` once, immediately invalidating the pairing code.
+  - `GET /api/presence/status` (Bearer/Cookie): Returns `{"state": PresenceState, "wake_enabled": bool, "hey_sushi_loaded": bool, "live_voice_active": bool, "screen_share_active": bool, "tts_muted": bool, "active_speech_worker": "none"|"stt"|"tts", "tree_rss_mb": float}`.
+  - `POST /api/presence/action` (Bearer/Cookie): Accepts `{"action": "toggle_wake"|"toggle_live"|"toggle_screen_share"|"mute_tts"|"stop_speaking"}` → returns updated status (`screen_share` requires explicit user gesture; auto-refused if `[private]`).
+  - `POST /api/sidepanel/context` (Bearer): Accepts `SidePanelDomPayload`, scrubs/truncates to `16 KB`, wraps in `<untrusted_dom nonce="...">`, checks `PrivacyRouterGuard`, and attaches to session turn context (`200` `{"context_id": str, "nonce": str, "bytes": int}`).
+  - `POST /api/sidepanel/amber` (Bearer): Accepts `{"tab_id": int, "origin": str, "url": str, "action": str, "args": dict, "user_trusted": bool}` — rejects if `user_trusted != True` (`400`) or target matches password/payment/auth form (`403`); starts `4s` abortable countdown before Tier 1/extension execution.
+- **New WebSocket Events (`Server -> Client` & `Client -> Server`):**
+  - Server → Client:
+    - `{"type": "presence_state", "state": PresenceState, "detail": str, "live_voice": bool, "screen_share": bool}`
+    - `{"type": "live_voice_transcript", "role": "user"|"assistant", "text": str, "final": bool}`
+    - `{"type": "barge_in", "reason": str, "flushed_ms": float}`
+    - `{"type": "sidepanel_amber_countdown", "action_id": str, "tab_id": int, "origin": str, "summary": str, "countdown_s": 4.0}`
+    - `{"type": "approval_request", ..., "browser_approve_allowed": false}` (when originating from/viewed in Side-Panel)
+  - Client → Server:
+    - `{"type": "live_voice_control", "action": "start"|"stop"|"barge_in"|"screen_share_on"|"screen_share_off"}`
+    - `{"type": "sidepanel_amber_cancel", "action_id": str}`
+
+### State Machines
+
+```text
+1. Floating PresencePill Focus & Visual State
+   [IDLE (WS_EX_NOACTIVATE)]
+     ├── wake / hotkey / mic onset ──> [LISTENING (amber/cyan glow, NOACTIVATE)]
+     │      ├── wispr mode or "Type/Ask" click ──> [INPUT_ACTIVE (clear NOACTIVATE, AttachThreadInput, Win32 EDIT)]
+     │      │      └── Enter / Esc / blur ──> restore WS_EX_NOACTIVATE ──> [THINKING / IDLE]
+     │      └── speech captured / Live turn ──> [THINKING (NOACTIVATE)]
+     ├── TTS or Gemini Live 24kHz audio ──> [SPEAKING (NOACTIVATE, click = BargeInEvent)]
+     ├── SafetyTier.RED triggered ──> [APPROVAL_NEEDED (spawns Native Red Modal)]
+     └── ORT/network fatal error ──> [OFFLINE_ERROR]
+
+2. Unified AudioBus & Mutually Exclusive Speech Workers
+   [PASSIVE_WAKE: sounddevice 16kHz -> DoubleClap + RMS + SileroVAD (512)]
+     │  (SileroVAD prob >= 0.5 -> flush 1.5s pre-roll -> WakeWordEngine 1280)
+     ├── "Hey Sushi" / Double-Clap (offline/wispr/groq) ──> [ACTIVE_STT]
+     │      ├── IdleModelReaper.kill("tts") if alive
+     │      └── spawn stt_worker.py (faster-whisper tiny.en) -> FastPathRouter / LLMRouter
+     │            └── reply ready -> IdleModelReaper.kill("stt") -> spawn tts_worker.py (piper) -> miniaudio
+     └── User toggles Live Voice ──> [GEMINI_LIVE]
+            └── IdleModelReaper.kill_all() (0 MB offline STT/TTS) -> LiveVoiceSession
+
+3. Gemini 3.8 Live Barge-In & SafetyGate Tool Loop
+   [LIVE_STREAMING: 16kHz PCM -> Gemini 3.8 Live WSS]
+     ├── SUSHI_LIVE_DUPLEX=false: mic muted while miniaudio plays 24kHz; hotkey/Pill Stop/clap -> BargeInEvent
+     ├── SUSHI_LIVE_DUPLEX=true: local SileroVadGate speech onset -> BargeInEvent -> flush miniaudio + client turn interrupt
+     ├── function_call received -> DesktopToolDispatcher -> SafetyGate:
+     │      ├── GREEN / YELLOW -> execute WHEN_IDLE -> send FunctionResponse
+     │      └── RED -> pause FunctionResponse -> Native Windows Red Modal (120s TTL) -> Approve/Deny -> FunctionResponse
+     └── 429 / 1007 / GoAway -> session_resumption or summary re-seed -> on fatal fail -> fallback to ACTIVE_STT + LocalTTS
+```
+
+### Phase 8 Environment Variables (`.env.example` Additions)
+- `SUSHI_TRAY_ENABLED=true`, `SUSHI_PILL_HOTKEY=ctrl+alt+s`, `SUSHI_EXTENSION_ID=`
+- `SUSHI_WAKEWORD_MODEL=data/models/hey_sushi.onnx`, `SUSHI_SPEECH_IDLE_TTL_S=75.0`
+- `SUSHI_TTS_BACKEND=piper`, `SUSHI_PIPER_VOICE=en_US-lessac-low`
+- `SUSHI_LIVE_MODEL=gemini-3.8-live`, `SUSHI_LIVE_DUPLEX=false`, `SUSHI_LIVE_SCREEN_FPS=1.0`

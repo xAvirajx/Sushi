@@ -1,7 +1,7 @@
 # Project Sushi (`sushi`) — Implementation Progress
 
-**Current Active Phase:** Phase 7 — Daily Jarvis Brain (`MCP Hub`, `Personal Cron`, `₹0 Urgent Calls`, `Self-Learning` & `Privacy Guard`) (`[x]` Complete — Gates 0–6)
-**Next Action (`NEXT`):** `Phase 8 (Native Desktop Presence, Realtime Voice & Chrome Side-Panel — ADR-011)`
+**Current Active Phase:** Phase 8 — Native Desktop Presence, Realtime Voice & Chrome/Edge MV3 Side-Panel (`[ ]` Gates 0–3 Complete — Ready for Gate 4A)
+**Next Action (`NEXT`):** `Phase 8 — Gate 4A (Chat 2 — Slices 1 & 2: Native Windows Presence & Offline Voice Stack)`
 
 ---
 
@@ -141,4 +141,13 @@
   - Slice 3 (`4e5f7f6`): Added `urgent_call_log` migration (`memory.py`), `UrgentCallCascade` (ntfy P5 + CallMeBot Telegram Voice `<= 256` chars redacted + 60s opt-in Twilio `<Say>`/`<Gather>` rejecting `+91` `From` + `hmac.compare_digest` signature check + SQLite rate limits) in `channels/urgent_alerts.py`, `PrivacyRouterGuard` + `azure_foundry`/CF privacy routing in `core/privacy_guard.py` & `router.py`, and `/api/alerts/{id}/ack`, `/api/twilio/{twiml,gather}`, `privacy_blocked` in `server/app.py`, verified by `tests/test_urgent_call_cascade.py` & `tests/test_privacy_router_guard.py`.
   - Slice 4: Added `MemoryStore` v2 3-layer FTS5 API (`search` -> `timeline` -> `get_observations`), `MEMORY.md <= 2,200` / `USER.md <= 1,375` char caps, `skill_drafts` CRUD, and `TelosDriftReport` enhancements (`personal_cron.py`), implemented `src/sushi/learning/{skill_scanner,skill_distiller,skill_loader,youtube_transcript}.py` + Stage 3 `PASS` distillation hook (`verification/{models,pipeline}.py`), authored 7 `SkillScanner`-passing `skills/runtime/*/SKILL.md` modules, wired PWA cards (`sw.js` `sushi-pwa-shell-v5`), and added `scripts/verify_phase7.py --live`, verified by `tests/test_skill_distiller_and_scanner.py`, `tests/test_memory_progressive_v2.py`, `tests/test_runtime_skills.py`, & `tests/test_phase7_verification.py`.
 - [x] Gate 5 (ACR, `9197258`, `262646d`, `b2dcc0d`, `c55a552`, `d176351`) — Hardened `SkillScanner`/`SkillDistiller`/`YouTubeTranscript`/`MemoryStore`, `PersonalCronEngine` lease & `LocalTriggerEngine` buffer race, `PrivacyRouterGuard` evasion & `+91` Twilio guard, and `CallSid` replay binding + WS approval guard with Gate 5B regression tests.
-- [x] Gate 6 (Live Hardware Closure & Handoff) — Live Windows Session 1 hardware verification and `uv run python scripts/verify_phase7.py --live` PASSED (`489 passed in 444.77s`, `85.05%` coverage `>= 85%`, `ruff` + `mypy --strict` clean, `6.25 ms` fast-path p99 `< 50 ms`, `1.465 ms` SQLite FTS5 recall `< 200 ms`, `92.52 MiB` live RSS `<= 384 MB`, zero `torch`/`torchaudio`); **NEXT:** `Phase 8 (Native Desktop Presence, Realtime Voice & Chrome Side-Panel — ADR-011)`.
+- [x] Gate 6 (Live Hardware Closure & Handoff) — Live Windows Session 1 hardware verification and `uv run python scripts/verify_phase7.py --live` PASSED (`489 passed in 444.77s`, `85.05%` coverage `>= 85%`, `ruff` + `mypy --strict` clean, `6.25 ms` fast-path p99 `< 50 ms`, `1.465 ms` SQLite FTS5 recall `< 200 ms`, `92.52 MiB` live RSS `<= 384 MB`, zero `torch`/`torchaudio`); **NEXT:** `Phase 8 (Native Desktop Presence, Realtime Voice & Chrome Side-Panel — ADR-012)`.
+
+---
+
+## Phase 8 — Native Desktop Presence, Realtime Voice & Chrome/Edge MV3 Side-Panel (`[~]` Gates 0–3 Complete)
+- [x] Gate 0 — Read-Only Recon & Baseline Check (`519 passed, 3 pre-existing lessons.md > 25 KB failures`, `ruff` + `mypy --strict` clean across 69 files, HEAD `e9a296d`).
+- [x] Gate 1 — Relentless Design Grill (Rounds 1–2, `Q1–Q10` resolved across mutually exclusive ephemeral STT/TTS subprocesses, pure Win32 `ctypes` Tray/Pill `<= 25 MB`, single-mic `AudioBus` + upstream Silero VAD gating pure-ONNX `"Hey Sushi"` + `miniaudio` barge-in, Win11 25H2 `onnxruntime.dll` preflight, `gemini-3.8-live` anti-echo VAD & `SafetyGate` tools, MV3 Side-Panel 6-digit pairing & Anti-ThisBash native Red modal isolation).
+- [x] Gate 2 — Locked [ADR 012](docs/adr/012-native-desktop-presence-realtime-voice-and-sidepanel.md) *(numbered `012` because `011` is occupied by Phase 7)*, `spec.md` (`FINALIZED`), `design.md` (Section 15), and `GLOSSARY.md`.
+- [x] Gate 3 — Vertical-slice `plan.md` & `tasks.md` (`speckit-analyze` + `gstack-plan-eng-review` clean; archived Phase 3–4 `lessons.md` entries to `docs/lessons_archive.md` restoring `<= 25 KB` budget; Gate 4A Slices 1–2 strictly file-disjoint, Gate 4B Slices 3–4).
+- [ ] **NEXT:** `Phase 8 — Gate 4A (Chat 2 — Slices 1 & 2: src/sushi/presence/ + Offline Voice Stack)`
