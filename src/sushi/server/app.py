@@ -46,6 +46,7 @@ from sushi.body.desktop_tools import (
     parse_tool_calls,
 )
 from sushi.body.fast_path import FastPathError, FastPathRouter, OSHandlers
+from sushi.body.proactive_monitor import ProactiveMonitor
 from sushi.body.safety import SafetyError, SafetyGate, SafetyTier
 from sushi.bridge import AntigravityBridge
 from sushi.core.config import (
@@ -366,6 +367,10 @@ def create_app(
         safety_gate=active_safety_gate,
         verification_pipeline=active_verification_pipeline,
     )
+    active_proactive_monitor = ProactiveMonitor(
+        config=config,
+        pwa_emit_fn=_broadcast,
+    )
 
     active_relay_client: RelayClient | None = None
     wake_drain_worker: WakeDrainWorker | None = None
@@ -433,10 +438,13 @@ def create_app(
     async def lifespan(fastapi_app: FastAPI) -> AsyncIterator[None]:
         fastapi_app.state.wake_drain_worker = wake_drain_worker
         fastapi_app.state.wake_worker = active_wake_worker
+        fastapi_app.state.proactive_monitor = active_proactive_monitor
         if wake_drain_worker is not None:
             wake_drain_worker.start()
         if active_wake_worker is not None:
             active_wake_worker.start()
+        if active_proactive_monitor.clipboard_watch_enabled:
+            await active_proactive_monitor.start()
         try:
             yield
         finally:
@@ -461,6 +469,7 @@ def create_app(
                 await _run_cleanup_step("llm_router.aclose", llm_router.aclose)
             if owns_stt:
                 await _run_cleanup_step("voice_http.aclose", voice_http.aclose)
+            await _run_cleanup_step("proactive_monitor.stop", active_proactive_monitor.stop)
             await _run_cleanup_step("antigravity_bridge.aclose", active_antigravity_bridge.aclose)
             if owns_cua_bridge:
                 await _run_cleanup_step(
@@ -490,6 +499,7 @@ def create_app(
     app.state.escalation_waiter = active_escalation_waiter
     app.state.verification_pipeline = active_verification_pipeline
     app.state.antigravity_bridge = active_antigravity_bridge
+    app.state.proactive_monitor = active_proactive_monitor
     extra_ws_hosts: tuple[str, ...] = ()
     if config.mode == SushiMode.HYBRID and config.relay_url:
         parsed_relay = urlparse(config.relay_url)

@@ -59,35 +59,32 @@
 - Modify: `pyproject.toml`, `src/sushi/verification/{models,evidence,critic,pipeline,__init__}.py`, `src/sushi/server/app.py`, `src/sushi/server/static/{app.js,styles.css,sw.js}`
 **Simplicity Check:** Lazy-imported `openpyxl` + `pypdf` (`0.00 MB` idle); reuses `SafetyGate`'s `asyncio.Event` waiter pattern and existing `<untrusted_evidence nonce="...">` XML boundary; zero CDN/build pipeline in PWA.
 
-- [ ] **T3.1 (Red-First Verification v2 & Escalation Card Tests):** Create `tests/test_phase6_verification_v2.py` and confirm failure (`NO_PROXY=127.0.0.1,localhost uv run pytest tests/test_phase6_verification_v2.py`) covering:
+- [x] **T3.1 (Red-First Verification v2 & Escalation Card Tests):** Created `tests/test_verification_v2.py` and `tests/test_pwa_escalation_card.py`, confirmed Red-first failure (`8 failed`) covering:
   - Lazy `.xlsx` collector catches `#REF!`, `#VALUE!`, `#NAME?`, `#DIV/0!`, `#N/A` via `openpyxl`; `.pdf` collector verifies non-empty text via `pypdf`; directory diff detects file additions/checksum changes; HTTP collector verifies `200` status; `openpyxl`/`pypdf` are NOT imported at module import time.
   - Untrusted-data envelope wraps scraped `.xlsx`/`.pdf`/HTTP/DOM/OCR text inside nonce `<untrusted_evidence nonce="...">` tags and blocks prompt injection.
   - Stage 3 Visual VLM Critic (`before.png` vs `after.png`) enforces strict `generator_provider != critic_provider` (never Gemini grading Gemini), parses `VisualCriticVerdict` (`PASS | PATCH | ESCALATE`, `unmet_criteria`, `weakest_assumptions`, `confidence`), and fails closed (`CRITIC_UNAVAILABLE`) on `RouterExhaustedError` or malformed JSON.
   - Stage 4 triggers automatic Execution Pyramid tier-shift on Attempt 3 for `GREEN`/`YELLOW` (`RED` halts Attempt 1), emits WS `verification_escalated`, and tests `[Retry with Hint]`, `[Take Over]` (`USER_CONTROL`), `[Abort]`, and `120s` fail-closed timeout via both WS `escalation_response` and `POST /api/verifications/{ticket_id}/respond` (with CSRF/cookie checks and zero leaked tasks on shutdown).
-- [ ] **T3.2 (Implement Collectors, Visual VLM Critic, EscalationWaiter, Tier-Shift & PWA Card):**
-  - Add `openpyxl>=3.1.5` and `pypdf>=5.1.0` to `[project.dependencies]` in `pyproject.toml` (strictly lazy-imported).
-  - Implement `src/sushi/verification/collectors.py` and `src/sushi/verification/escalation.py`, update `models.py`, `evidence.py`, `critic.py`, `pipeline.py`, and `__init__.py`.
-  - Wire `EscalationWaiter`, WS `verification_escalated` / `escalation_response` / `user_control_changed`, `POST /api/verifications/{ticket_id}/respond`, and lifespan `close()` in `src/sushi/server/app.py`.
-  - Add interactive Escalation Card UI (`[Retry with Hint]`, `[Take Over]`, `[Abort]`, countdown, duplicate-click lock) to `src/sushi/server/static/{app.js,styles.css}` and bump `sw.js` cache to `sushi-pwa-shell-v4`.
-- [ ] **T3.3 (Slice 3 Gate & Atomic Commit):** Run `NO_PROXY=127.0.0.1,localhost uv run pytest`, `uv run ruff check .`, `uv run mypy src`; commit `feat(verification): add Verification v2 collectors, Visual VLM critic, tier-shift, and PWA escalation card`.
+- [x] **T3.2 (Implement Collectors, Visual VLM Critic, EscalationWaiter, Tier-Shift & PWA Card):**
+  - Added `openpyxl>=3.1.5` and `pypdf>=5.1.0` to `[project.dependencies]` in `pyproject.toml` (strictly lazy-imported).
+  - Implemented `src/sushi/verification/collectors.py` and `src/sushi/verification/escalation.py`, updated `models.py`, `evidence.py`, `checks.py`, `critic.py`, `pipeline.py`, and `__init__.py`.
+  - Wired `EscalationWaiter`, WS `verification_escalated` / `escalation_response` / `user_control_changed`, `POST /api/verifications/{ticket_id}/respond`, and lifespan `close()` in `src/sushi/server/app.py`.
+  - Added interactive dark-mode Escalation Card UI (`[Retry with Hint]`, hint input, `[Take Over]`, `[Abort]`, countdown, duplicate-click lock) to `src/sushi/server/static/{app.js,styles.css}` and bumped `sw.js` cache to `sushi-pwa-shell-v4`.
+- [x] **T3.3 (Slice 3 Gate & Atomic Commit):** Ran `NO_PROXY=127.0.0.1,localhost uv run pytest`, `uv run ruff check .`, `uv run mypy src` (`57 passed` verification/PWA tests); committed `bb93b98` (`feat(verification): add non-code evidence collectors, visual VLM critic, and PWA escalation card`).
 
 ---
 
 ## Slice 4 — `NightWatchController`, `ProactiveMonitor`, Lifespan Wiring & `scripts/verify_phase6.py`
 **Dependencies:** Slices 1–3 complete.
 **Exact Files Touched:**
-- Create: `src/sushi/body/night_watch.py`, `src/sushi/body/proactive_monitor.py`, `scripts/verify_phase6.py`, `tests/test_phase6_night_watch_and_gate.py`
-- Modify: `src/sushi/body/watchdog.py`, `src/sushi/server/app.py`, `src/sushi/__init__.py`, `implementationprogress.md`, `lessons.md`, `docs/codebase-map/{GRAPH_REPORT.md,graph.json}`
-**Simplicity Check:** Pure `ctypes` `SetThreadExecutionState` + `LockWorkStation` (`shell=False`, zero `powercfg`), `shutil.disk_usage()` stdlib check, opt-in privacy-filtered clipboard poll (`SUSHI_CLIPBOARD_WATCH_ENABLED=false`).
+- Create: `src/sushi/body/night_watch.py`, `src/sushi/body/proactive_monitor.py`, `scripts/verify_phase6.py`, `tests/test_night_watch.py`, `tests/test_proactive_monitor.py`, `tests/test_phase6_verification.py`
+- Modify: `src/sushi/body/watchdog.py`, `src/sushi/body/__init__.py`, `src/sushi/server/app.py`, `src/sushi/__init__.py`, `tasks.md`, `implementationprogress.md`, `lessons.md`, `docs/codebase-map/{GRAPH_REPORT.md,graph.json}`
+**Simplicity Check:** Pure `ctypes` `SetThreadExecutionState` + `Rundll32.exe user32.dll,LockWorkStation` (`shell=False`, zero `powercfg`), `shutil.disk_usage()` stdlib check, opt-in privacy-filtered clipboard poll (`SUSHI_CLIPBOARD_WATCH_ENABLED=false`).
 
-- [ ] **T4.1 (Red-First Night Watch, Proactive Monitor & Phase 6 Gate Tests):** Create `tests/test_phase6_night_watch_and_gate.py` and confirm failure (`NO_PROXY=127.0.0.1,localhost uv run pytest tests/test_phase6_night_watch_and_gate.py`) covering:
-  - `NightWatchController` acquires `SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED)`, keeps `SafetyGate` `RED` gates fail-closed, and always resets `ES_CONTINUOUS` + calls `LockWorkStation()` (`shell=False`) in `try/finally` on normal exit and simulated exceptions.
-  - `ProactiveMonitor` stays disabled by default (`SUSHI_CLIPBOARD_WATCH_ENABLED=false`), skips Windows clipboard privacy formats (`ExcludeClipboardContentFromMonitorProcessing` / `CanIncludeInClipboardHistory`) without reading text, bounds reads to `8 KB`, runs `redact_secrets()` before traceback matching, and emits disk low-water alerts below `SUSHI_DISK_LOW_MB` inside `WatchdogSupervisor`.
-  - `scripts/verify_phase6.py` enforces `NO_PROXY=127.0.0.1,localhost`, `trust_env=False`, `>= 85%` coverage, `ruff`, `mypy --strict`, zero `torch`, `< 50 ms` fast-path p99, `<= 384 MB` live RSS, `0.00 MB` lazy-import idle check (`mss`/`PIL`/`openpyxl`/`pypdf` absent from `sys.modules` on boot), and `audit_harness_budget.py` + `agentshield_audit.py`.
-- [ ] **T4.2 (Implement `night_watch.py`, `proactive_monitor.py`, Watchdog/CLI/Lifespan Wiring & `verify_phase6.py`):**
-  - Implement `src/sushi/body/night_watch.py` and `src/sushi/body/proactive_monitor.py`.
-  - Wire 60s disk-space check in `src/sushi/body/watchdog.py`, lifespan startup/shutdown cleanup in `src/sushi/server/app.py`, and `sushi night-watch` CLI subcommand in `src/sushi/__init__.py`.
-  - Implement `scripts/verify_phase6.py`.
-- [ ] **T4.3 (Full Gate Verification & Phase 6 Closure):**
-  - Run `NO_PROXY=127.0.0.1,localhost uv run python scripts/verify_phase6.py --live`, `uv run python scripts/audit_harness_budget.py`, `uv run python scripts/agentshield_audit.py`, and `uv run python scripts/update_graph.py`.
-  - Update `implementationprogress.md` and evidence-gated `lessons.md` (`<= 200` lines), verify clean `git status`, and commit `feat(phase6): add NightWatchController, ProactiveMonitor, and verify_phase6 live gate`.
+- [x] **T4.1 (Red-First Night Watch, Proactive Monitor & Phase 6 Gate Tests):** Created `tests/test_night_watch.py`, `tests/test_proactive_monitor.py`, and `tests/test_phase6_verification.py` and confirmed Red-first collection failure before implementation.
+- [x] **T4.2 (Implement `night_watch.py`, `proactive_monitor.py`, Watchdog/CLI/Lifespan Wiring & `verify_phase6.py`):**
+  - Implemented `src/sushi/body/night_watch.py` and `src/sushi/body/proactive_monitor.py`.
+  - Wired 60s disk-space check in `src/sushi/body/watchdog.py`, lazy exports in `src/sushi/body/__init__.py`, opt-in lifespan startup/shutdown cleanup in `src/sushi/server/app.py`, and `sushi night-watch` CLI subcommand in `src/sushi/__init__.py`.
+  - Implemented `scripts/verify_phase6.py` (`--live`, `NO_PROXY=127.0.0.1,localhost`, `trust_env=False`, `>= 85%` coverage, `< 50 ms` fast-path p99, `<= 384 MB` live RSS, `0.00 MB` lazy-import gate, Phase 6 adversarial suite).
+- [x] **T4.3 (Full Gate Verification & Phase 6 Closure):**
+  - Ran `NO_PROXY=127.0.0.1,localhost uv run python scripts/verify_phase6.py --live` (`430 passed`, `85.12%` coverage, `ruff` + `mypy src` clean, `fast_path p99=1.75ms`, `live_rss=120.32 MiB`, adversarial suite passed, zero `torch`), `audit_harness_budget.py`, `agentshield_audit.py`, and `update_graph.py`.
+  - Updated `tasks.md`, `implementationprogress.md`, and `lessons.md` (`<= 200` lines), ready for atomic Slice 4 commit & Gate 5 ACR.

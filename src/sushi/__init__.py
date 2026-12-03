@@ -141,6 +141,42 @@ def _build_parser() -> argparse.ArgumentParser:
         default=".env",
         help="Path to .env configuration file (default: .env).",
     )
+
+    night_parser = subparsers.add_parser(
+        "night-watch",
+        help="Keep Windows Session 1 awake during an overnight job and lock cleanly on exit.",
+    )
+    night_parser.add_argument(
+        "--duration",
+        type=float,
+        default=0.0,
+        help="Seconds to stay awake under Night Watch guard (default: 0.0).",
+    )
+    night_parser.add_argument(
+        "--job-name",
+        default="Night Watch",
+        help="Job label included in completion summary notifications.",
+    )
+    night_parser.add_argument(
+        "--dim-display",
+        action="store_true",
+        help="Send a monitor power-off signal while keeping Session 1 awake.",
+    )
+    night_parser.add_argument(
+        "--no-lock",
+        action="store_true",
+        help="Skip locking workstation on exit (for unattended/CI testing).",
+    )
+    night_parser.add_argument(
+        "--summary",
+        default="",
+        help="Optional completion summary string to push on exit.",
+    )
+    night_parser.add_argument(
+        "--env-file",
+        default=".env",
+        help="Path to .env configuration file (default: .env).",
+    )
     return parser
 
 
@@ -208,6 +244,24 @@ def main(argv: Sequence[str] | None = None) -> int:
                 Path(args.manifest),
                 config=cfg,
                 confirm_batch=bool(args.confirm_batch),
+            )
+        )
+
+    if args.command == "night-watch":
+        import asyncio
+
+        from sushi.body.night_watch import run_night_watch_cli
+
+        cfg = load_config(env_file=args.env_file)
+        lock_on_exit = False if args.no_lock else cfg.night_watch_lock_on_exit
+        return asyncio.run(
+            run_night_watch_cli(
+                cfg,
+                duration_s=float(args.duration),
+                job_name=str(args.job_name),
+                dim_display=bool(args.dim_display),
+                lock_on_exit=lock_on_exit,
+                summary=str(args.summary),
             )
         )
 

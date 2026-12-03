@@ -1,0 +1,331 @@
+"""Proactive background monitors: bounded disk-space checks & opt-in clipboard tracebacks."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import ctypes
+import hashlib
+import inspect
+import logging
+import re
+import shutil
+import sys
+import time
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from sushi.channels.urgent_alerts import AlertDeliveryError, send_urgent_alert
+from sushi.core.config import SushiConfig
+from sushi.core.redaction import redact_secrets
+
+logger = logging.getLogger(__name__)
+
+_IS_WIN = sys.platform == "win32"
+
+DEFAULT_DISK_LOW_PCT = 5.0
+DEFAULT_DISK_COOLDOWN_S = 3600.0
+DEFAULT_CLIPBOARD_POLL_S = 2.0
+DEFAULT_MAX_CLIPBOARD_CHARS = 8192
+DEFAULT_EXCERPT_CHARS = 512
+
+_TRACEBACK_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("python", re.compile(r"Traceback \(most recent call last\):")),
+    (
+        "javascript",
+        re.compile(r"(?m)^(?:[A-Za-z]*Error:\s+.+\n(?:\s+at\s+.+\n?)+)"),
+    ),
+    (
+        "powershell",
+        re.compile(r"(?m)At line:\d+\s+char:\d+\s*\n"),
+    ),
+    (
+        "jvm_or_dotnet",
+        re.compile(
+            r"(?m)(?:Exception in thread [\"'].+[\"']|"
+            r"^\s+at\s+[A-Za-z0-9_.$]+\([^)\n]+:\d+\))"
+        ),
+    ),
+)
+
+_PRIVACY_CLIPBOARD_FORMATS: tuple[str, ...] = (
+    "ExcludeClipboardContentFromMonitorProcessing",
+    "CanIncludeInClipboardHistory",
+)
+
+
+@dataclass(frozen=True, slots=True)
+class DiskUsageStatus:
+    """Snapshot from a bounded disk free-space check."""
+
+    path: str
+    total_bytes: int
+    free_bytes: int
+    free_mb: float
+    free_pct: float
+    low_space: bool
+    alerted: bool
+
+
+@dataclass(frozen=True, slots=True)
+class ClipboardTracebackEvent:
+    """Redacted, bounded debug-offer event triggered by an opt-in clipboard traceback."""
+
+    event_id: str
+    language: str
+    excerpt: str
+    content_hash: str
+    timestamp: float
+
+
+def _match_traceback(text: str) -> str | None:
+    for lang, pattern in _TRACEBACK_PATTERNS:
+        if pattern.search(text):
+            return lang
+    return None
+
+
+def _has_privacy_clipboard_format() -> bool:
+    """Return True if the Windows clipboard carries privacy/exclusion metadata."""
+    if not _IS_WIN:
+        return False
+    user32 = ctypes.windll.user32
+    for fmt_name in _PRIVACY_CLIPBOARD_FORMATS:
+        fmt_id = int(user32.RegisterClipboardFormatW(fmt_name))
+        if fmt_id and int(user32.IsClipboardFormatAvailable(fmt_id)):
+            return True
+    return False
+
+
+def read_clipboard_if_allowed(*, max_chars: int = DEFAULT_MAX_CLIPBOARD_CHARS) -> str | None:
+    """Read bounded clipboard text on Windows unless privacy exclusion flags are set."""
+    if _has_privacy_clipboard_format():
+        logger.debug("proactive_monitor.clipboard_skipped reason=privacy_format")
+        return None
+    from sushi.body.os_primitives import OSPrimitiveError, read_clipboard
+
+    try:
+        raw = read_clipboard()
+    except OSPrimitiveError as exc:
+        logger.debug("proactive_monitor.clipboard_read_skipped err=%s", exc)
+        return None
+    return raw[:max_chars] if raw else None
+
+
+class ProactiveMonitor:
+    """Low-overhead disk monitor + strictly opt-in redacted clipboard traceback detector."""
+
+    def __init__(
+        self,
+        config: SushiConfig,
+        *,
+        watch_path: str | Path | None = None,
+        disk_low_mb: float | None = None,
+        disk_low_pct: float = DEFAULT_DISK_LOW_PCT,
+        disk_cooldown_s: float = DEFAULT_DISK_COOLDOWN_S,
+        clipboard_poll_s: float = DEFAULT_CLIPBOARD_POLL_S,
+        max_clipboard_chars: int = DEFAULT_MAX_CLIPBOARD_CHARS,
+        disk_usage_fn: Callable[[str | Path], Any] | None = None,
+        clipboard_reader_fn: Callable[[], str | None] | None = None,
+        alert_fn: Callable[[str, str], Awaitable[None] | None] | None = None,
+        pwa_emit_fn: Callable[[dict[str, Any]], Awaitable[None] | None] | None = None,
+        clock: Callable[[], float] | None = None,
+    ) -> None:
+        self._config = config
+        self._watch_path = str(watch_path or config.data_dir)
+        self._disk_low_mb = float(config.disk_low_mb if disk_low_mb is None else disk_low_mb)
+        self._disk_low_pct = float(disk_low_pct)
+        self._disk_cooldown_s = float(disk_cooldown_s)
+        self._clipboard_poll_s = float(clipboard_poll_s)
+        self._max_clipboard_chars = max(64, int(max_clipboard_chars))
+        self._disk_usage_fn = disk_usage_fn or shutil.disk_usage
+        self._clipboard_reader_fn = clipboard_reader_fn
+        self._alert_fn = alert_fn
+        self._pwa_emit_fn = pwa_emit_fn
+        self._clock = clock or time.monotonic
+
+        self._last_disk_alert_at: float | None = None
+        self._disk_was_low: bool = False
+        self._last_traceback_hash: str | None = None
+        self._clip_task: asyncio.Task[None] | None = None
+        self._stop_event: asyncio.Event | None = None
+
+    @property
+    def clipboard_watch_enabled(self) -> bool:
+        """Whether clipboard traceback watching is explicitly opted in."""
+        return bool(self._config.clipboard_watch_enabled)
+
+    @property
+    def is_running(self) -> bool:
+        """Whether the background opt-in clipboard polling task is currently active."""
+        return self._clip_task is not None and not self._clip_task.done()
+
+    async def start(self) -> None:
+        """Start background clipboard watcher ONLY when explicitly opted in via config."""
+        if not self.clipboard_watch_enabled:
+            logger.debug("proactive_monitor.clipboard_disabled")
+            return
+        if self.is_running:
+            return
+        self._stop_event = asyncio.Event()
+        self._clip_task = asyncio.create_task(
+            self._clipboard_loop(),
+            name="sushi-proactive-clipboard-watch",
+        )
+        logger.info("proactive_monitor.clipboard_started poll_s=%.1f", self._clipboard_poll_s)
+
+    async def stop(self) -> None:
+        """Cancel and await any running background watcher task cleanly."""
+        if self._stop_event is not None:
+            self._stop_event.set()
+        task = self._clip_task
+        self._clip_task = None
+        if task is not None and not task.done():
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await task
+        self._stop_event = None
+
+    async def _clipboard_loop(self) -> None:
+        assert self._stop_event is not None
+        while not self._stop_event.is_set():
+            try:
+                await self.check_clipboard_once()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning("proactive_monitor.clipboard_poll_error err=%s", exc)
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(
+                    self._stop_event.wait(),
+                    timeout=self._clipboard_poll_s,
+                )
+
+    async def check_disk_space(self) -> DiskUsageStatus:
+        """Sample disk usage and emit a deduplicated warning if below free MB/% thresholds."""
+        target_path = Path(self._watch_path)
+        probe_path = target_path if target_path.exists() else Path.cwd()
+        usage = self._disk_usage_fn(probe_path)
+        total = int(usage.total)
+        free = int(usage.free)
+        free_mb = free / (1024.0 * 1024.0)
+        free_pct = (free / total) * 100.0 if total > 0 else 0.0
+        low_space = free_mb < self._disk_low_mb or free_pct < self._disk_low_pct
+
+        now = self._clock()
+        should_alert = False
+        if low_space:
+            cooldown_elapsed = (
+                self._last_disk_alert_at is None
+                or (now - self._last_disk_alert_at) >= self._disk_cooldown_s
+                or not self._disk_was_low
+            )
+            if cooldown_elapsed:
+                should_alert = True
+                self._last_disk_alert_at = now
+        else:
+            self._last_disk_alert_at = None
+
+        self._disk_was_low = low_space
+
+        if should_alert:
+            title = "Sushi Low Disk Space Warning"
+            msg = (
+                f"Low free disk space at {probe_path}: "
+                f"{free_mb:.1f} MiB ({free_pct:.1f}%) remaining."
+            )
+            await self._dispatch_alert(title, msg)
+            await self._emit_pwa(
+                {
+                    "type": "proactive_disk_warning",
+                    "path": str(probe_path),
+                    "free_mb": round(free_mb, 1),
+                    "free_pct": round(free_pct, 2),
+                    "message": msg,
+                }
+            )
+
+        return DiskUsageStatus(
+            path=str(probe_path),
+            total_bytes=total,
+            free_bytes=free,
+            free_mb=free_mb,
+            free_pct=free_pct,
+            low_space=low_space,
+            alerted=should_alert,
+        )
+
+    async def check_clipboard_once(self) -> ClipboardTracebackEvent | None:
+        """Inspect bounded clipboard once if opted in; redact secrets before traceback check."""
+        if not self.clipboard_watch_enabled:
+            return None
+
+        if self._clipboard_reader_fn is not None:
+            raw = self._clipboard_reader_fn()
+        else:
+            raw = read_clipboard_if_allowed(max_chars=self._max_clipboard_chars)
+        if not raw or not isinstance(raw, str):
+            return None
+
+        bounded = raw[: self._max_clipboard_chars]
+        content_hash = hashlib.sha256(bounded.encode("utf-8", errors="ignore")).hexdigest()[:16]
+        if content_hash == self._last_traceback_hash:
+            return None
+
+        redacted = redact_secrets(bounded, config=self._config)
+        lang = _match_traceback(redacted)
+        if lang is None:
+            return None
+
+        self._last_traceback_hash = content_hash
+        excerpt = redacted[: min(self._max_clipboard_chars, DEFAULT_EXCERPT_CHARS)]
+        event = ClipboardTracebackEvent(
+            event_id=f"clip-{content_hash}",
+            language=lang,
+            excerpt=excerpt,
+            content_hash=content_hash,
+            timestamp=self._clock(),
+        )
+        await self._emit_pwa(
+            {
+                "type": "proactive_debug_offer",
+                "event_id": event.event_id,
+                "language": event.language,
+                "excerpt": event.excerpt,
+                "timestamp": event.timestamp,
+            }
+        )
+        return event
+
+    async def _dispatch_alert(self, title: str, message: str) -> None:
+        if self._alert_fn is not None:
+            try:
+                res = self._alert_fn(title, message)
+                if inspect.isawaitable(res):
+                    await res
+            except Exception as exc:
+                logger.warning("proactive_monitor.alert_fn_failed err=%s", exc)
+            return
+        if not self._config.ntfy_topic.strip():
+            return
+        try:
+            await send_urgent_alert(
+                self._config,
+                title=title,
+                message=message,
+                tags="warning,sushi",
+            )
+        except AlertDeliveryError as exc:
+            logger.warning("proactive_monitor.ntfy_failed err=%s", exc)
+
+    async def _emit_pwa(self, event: dict[str, Any]) -> None:
+        if self._pwa_emit_fn is None:
+            return
+        try:
+            res = self._pwa_emit_fn(event)
+            if inspect.isawaitable(res):
+                await res
+        except Exception as exc:
+            logger.warning("proactive_monitor.pwa_emit_failed err=%s", exc)

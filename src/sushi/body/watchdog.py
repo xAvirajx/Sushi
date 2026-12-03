@@ -18,11 +18,13 @@ from typing import TYPE_CHECKING, Any
 import psutil
 
 if TYPE_CHECKING:
+    from sushi.body.proactive_monitor import ProactiveMonitor
     from sushi.core.config import SushiConfig
 
 logger = logging.getLogger(__name__)
 
 DEFAULT_POLL_INTERVAL_S = 5.0
+DEFAULT_DISK_CHECK_INTERVAL_S = 60.0
 DEFAULT_HARD_CONSECUTIVE_LIMIT = 2
 DEFAULT_MAX_RESTARTS = 5
 DEFAULT_RESTART_WINDOW_S = 600.0
@@ -142,6 +144,8 @@ class WatchdogSupervisor:
         restart_window_s: float = DEFAULT_RESTART_WINDOW_S,
         backoff_schedule: tuple[float, ...] = DEFAULT_BACKOFF_SCHEDULE,
         env_file: str | None = None,
+        proactive_monitor: ProactiveMonitor | None = None,
+        disk_check_interval_s: float = DEFAULT_DISK_CHECK_INTERVAL_S,
     ) -> None:
         self._config = config
         self._env_file = env_file if env_file is not None else config.env_file
@@ -165,6 +169,27 @@ class WatchdogSupervisor:
         self.state = WatchdogState.HEALTHY
         self.soft_reap_count = 0
         self.hard_kill_count = 0
+        self._proactive_monitor = proactive_monitor
+        self._disk_check_interval_s = float(disk_check_interval_s)
+        self._last_disk_check_at = self._clock()
+
+    async def _check_disk_if_due(self) -> None:
+        if self._disk_check_interval_s <= 0.0:
+            return
+        now = self._clock()
+        if (now - self._last_disk_check_at) < self._disk_check_interval_s:
+            return
+        self._last_disk_check_at = now
+        monitor = self._proactive_monitor
+        if monitor is None:
+            from sushi.body.proactive_monitor import ProactiveMonitor
+
+            monitor = ProactiveMonitor(self._config, alert_fn=self._send_alert)
+            self._proactive_monitor = monitor
+        try:
+            await monitor.check_disk_space()
+        except Exception as exc:
+            logger.warning("watchdog.disk_check_failed err=%s", exc)
 
     def _prune_restart_window(self, now: float) -> None:
         cutoff = now - self._restart_window_s
@@ -351,6 +376,7 @@ class WatchdogSupervisor:
                     proc_alive = True
                     continue
 
+                await self._check_disk_if_due()
                 await self._sleep_fn(self._poll_interval_s)
 
             return self.state
