@@ -219,6 +219,13 @@ class SushiConfig:
     # Phase 5 Headless Batch Pipeline
     batch_timeout_s: float = 900.0
 
+    # Phase 6 Vision Grounding, Live UX & Night Watch
+    vision_max_steps: int = 5
+    amber_countdown_s: float = 3.0
+    night_watch_lock_on_exit: bool = True
+    clipboard_watch_enabled: bool = False
+    disk_low_mb: int = 1024
+
     @property
     def watchdog_soft_mb(self) -> int:
         """Canonical Phase 2 alias for target_ram_mb."""
@@ -302,6 +309,12 @@ class SushiConfig:
             validate_model_allowed(self.agy_model)
         if not math.isfinite(self.batch_timeout_s) or self.batch_timeout_s <= 0.0:
             raise ConfigError("SUSHI_BATCH_TIMEOUT_S must be a finite positive number.")
+        if self.vision_max_steps < 1 or self.vision_max_steps > 50:
+            raise ConfigError("SUSHI_VISION_MAX_STEPS must be between 1 and 50.")
+        if not math.isfinite(self.amber_countdown_s) or self.amber_countdown_s < 0.0:
+            raise ConfigError("SUSHI_AMBER_COUNTDOWN_S must be a finite number >= 0.0.")
+        if self.disk_low_mb < 1:
+            raise ConfigError("SUSHI_DISK_LOW_MB must be >= 1.")
         if self.voice_backend.strip().lower() not in {"wispr", "groq", "handy"}:
             raise ConfigError(
                 f"Invalid VOICE_BACKEND='{self.voice_backend}'. "
@@ -543,6 +556,26 @@ def load_config(
         batch_timeout_s=_parse_float(
             get("SUSHI_BATCH_TIMEOUT_S", "900.0"),
             field_name="SUSHI_BATCH_TIMEOUT_S",
+        ),
+        vision_max_steps=_parse_int(
+            get("SUSHI_VISION_MAX_STEPS", "5"),
+            field_name="SUSHI_VISION_MAX_STEPS",
+        ),
+        amber_countdown_s=_parse_float(
+            get("SUSHI_AMBER_COUNTDOWN_S", "3.0"),
+            field_name="SUSHI_AMBER_COUNTDOWN_S",
+        ),
+        night_watch_lock_on_exit=_parse_bool(
+            get("SUSHI_NIGHT_WATCH_LOCK_ON_EXIT", "true"),
+            field_name="SUSHI_NIGHT_WATCH_LOCK_ON_EXIT",
+        ),
+        clipboard_watch_enabled=_parse_bool(
+            get("SUSHI_CLIPBOARD_WATCH_ENABLED", "false"),
+            field_name="SUSHI_CLIPBOARD_WATCH_ENABLED",
+        ),
+        disk_low_mb=_parse_int(
+            get("SUSHI_DISK_LOW_MB", "1024"),
+            field_name="SUSHI_DISK_LOW_MB",
         ),
     )
     cfg.validate()

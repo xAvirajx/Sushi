@@ -14,7 +14,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Sequ
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
-from typing import Any
+from typing import Any, Literal
 
 import httpx
 
@@ -47,7 +47,7 @@ def _detect_modalities(
     needs_vision = requires_vision
     needs_audio = requires_audio
     for msg in messages:
-        if msg.has_image:
+        if msg.has_image or msg.images:
             needs_vision = True
         if msg.has_audio:
             needs_audio = True
@@ -188,6 +188,15 @@ class MidStreamError(RouterError):
 
 
 @dataclass(frozen=True, slots=True)
+class ImagePart:
+    """Bounded inline image payload attached to a multimodal `ChatMessage`."""
+
+    mime_type: Literal["image/png", "image/jpeg"]
+    data_b64: str
+    detail: Literal["low", "high"] = "high"
+
+
+@dataclass(frozen=True, slots=True)
 class ChatMessage:
     """Normalized chat message across all providers."""
 
@@ -195,6 +204,7 @@ class ChatMessage:
     content: str
     has_image: bool = False
     has_audio: bool = False
+    images: tuple[ImagePart, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -331,11 +341,37 @@ def _build_gemini_body(messages: Sequence[ChatMessage]) -> dict[str, Any]:
         else:
             seen_non_system = True
             gemini_role = "model" if msg.role == "assistant" else "user"
-            contents.append({"role": gemini_role, "parts": [{"text": msg.content}]})
+            parts: list[dict[str, Any]] = [{"text": msg.content}]
+            for img in msg.images:
+                parts.append(
+                    {"inlineData": {"mimeType": img.mime_type, "data": img.data_b64}}
+                )
+            contents.append({"role": gemini_role, "parts": parts})
     body: dict[str, Any] = {"contents": contents or [{"role": "user", "parts": [{"text": ""}]}]}
     if system_parts:
         body["systemInstruction"] = {"parts": system_parts}
     return body
+
+
+def _build_openai_messages(messages: Sequence[ChatMessage]) -> list[dict[str, Any]]:
+    encoded: list[dict[str, Any]] = []
+    for msg in messages:
+        if not msg.images:
+            encoded.append({"role": msg.role, "content": msg.content})
+            continue
+        content_parts: list[dict[str, Any]] = [{"type": "text", "text": msg.content}]
+        for img in msg.images:
+            content_parts.append(
+                {
+                    "type": "image_url",
+                    "image_url": {
+                        "url": f"data:{img.mime_type};base64,{img.data_b64}",
+                        "detail": img.detail,
+                    },
+                }
+            )
+        encoded.append({"role": msg.role, "content": content_parts})
+    return encoded
 
 
 class LLMRouter:
@@ -707,7 +743,7 @@ class LLMRouter:
         }
         body = {
             "model": candidate.model,
-            "messages": [{"role": m.role, "content": m.content} for m in messages],
+            "messages": _build_openai_messages(messages),
             "temperature": temperature,
             "stream": stream,
         }
