@@ -1,7 +1,7 @@
 # Project Sushi (`sushi`) — Implementation Progress
 
-**Current Active Phase:** Phase 8 — Native Desktop Presence, Realtime Voice & Chrome/Edge MV3 Side-Panel (`[ ]` Gates 0–3 Complete — Ready for Gate 4A)
-**Next Action (`NEXT`):** `Phase 8 — Gate 4A (Chat 2 — Slices 1 & 2: Native Windows Presence & Offline Voice Stack)`
+**Current Active Phase:** Phase 8 — Native Desktop Presence, Realtime Voice & Chrome/Edge MV3 Side-Panel (`[~]` Gate 4A Complete — Ready for Gate 4B)
+**Next Action (`NEXT`):** `Phase 8 — Gate 4B (Chat 3 — Slices 3 & 4: Gemini 3.8-live Voice, MV3 Side-Panel & verify_phase8.py)`
 
 ---
 
@@ -150,4 +150,7 @@
 - [x] Gate 1 — Relentless Design Grill (Rounds 1–2, `Q1–Q10` resolved across mutually exclusive ephemeral STT/TTS subprocesses, pure Win32 `ctypes` Tray/Pill `<= 25 MB`, single-mic `AudioBus` + upstream Silero VAD gating pure-ONNX `"Hey Sushi"` + `miniaudio` barge-in, Win11 25H2 `onnxruntime.dll` preflight, `gemini-3.8-live` anti-echo VAD & `SafetyGate` tools, MV3 Side-Panel 6-digit pairing & Anti-ThisBash native Red modal isolation).
 - [x] Gate 2 — Locked [ADR 012](docs/adr/012-native-desktop-presence-realtime-voice-and-sidepanel.md) *(numbered `012` because `011` is occupied by Phase 7)*, `spec.md` (`FINALIZED`), `design.md` (Section 15), and `GLOSSARY.md`.
 - [x] Gate 3 — Vertical-slice `plan.md` & `tasks.md` (`speckit-analyze` + `gstack-plan-eng-review` clean; archived Phase 3–4 `lessons.md` entries to `docs/lessons_archive.md` restoring `<= 25 KB` budget; Gate 4A Slices 1–2 strictly file-disjoint, Gate 4B Slices 3–4).
-- [ ] **NEXT:** `Phase 8 — Gate 4A (Chat 2 — Slices 1 & 2: src/sushi/presence/ + Offline Voice Stack)`
+- [x] Gate 4A (Chat 2: Slices 1–2) — Native Windows Presence & Offline Voice Stack complete (`535 passed in 412.14s`, `ruff` + `mypy --strict` across `82` source files + `audit_harness_budget.py` + `agentshield_audit.py` clean, zero `torch`/`torchaudio`, `0.245 ms` fast-path p99 `< 50 ms`, `5.625 MB` Tray/Pill RSS delta `<= 25 MB`):
+  - Slice 1 (`cd658ae`): Added `src/sushi/presence/{__init__,dpi_and_dll,tray,pill,red_modal,ipc_client}.py` (Per-Monitor v2 DPI + Win11 25H2 `onnxruntime.dll` shadowing guard, pure Win32 `ctypes` `TrayController` with `TaskbarCreated` recovery & `NIM_DELETE`, `PresencePill` with `WS_EX_NOACTIVATE` & native `EDIT` bar, fail-closed `NativeRedModal`, `LoopbackIpcClient`), `sushi start --with-tray`/`--no-tray` & `sushi pair` CLI, Phase 8 `SushiConfig` + `.env.example` + `pyproject.toml` deps, and `/api/presence/{pair/create,pair/claim,status,action}` endpoints in `server/app.py`, verified by `tests/test_phase8_presence.py`.
+  - Slice 2: Added `src/sushi/voice/{audio_bus,wakeword,reaper,stt_engine,stt_worker,tts_engine,tts_worker}.py` (single-mic `AudioBus` with upstream `SileroVadGate` gating & `miniaudio` `< 30 ms` barge-in flush, 3-stage pure-ONNX `WakeWordEngine` with graceful double-clap fallback, mutually exclusive ephemeral `faster-whisper tiny.en` INT8 STT & `piper-tts`/optional `kokoro-onnx` TTS workers managed by `IdleModelReaper`), wired `VoiceWakeWorker`/`WisprBridge` (`PresencePill` + `local_whisper` fallback)/`WatchdogSupervisor._run_soft_reap()`, and created `scripts/download_voice_models.py`, `scripts/verify_wake_word.py`, `docs/hey_sushi_wakeword_training.md`, and `tests/fixtures/hey_sushi_sample.wav`, verified by `tests/test_phase8_offline_voice.py`.
+- [ ] **NEXT:** `Phase 8 — Gate 4B (Chat 3 — Slices 3 & 4: src/sushi/voice/live_session.py + extensions/sushi-sidepanel/ + scripts/verify_phase8.py)`

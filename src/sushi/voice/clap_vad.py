@@ -20,6 +20,8 @@ import onnxruntime as ort
 import sounddevice as sd
 
 if TYPE_CHECKING:
+    from sushi.voice.audio_bus import AudioBus
+    from sushi.voice.wakeword import WakeDetection, WakeWordEngineProtocol
     from sushi.voice.wispr_bridge import WisprBridge
 
 logger = logging.getLogger(__name__)
@@ -695,7 +697,7 @@ def run_mic_diagnostic(
 
 
 class VoiceWakeWorker:
-    """Background Double-Clap + Silero VAD wake listener with clean thread shutdown."""
+    """Background Double-Clap + Silero VAD + WakeWord listener with clean thread shutdown."""
 
     def __init__(
         self,
@@ -704,8 +706,11 @@ class VoiceWakeWorker:
         model_path: Path | str = DEFAULT_SILERO_MODEL_PATH,
         detector_factory: Callable[[], DoubleClapDetector] | None = None,
         vad_factory: Callable[[], SileroVadGate] | None = None,
+        wake_engine: WakeWordEngineProtocol | None = None,
+        audio_bus: AudioBus | None = None,
         device: int | str | None = None,
         on_wake: Callable[[WakeEvent], None] | None = None,
+        on_wake_word: Callable[[WakeDetection], None] | None = None,
         mic_reprobe_base_s: float = 1.0,
         mic_reprobe_max_s: float = 15.0,
     ) -> None:
@@ -715,8 +720,11 @@ class VoiceWakeWorker:
         self._vad_factory = vad_factory or (
             lambda: SileroVadGate(model_path=self._model_path)
         )
+        self._wake_engine = wake_engine
+        self._audio_bus = audio_bus
         self._device = device
         self._on_wake = on_wake
+        self._on_wake_word = on_wake_word
         self._mic_reprobe_base_s = max(0.0, float(mic_reprobe_base_s))
         self._mic_reprobe_max_s = max(self._mic_reprobe_base_s, float(mic_reprobe_max_s))
         self._stop_event = threading.Event()
@@ -783,17 +791,41 @@ class VoiceWakeWorker:
                     if self._stop_event.is_set():
                         break
                     reprobe_attempt = 0
+                    if self._audio_bus is not None:
+                        self._audio_bus.process_input_block(blk)
                     ev = detector.process_block(blk)
-                    if ev is None:
+                    wake_word_hit = False
+                    if (
+                        ev is None
+                        and self._audio_bus is None
+                        and self._wake_engine is not None
+                        and self._wake_engine.is_model_loaded
+                    ):
+                        blk_f32 = _to_float32(blk)
+                        rms = float(np.sqrt(np.mean(blk_f32 * blk_f32))) if blk_f32.size else 0.0
+                        if rms >= 0.003:
+                            if vad is None:
+                                with contextlib.suppress(AudioDeviceUnavailableError):
+                                    vad = self._vad_factory()
+                            if vad is None or vad.step_prob(blk) >= vad._threshold:
+                                det = self._wake_engine.process_speech_pcm(
+                                    _to_int16(blk).tobytes()
+                                )
+                                if det is not None:
+                                    wake_word_hit = True
+                                    if self._on_wake_word is not None:
+                                        self._on_wake_word(det)
+                    if ev is None and not wake_word_hit:
                         continue
-                    logger.info(
-                        "voice_wake.double_clap gap_ms=%.1f p1=%.3f p2=%.3f",
-                        ev.gap_ms,
-                        ev.first_peak,
-                        ev.second_peak,
-                    )
-                    if self._on_wake is not None:
-                        self._on_wake(ev)
+                    if ev is not None:
+                        logger.info(
+                            "voice_wake.double_clap gap_ms=%.1f p1=%.3f p2=%.3f",
+                            ev.gap_ms,
+                            ev.first_peak,
+                            ev.second_peak,
+                        )
+                        if self._on_wake is not None:
+                            self._on_wake(ev)
 
                     backend = self._bridge._config.voice_backend.strip().lower()
                     needs_vad = backend == "groq" or (

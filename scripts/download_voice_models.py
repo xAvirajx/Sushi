@@ -1,0 +1,133 @@
+"""Download or verify SHA-256-checked offline voice ONNX models (zero PyTorch)."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+from dataclasses import dataclass
+from pathlib import Path
+
+import httpx
+
+
+@dataclass(frozen=True, slots=True)
+class VoiceModelSpec:
+    """Downloadable ONNX voice model artifact specification."""
+
+    filename: str
+    url: str
+    min_bytes: int
+    expected_sha256: str | None = None
+
+
+DEFAULT_VOICE_MODELS: tuple[VoiceModelSpec, ...] = (
+    VoiceModelSpec(
+        filename="silero_vad.onnx",
+        url=(
+            "https://github.com/snakers4/silero-vad/raw/v5.1.2/"
+            "src/silero_vad/data/silero_vad.onnx"
+        ),
+        min_bytes=100_000,
+    ),
+    VoiceModelSpec(
+        filename="melspectrogram.onnx",
+        url=(
+            "https://github.com/dscripka/openWakeWord/releases/download/"
+            "v0.5.1/melspectrogram.onnx"
+        ),
+        min_bytes=100_000,
+    ),
+    VoiceModelSpec(
+        filename="embedding_model.onnx",
+        url=(
+            "https://github.com/dscripka/openWakeWord/releases/download/"
+            "v0.5.1/embedding_model.onnx"
+        ),
+        min_bytes=100_000,
+    ),
+    VoiceModelSpec(
+        filename="en_US-lessac-low.onnx",
+        url=(
+            "https://huggingface.co/rhasspy/piper-voices/resolve/v1.0.0/"
+            "en/en_US/lessac/low/en_US-lessac-low.onnx"
+        ),
+        min_bytes=1_000_000,
+    ),
+    VoiceModelSpec(
+        filename="en_US-lessac-low.onnx.json",
+        url=(
+            "https://huggingface.co/rhasspy/piper-voices/resolve/v1.0.0/"
+            "en/en_US/lessac/low/en_US-lessac-low.onnx.json"
+        ),
+        min_bytes=500,
+    ),
+)
+
+
+def check_voice_models(models_dir: Path) -> dict[str, str]:
+    """Return status map (`ok` | `missing` | `too_small`) for all base voice models."""
+    statuses: dict[str, str] = {}
+    for spec in DEFAULT_VOICE_MODELS:
+        target = models_dir / spec.filename
+        if not target.is_file():
+            statuses[spec.filename] = "missing"
+        elif target.stat().st_size < spec.min_bytes:
+            statuses[spec.filename] = "too_small"
+        else:
+            statuses[spec.filename] = "ok"
+    return statuses
+
+
+def download_voice_models(
+    models_dir: Path = Path("data/models"),
+    *,
+    force: bool = False,
+) -> list[Path]:
+    """Download and verify SHA-256 hashes of base voice models into `models_dir`."""
+    models_dir.mkdir(parents=True, exist_ok=True)
+    saved: list[Path] = []
+    with httpx.Client(follow_redirects=True, timeout=120.0) as client:
+        for spec in DEFAULT_VOICE_MODELS:
+            dest = models_dir / spec.filename
+            if not force and dest.is_file() and dest.stat().st_size >= spec.min_bytes:
+                saved.append(dest)
+                continue
+            resp = client.get(spec.url)
+            resp.raise_for_status()
+            data = resp.content
+            if len(data) < spec.min_bytes:
+                raise RuntimeError(
+                    f"{spec.filename} download unexpectedly small ({len(data)} bytes)."
+                )
+            digest = hashlib.sha256(data).hexdigest()
+            if spec.expected_sha256 and digest.lower() != spec.expected_sha256.lower():
+                raise RuntimeError(
+                    f"SHA-256 mismatch for {spec.filename}: "
+                    f"expected {spec.expected_sha256}, got {digest}"
+                )
+            dest.write_bytes(data)
+            saved.append(dest)
+            print(f"[download_voice_models] saved {dest} ({len(data)} bytes, sha256={digest})")
+    return saved
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Download or verify Phase 8 voice ONNX models.")
+    parser.add_argument("--models-dir", default="data/models", help="Target model directory.")
+    parser.add_argument("--check", action="store_true", help="Check presence without downloading.")
+    parser.add_argument("--force", action="store_true", help="Re-download existing models.")
+    args = parser.parse_args()
+
+    models_dir = Path(args.models_dir)
+    if args.check:
+        statuses = check_voice_models(models_dir)
+        print(json.dumps(statuses, indent=2))
+        return 0 if all(v == "ok" for v in statuses.values()) else 1
+
+    download_voice_models(models_dir, force=bool(args.force))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -227,6 +227,12 @@ class WatchdogSupervisor:
                     await res
             except Exception as exc:
                 logger.exception("watchdog.soft_reap_failed err=%s", exc)
+        try:
+            from sushi.voice.reaper import reap_all_active_speech_workers
+
+            reap_all_active_speech_workers()
+        except Exception as exc:
+            logger.debug("watchdog.speech_reap_note err=%s", exc)
         gc.collect()
 
     async def _register_restart_or_open_circuit(

@@ -15,18 +15,18 @@
 - Modify: `src/sushi/core/config.py`, `src/sushi/__init__.py`, `src/sushi/server/app.py`, `pyproject.toml`, `.env.example`
 **Simplicity Check:** Pure Win32 `ctypes` (`user32`/`shell32`/`gdi32`) + `Pillow>=13.0.0` BGRA bitmap on one dedicated `GetMessageW` UI thread (`~5–12 MB` RSS `<= 25 MB` cap), replacing Tkinter `_EphemeralTkCapturePill` without Electron, WebView2, Qt, or `pystray`.
 
-- [ ] **T1.1 (Red-First Presence, Win11 25H2 DLL & Config Tests):** Create `tests/test_phase8_presence.py` and confirm Red-first failure covering:
+- [x] **T1.1 (Red-First Presence, Win11 25H2 DLL & Config Tests):** Create `tests/test_phase8_presence.py` and confirm Red-first failure covering:
   - `SushiConfig` parses and validates all Phase 8 keys (`tray_enabled`, `pill_hotkey`, `extension_id`, `wakeword_model`, `speech_idle_ttl_s`, `tts_backend`, `piper_voice`, `live_model`, `live_duplex`, `live_screen_fps`) with `.env.example` parity.
   - `dpi_and_dll.py` calls `SetProcessDpiAwarenessContext(-4)` on Win32, registers `<venv>\Scripts` + `onnxruntime\capi` via `os.add_dll_directory()`, and raises `OrtShadowingError` (`WIN11_ORT_DLL_SHADOWED`) if `onnxruntime` resolves to `System32`.
   - `TrayController` & `PresencePill` run in headless mode cleanly on CI/non-Win32 (`SUSHI_TRAY_ENABLED=false` or headless backend), maintain `WS_EX_NOACTIVATE` across `IDLE`/`LISTENING`/`THINKING`/`SPEAKING`, only clear `NOACTIVATE` + `AttachThreadInput` during explicit `EDIT` dictation, emit `Shell_NotifyIconW(NIM_DELETE)` deterministically on `stop()`, recover on `TaskbarCreated`, and stay `<= 25 MB` RSS delta in an isolated process probe.
   - `NativeRedModal` resolves `SafetyTier.RED` hardware `Approve`/`Deny` with `120s` fail-closed timeout; `POST /api/presence/pair/claim` enforces `IPRateLimiter` + single-use 6-digit code invalidation; `GET /api/presence/status` and `POST /api/presence/action` require auth and route Pill inputs through `FastPathRouter` (`< 50 ms`).
-- [ ] **T1.2 (Packaging, `.env.example` & `SushiConfig` / CLI):**
+- [x] **T1.2 (Packaging, `.env.example` & `SushiConfig` / CLI):**
   - Update `pyproject.toml`: bump `pillow>=13.0.0`, add `google-genai>=3.7.0`, `websockets>=17.4`, `miniaudio>=1.73`, `faster-whisper>=1.2.1`, `ctranslate2>=4.9.1`, `piper-tts>=1.8.0` to `dependencies`, add optional `kokoro = ["kokoro-onnx>=0.6.1"]`, add `mypy` overrides (`miniaudio`, `faster_whisper`, `ctranslate2`, `piper`, `kokoro_onnx`), and verify `uv lock` pulls **zero** `torch`/`torchaudio`/`tflite-runtime`/`scikit-learn`.
   - Add Phase 8 keys to `.env.example` and `src/sushi/core/config.py`; add `sushi pair` / presence flags if needed in `src/sushi/__init__.py`.
-- [ ] **T1.3 (Implement `src/sushi/presence/` & Server Presence Endpoints):**
+- [x] **T1.3 (Implement `src/sushi/presence/` & Server Presence Endpoints):**
   - Implement `dpi_and_dll.py`, `tray.py`, `pill.py`, `red_modal.py`, and lazy `__init__.py` exports.
   - Wire `TrayController`, `PresencePill`, `NativeRedModal`, `POST /api/presence/pair/claim`, `GET /api/presence/status`, `POST /api/presence/action`, and clean `lifespan` `finally` shutdown into `src/sushi/server/app.py`.
-- [ ] **T1.4 (Slice 1 Gate & Atomic Commit):** Pass `NO_PROXY=127.0.0.1,localhost uv run pytest tests/test_phase8_presence.py tests/test_config.py`, `uv run ruff check .`, `uv run mypy src`, confirm zero `torch`, confirm `<= 25 MB` tray/pill delta, and commit atomically (`feat(presence): add pure-ctypes Tray, PresencePill, NativeRedModal, and Phase 8 config/deps`).
+- [x] **T1.4 (Slice 1 Gate & Atomic Commit):** Pass `NO_PROXY=127.0.0.1,localhost uv run pytest tests/test_phase8_presence.py tests/test_config.py`, `uv run ruff check .`, `uv run mypy src`, confirm zero `torch`, confirm `<= 25 MB` tray/pill delta, and commit atomically (`feat(presence): add pure-ctypes Tray, PresencePill, NativeRedModal, and Phase 8 config/deps`).
 
 ---
 
@@ -37,16 +37,16 @@
 - Modify: `src/sushi/voice/clap_vad.py`, `src/sushi/voice/wispr_bridge.py`, `src/sushi/body/watchdog.py`
 **Simplicity Check:** Pure-NumPy + `onnxruntime` 3-stage wake runner (zero `openwakeword` `tflite-runtime`/`sklearn` bloat), mutually exclusive stdin/stdout `stt_worker.py`/`tts_worker.py` (`100%` OS RSS reclamation + GPL isolation), and `miniaudio` push-generator playback.
 
-- [ ] **T2.1 (Red-First `AudioBus`, Wake Word & Offline STT/TTS Tests):** Create `tests/test_phase8_offline_voice.py` + `tests/fixtures/hey_sushi_sample.wav` and confirm Red-first failure covering:
+- [x] **T2.1 (Red-First `AudioBus`, Wake Word & Offline STT/TTS Tests):** Create `tests/test_phase8_offline_voice.py` + `tests/fixtures/hey_sushi_sample.wav` and confirm Red-first failure covering:
   - `AudioBus` owns a single `sounddevice` input stream, gates `WakeWordEngine` *upstream* with `DoubleClapDetector` + RMS + `SileroVadGate` (`~0` wake ONNX calls on silent frames, `1.5s` pre-roll flush on speech onset), and degrades gracefully to double-clap-only when `hey_sushi.onnx` is missing.
   - `IdleModelReaper` spawns `stt_worker.py` (`faster-whisper tiny.en` INT8, `cpu_threads=2`, `num_workers=1`) and `tts_worker.py` (`piper-tts` `en_US-lessac-low` primary / `kokoro` opt-in) lazily (`0 MB` idle), kills `tts` before spawning `stt` and vice versa (strict mutual exclusion), terminates idle workers after `SUSHI_SPEECH_IDLE_TTL_S`, and hooks into `WatchdogSupervisor._run_soft_reap()`.
   - `miniaudio` output generator drains immediately (`< 30 ms`) on `BargeInEvent`, cancelling active `tts_worker.py` synthesis.
   - `WisprBridge` uses `PresencePill` native `EDIT` instead of `_EphemeralTkCapturePill` and falls back `wispr` → `groq` → `local_whisper` cleanly on Wispr absence / Groq error.
-- [ ] **T2.2 (Implement `src/sushi/voice/` Offline Stack, `watchdog.py` Hook & Model Downloader):**
+- [x] **T2.2 (Implement `src/sushi/voice/` Offline Stack, `watchdog.py` Hook & Model Downloader):**
   - Implement `audio_bus.py`, `wakeword.py`, `reaper.py`, `stt_engine.py`, `stt_worker.py`, `tts_engine.py`, `tts_worker.py`.
   - Update `clap_vad.py` (`VoiceWakeWorker` → `AudioBus` delegation), `wispr_bridge.py` (`PresencePill` + `local_whisper` fallback), and `body/watchdog.py` (`_run_soft_reap` speech worker reap).
   - Create `scripts/download_voice_models.py` (SHA-256 verified Silero/openWakeWord base ONNX + Piper `en_US-lessac-low` downloader) and `docs/hey_sushi_wakeword_training.md` (free ₹0 Colab `hey_sushi.onnx` synthesis/export guide).
-- [ ] **T2.3 (Slice 2 Gate & Atomic Commit):** Pass `NO_PROXY=127.0.0.1,localhost uv run pytest tests/test_phase8_offline_voice.py tests/test_voice_wake.py tests/test_watchdog.py`, `uv run ruff check .`, `uv run mypy src`, confirm `<= 384 MB` process-tree peak & `0 MB` idle worker RSS, and commit atomically (`feat(voice): add AudioBus, ONNX WakeWordEngine, ephemeral STT/TTS workers, and miniaudio barge-in`).
+- [x] **T2.3 (Slice 2 Gate & Atomic Commit):** Pass `NO_PROXY=127.0.0.1,localhost uv run pytest tests/test_phase8_offline_voice.py tests/test_voice_wake.py tests/test_watchdog.py`, `uv run ruff check .`, `uv run mypy src`, confirm `<= 384 MB` process-tree peak & `0 MB` idle worker RSS, and commit atomically (`feat(voice): add AudioBus, ONNX WakeWordEngine, ephemeral STT/TTS workers, and miniaudio barge-in`).
 
 ---
 

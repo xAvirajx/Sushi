@@ -12,7 +12,7 @@ import time
 from collections.abc import Awaitable, Callable
 from ctypes import wintypes
 from dataclasses import dataclass
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
 import httpx
 import psutil
@@ -20,6 +20,9 @@ import psutil
 from sushi.body.fast_path import FastPathResult, FastPathRouter
 from sushi.core.config import SushiConfig, validate_model_allowed
 from sushi.core.redaction import scrub_child_env
+
+if TYPE_CHECKING:
+    from sushi.voice.stt_engine import OfflineSttEngineProtocol
 
 logger = logging.getLogger(__name__)
 
@@ -271,6 +274,15 @@ def _default_pill_factory() -> CapturePillProtocol:
     return _EphemeralTkCapturePill()
 
 
+def _default_presence_pill_factory(config: SushiConfig) -> CapturePillProtocol:
+    from sushi.presence.pill import PresencePill
+
+    return PresencePill(
+        headless=(not _IS_WIN) or (not config.tray_enabled),
+        hotkey=config.pill_hotkey,
+    )
+
+
 def _default_http_client_factory() -> httpx.AsyncClient:
     return httpx.AsyncClient(timeout=30.0)
 
@@ -317,7 +329,7 @@ async def transcribe_groq_wav(
 
 
 class WisprBridge:
-    """Hands-free dictation coordinator supporting `wispr`, `groq`, and `handy` backends."""
+    """Hands-free dictation coordinator (`wispr` -> `groq` -> `local_whisper`)."""
 
     def __init__(
         self,
@@ -327,6 +339,8 @@ class WisprBridge:
         agent_fallback_fn: Callable[[str], Awaitable[str] | str] | None = None,
         is_wispr_running_fn: Callable[[], bool] | None = None,
         pill_factory: Callable[[], CapturePillProtocol] | None = None,
+        presence_pill: CapturePillProtocol | None = None,
+        offline_stt_engine: OfflineSttEngineProtocol | None = None,
         hotkey_fn: Callable[[str], None] | None = None,
         http_client: httpx.AsyncClient | None = None,
         http_client_factory: Callable[[], httpx.AsyncClient] | None = None,
@@ -338,7 +352,13 @@ class WisprBridge:
         self._fast_path = fast_path
         self._agent_fallback = agent_fallback_fn
         self._is_wispr_running = is_wispr_running_fn or _default_is_wispr_running
-        self._pill_factory = pill_factory or _default_pill_factory
+        self._presence_pill = presence_pill
+        self._pill_factory = pill_factory or (
+            (lambda: presence_pill)
+            if presence_pill is not None
+            else (lambda: _default_presence_pill_factory(config))
+        )
+        self._offline_stt = offline_stt_engine
         self._hotkey_fn = hotkey_fn or (lambda hk: send_hotkey(hk))
         self._http_client = http_client
         self._http_client_factory = http_client_factory
@@ -347,6 +367,13 @@ class WisprBridge:
         self._focus_settle_s = focus_settle_s
 
     def _capture_via_wispr(self) -> str:
+        if self._presence_pill is not None:
+            self._presence_pill.focus()
+            if self._focus_settle_s > 0:
+                time.sleep(self._focus_settle_s)
+            self._hotkey_fn(self._config.wispr_hotkey)
+            return self._presence_pill.await_text(self._pill_timeout_s)
+
         pill = self._pill_factory()
         try:
             pill.focus()
@@ -355,7 +382,11 @@ class WisprBridge:
             self._hotkey_fn(self._config.wispr_hotkey)
             return pill.await_text(self._pill_timeout_s)
         finally:
-            pill.destroy()
+            close_fn = getattr(pill, "close", None)
+            if callable(close_fn):
+                close_fn()
+            else:
+                pill.destroy()
 
     async def handle_dictated_text(
         self,
@@ -389,12 +420,42 @@ class WisprBridge:
             latency_ms=latency_ms,
         )
 
+    async def _transcribe_with_groq_or_local(
+        self, wav_bytes: bytes, *, primary_backend: str, t0: float
+    ) -> DictationResult:
+        try:
+            text = await transcribe_groq_wav(
+                wav_bytes,
+                self._config,
+                http_client=self._http_client,
+                http_client_factory=self._http_client_factory,
+            )
+            return await self.handle_dictated_text(
+                text,
+                backend="groq",
+                fallback_used=(primary_backend != "groq"),
+                started_at=t0,
+            )
+        except VoiceBackendError as groq_exc:
+            if self._offline_stt is None:
+                raise
+            logger.warning(
+                "wispr_bridge.groq_fallback_local_whisper err=%s", groq_exc.message
+            )
+            local_text = await self._offline_stt.transcribe(wav_bytes, language="en")
+            return await self.handle_dictated_text(
+                local_text,
+                backend="local_whisper",
+                fallback_used=True,
+                started_at=t0,
+            )
+
     async def capture_and_route(
         self,
         *,
         wav_bytes: bytes | None = None,
     ) -> DictationResult:
-        """Capture dictation via configured `VOICE_BACKEND` (`wispr|groq|handy`) and route."""
+        """Capture dictation via `wispr|groq|local_whisper|handy` and route."""
         t0 = time.perf_counter()
         mode = self._config.voice_backend.strip().lower()
 
@@ -407,29 +468,29 @@ class WisprBridge:
             if wav_bytes is None:
                 raise VoiceBackendError(
                     "Wispr Flow process not running and no VAD WAV audio provided "
-                    "for Groq fallback."
+                    "for Groq/local_whisper fallback."
                 )
-            text = await transcribe_groq_wav(
-                wav_bytes,
-                self._config,
-                http_client=self._http_client,
-                http_client_factory=self._http_client_factory,
-            )
-            return await self.handle_dictated_text(
-                text, backend="groq", fallback_used=True, started_at=t0
+            return await self._transcribe_with_groq_or_local(
+                wav_bytes, primary_backend="wispr", t0=t0
             )
 
         if mode == "groq":
             if wav_bytes is None:
                 raise VoiceBackendError("VOICE_BACKEND=groq requires captured WAV bytes.")
-            text = await transcribe_groq_wav(
-                wav_bytes,
-                self._config,
-                http_client=self._http_client,
-                http_client_factory=self._http_client_factory,
+            return await self._transcribe_with_groq_or_local(
+                wav_bytes, primary_backend="groq", t0=t0
             )
+
+        if mode == "local_whisper":
+            if wav_bytes is None:
+                raise VoiceBackendError("VOICE_BACKEND=local_whisper requires captured WAV bytes.")
+            if self._offline_stt is None:
+                from sushi.voice.stt_engine import OfflineSttEngine
+
+                self._offline_stt = OfflineSttEngine(config=self._config)
+            local_text = await self._offline_stt.transcribe(wav_bytes, language="en")
             return await self.handle_dictated_text(
-                text, backend="groq", fallback_used=False, started_at=t0
+                local_text, backend="local_whisper", fallback_used=False, started_at=t0
             )
 
         if mode == "handy":
