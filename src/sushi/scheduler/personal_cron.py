@@ -506,6 +506,13 @@ class PersonalCronEngine:
                     outcomes[job.job_id] = "skipped_stale"
                     continue
 
+                # Advance next_run_at before awaiting execution so crash/sleep never double-fires
+                self._memory.record_cron_run(
+                    job.job_id,
+                    last_run_at=now_utc.isoformat(),
+                    next_run_at=next_iso,
+                    last_status="running",
+                )
                 try:
                     await self._execute_job(job)
                     self._memory.record_cron_run(

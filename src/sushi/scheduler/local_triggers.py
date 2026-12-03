@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import json
 import logging
 import re
@@ -54,6 +55,7 @@ class LocalTriggerEngine:
         self._gmail = gmail
         self._now = now_fn or (lambda: datetime.now(UTC))
         self._poll_lock = asyncio.Lock()
+        self._flush_lock = asyncio.Lock()
         self._task: asyncio.Task[None] | None = None
         self._stop_event: asyncio.Event | None = None
 
@@ -160,35 +162,52 @@ class LocalTriggerEngine:
         )
 
     def cancel_buffered_reply(self, item_id: str) -> bool:
-        """Instantly cancel a buffered reply before execution."""
-        return self._memory.update_trigger_item_status(item_id, "cancelled")
+        """Instantly cancel a buffered reply before dispatch is claimed."""
+        return self._memory.update_trigger_item_status(
+            item_id, "cancelled", expected_status="buffered"
+        )
 
     async def flush_ready_replies(self) -> int:
         """Create Gmail drafts (NEVER auto-send) for buffered items whose 7-min window elapsed."""
         if self._gmail is None or not self._gmail.is_configured:
             return 0
-        now_iso = self._now().astimezone(UTC).isoformat()
-        due_items = self._memory.list_due_trigger_items(now_iso)
-        dispatched = 0
-        for item in due_items:
-            payload = item.draft_payload
-            to_addr = str(payload.get("to", "")).strip()
-            subject = str(payload.get("subject", "Re:")).strip()
-            body = str(payload.get("body", "")).strip()
-            thread_id = str(payload.get("thread_id", "")).strip() or None
-            if not to_addr or not body:
-                self._memory.update_trigger_item_status(item.item_id, "cancelled")
-                continue
-            await self._gmail.create_draft_reply(
-                to=to_addr,
-                subject=subject,
-                body=body,
-                thread_id=thread_id,
-                session_id="local_triggers",
-            )
-            self._memory.update_trigger_item_status(item.item_id, "dispatched")
-            dispatched += 1
-        return dispatched
+        async with self._flush_lock:
+            now_iso = self._now().astimezone(UTC).isoformat()
+            due_items = self._memory.list_due_trigger_items(now_iso)
+            dispatched = 0
+            for item in due_items:
+                payload = item.draft_payload
+                to_addr = str(payload.get("to", "")).strip()
+                subject = str(payload.get("subject", "Re:")).strip()
+                body = str(payload.get("body", "")).strip()
+                thread_id = str(payload.get("thread_id", "")).strip() or None
+                if not to_addr or not body:
+                    self._memory.update_trigger_item_status(
+                        item.item_id, "cancelled", expected_status="buffered"
+                    )
+                    continue
+                if not self._memory.update_trigger_item_status(
+                    item.item_id, "dispatching", expected_status="buffered"
+                ):
+                    continue
+                try:
+                    await self._gmail.create_draft_reply(
+                        to=to_addr,
+                        subject=subject,
+                        body=body,
+                        thread_id=thread_id,
+                        session_id="local_triggers",
+                    )
+                except Exception:
+                    self._memory.update_trigger_item_status(
+                        item.item_id, "buffered", expected_status="dispatching"
+                    )
+                    raise
+                self._memory.update_trigger_item_status(
+                    item.item_id, "dispatched", expected_status="dispatching"
+                )
+                dispatched += 1
+            return dispatched
 
     async def poll_once(self) -> int:
         """Run one deterministic poll cycle over unread Gmail messages and flush ready drafts."""
@@ -259,7 +278,8 @@ class LocalTriggerEngine:
         """Process an authenticated local `npx n8n` webhook event with dedup & isolation."""
         clean_source = source.strip() or "n8n"
         clean_type = event_type.strip() or "trigger"
-        fallback_hash = hash(json.dumps(payload, sort_keys=True))
+        canonical_payload = json.dumps(payload, sort_keys=True, default=str).encode("utf-8")
+        fallback_hash = hashlib.sha256(canonical_payload).hexdigest()[:24]
         dedup_id = event_id.strip() or f"{clean_source}:{clean_type}:{fallback_hash}"
         dedup_key = f"webhook:{dedup_id}"
         is_new = self._memory.claim_trigger_dedup(dedup_key, source=clean_source)

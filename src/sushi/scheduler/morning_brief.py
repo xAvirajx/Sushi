@@ -16,6 +16,7 @@ from sushi.connectors.gmail import GmailConnector
 from sushi.core.config import SushiConfig
 from sushi.core.memory import MemoryStore
 from sushi.core.redaction import redact_secrets
+from sushi.verification.evidence import sanitize_untrusted_text, wrap_untrusted_block
 
 logger = logging.getLogger(__name__)
 
@@ -71,12 +72,17 @@ class MorningBriefAssembler:
                 )
                 event_count = len(events)
                 if events:
-                    lines = [f"- {ev.summary} ({ev.start})" for ev in events]
-                    sections.append("## Calendar (Next 24h)\n" + "\n".join(lines))
+                    lines = [
+                        f"- {sanitize_untrusted_text(ev.summary)} "
+                        f"({sanitize_untrusted_text(ev.start)})"
+                        for ev in events
+                    ]
+                    wrapped_cal = wrap_untrusted_block("morning_brief.calendar", "\n".join(lines))
+                    sections.append("## Calendar (Next 24h)\n" + wrapped_cal)
                 else:
                     sections.append("## Calendar (Next 24h)\n- No upcoming events.")
             except Exception as exc:
-                safe_err = redact_secrets(str(exc), config=self._config)
+                safe_err = sanitize_untrusted_text(redact_secrets(str(exc), config=self._config))
                 logger.warning("morning_brief.calendar_failed err=%s", safe_err)
                 sections.append(f"## Calendar (Next 24h)\n- Unavailable: {safe_err}")
         else:
@@ -89,12 +95,17 @@ class MorningBriefAssembler:
                 msgs = await self._gmail.search_messages("is:unread", max_results=5)
                 email_count = len(msgs)
                 if msgs:
-                    lines = [f"- {m.subject or '(No subject)'} — {m.sender}" for m in msgs]
-                    sections.append("## Gmail Triage\n" + "\n".join(lines))
+                    lines = [
+                        f"- {sanitize_untrusted_text(m.subject or '(No subject)')} — "
+                        f"{sanitize_untrusted_text(m.sender)}"
+                        for m in msgs
+                    ]
+                    wrapped_mail = wrap_untrusted_block("morning_brief.gmail", "\n".join(lines))
+                    sections.append("## Gmail Triage\n" + wrapped_mail)
                 else:
                     sections.append("## Gmail Triage\n- Inbox zero (no unread messages).")
             except Exception as exc:
-                safe_err = redact_secrets(str(exc), config=self._config)
+                safe_err = sanitize_untrusted_text(redact_secrets(str(exc), config=self._config))
                 logger.warning("morning_brief.gmail_failed err=%s", safe_err)
                 sections.append(f"## Gmail Triage\n- Unavailable: {safe_err}")
         else:
@@ -108,7 +119,7 @@ class MorningBriefAssembler:
             f"- Buffered email drafts (7m window): {len(buffered_items)}",
         ]
         for rec in pending_approvals[:3]:
-            task_lines.append(f"  - [{rec.action}] {rec.summary}")
+            task_lines.append(f"  - [{rec.action}] {sanitize_untrusted_text(rec.summary)}")
         sections.append("## Pending Tasks\n" + "\n".join(task_lines))
 
         # 4. System health
