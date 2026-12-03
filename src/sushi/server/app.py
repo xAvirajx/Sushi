@@ -16,7 +16,7 @@ from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, quote, urlparse
 
 import httpx
 import psutil
@@ -55,6 +55,12 @@ from sushi.body.user_control import UserControlEvent, UserControlMonitor
 from sushi.body.vision_grounding import VisionGroundingEngine
 from sushi.body.windows_mcp import WindowsMcpAdapter
 from sushi.bridge import AntigravityBridge
+from sushi.channels.urgent_alerts import (
+    UrgentCallCascade,
+    build_approval_twiml,
+    build_gather_response_twiml,
+    verify_twilio_signature,
+)
 from sushi.connectors.calendar import CalendarConnector
 from sushi.connectors.canva import register_canva_connector
 from sushi.connectors.gmail import GmailConnector
@@ -66,6 +72,7 @@ from sushi.core.config import (
     validate_model_allowed,
 )
 from sushi.core.memory import ApprovalError, ApprovalRecord, MemoryStore
+from sushi.core.privacy_guard import PrivacyBlockedError
 from sushi.core.redaction import (
     collect_configured_secrets,
     install_root_redaction_filter,
@@ -466,6 +473,11 @@ def create_app(
         memory=memory_store,
         gmail=active_gmail_connector,
     )
+    active_urgent_cascade = UrgentCallCascade(
+        config=config,
+        memory=memory_store,
+        on_status=_broadcast,
+    )
 
     active_relay_client: RelayClient | None = None
     wake_drain_worker: WakeDrainWorker | None = None
@@ -538,6 +550,7 @@ def create_app(
         fastapi_app.state.personal_cron = active_personal_cron
         fastapi_app.state.local_triggers = active_local_triggers
         fastapi_app.state.morning_brief = active_morning_brief
+        fastapi_app.state.urgent_cascade = active_urgent_cascade
         if wake_drain_worker is not None:
             wake_drain_worker.start()
         if active_wake_worker is not None:
@@ -564,6 +577,7 @@ def create_app(
             socket_locks.clear()
             await _run_cleanup_step("local_triggers.stop", active_local_triggers.stop)
             await _run_cleanup_step("personal_cron.stop", active_personal_cron.stop)
+            await _run_cleanup_step("urgent_cascade.aclose", active_urgent_cascade.aclose)
             await _run_cleanup_step("mcp_hub.aclose", active_mcp_hub.aclose)
             if active_wake_worker is not None:
                 await _run_cleanup_step("wake_worker.stop", active_wake_worker.stop)
@@ -613,6 +627,7 @@ def create_app(
     app.state.personal_cron = active_personal_cron
     app.state.local_triggers = active_local_triggers
     app.state.morning_brief = active_morning_brief
+    app.state.urgent_cascade = active_urgent_cascade
     extra_ws_hosts: tuple[str, ...] = ()
     if config.mode == SushiMode.HYBRID and config.relay_url:
         parsed_relay = urlparse(config.relay_url)
@@ -654,11 +669,11 @@ def create_app(
         verify: bool = False,
         critical: bool = False,
     ) -> AsyncIterator[dict[str, Any]]:
-        memory_store.add_message(session_id, "user", text)
         message_id = str(uuid.uuid4())
         try:
             fp_res = await fast_path_router.handle(text, session_id=session_id)
         except SafetyError as exc:
+            memory_store.add_message(session_id, "user", text)
             safe_msg = redact_secrets(exc.message, config=config)
             logger.warning("chat.safety_blocked code=%s err=%s", exc.error_code, safe_msg)
             memory_store.add_message(session_id, "assistant", safe_msg)
@@ -670,6 +685,7 @@ def create_app(
             }
             return
         except FastPathError as exc:
+            memory_store.add_message(session_id, "user", text)
             safe_msg = redact_secrets(exc.message, config=config)
             logger.warning("chat.fast_path_error err=%s", safe_msg)
             yield {
@@ -681,6 +697,7 @@ def create_app(
             return
 
         if fp_res.matched:
+            memory_store.add_message(session_id, "user", text)
             memory_store.add_message(session_id, "assistant", fp_res.reply)
             yield {
                 "type": "assistant_chunk",
@@ -695,6 +712,31 @@ def create_app(
                 "provider": "fast_path",
             }
             return
+
+        has_private_tier = bool(
+            (config.azure_foundry_endpoint.strip() and config.azure_foundry_api_key.strip())
+            or (
+                config.privacy_allow_cf
+                and config.cloudflare_account_id.strip()
+                and config.cloudflare_api_token.strip()
+            )
+        )
+        if config.privacy_guard_enabled and not has_private_tier:
+            pre_scan = llm_router._privacy_guard.scan_text(text)
+            if pre_scan.sensitive:
+                logger.warning(
+                    "chat.privacy_blocked categories=%s", ",".join(pre_scan.categories)
+                )
+                yield {
+                    "type": "privacy_blocked",
+                    "session_id": session_id,
+                    "categories": list(pre_scan.categories),
+                    "redacted_preview": pre_scan.redacted_text,
+                    "actions": ["retry_redacted", "cancel"],
+                }
+                return
+
+        memory_store.add_message(session_id, "user", text)
 
         prompt_messages = memory_store.build_prompt_context(
             session_id=session_id,
@@ -857,6 +899,16 @@ def create_app(
                 full_text = enforce_honest_reply(
                     "Reached maximum desktop action steps for this turn.", tool_history
                 )
+        except PrivacyBlockedError as exc:
+            logger.warning("chat.privacy_blocked categories=%s", ",".join(exc.categories))
+            yield {
+                "type": "privacy_blocked",
+                "session_id": session_id,
+                "categories": list(exc.categories),
+                "redacted_preview": exc.redacted_preview,
+                "actions": ["retry_redacted", "cancel"],
+            }
+            return
         except (RouterExhaustedError, MidStreamError, BannedModelError) as exc:
             safe_err = redact_secrets(str(exc), config=config)
             logger.warning("chat.llm_error code=%s err=%s", type(exc).__name__, safe_err)
@@ -1255,6 +1307,110 @@ def create_app(
             }
         )
 
+    @app.post("/api/alerts/{alert_id}/ack")
+    async def acknowledge_urgent_alert(alert_id: str, request: Request) -> JSONResponse:
+        _require_cookie_auth(request)
+        cancelled = await active_urgent_cascade.acknowledge(alert_id, tier="pwa")
+        return JSONResponse(
+            {
+                "alert_id": alert_id,
+                "acknowledged": True,
+                "escalation_cancelled": cancelled,
+            }
+        )
+
+    async def _read_twilio_params_and_verify(request: Request) -> dict[str, str]:
+        raw_cl = request.headers.get("content-length")
+        if raw_cl is not None:
+            try:
+                parsed_cl = int(raw_cl)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail="Invalid Content-Length.") from exc
+            if parsed_cl < 0 or parsed_cl > MAX_JSON_BODY_BYTES:
+                raise HTTPException(status_code=413, detail="Twilio payload exceeds size limit.")
+        chunks: list[bytes] = []
+        total = 0
+        async for chunk in request.stream():
+            total += len(chunk)
+            if total > MAX_JSON_BODY_BYTES:
+                raise HTTPException(status_code=413, detail="Twilio payload exceeds size limit.")
+            if chunk:
+                chunks.append(chunk)
+        raw_text = b"".join(chunks).decode("utf-8", errors="replace")
+        parsed_qs = parse_qs(raw_text, keep_blank_values=True)
+        params = {k: vals[0] if vals else "" for k, vals in parsed_qs.items()}
+
+        sig = request.headers.get("x-twilio-signature", "")
+        base = config.public_base_url.strip().rstrip("/")
+        if base:
+            expected_url = f"{base}{request.url.path}"
+            if request.url.query:
+                expected_url = f"{expected_url}?{request.url.query}"
+        else:
+            expected_url = str(request.url)
+
+        if not verify_twilio_signature(
+            expected_url, params, sig, config.twilio_auth_token
+        ):
+            raise HTTPException(status_code=403, detail="Invalid X-Twilio-Signature.")
+        return params
+
+    @app.post("/api/twilio/twiml")
+    async def twilio_twiml_webhook(request: Request) -> Response:
+        params = await _read_twilio_params_and_verify(request)
+        alert_id = (
+            request.query_params.get("alert_id")
+            or params.get("alert_id")
+            or "urgent"
+        ).strip()
+        summary = f"Alert {alert_id} requires confirmation."
+        for rec in memory_store.list_pending_approvals():
+            if rec.request_id == alert_id:
+                summary = rec.summary
+                break
+        base = config.public_base_url.strip().rstrip("/") or str(request.base_url).rstrip("/")
+        gather_url = f"{base}/api/twilio/gather?alert_id={quote(alert_id, safe='')}"
+        xml_body = build_approval_twiml(alert_id, summary=summary, gather_url=gather_url)
+        return Response(content=xml_body, media_type="application/xml")
+
+    @app.post("/api/twilio/gather")
+    async def twilio_gather_webhook(request: Request) -> Response:
+        params = await _read_twilio_params_and_verify(request)
+        alert_id = (
+            request.query_params.get("alert_id")
+            or params.get("alert_id")
+            or "urgent"
+        ).strip()
+        digits = params.get("Digits", "")
+        decision_status, xml_body = build_gather_response_twiml(digits, alert_id=alert_id)
+        if decision_status == "acknowledged":
+            await active_urgent_cascade.acknowledge(alert_id, tier="twilio")
+            try:
+                resolved = memory_store.resolve_approval(alert_id, decision="approve")
+            except ApprovalError as exc:
+                logger.debug("twilio.gather_no_matching_approval alert_id=%s err=%s", alert_id, exc)
+            else:
+                await _broadcast(_resolved_to_event(resolved, "approve"))
+        elif decision_status == "aborted":
+            memory_store.record_urgent_call(
+                alert_id=alert_id, tier="twilio", status="aborted"
+            )
+            await _broadcast(
+                {
+                    "type": "urgent_call_status",
+                    "alert_id": alert_id,
+                    "tier": "twilio",
+                    "status": "aborted",
+                }
+            )
+            try:
+                resolved = memory_store.resolve_approval(alert_id, decision="deny")
+            except ApprovalError as exc:
+                logger.debug("twilio.gather_no_matching_approval alert_id=%s err=%s", alert_id, exc)
+            else:
+                await _broadcast(_resolved_to_event(resolved, "deny"))
+        return Response(content=xml_body, media_type="application/xml")
+
     @app.post("/api/voice")
     async def voice_transcribe(request: Request) -> JSONResponse:
         _require_cookie_auth(request)
@@ -1359,6 +1515,14 @@ def create_app(
                         "queued": False,
                     }
                     yield f"event: done\ndata: {json.dumps(data)}\n\n"
+                elif ev_type == "privacy_blocked":
+                    data = {
+                        "session_id": ev["session_id"],
+                        "categories": ev["categories"],
+                        "redacted_preview": ev["redacted_preview"],
+                        "actions": ev["actions"],
+                    }
+                    yield f"event: privacy_blocked\ndata: {json.dumps(data)}\n\n"
                 elif ev_type == "error":
                     data = {
                         "code": ev["code"],

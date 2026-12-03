@@ -253,6 +253,18 @@ class TriggerQueueItem:
     created_at: str
 
 
+@dataclass(frozen=True, slots=True)
+class UrgentCallRecord:
+    """Persisted urgent notification/call audit row (`ntfy` | `callmebot` | `twilio`)."""
+
+    call_id: str
+    alert_id: str
+    tier: str
+    status: str
+    provider_sid: str | None
+    created_at: str
+
+
 def _utc_now() -> datetime:
     return datetime.now(UTC)
 
@@ -557,6 +569,21 @@ class MemoryStore:
             source TEXT NOT NULL,
             processed_at TEXT NOT NULL
         );
+
+        CREATE TABLE IF NOT EXISTS urgent_call_log (
+            call_id TEXT PRIMARY KEY,
+            alert_id TEXT NOT NULL,
+            tier TEXT NOT NULL,
+            status TEXT NOT NULL,
+            provider_sid TEXT,
+            created_at TEXT NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_urgent_call_log_tier_created
+            ON urgent_call_log(tier, created_at);
+
+        CREATE INDEX IF NOT EXISTS idx_urgent_call_log_alert
+            ON urgent_call_log(alert_id);
         """
         with self._lock:
             self._conn.executescript(schema)
@@ -1792,3 +1819,130 @@ class MemoryStore:
             else:
                 row = self._conn.execute("SELECT COUNT(*) FROM audit_log").fetchone()
         return int(row[0]) if row is not None else 0
+
+    def record_urgent_call(
+        self,
+        *,
+        alert_id: str,
+        tier: str,
+        status: str,
+        provider_sid: str | None = None,
+        call_id: str | None = None,
+        created_at: str | None = None,
+    ) -> UrgentCallRecord:
+        """Persist an urgent alert/call attempt in `urgent_call_log`."""
+        rec_id = call_id or str(uuid.uuid4())
+        now_iso = created_at or _format_iso(self._now())
+        safe_sid = (
+            redact_secrets(provider_sid, extra_secrets=self._secrets)
+            if provider_sid
+            else None
+        )
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO urgent_call_log(
+                    call_id, alert_id, tier, status, provider_sid, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (rec_id, alert_id, tier, status, safe_sid, now_iso),
+            )
+            self._commit_unlocked()
+        return UrgentCallRecord(
+            call_id=rec_id,
+            alert_id=alert_id,
+            tier=tier,
+            status=status,
+            provider_sid=safe_sid,
+            created_at=now_iso,
+        )
+
+    def count_urgent_calls(
+        self,
+        tier: str,
+        *,
+        since_iso: str,
+        statuses: Sequence[str] = ("sent", "escalated"),
+    ) -> int:
+        """Count urgent calls for `tier` matching `statuses` since `since_iso`."""
+        if not statuses:
+            return 0
+        placeholders = ", ".join("?" for _ in statuses)
+        since_dt = _parse_iso(since_iso)
+        with self._lock:
+            rows = self._conn.execute(
+                f"""
+                SELECT created_at FROM urgent_call_log
+                WHERE tier = ? AND status IN ({placeholders})
+                """,
+                [tier, *statuses],
+            ).fetchall()
+        return sum(1 for row in rows if _parse_iso(str(row["created_at"])) >= since_dt)
+
+    def is_alert_acknowledged(self, alert_id: str) -> bool:
+        """Return True if `alert_id` has an `acknowledged` entry in `urgent_call_log`."""
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT 1 FROM urgent_call_log
+                WHERE alert_id = ? AND status = 'acknowledged'
+                LIMIT 1
+                """,
+                (alert_id,),
+            ).fetchone()
+            return row is not None
+
+    def acknowledge_alert(
+        self,
+        alert_id: str,
+        *,
+        tier: str = "pwa",
+        provider_sid: str | None = None,
+        created_at: str | None = None,
+    ) -> UrgentCallRecord:
+        """Record an urgent alert acknowledgment in `urgent_call_log`."""
+        return self.record_urgent_call(
+            alert_id=alert_id,
+            tier=tier,
+            status="acknowledged",
+            provider_sid=provider_sid,
+            created_at=created_at,
+        )
+
+    def list_urgent_calls(
+        self,
+        *,
+        alert_id: str | None = None,
+        limit: int = 50,
+    ) -> list[UrgentCallRecord]:
+        """List recent `urgent_call_log` rows ordered newest-first."""
+        if limit <= 0:
+            return []
+        with self._lock:
+            if alert_id is None:
+                rows = self._conn.execute(
+                    "SELECT * FROM urgent_call_log ORDER BY created_at DESC LIMIT ?",
+                    (limit,),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    """
+                    SELECT * FROM urgent_call_log
+                    WHERE alert_id = ?
+                    ORDER BY created_at DESC
+                    LIMIT ?
+                    """,
+                    (alert_id, limit),
+                ).fetchall()
+        return [
+            UrgentCallRecord(
+                call_id=str(row["call_id"]),
+                alert_id=str(row["alert_id"]),
+                tier=str(row["tier"]),
+                status=str(row["status"]),
+                provider_sid=str(row["provider_sid"]) if row["provider_sid"] else None,
+                created_at=str(row["created_at"]),
+            )
+            for row in rows
+        ]

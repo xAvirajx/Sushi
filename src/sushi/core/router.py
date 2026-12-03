@@ -19,6 +19,7 @@ from typing import Any, Literal
 import httpx
 
 from sushi.core.config import SushiConfig, validate_model_allowed
+from sushi.core.privacy_guard import PrivacyBlockedError, PrivacyRouterGuard
 from sushi.core.redaction import redact_secrets
 
 logger = logging.getLogger(__name__)
@@ -121,6 +122,7 @@ _PROVIDER_CAPABILITIES: dict[str, ProviderCapabilities] = {
     "nvidia_nim": ProviderCapabilities(supports_vision=False, supports_audio=False),
     "cloudflare": ProviderCapabilities(supports_vision=False, supports_audio=False),
     "bedrock": ProviderCapabilities(supports_vision=False, supports_audio=False),
+    "azure_foundry": ProviderCapabilities(supports_vision=False, supports_audio=False),
 }
 
 
@@ -394,6 +396,7 @@ class LLMRouter:
         self._sleep = sleep_fn or asyncio.sleep
         self._now = now_fn or (lambda: datetime.now(UTC))
         self._cooldowns: dict[tuple[str, str], float] = {}
+        self._privacy_guard = PrivacyRouterGuard()
         self._budget_lock = threading.Lock()
         self._bedrock_day: str = self._current_utc_day()
         self._bedrock_input_tokens: int = 0
@@ -580,6 +583,7 @@ class LLMRouter:
                 ("groq", cfg.groq_fast_model),
                 ("openrouter", cfg.openrouter_model),
                 ("nvidia_nim", cfg.nvidia_nim_model),
+                ("cloudflare", cfg.cloudflare_model),
                 ("bedrock", cfg.ergo_model),
             ]
 
@@ -604,6 +608,7 @@ class LLMRouter:
             "nvidia_nim": cfg.nvidia_nim_model,
             "cloudflare": cfg.cloudflare_model,
             "bedrock": cfg.ergo_model,
+            "azure_foundry": cfg.azure_foundry_model,
         }
         if provider not in defaults:
             raise RouterError(f"Unsupported provider override '{provider}'.")
@@ -611,6 +616,8 @@ class LLMRouter:
 
     def _infer_provider(self, model: str) -> str:
         cfg = self._config
+        if model == cfg.azure_foundry_model and cfg.azure_foundry_endpoint:
+            return "azure_foundry"
         if model == cfg.nvidia_nim_model:
             return "nvidia_nim"
         if model in {cfg.groq_fast_model, cfg.groq_critic_model}:
@@ -637,6 +644,8 @@ class LLMRouter:
             return "nvidia_nim"
         if "gpt-oss" in low or "qwen3.8" in low or "whisper" in low:
             return "groq"
+        if "gpt-4o" in low or "azure" in low:
+            return "azure_foundry"
         raise RouterError(
             f"Cannot infer provider for model '{model}'; pass provider_override explicitly."
         )
@@ -659,7 +668,94 @@ class LLMRouter:
             if cfg.bedrock_enabled and cfg.aws_bearer_token_bedrock:
                 return cfg.aws_bearer_token_bedrock, cfg.bedrock_region.strip().lower()
             return "", ""
+        if provider == "azure_foundry":
+            endpoint = cfg.azure_foundry_endpoint.strip().rstrip("/")
+            api_key = cfg.azure_foundry_api_key.strip()
+            if endpoint and api_key:
+                return api_key, endpoint
+            return "", ""
         return "", ""
+
+    def _select_candidates_with_privacy(
+        self,
+        profile: TaskProfile,
+        *,
+        model_override: str | None = None,
+        provider_override: str | None = None,
+        exclude_providers: Collection[str] | None = None,
+        exclude_models: Collection[str] | None = None,
+        requires_vision: bool = False,
+        requires_audio: bool = False,
+        messages: Sequence[ChatMessage] = (),
+    ) -> list[_Candidate]:
+        cfg = self._config
+        if cfg.privacy_guard_enabled and messages:
+            scan = self._privacy_guard.scan_messages(messages)
+            if scan.sensitive:
+                allowed_private_providers: list[str] = ["azure_foundry"]
+                if cfg.privacy_allow_cf:
+                    allowed_private_providers.append("cloudflare")
+
+                if provider_override is not None:
+                    prov_norm = provider_override.strip().lower()
+                    if prov_norm not in allowed_private_providers:
+                        raise PrivacyBlockedError(
+                            categories=scan.categories,
+                            redacted_preview=scan.redacted_text,
+                        )
+                if model_override is not None:
+                    inferred = self._infer_provider(model_override)
+                    if inferred not in allowed_private_providers:
+                        raise PrivacyBlockedError(
+                            categories=scan.categories,
+                            redacted_preview=scan.redacted_text,
+                        )
+
+                excluded_provs = {
+                    p.strip().lower() for p in (exclude_providers or ()) if p.strip()
+                }
+                excluded_mods = {
+                    m.strip().lower() for m in (exclude_models or ()) if m.strip()
+                }
+                private_candidates: list[_Candidate] = []
+                for prov in allowed_private_providers:
+                    if provider_override is not None and prov != provider_override.strip().lower():
+                        continue
+                    model_val = (
+                        model_override
+                        if model_override is not None
+                        else self._default_model_for_provider(prov)
+                    )
+                    validate_model_allowed(model_val, provider=prov)
+                    if prov in excluded_provs or model_val.lower() in excluded_mods:
+                        continue
+                    caps = get_provider_capabilities(prov)
+                    if (requires_vision and not caps.supports_vision) or (
+                        requires_audio and not caps.supports_audio
+                    ):
+                        continue
+                    key, extra = self._credentials_for(prov)
+                    if key:
+                        private_candidates.append(
+                            _Candidate(provider=prov, model=model_val, api_key=key, extra=extra)
+                        )
+                if not private_candidates:
+                    raise PrivacyBlockedError(
+                        categories=scan.categories,
+                        redacted_preview=scan.redacted_text,
+                    )
+                return private_candidates
+
+        return self._build_candidates(
+            profile,
+            model_override=model_override,
+            provider_override=provider_override,
+            exclude_providers=exclude_providers,
+            exclude_models=exclude_models,
+            requires_vision=requires_vision,
+            requires_audio=requires_audio,
+            messages=messages,
+        )
 
     def _build_request(
         self,
@@ -734,6 +830,28 @@ class LLMRouter:
                 "reasoning": {"effort": effort},
                 "max_tokens": capped_max,
             }
+            return url, headers, body
+
+        if candidate.provider == "azure_foundry":
+            base = candidate.extra.rstrip("/")
+            url = (
+                base
+                if "chat/completions" in base
+                else f"{base}/chat/completions"
+            )
+            headers = {
+                "api-key": candidate.api_key,
+                "Authorization": f"Bearer {candidate.api_key}",
+                "content-type": "application/json",
+            }
+            body = {
+                "model": candidate.model,
+                "messages": _build_openai_messages(messages),
+                "temperature": temperature,
+                "stream": stream,
+            }
+            if max_tokens is not None:
+                body["max_tokens"] = max_tokens
             return url, headers, body
 
         url = _openai_endpoint(candidate.provider)
@@ -847,7 +965,7 @@ class LLMRouter:
         needs_vision, needs_audio = _detect_modalities(
             messages, requires_vision=requires_vision, requires_audio=requires_audio
         )
-        candidates = self._build_candidates(
+        candidates = self._select_candidates_with_privacy(
             profile,
             model_override=model_override,
             provider_override=provider_override,
@@ -977,7 +1095,7 @@ class LLMRouter:
         needs_vision, needs_audio = _detect_modalities(
             messages, requires_vision=requires_vision, requires_audio=requires_audio
         )
-        candidates = self._build_candidates(
+        candidates = self._select_candidates_with_privacy(
             profile,
             model_override=model_override,
             provider_override=provider_override,

@@ -49,6 +49,10 @@ _CONFIG_SECRET_ATTRS: tuple[str, ...] = (
     "aws_bearer_token_bedrock",
     "relay_secret",
     "ntfy_topic",
+    "local_trigger_secret",
+    "twilio_auth_token",
+    "callmebot_telegram_user",
+    "azure_foundry_api_key",
 )
 
 _NTFY_URL_RE = re.compile(
@@ -66,6 +70,9 @@ _API_HEADER_RE = re.compile(
 )
 _QUERY_SECRET_RE = re.compile(
     r"(?i)([?&](?:api_?key|key|token|secret|access_token)=)([^&\s\"'#]+)"
+)
+_CALLMEBOT_QUERY_RE = re.compile(
+    r"(?i)(callmebot\.com[^?\s]*\?[^\s\"']*[?&]?|(?:api\.callmebot\.com[^\s]*))((?:user|text)=)([^&\s\"'#]+)"
 )
 _KNOWN_TOKEN_PREFIX_RE = re.compile(
     r"\b(?:"
@@ -158,6 +165,12 @@ def redact_secrets(
     out = _BARE_BEARER_RE.sub(rf"\1{REDACTED}", out)
     out = _API_HEADER_RE.sub(rf"\1{REDACTED}", out)
     out = _QUERY_SECRET_RE.sub(rf"\1{REDACTED}", out)
+    if "callmebot.com" in out.lower():
+        out = re.sub(
+            r"(?i)([?&](?:user|text)=)([^&\s\"'#]+)",
+            rf"\1{REDACTED}",
+            out,
+        )
     out = _PEM_PRIVATE_KEY_RE.sub(REDACTED, out)
     out = _ENV_ASSIGN_SECRET_RE.sub(rf"\1{REDACTED}", out)
     out = _INLINE_CRED_RE.sub(rf"\1{REDACTED}", out)
@@ -322,6 +335,8 @@ def install_root_redaction_filter(
             logging.getLogger("uvicorn.error"),
             logging.getLogger("uvicorn.access"),
             logging.getLogger("fastapi"),
+            logging.getLogger("httpx"),
+            logging.getLogger("httpcore"),
         ]
         for target_logger in targets:
             if _INSTALLED_FILTER not in target_logger.filters:
