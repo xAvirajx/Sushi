@@ -71,8 +71,8 @@ _API_HEADER_RE = re.compile(
 _QUERY_SECRET_RE = re.compile(
     r"(?i)([?&](?:api_?key|key|token|secret|access_token)=)([^&\s\"'#]+)"
 )
-_CALLMEBOT_QUERY_RE = re.compile(
-    r"(?i)(callmebot\.com[^?\s]*\?[^\s\"']*[?&]?|(?:api\.callmebot\.com[^\s]*))((?:user|text)=)([^&\s\"'#]+)"
+CALLMEBOT_PARAM_RE = re.compile(
+    r"(?i)([?&](?:user|text)=)([^&\s\"'#]+)"
 )
 _KNOWN_TOKEN_PREFIX_RE = re.compile(
     r"\b(?:"
@@ -166,11 +166,7 @@ def redact_secrets(
     out = _API_HEADER_RE.sub(rf"\1{REDACTED}", out)
     out = _QUERY_SECRET_RE.sub(rf"\1{REDACTED}", out)
     if "callmebot.com" in out.lower():
-        out = re.sub(
-            r"(?i)([?&](?:user|text)=)([^&\s\"'#]+)",
-            rf"\1{REDACTED}",
-            out,
-        )
+        out = CALLMEBOT_PARAM_RE.sub(rf"\1{REDACTED}", out)
     out = _PEM_PRIVATE_KEY_RE.sub(REDACTED, out)
     out = _ENV_ASSIGN_SECRET_RE.sub(rf"\1{REDACTED}", out)
     out = _INLINE_CRED_RE.sub(rf"\1{REDACTED}", out)

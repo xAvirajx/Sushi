@@ -21,6 +21,7 @@ from sushi.channels.urgent_alerts import (
 )
 from sushi.core.config import SushiConfig
 from sushi.core.memory import MemoryStore
+from sushi.core.privacy_guard import PrivacyBlockedError
 from sushi.core.redaction import redact_secrets
 from sushi.core.router import ImagePart, LLMRouter
 from sushi.verification.checks import run_deterministic_checks
@@ -233,7 +234,7 @@ class VerificationPipeline:
                     before_image=outcome.before_image,
                     after_image=outcome.after_image,
                 )
-            except CriticUnavailableError as exc:
+            except (CriticUnavailableError, PrivacyBlockedError) as exc:
                 return (det, None, None, True, True, (str(exc),), "")
             if vis_verdict.action == "PASS":
                 return (det, None, vis_verdict, False, False, (), "")
@@ -251,7 +252,7 @@ class VerificationPipeline:
 
         try:
             critic_verdict = await self._critic.evaluate(attempt_spec, outcome.evidence)
-        except CriticUnavailableError as exc:
+        except (CriticUnavailableError, PrivacyBlockedError) as exc:
             return (det, None, None, True, True, (str(exc),), "")
 
         if critic_verdict.verdict == "pass":

@@ -9,6 +9,7 @@ import secrets
 from typing import Any, Literal
 
 from sushi.core.config import validate_model_allowed
+from sushi.core.privacy_guard import PrivacyBlockedError
 from sushi.core.router import (
     ChatMessage,
     ImagePart,
@@ -209,6 +210,15 @@ class CrossModelCritic:
                 exclude_providers=excluded_providers,
                 exclude_models=excluded_models,
             )
+        except PrivacyBlockedError as exc:
+            logger.warning(
+                "verification.critic_privacy_blocked task_id=%s cats=%s",
+                spec.task_id,
+                exc.categories,
+            )
+            raise CriticUnavailableError(
+                f"PrivacyRouterGuard blocked public critic verification for task '{spec.task_id}'."
+            ) from exc
         except RouterExhaustedError as exc:
             logger.warning(
                 "verification.critic_unavailable task_id=%s err=%s",
@@ -419,6 +429,15 @@ class VisualVlmCritic:
                 exclude_models=excluded_models,
                 requires_vision=True,
             )
+        except PrivacyBlockedError as exc:
+            logger.warning(
+                "verification.visual_critic_privacy_blocked task_id=%s cats=%s",
+                spec.task_id,
+                exc.categories,
+            )
+            raise CriticUnavailableError(
+                f"PrivacyRouterGuard blocked public visual critic for task '{spec.task_id}'."
+            ) from exc
         except RouterExhaustedError as exc:
             logger.warning(
                 "verification.visual_critic_unavailable task_id=%s err=%s",

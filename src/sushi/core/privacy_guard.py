@@ -2,27 +2,42 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import math
 import re
+import unicodedata
 from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
+from urllib.parse import unquote
 
-from sushi.core.redaction import REDACTED
+from sushi.core.redaction import (
+    _EXTRA_TOKEN_PREFIX_RE,
+    _URL_USERINFO_RE,
+    REDACTED,
+)
 
 if TYPE_CHECKING:
     from sushi.core.router import ChatMessage
 
+_ZERO_WIDTH_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060\ufeff]")
+_DYNAMIC_BLOCK_RE = re.compile(r"<dynamic_context>[\s\S]*?</dynamic_context>\s*", re.IGNORECASE)
 _PRIVATE_TAG_RE = re.compile(r"\[private\]", re.IGNORECASE)
-_GOOGLE_KEY_RE = re.compile(r"\bAIza[0-9A-Za-z_-]{8,}\b")
-_GROQ_KEY_RE = re.compile(r"\bgsk_[0-9A-Za-z_-]{8,}\b")
-_OPENAI_KEY_RE = re.compile(r"\bsk-(?:proj-|or-v1-)?[0-9A-Za-z_-]{16,}\b")
-_NVIDIA_KEY_RE = re.compile(r"\bnvapi-[0-9A-Za-z_-]{8,}\b")
+_GOOGLE_KEY_RE = re.compile(r"\bAIza\s*[0-9A-Za-z_-]{8,}\b")
+_GROQ_KEY_RE = re.compile(r"\bgsk_\s*[0-9A-Za-z_-]{8,}\b")
+_OPENAI_KEY_RE = re.compile(r"\bsk-(?:proj-|or-v1-)?\s*[0-9A-Za-z_-]{16,}\b")
+_NVIDIA_KEY_RE = re.compile(r"\bnvapi-\s*[0-9A-Za-z_-]{8,}\b")
 _AWS_KEY_RE = re.compile(r"\b(?:AKIA|ASIA|AROA|AIDA)[0-9A-Z]{16}\b")
 _GITHUB_KEY_RE = re.compile(
     r"\b(?:(?:ghp|gho|ghu|ghs|ghr)_[0-9A-Za-z]{16,}|github_pat_[0-9A-Za-z_]{20,})\b"
+)
+_JWT_RE = re.compile(r"\beyJ[0-9A-Za-z_-]{8,}\.[0-9A-Za-z_-]{8,}\.[0-9A-Za-z_-]{8,}\b")
+_ENV_KEY_RE = re.compile(
+    r"(?i)(?:(?<=^)|(?<=[\s,;]))"
+    r"([A-Za-z][A-Za-z0-9_]*(?:KEY|SECRET|TOKEN|PASS(?:WORD)?|PWD|AUTH|CREDENTIAL)[A-Za-z0-9_]*\s*=\s*['\"]?)"
+    r"([^\s'\",;#]{4,})"
 )
 _BEARER_RE = re.compile(r"(?i)(\bBearer\s+)([A-Za-z0-9._~+/=-]{8,})")
 _PEM_RE = re.compile(
@@ -32,14 +47,19 @@ _PEM_RE = re.compile(
 _PASSWORD_RE = re.compile(
     r"(?i)\b((?:password|passwd|pwd|passcode|pin)\s*(?:[:=]|is)\s*['\"]?)([^\s'\",;]{4,})"
 )
-_INDIAN_PAN_RE = re.compile(r"\b[A-Z]{5}[0-9]{4}[A-Z]\b")
+_INDIAN_PAN_RE = re.compile(r"\b[A-Z]{5}[0-9]{4}[A-Z]\b", re.IGNORECASE)
+_SPLIT_INDIAN_PAN_RE = re.compile(
+    r"\b(?:[A-Za-z][\s\u200b-\u200d-]*){5}(?:[0-9][\s\u200b-\u200d-]*){4}[A-Za-z]\b"
+)
 _INDIAN_AADHAAR_RE = re.compile(r"\b[2-9][0-9]{3}[\s-]?[0-9]{4}[\s-]?[0-9]{4}\b")
-_INDIAN_IFSC_RE = re.compile(r"\b[A-Z]{4}0[A-Z0-9]{6}\b")
+_INDIAN_IFSC_RE = re.compile(r"\b[A-Z]{4}0[A-Z0-9]{6}\b", re.IGNORECASE)
 _BANK_ACCOUNT_RE = re.compile(
     r"(?i)\b((?:bank\s+)?(?:account\s*(?:no\.?|number|#)|a/c|acct)\s*(?:[:=#-]|\bis\b)\s*)(\d{9,18})\b"
 )
 _CARD_CANDIDATE_RE = re.compile(r"(?<!\d)(?:\d[ -]?){13,19}(?!\d)")
 _OPAQUE_TOKEN_RE = re.compile(r"\b[A-Za-z0-9_+/=-]{24,}\b")
+_PCT_TOKEN_RE = re.compile(r"[^\s'\"<>]*%[0-9A-Fa-f]{2}[^\s'\"<>]*")
+_B64_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9+/=_-])[A-Za-z0-9+/_-]{12,}={0,2}(?![A-Za-z0-9+/=_-])")
 
 
 def _is_valid_luhn(digits: str) -> bool:
@@ -108,28 +128,43 @@ class PrivacyScanResult:
     explicit_private_tag: bool = False
 
 
+def _normalize_for_scan(text: str) -> str:
+    nfkc = unicodedata.normalize("NFKC", text)
+    return _ZERO_WIDTH_RE.sub("", nfkc)
+
+
+def _try_decode_base64_utf8(token: str) -> str | None:
+    if len(token) < 12 or token == REDACTED:
+        return None
+    pad = "=" * (-len(token) % 4)
+    raw = (token + pad).encode("ascii", errors="ignore")
+    for fn in (base64.b64decode, base64.urlsafe_b64decode):
+        try:
+            decoded_bytes = fn(raw)
+        except Exception:
+            continue
+        if len(decoded_bytes) < 6:
+            continue
+        try:
+            decoded = decoded_bytes.decode("utf-8")
+        except UnicodeDecodeError:
+            continue
+        if decoded and all(ch.isprintable() or ch in "\r\n\t" for ch in decoded):
+            return decoded
+    return None
+
+
 class PrivacyRouterGuard:
     """Sub-millisecond deterministic PII/secret classifier and redactor."""
 
-    def scan_text(self, text: Any) -> PrivacyScanResult:
-        """Scan `text` (or structured content parts) for secrets, PII, and `[private]` tags."""
-        if not text:
-            return PrivacyScanResult(
-                sensitive=False,
-                categories=(),
-                redacted_text="" if text is None else str(text),
-                explicit_private_tag=False,
-            )
-        if not isinstance(text, str):
-            text = json.dumps(text, ensure_ascii=False, default=str)
-
+    def _scan_plain(self, raw_text: str, *, include_opaque: bool = True) -> PrivacyScanResult:
         categories: list[str] = []
 
         def _add(cat: str) -> None:
             if cat not in categories:
                 categories.append(cat)
 
-        out = text
+        out = _normalize_for_scan(raw_text)
         explicit_private = False
         if _PRIVATE_TAG_RE.search(out):
             explicit_private = True
@@ -139,6 +174,10 @@ class PrivacyRouterGuard:
         if _PEM_RE.search(out):
             _add("private_key")
             out = _PEM_RE.sub(REDACTED, out)
+
+        if _URL_USERINFO_RE.search(out):
+            _add("dsn_credential")
+            out = _URL_USERINFO_RE.sub(rf"\1{REDACTED}\3", out)
 
         for pattern, cat in (
             (_GOOGLE_KEY_RE, "api_key_google"),
@@ -152,6 +191,13 @@ class PrivacyRouterGuard:
                 _add(cat)
                 out = pattern.sub(REDACTED, out)
 
+        if _JWT_RE.search(out):
+            _add("jwt_token")
+            out = _JWT_RE.sub(REDACTED, out)
+        elif _EXTRA_TOKEN_PREFIX_RE.search(out):
+            _add("api_token")
+            out = _EXTRA_TOKEN_PREFIX_RE.sub(REDACTED, out)
+
         if _BEARER_RE.search(out):
             _add("bearer_token")
             out = _BEARER_RE.sub(rf"\1{REDACTED}", out)
@@ -159,6 +205,10 @@ class PrivacyRouterGuard:
         if _PASSWORD_RE.search(out):
             _add("password")
             out = _PASSWORD_RE.sub(rf"\1{REDACTED}", out)
+
+        if _ENV_KEY_RE.search(out):
+            _add("env_secret")
+            out = _ENV_KEY_RE.sub(rf"\1{REDACTED}", out)
 
         def _replace_card(match: re.Match[str]) -> str:
             raw = match.group(0)
@@ -178,6 +228,15 @@ class PrivacyRouterGuard:
             _add("indian_pan")
             out = _INDIAN_PAN_RE.sub(REDACTED, out)
 
+        def _replace_split_pan(match: re.Match[str]) -> str:
+            collapsed = re.sub(r"[\s\u200b-\u200d-]+", "", match.group(0))
+            if _INDIAN_PAN_RE.fullmatch(collapsed):
+                _add("indian_pan")
+                return REDACTED
+            return match.group(0)
+
+        out = _SPLIT_INDIAN_PAN_RE.sub(_replace_split_pan, out)
+
         if _INDIAN_IFSC_RE.search(out):
             _add("indian_ifsc")
             out = _INDIAN_IFSC_RE.sub(REDACTED, out)
@@ -186,22 +245,95 @@ class PrivacyRouterGuard:
             _add("indian_aadhaar")
             out = _INDIAN_AADHAAR_RE.sub(REDACTED, out)
 
-        def _replace_opaque(match: re.Match[str]) -> str:
-            tok = match.group(0)
-            if tok == REDACTED:
-                return tok
-            if _is_high_entropy_secret(tok):
-                _add("high_entropy_secret")
-                return REDACTED
-            return tok
+        if include_opaque:
 
-        out = _OPAQUE_TOKEN_RE.sub(_replace_opaque, out)
+            def _replace_opaque(match: re.Match[str]) -> str:
+                tok = match.group(0)
+                if tok == REDACTED:
+                    return tok
+                if _is_high_entropy_secret(tok):
+                    _add("high_entropy_secret")
+                    return REDACTED
+                return tok
+
+            out = _OPAQUE_TOKEN_RE.sub(_replace_opaque, out)
 
         cleaned_redacted = " ".join(out.split()) if explicit_private else out
         return PrivacyScanResult(
             sensitive=bool(categories),
             categories=tuple(categories),
             redacted_text=cleaned_redacted,
+            explicit_private_tag=explicit_private,
+        )
+
+    def scan_text(self, text: Any) -> PrivacyScanResult:
+        """Scan `text` (or structured content parts) for secrets, PII, and `[private]` tags."""
+        if not text:
+            return PrivacyScanResult(
+                sensitive=False,
+                categories=(),
+                redacted_text="" if text is None else str(text),
+                explicit_private_tag=False,
+            )
+        if not isinstance(text, str):
+            text = json.dumps(text, ensure_ascii=False, default=str)
+
+        plain_res = self._scan_plain(text, include_opaque=False)
+        categories = list(plain_res.categories)
+        out = plain_res.redacted_text
+        explicit_private = plain_res.explicit_private_tag
+
+        def _merge(cats: Sequence[str]) -> None:
+            for c in cats:
+                if c not in categories:
+                    categories.append(c)
+
+        # URL percent-decoding scan: detect & redact encoded secrets before token entropy check
+        if "%" in out:
+
+            def _replace_pct(match: re.Match[str]) -> str:
+                tok = match.group(0)
+                decoded = unquote(tok)
+                if decoded == tok:
+                    return tok
+                sub = self._scan_plain(decoded, include_opaque=True)
+                if sub.sensitive:
+                    _merge(sub.categories)
+                    return REDACTED
+                return tok
+
+            out = _PCT_TOKEN_RE.sub(_replace_pct, out)
+
+        # Base64-decoding scan: unwrap encoded credentials/PII before high-entropy replacement
+        def _replace_b64(match: re.Match[str]) -> str:
+            tok = match.group(0)
+            decoded = _try_decode_base64_utf8(tok)
+            if decoded is None:
+                return tok
+            sub = self._scan_plain(decoded, include_opaque=False)
+            if sub.sensitive:
+                _merge(sub.categories)
+                return REDACTED
+            return tok
+
+        out = _B64_TOKEN_RE.sub(_replace_b64, out)
+
+        # Final high-entropy opaque token check on remaining tokens
+        def _replace_opaque_final(match: re.Match[str]) -> str:
+            tok = match.group(0)
+            if tok == REDACTED:
+                return tok
+            if _is_high_entropy_secret(tok):
+                _merge(("high_entropy_secret",))
+                return REDACTED
+            return tok
+
+        out = _OPAQUE_TOKEN_RE.sub(_replace_opaque_final, out)
+
+        return PrivacyScanResult(
+            sensitive=bool(categories),
+            categories=tuple(categories),
+            redacted_text=out,
             explicit_private_tag=explicit_private,
         )
 
@@ -219,9 +351,11 @@ class PrivacyRouterGuard:
                 if cat not in all_cats:
                     all_cats.append(cat)
             if msg.role == "user":
-                redacted_parts.append(res.redacted_text)
+                user_only = _DYNAMIC_BLOCK_RE.sub("", res.redacted_text).strip()
+                if user_only:
+                    redacted_parts.append(user_only)
 
-        preview = "\n".join(part for part in redacted_parts if part)
+        preview = "\n".join(redacted_parts)
         return PrivacyScanResult(
             sensitive=bool(all_cats),
             categories=tuple(all_cats),

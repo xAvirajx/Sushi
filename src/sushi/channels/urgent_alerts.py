@@ -11,6 +11,7 @@ import inspect
 import logging
 import re
 import uuid
+from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -21,8 +22,14 @@ from xml.sax.saxutils import quoteattr as xml_quoteattr
 
 import httpx
 
-from sushi.core.config import SushiConfig
-from sushi.core.redaction import REDACTED, install_root_redaction_filter, redact_secrets
+from sushi.core.config import SushiConfig, is_indian_sender_number
+from sushi.core.privacy_guard import PrivacyRouterGuard
+from sushi.core.redaction import (
+    CALLMEBOT_PARAM_RE,
+    REDACTED,
+    install_root_redaction_filter,
+    redact_secrets,
+)
 
 if TYPE_CHECKING:
     from sushi.core.memory import MemoryStore
@@ -31,8 +38,9 @@ logger = logging.getLogger(__name__)
 
 CALLMEBOT_ENDPOINT = "https://api.callmebot.com/start.php"
 CALLMEBOT_MAX_CHARS = 256
+_MAX_ACKED_CACHE = 2048
 _URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
-_CALLMEBOT_QUERY_RE = re.compile(r"([?&](?:user|text)=)([^&\s\"'#]+)", re.IGNORECASE)
+_PRIVACY_GUARD = PrivacyRouterGuard()
 
 
 class AlertDeliveryError(RuntimeError):
@@ -90,18 +98,32 @@ class CallChannelProtocol(Protocol):
         ...
 
 
+def _scrub_short_tg_handle(text: str, config: SushiConfig) -> str:
+    tg_user = config.callmebot_telegram_user.strip()
+    if tg_user and 3 <= len(tg_user) < 8:
+        return re.sub(rf"(?<!\w){re.escape(tg_user)}(?!\w)", REDACTED, text)
+    return text
+
+
 def _scrub_callmebot_url(text: str, *, config: SushiConfig) -> str:
-    scrubbed = _CALLMEBOT_QUERY_RE.sub(rf"\1{REDACTED}", text)
-    return redact_secrets(scrubbed, config=config)
+    scrubbed = CALLMEBOT_PARAM_RE.sub(rf"\1{REDACTED}", text)
+    scrubbed = redact_secrets(
+        scrubbed,
+        extra_secrets=(config.callmebot_telegram_user,) if config.callmebot_telegram_user else (),
+        config=config,
+    )
+    return _scrub_short_tg_handle(scrubbed, config)
 
 
 def sanitize_callmebot_message(message: str, *, config: SushiConfig) -> str:
-    """Redact secrets/URLs, normalize whitespace, and enforce `<= 256` char CallMeBot cap."""
+    """Redact secrets, PII, handles, and URLs, and enforce `<= 256` char CallMeBot cap."""
     redacted = redact_secrets(
         message,
         extra_secrets=(config.callmebot_telegram_user,) if config.callmebot_telegram_user else (),
         config=config,
     )
+    redacted = _scrub_short_tg_handle(redacted, config)
+    redacted = _PRIVACY_GUARD.scan_text(redacted).redacted_text
     no_urls = _URL_RE.sub("[URL]", redacted)
     normalized = " ".join(no_urls.split()).strip()
     if not normalized:
@@ -256,7 +278,13 @@ class UrgentCallCascade:
         self._now = now_fn or (lambda: datetime.now(UTC))
         self._sleep = sleep_fn or asyncio.sleep
         self._escalation_tasks: dict[str, asyncio.Task[None]] = {}
-        self._acked_alerts: set[str] = set()
+        self._acked_alerts: OrderedDict[str, None] = OrderedDict()
+
+    def _mark_acked_cache(self, alert_id: str) -> None:
+        self._acked_alerts[alert_id] = None
+        self._acked_alerts.move_to_end(alert_id)
+        while len(self._acked_alerts) > _MAX_ACKED_CACHE:
+            self._acked_alerts.popitem(last=False)
 
     @property
     def twilio_configured(self) -> bool:
@@ -385,7 +413,7 @@ class UrgentCallCascade:
     def _validate_twilio_numbers(self) -> tuple[str, str]:
         from_num = self._config.twilio_from_number.strip()
         to_num = self._config.twilio_to_number.strip()
-        if from_num.startswith("+91"):
+        if is_indian_sender_number(from_num):
             raise ValueError(
                 "TWILIO_FROM_NUMBER cannot start with +91 (Twilio India sender block; "
                 "use an international e.g. US +1 caller ID)."
@@ -557,16 +585,27 @@ class UrgentCallCascade:
         scheduled = False
         if escalate and self.twilio_configured and not self._is_acknowledged(aid):
             # Validate +91 fail-closed before scheduling background escalation
-            self._validate_twilio_numbers()
-            prev = self._escalation_tasks.pop(aid, None)
-            if prev is not None and not prev.done():
-                prev.cancel()
-            task = asyncio.create_task(
-                self._escalation_worker(alert_id=aid, title=title, message=message),
-                name=f"urgent-escalation-{aid[:8]}",
-            )
-            self._escalation_tasks[aid] = task
-            scheduled = True
+            try:
+                self._validate_twilio_numbers()
+            except ValueError as exc:
+                safe_err = redact_secrets(str(exc), config=self._config)
+                logger.warning(
+                    "urgent_cascade.twilio_invalid_config alert_id=%s err=%s",
+                    aid,
+                    safe_err,
+                )
+                self._record(alert_id=aid, tier="twilio", status="failed")
+                await self._emit_status(aid, "twilio", "failed")
+            else:
+                prev = self._escalation_tasks.pop(aid, None)
+                if prev is not None and not prev.done():
+                    prev.cancel()
+                task = asyncio.create_task(
+                    self._escalation_worker(alert_id=aid, title=title, message=message),
+                    name=f"urgent-escalation-{aid[:8]}",
+                )
+                self._escalation_tasks[aid] = task
+                scheduled = True
 
         return UrgentCascadeResult(
             alert_id=aid,
@@ -577,7 +616,7 @@ class UrgentCallCascade:
 
     async def acknowledge(self, alert_id: str, *, tier: str = "pwa") -> bool:
         """Acknowledge `alert_id`, cancelling any pending 60s Tier 2 Twilio escalation."""
-        self._acked_alerts.add(alert_id)
+        self._mark_acked_cache(alert_id)
         task = self._escalation_tasks.pop(alert_id, None)
         cancelled = False
         if task is not None and not task.done():

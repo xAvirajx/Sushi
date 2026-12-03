@@ -128,6 +128,16 @@ def _parse_float(raw: str, *, field_name: str) -> float:
     return val
 
 
+def is_indian_sender_number(raw: str) -> bool:
+    """Return True if `raw` normalizes to a Twilio India (+91 / 0091 / 91...) caller ID."""
+    digits = re.sub(r"[\s().-]", "", raw.strip())
+    if not digits:
+        return False
+    if digits.startswith("+91") or digits.startswith("0091"):
+        return True
+    return digits.startswith("91") and len(digits) == 12 and digits.isdigit()
+
+
 @dataclass(frozen=True, slots=True)
 class SushiConfig:
     """Immutable, validated runtime configuration for Project Sushi."""
@@ -422,7 +432,7 @@ class SushiConfig:
             raise ConfigError("SUSHI_TWILIO_MAX_PER_HOUR must be >= 1.")
         if self.twilio_max_per_day < 1:
             raise ConfigError("SUSHI_TWILIO_MAX_PER_DAY must be >= 1.")
-        if self.twilio_from_number.strip().startswith("+91"):
+        if is_indian_sender_number(self.twilio_from_number):
             raise ConfigError(
                 "TWILIO_FROM_NUMBER cannot start with +91 (Twilio India sender block; "
                 "use a US +1 caller ID or leave empty to disable Tier 2)."
