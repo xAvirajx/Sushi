@@ -196,8 +196,8 @@ def test_pwa_static_shell_v3_zero_cdn_csp_and_red_card_contracts(tmp_path: Path)
             app_js = client.get("/static/app.js").text
             sw_js = client.get("/sw.js").text
 
-        # Service worker v4 (Phase 6 Escalation Card cache bump) & dynamic bypass
-        assert "sushi-pwa-shell-v4" in sw_js
+        # Service worker v5 (Phase 7 Privacy/Skill Card cache bump) & dynamic bypass
+        assert "sushi-pwa-shell-v5" in sw_js
         assert '"/api/"' in sw_js and '"/ws"' in sw_js
 
         # Zero external CDN bloat & zero inline script/style CSP violations

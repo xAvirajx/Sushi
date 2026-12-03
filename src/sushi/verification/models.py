@@ -73,6 +73,8 @@ class VerificationSpec:
     initial_tier_level: int = 1
     enable_tier_shift: bool = False
     visual_critic: bool = False
+    tool_calls: tuple[str, ...] = ()
+    repetition_count: int = 1
 
     def __post_init__(self) -> None:
         normalized_tier = SafetyTier.normalize(str(self.safety_tier))

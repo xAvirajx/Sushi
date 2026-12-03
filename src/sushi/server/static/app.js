@@ -591,6 +591,75 @@ async function sendApproval(requestId, decision) {
   }
 }
 
+function renderPrivacyBlockedCard(ev) {
+  if (!ev || !approvalsTray) {
+    return;
+  }
+  const cardId = `privacy-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`;
+  const card = document.createElement("article");
+  card.className = "privacy-card";
+  card.id = cardId;
+
+  const header = document.createElement("div");
+  header.className = "approval-header";
+  const badge = document.createElement("span");
+  badge.className = "privacy-badge";
+  badge.textContent = "PRIVACY GUARD BLOCKED";
+  const cats = document.createElement("span");
+  cats.className = "approval-action";
+  cats.textContent = Array.isArray(ev.categories) ? ev.categories.join(", ") : "sensitive";
+  header.append(badge, cats);
+
+  const summary = document.createElement("p");
+  summary.className = "approval-summary";
+  summary.textContent =
+    "Blocked sensitive data from public free-tier LLMs. Review redacted preview and retry safely:";
+
+  const previewPre = document.createElement("pre");
+  previewPre.className = "approval-details-pre";
+  previewPre.textContent = String(ev.redacted_preview || "");
+
+  const actions = document.createElement("div");
+  actions.className = "approval-actions";
+
+  const retryBtn = document.createElement("button");
+  retryBtn.type = "button";
+  retryBtn.className = "btn-approve";
+  retryBtn.textContent = "Retry Redacted";
+  retryBtn.addEventListener("click", () => {
+    const redactedText = String(ev.redacted_preview || "").trim();
+    card.remove();
+    if (!redactedText) {
+      appendMessage("error", "Nothing left after redaction.", "Privacy");
+      return;
+    }
+    if (ws && ws.readyState === WebSocket.OPEN && laptopOnline) {
+      appendMessage("user", redactedText);
+      ws.send(
+        JSON.stringify({
+          type: "user_message",
+          session_id: "default",
+          text: redactedText,
+          profile: profileSelect.value,
+        })
+      );
+    } else {
+      sendViaSseFallback(redactedText, profileSelect.value);
+    }
+  });
+
+  const cancelBtn = document.createElement("button");
+  cancelBtn.type = "button";
+  cancelBtn.className = "btn-deny";
+  cancelBtn.textContent = "Cancel";
+  cancelBtn.addEventListener("click", () => card.remove());
+
+  actions.append(retryBtn, cancelBtn);
+  card.append(header, summary, previewPre, actions);
+  approvalsTray.appendChild(card);
+  approvalsTray.focus();
+}
+
 function connectWebSocket() {
   if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
     return;
@@ -689,6 +758,20 @@ function connectWebSocket() {
         "assistant",
         `Desktop control state: ${data.state} (${data.reason || "user"})`,
         "Control"
+      );
+    } else if (data.type === "privacy_blocked") {
+      renderPrivacyBlockedCard(data);
+    } else if (data.type === "skill_draft_proposed") {
+      appendMessage(
+        "assistant",
+        `Learned skill draft '${data.skill_name}' passed security scan and awaits Red approval.`,
+        "SkillDistiller"
+      );
+    } else if (data.type === "urgent_call_status") {
+      appendMessage(
+        "assistant",
+        `Urgent alert (${data.tier}): ${data.status} [${data.alert_id}]`,
+        "Alerts"
       );
     } else if (data.type === "error") {
       if (data.details && data.details.message_id) {
@@ -814,6 +897,8 @@ async function sendViaSseFallback(text, profile) {
           Boolean(parsed.queued)
         );
       }
+    } else if (eventName === "privacy_blocked") {
+      renderPrivacyBlockedCard(parsed);
     } else if (eventName === "error") {
       appendMessage("error", parsed.message || "Sleep relay error", "Relay");
     }

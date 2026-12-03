@@ -278,7 +278,7 @@ def test_pwa_escalation_http_auth_csrf_ws_flow_and_static_assets(tmp_path: Path)
             sw_js = (STATIC_DIR / "sw.js").read_text(encoding="utf-8")
 
             assert "<script>" not in index_html.lower()
-            assert "sushi-pwa-shell-v4" in sw_js
+            assert "sushi-pwa-shell-v5" in sw_js
             assert "verification_escalated" in app_js
             assert "escalation_response" in app_js
             assert "/api/verifications/" in app_js

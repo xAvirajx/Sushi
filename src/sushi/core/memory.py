@@ -30,6 +30,8 @@ DEFAULT_APPROVAL_TTL_SECONDS = 600
 MAX_TRACE_ENTRY_CHARS = 600
 MAX_KNOWLEDGE_NOTE_CHARS = 800
 MAX_KNOWLEDGE_NOTES = 500
+MAX_MEMORY_MD_CHARS = 2_200
+MAX_USER_MD_CHARS = 1_375
 DEFAULT_WAL_CHECKPOINT_THRESHOLD_BYTES = 4 * 1024 * 1024  # 4 MB
 DEFAULT_WAL_CHECKPOINT_WRITE_INTERVAL = 250
 
@@ -51,6 +53,7 @@ DEFAULT_STATIC_TOOL_DECLARATIONS: tuple[str, ...] = (
 _ALLOWED_TIER3_TARGETS: dict[str, str] = {
     "SOUL.md": "config",
     "USER.md": "data",
+    "MEMORY.md": "data",
     "lessons.md": "root",
 }
 
@@ -262,6 +265,49 @@ class UrgentCallRecord:
     tier: str
     status: str
     provider_sid: str | None
+    created_at: str
+
+
+@dataclass(frozen=True, slots=True)
+class ObservationIndexRow:
+    """Layer 1 compact memory observation index row (no `full_text` payload)."""
+
+    obs_id: int
+    session_id: str
+    kind: str
+    title: str
+    snippet: str
+    token_est: int
+    created_at: str
+
+
+@dataclass(frozen=True, slots=True)
+class ObservationRecord:
+    """Layer 3 full memory observation payload fetched strictly for selected IDs."""
+
+    obs_id: int
+    session_id: str
+    kind: str
+    title: str
+    summary: str
+    full_text: str
+    token_est: int
+    created_at: str
+
+
+@dataclass(frozen=True, slots=True)
+class SkillDraftRecord:
+    """Persisted approval-gated distilled SKILL.md draft row."""
+
+    draft_id: str
+    skill_name: str
+    skill_path: str
+    description: str
+    content_md: str
+    scan_passed: bool
+    scan_findings: tuple[dict[str, Any], ...]
+    approval_request_id: str | None
+    status: str
     created_at: str
 
 
@@ -584,6 +630,68 @@ class MemoryStore:
 
         CREATE INDEX IF NOT EXISTS idx_urgent_call_log_alert
             ON urgent_call_log(alert_id);
+
+        CREATE TABLE IF NOT EXISTS skill_drafts (
+            draft_id TEXT PRIMARY KEY,
+            skill_name TEXT NOT NULL,
+            skill_path TEXT NOT NULL,
+            description TEXT NOT NULL,
+            content_md TEXT NOT NULL,
+            scan_passed INTEGER NOT NULL,
+            scan_findings_json TEXT NOT NULL,
+            approval_request_id TEXT,
+            status TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_skill_drafts_status_created
+            ON skill_drafts(status, created_at);
+
+        CREATE TABLE IF NOT EXISTS memory_observations (
+            obs_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            session_id TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            title TEXT NOT NULL,
+            summary TEXT NOT NULL,
+            full_text TEXT NOT NULL,
+            token_est INTEGER NOT NULL,
+            created_at TEXT NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_memory_observations_created
+            ON memory_observations(created_at);
+
+        CREATE VIRTUAL TABLE IF NOT EXISTS memory_observations_fts USING fts5(
+            title,
+            summary,
+            full_text,
+            content='memory_observations',
+            content_rowid='obs_id'
+        );
+
+        CREATE TRIGGER IF NOT EXISTS memory_observations_ai AFTER INSERT ON memory_observations
+        BEGIN
+            INSERT INTO memory_observations_fts(rowid, title, summary, full_text)
+            VALUES (new.obs_id, new.title, new.summary, new.full_text);
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS memory_observations_ad AFTER DELETE ON memory_observations
+        BEGIN
+            INSERT INTO memory_observations_fts(
+                memory_observations_fts, rowid, title, summary, full_text
+            )
+            VALUES ('delete', old.obs_id, old.title, old.summary, old.full_text);
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS memory_observations_au AFTER UPDATE ON memory_observations
+        BEGIN
+            INSERT INTO memory_observations_fts(
+                memory_observations_fts, rowid, title, summary, full_text
+            )
+            VALUES ('delete', old.obs_id, old.title, old.summary, old.full_text);
+            INSERT INTO memory_observations_fts(rowid, title, summary, full_text)
+            VALUES (new.obs_id, new.title, new.summary, new.full_text);
+        END;
         """
         with self._lock:
             self._conn.executescript(schema)
@@ -841,18 +949,26 @@ class MemoryStore:
             row = self._conn.execute("SELECT COUNT(*) FROM knowledge_notes").fetchone()
             return int(row[0]) if row is not None else 0
 
+    def read_curated_memory(self) -> tuple[str, str]:
+        """Return `(memory_md, user_md)` strictly capped to `2,200` and `1,375` chars."""
+        mem_path = self._data_dir / "MEMORY.md"
+        user_path = self._data_dir / "USER.md"
+        mem = mem_path.read_text(encoding="utf-8").strip() if mem_path.is_file() else ""
+        user = user_path.read_text(encoding="utf-8").strip() if user_path.is_file() else ""
+        return mem[:MAX_MEMORY_MD_CHARS], user[:MAX_USER_MD_CHARS]
+
     def _read_tier3_text(self) -> tuple[str, str]:
         soul_path = self._config_dir / "SOUL.md"
-        user_path = self._data_dir / "USER.md"
-        soul = soul_path.read_text(encoding="utf-8") if soul_path.is_file() else ""
-        user = user_path.read_text(encoding="utf-8") if user_path.is_file() else ""
-        return soul.strip(), user.strip()
+        soul = soul_path.read_text(encoding="utf-8").strip() if soul_path.is_file() else ""
+        _, user = self.read_curated_memory()
+        return soul, user
 
     def _assemble_static_prefix(
         self,
         soul: str,
         *,
         tool_declarations: Sequence[str] | None = None,
+        curated_memory_md: str = "",
     ) -> str:
         decls = (
             DEFAULT_STATIC_TOOL_DECLARATIONS
@@ -862,6 +978,8 @@ class MemoryStore:
         sections: list[str] = []
         if soul:
             sections.append(soul)
+        if curated_memory_md:
+            sections.append(curated_memory_md[:MAX_MEMORY_MD_CHARS])
         sections.append(CORE_INVARIANTS)
         if decls:
             sections.append("## Tool Declarations\n" + "\n".join(f"- {item}" for item in decls))
@@ -872,9 +990,14 @@ class MemoryStore:
         *,
         tool_declarations: Sequence[str] | None = None,
     ) -> str:
-        """Build the byte-identical static prompt prefix (SOUL + invariants + static tools)."""
+        """Build the byte-identical static prompt prefix (SOUL + MEMORY + invariants + tools)."""
         soul, _ = self._read_tier3_text()
-        return self._assemble_static_prefix(soul, tool_declarations=tool_declarations)
+        memory_md, _ = self.read_curated_memory()
+        return self._assemble_static_prefix(
+            soul,
+            tool_declarations=tool_declarations,
+            curated_memory_md=memory_md,
+        )
 
     def _build_dynamic_context(
         self,
@@ -926,6 +1049,7 @@ class MemoryStore:
     ) -> list[ChatMessage]:
         """Assemble byte-identical static prefix + Tier-1 turns + trailing dynamic context."""
         soul, user_md = self._read_tier3_text()
+        memory_md, _ = self.read_curated_memory()
         recalled = self.recall(
             query, limit=recall_limit, exclude_session_id=session_id
         )
@@ -933,7 +1057,11 @@ class MemoryStore:
             recalled = self.recall(query, limit=recall_limit)
         knowledge_hits = self.recall_knowledge(query, limit=recall_limit)
 
-        static_prefix = self._assemble_static_prefix(soul, tool_declarations=tool_declarations)
+        static_prefix = self._assemble_static_prefix(
+            soul,
+            tool_declarations=tool_declarations,
+            curated_memory_md=memory_md,
+        )
         static_budget = max(0, min(len(static_prefix), max(max_chars // 2, max_chars - 4000)))
         if len(static_prefix) > static_budget:
             static_prefix = static_prefix[:static_budget]
@@ -1132,10 +1260,18 @@ class MemoryStore:
         target_file: str,
         new_content: str,
         summary: str,
-        ttl_seconds: int = DEFAULT_APPROVAL_TTL_SECONDS,
+        ttl_seconds: float | int = DEFAULT_APPROVAL_TTL_SECONDS,
     ) -> ApprovalRecord:
         """Gate an agent-proposed Tier-3 Markdown mutation behind Red approval."""
         resolved_path = self._resolve_tier3_path(target_file)
+        if target_file == "MEMORY.md" and len(new_content) > MAX_MEMORY_MD_CHARS:
+            raise ApprovalError(
+                f"MEMORY.md exceeds {MAX_MEMORY_MD_CHARS} char cap ({len(new_content)} chars)."
+            )
+        if target_file == "USER.md" and len(new_content) > MAX_USER_MD_CHARS:
+            raise ApprovalError(
+                f"USER.md exceeds {MAX_USER_MD_CHARS} char cap ({len(new_content)} chars)."
+            )
         return self.create_pending_approval(
             session_id=session_id,
             tier="red",
@@ -1946,3 +2082,288 @@ class MemoryStore:
             )
             for row in rows
         ]
+
+    def add_observation(
+        self,
+        *,
+        session_id: str,
+        kind: str,
+        title: str,
+        summary: str,
+        full_text: str,
+    ) -> ObservationRecord:
+        """Persist a 3-layer progressive observation in `memory_observations` + FTS5."""
+        clean_title = redact_secrets(title.strip(), extra_secrets=self._secrets)[:180]
+        clean_summary = redact_secrets(summary.strip(), extra_secrets=self._secrets)[:320]
+        clean_full = redact_secrets(full_text, extra_secrets=self._secrets)
+        if not clean_title:
+            raise MemoryErrorBase("Observation title cannot be empty.")
+        token_est = max(1, len(clean_full) // 4)
+        now_iso = _format_iso(self._now())
+        with self._lock:
+            cur = self._conn.execute(
+                """
+                INSERT INTO memory_observations(
+                    session_id, kind, title, summary, full_text, token_est, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (session_id, kind, clean_title, clean_summary, clean_full, token_est, now_iso),
+            )
+            obs_id = int(cur.lastrowid or 0)
+            self._commit_unlocked()
+        return ObservationRecord(
+            obs_id=obs_id,
+            session_id=session_id,
+            kind=kind,
+            title=clean_title,
+            summary=clean_summary,
+            full_text=clean_full,
+            token_est=token_est,
+            created_at=now_iso,
+        )
+
+    def _row_to_observation_index(self, row: sqlite3.Row) -> ObservationIndexRow:
+        raw_summary = str(row["summary"] or "").strip()
+        snippet = raw_summary if len(raw_summary) <= 160 else raw_summary[:157] + "..."
+        return ObservationIndexRow(
+            obs_id=int(row["obs_id"]),
+            session_id=str(row["session_id"]),
+            kind=str(row["kind"]),
+            title=str(row["title"]),
+            snippet=snippet,
+            token_est=int(row["token_est"]),
+            created_at=str(row["created_at"]),
+        )
+
+    def search(
+        self,
+        query: str,
+        *,
+        limit: int = 10,
+        kind: str | None = None,
+    ) -> list[ObservationIndexRow]:
+        """Layer 1 progressive recall: return compact FTS5 observation index rows."""
+        fts_query = _sanitize_fts_query(query)
+        if not fts_query or limit <= 0:
+            return []
+        sql = """
+            SELECT m.obs_id, m.session_id, m.kind, m.title, m.summary, m.token_est, m.created_at
+            FROM memory_observations_fts f
+            JOIN memory_observations m ON m.obs_id = f.rowid
+            WHERE memory_observations_fts MATCH ?
+        """
+        params: list[Any] = [fts_query]
+        if kind is not None:
+            sql += " AND m.kind = ?"
+            params.append(kind)
+        sql += " ORDER BY bm25(memory_observations_fts) ASC, m.obs_id DESC LIMIT ?"
+        params.append(limit)
+        with self._lock:
+            rows = self._conn.execute(sql, params).fetchall()
+        return [self._row_to_observation_index(row) for row in rows]
+
+    def timeline(
+        self,
+        anchor_id: int,
+        *,
+        before: int = 3,
+        after: int = 3,
+    ) -> list[ObservationIndexRow]:
+        """Layer 2 progressive recall: chronological index window around `anchor_id`."""
+        before_n = max(0, int(before))
+        after_n = max(0, int(after))
+        with self._lock:
+            anchor = self._conn.execute(
+                """
+                SELECT obs_id, session_id, kind, title, summary, token_est, created_at
+                FROM memory_observations WHERE obs_id = ?
+                """,
+                (anchor_id,),
+            ).fetchone()
+            if anchor is None:
+                return []
+            prev_rows = self._conn.execute(
+                """
+                SELECT obs_id, session_id, kind, title, summary, token_est, created_at
+                FROM memory_observations
+                WHERE obs_id < ?
+                ORDER BY obs_id DESC
+                LIMIT ?
+                """,
+                (anchor_id, before_n),
+            ).fetchall()
+            next_rows = self._conn.execute(
+                """
+                SELECT obs_id, session_id, kind, title, summary, token_est, created_at
+                FROM memory_observations
+                WHERE obs_id > ?
+                ORDER BY obs_id ASC
+                LIMIT ?
+                """,
+                (anchor_id, after_n),
+            ).fetchall()
+        ordered = list(reversed(prev_rows)) + [anchor] + list(next_rows)
+        return [self._row_to_observation_index(row) for row in ordered]
+
+    def get_observations(self, ids: Sequence[int]) -> list[ObservationRecord]:
+        """Layer 3 progressive recall: fetch full payloads only for selected `ids`."""
+        clean_ids = [int(i) for i in ids]
+        if not clean_ids:
+            return []
+        placeholders = ", ".join("?" for _ in clean_ids)
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT * FROM memory_observations WHERE obs_id IN ({placeholders})",
+                clean_ids,
+            ).fetchall()
+        by_id = {
+            int(row["obs_id"]): ObservationRecord(
+                obs_id=int(row["obs_id"]),
+                session_id=str(row["session_id"]),
+                kind=str(row["kind"]),
+                title=str(row["title"]),
+                summary=str(row["summary"]),
+                full_text=str(row["full_text"]),
+                token_est=int(row["token_est"]),
+                created_at=str(row["created_at"]),
+            )
+            for row in rows
+        }
+        return [by_id[i] for i in clean_ids if i in by_id]
+
+    def list_recent_observations(self, *, limit: int = 50) -> list[ObservationIndexRow]:
+        """Return recent observation index rows newest-first."""
+        if limit <= 0:
+            return []
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT obs_id, session_id, kind, title, summary, token_est, created_at
+                FROM memory_observations
+                ORDER BY obs_id DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+        return [self._row_to_observation_index(row) for row in rows]
+
+    def _row_to_skill_draft(self, row: sqlite3.Row) -> SkillDraftRecord:
+        raw_findings = json.loads(str(row["scan_findings_json"]))
+        findings = (
+            tuple(dict(item) for item in raw_findings if isinstance(item, dict))
+            if isinstance(raw_findings, list)
+            else ()
+        )
+        return SkillDraftRecord(
+            draft_id=str(row["draft_id"]),
+            skill_name=str(row["skill_name"]),
+            skill_path=str(row["skill_path"]),
+            description=str(row["description"]),
+            content_md=str(row["content_md"]),
+            scan_passed=bool(row["scan_passed"]),
+            scan_findings=findings,
+            approval_request_id=(
+                str(row["approval_request_id"]) if row["approval_request_id"] else None
+            ),
+            status=str(row["status"]),
+            created_at=str(row["created_at"]),
+        )
+
+    def save_skill_draft(
+        self,
+        *,
+        draft_id: str | None = None,
+        skill_name: str,
+        skill_path: str,
+        description: str,
+        content_md: str,
+        scan_passed: bool,
+        scan_findings: Sequence[Mapping[str, Any]] = (),
+        approval_request_id: str | None = None,
+        status: str = "pending",
+    ) -> SkillDraftRecord:
+        """Persist a distilled skill draft into `skill_drafts`."""
+        did = draft_id or str(uuid.uuid4())
+        now_iso = _format_iso(self._now())
+        safe_content = redact_secrets(content_md, extra_secrets=self._secrets)
+        findings_list = [dict(f) for f in scan_findings]
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO skill_drafts(
+                    draft_id, skill_name, skill_path, description, content_md,
+                    scan_passed, scan_findings_json, approval_request_id, status, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    did,
+                    skill_name,
+                    skill_path,
+                    description,
+                    safe_content,
+                    1 if scan_passed else 0,
+                    json.dumps(findings_list),
+                    approval_request_id,
+                    status,
+                    now_iso,
+                ),
+            )
+            self._commit_unlocked()
+            row = self._conn.execute(
+                "SELECT * FROM skill_drafts WHERE draft_id = ?", (did,)
+            ).fetchone()
+            assert row is not None
+            return self._row_to_skill_draft(row)
+
+    def get_skill_draft(self, draft_id: str) -> SkillDraftRecord | None:
+        """Return a persisted `skill_drafts` record or None."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM skill_drafts WHERE draft_id = ?", (draft_id,)
+            ).fetchone()
+        return self._row_to_skill_draft(row) if row is not None else None
+
+    def list_skill_drafts(self, *, status: str | None = None) -> list[SkillDraftRecord]:
+        """List skill drafts ordered newest-first."""
+        with self._lock:
+            if status is None:
+                rows = self._conn.execute(
+                    "SELECT * FROM skill_drafts ORDER BY created_at DESC"
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT * FROM skill_drafts WHERE status = ? ORDER BY created_at DESC",
+                    (status,),
+                ).fetchall()
+        return [self._row_to_skill_draft(row) for row in rows]
+
+    def update_skill_draft_status(
+        self,
+        draft_id: str,
+        *,
+        status: str,
+        approval_request_id: str | None = None,
+    ) -> SkillDraftRecord | None:
+        """Update `skill_drafts.status` (and optionally `approval_request_id`)."""
+        with self._lock:
+            if approval_request_id is not None:
+                self._conn.execute(
+                    """
+                    UPDATE skill_drafts
+                    SET status = ?, approval_request_id = ?
+                    WHERE draft_id = ?
+                    """,
+                    (status, approval_request_id, draft_id),
+                )
+            else:
+                self._conn.execute(
+                    "UPDATE skill_drafts SET status = ? WHERE draft_id = ?",
+                    (status, draft_id),
+                )
+            self._commit_unlocked()
+            row = self._conn.execute(
+                "SELECT * FROM skill_drafts WHERE draft_id = ?", (draft_id,)
+            ).fetchone()
+        return self._row_to_skill_draft(row) if row is not None else None

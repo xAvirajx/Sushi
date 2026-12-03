@@ -72,7 +72,7 @@ from sushi.core.config import (
     validate_model_allowed,
 )
 from sushi.core.memory import ApprovalError, ApprovalRecord, MemoryStore
-from sushi.core.privacy_guard import PrivacyBlockedError
+from sushi.core.privacy_guard import PrivacyBlockedError, PrivacyRouterGuard
 from sushi.core.redaction import (
     collect_configured_secrets,
     install_root_redaction_filter,
@@ -85,6 +85,8 @@ from sushi.core.router import (
     RouterExhaustedError,
     TaskProfile,
 )
+from sushi.learning.skill_distiller import SkillDistiller
+from sushi.learning.skill_loader import RuntimeSkillLoader
 from sushi.mcp.hub import McpHub
 from sushi.relay.client import RelayClient
 from sushi.relay.middleware import OriginAuthMiddleware, _is_direct_true_loopback
@@ -421,12 +423,21 @@ def create_app(
         on_resolved=_broadcast,
         default_ttl_seconds=config.approval_ttl_s,
     )
+    active_skill_distiller = SkillDistiller(
+        config=config,
+        memory=memory_store,
+        safety_gate=active_safety_gate,
+        on_draft_proposed=_broadcast,
+    )
+    active_skill_loader = RuntimeSkillLoader()
+    active_privacy_guard = PrivacyRouterGuard()
     active_verification_pipeline = verification_pipeline or VerificationPipeline(
         config=config,
         memory=memory_store,
         router=llm_router,
         on_verification_failed=_broadcast,
         escalation_waiter=active_escalation_waiter,
+        skill_distiller=active_skill_distiller,
     )
     active_antigravity_bridge = antigravity_bridge or AntigravityBridge(
         config=config,
@@ -628,6 +639,8 @@ def create_app(
     app.state.local_triggers = active_local_triggers
     app.state.morning_brief = active_morning_brief
     app.state.urgent_cascade = active_urgent_cascade
+    app.state.skill_distiller = active_skill_distiller
+    app.state.skill_loader = active_skill_loader
     extra_ws_hosts: tuple[str, ...] = ()
     if config.mode == SushiMode.HYBRID and config.relay_url:
         parsed_relay = urlparse(config.relay_url)
@@ -722,7 +735,7 @@ def create_app(
             )
         )
         if config.privacy_guard_enabled and not has_private_tier:
-            pre_scan = llm_router._privacy_guard.scan_text(text)
+            pre_scan = active_privacy_guard.scan_text(text)
             if pre_scan.sensitive:
                 logger.warning(
                     "chat.privacy_blocked categories=%s", ",".join(pre_scan.categories)
@@ -745,6 +758,18 @@ def create_app(
             tool_declarations=DESKTOP_TOOL_DECLARATIONS,
         )
         loop_messages = list(prompt_messages)
+        matched_skill = active_skill_loader.match_invocation(text)
+        if matched_skill is not None:
+            skill_body = active_skill_loader.load_skill_body(matched_skill.name)
+            if skill_body:
+                skill_msg = ChatMessage(
+                    role="user",
+                    content=f"[Active Runtime Skill: {matched_skill.name}]\n{skill_body}",
+                )
+                if loop_messages and loop_messages[-1].role == "user":
+                    loop_messages.insert(len(loop_messages) - 1, skill_msg)
+                else:
+                    loop_messages.append(skill_msg)
         desktop_intent = is_desktop_action_intent(text)
         tool_history: list[ToolCallOutcome] = []
         retried_anti_hallucination = False
@@ -1165,6 +1190,13 @@ def create_app(
             raise HTTPException(
                 status_code=400, detail=redact_secrets(str(exc), config=config)
             ) from exc
+        if rec.action == "skill_write":
+            for draft in memory_store.list_skill_drafts(status="pending"):
+                if draft.approval_request_id == rec.request_id:
+                    active_skill_distiller.resolve_draft_approval(
+                        draft.draft_id, decision=payload.decision
+                    )
+                    break
         event = _resolved_to_event(rec, payload.decision.strip().lower())
         await _broadcast(event)
         return JSONResponse(event)
@@ -1715,6 +1747,13 @@ def create_app(
                             },
                         )
                         continue
+                    if resolved.action == "skill_write":
+                        for draft in memory_store.list_skill_drafts(status="pending"):
+                            if draft.approval_request_id == resolved.request_id:
+                                active_skill_distiller.resolve_draft_approval(
+                                    draft.draft_id, decision=decision
+                                )
+                                break
                     await _broadcast(_resolved_to_event(resolved, decision))
                     continue
 

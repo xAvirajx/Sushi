@@ -130,6 +130,8 @@ async def test_callmebot_disabled_gracefully_when_unset(tmp_path: Path) -> None:
         )
         assert res.ntfy.status == "skipped"
         assert res.callmebot.status == "skipped"
+        tw_skip = await cascade.trigger_twilio_call(alert_id="a", title="T", message="M")
+        assert tw_skip.status == "skipped"
         assert seen_urls == []
     finally:
         await cascade.aclose()
@@ -428,3 +430,66 @@ def test_server_twilio_endpoints_verify_signature_and_ack(tmp_path: Path) -> Non
         assert ok_abort.status_code == 200
         assert "aborted" in ok_abort.text.lower()
         assert mem.count_approvals(status="denied") >= 1
+
+        # Invalid gather digit returns safe retry message
+        gather_params3 = {"Digits": "9", "CallSid": "CA12"}
+        ok_invalid = client.post(
+            f"/api/twilio/gather?alert_id={pending2.request_id}",
+            data=gather_params3,
+            headers={
+                "X-Twilio-Signature": _twilio_sig(
+                    gather_url2, gather_params3, "twilio-webhook-secret"
+                )
+            },
+        )
+        assert ok_invalid.status_code == 200
+        assert "invalid input" in ok_invalid.text.lower()
+
+
+async def test_cascade_handles_callmebot_and_twilio_http_and_transport_errors(
+    tmp_path: Path,
+) -> None:
+    """CallMeBot & Twilio record failed status cleanly on HTTP 500 or transport errors."""
+    mem = _make_memory(tmp_path)
+
+    async def fail_http(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(503, text="Upstream down")
+
+    cfg = SushiConfig(
+        ntfy_topic="sushi_err_topic",
+        callmebot_telegram_user="err_user",
+        twilio_account_sid="AC123",
+        twilio_auth_token="tok123",
+        twilio_from_number="+14155550100",
+        twilio_to_number="+919876543210",
+    )
+    c_http = httpx.AsyncClient(transport=httpx.MockTransport(fail_http))
+    cascade1 = UrgentCallCascade(cfg, memory=mem, client=c_http)
+    try:
+        res1 = await cascade1.dispatch_urgent(
+            alert_id="err-1", title="Fail", message="Test", escalate=False
+        )
+        assert res1.ntfy.status == "failed"
+        assert res1.callmebot.status == "failed"
+        tw1 = await cascade1.trigger_twilio_call(alert_id="err-1", title="Fail", message="Test")
+        assert tw1.status == "failed"
+    finally:
+        await cascade1.aclose()
+        await c_http.aclose()
+
+    def raise_net(_req: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectTimeout("timeout")
+
+    c_net = httpx.AsyncClient(transport=httpx.MockTransport(raise_net))
+    cascade2 = UrgentCallCascade(cfg, memory=mem, client=c_net)
+    try:
+        res2 = await cascade2.dispatch_urgent(
+            alert_id="err-2", title="Net", message="Test", escalate=False
+        )
+        assert res2.callmebot.status == "failed"
+        tw2 = await cascade2.trigger_twilio_call(alert_id="err-2", title="Net", message="Test")
+        assert tw2.status == "failed"
+    finally:
+        await cascade2.aclose()
+        await c_net.aclose()
+        mem.close()

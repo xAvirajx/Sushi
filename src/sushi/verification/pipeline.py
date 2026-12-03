@@ -7,7 +7,10 @@ import inspect
 import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from sushi.learning.skill_distiller import SkillDistiller
 
 from sushi.body.safety import SafetyError, SafetyTier
 from sushi.channels.urgent_alerts import (
@@ -149,6 +152,7 @@ class VerificationPipeline:
         escalation_waiter: EscalationWaiter | None = None,
         lessons_log_fn: Callable[[str], None] | None = None,
         alert_fn: Callable[..., Awaitable[AlertResult]] | None = None,
+        skill_distiller: SkillDistiller | None = None,
     ) -> None:
         self._config = config
         self._memory = memory
@@ -159,6 +163,7 @@ class VerificationPipeline:
         self._escalation_waiter = escalation_waiter
         self._lessons_log_fn = lessons_log_fn
         self._alert_fn = alert_fn or send_urgent_alert
+        self._skill_distiller = skill_distiller
 
     def _effective_attempt_cap(self, spec: VerificationSpec) -> int:
         # RED-tier side-effecting tasks must never auto-retry blindly on Attempt 1 failure.
@@ -371,6 +376,28 @@ class VerificationPipeline:
                     discrepancies=(),
                     evidence_hash=evidence_digest(last_evidence),
                 )
+                if self._skill_distiller is not None and (
+                    len(spec.tool_calls) >= 2 or spec.repetition_count >= 2
+                ):
+                    from sushi.learning.skill_distiller import DistillationCandidate
+
+                    try:
+                        await self._skill_distiller.propose_from_verification_pass(
+                            DistillationCandidate(
+                                task_id=spec.task_id,
+                                session_id=spec.session_id,
+                                goal=spec.goal,
+                                tool_calls=spec.tool_calls,
+                                steps_summary=last_evidence.stdout_excerpt[:600],
+                                repetition_count=spec.repetition_count,
+                            )
+                        )
+                    except Exception as exc:
+                        logger.warning(
+                            "verification.skill_distill_failed task_id=%s err=%s",
+                            spec.task_id,
+                            redact_secrets(str(exc), config=self._config),
+                        )
                 return VerificationResult(
                     ok=True,
                     status=VerificationStatus.PASSED,

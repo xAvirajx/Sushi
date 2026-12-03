@@ -31,6 +31,8 @@ def test_privacy_guard_detects_secrets_pii_luhn_and_private_tag() -> None:
     clean = guard.scan_text("Explain Python asyncio TaskGroup error handling.")
     assert clean.sensitive is False
     assert clean.categories == ()
+    assert guard.scan_text("").sensitive is False
+    assert guard.scan_text(None).sensitive is False
 
     samples = [
         ("Use key AIzaSySecretGoogleKey1234567890", "api_key_google"),
@@ -56,6 +58,20 @@ def test_privacy_guard_detects_secrets_pii_luhn_and_private_tag() -> None:
     # Non-Luhn 16-digit number should NOT trigger credit_card
     fake_card = guard.scan_text("Order ID 4532 0151 1283 0367 shipped.")
     assert "credit_card" not in fake_card.categories
+
+    # High-entropy opaque secret & redact_messages() helper
+    opaque = guard.scan_text("token is X9kP2mQ8zR4vL7nB3wJ6yT1cF5hD0sA")
+    assert opaque.sensitive is True
+    assert "high_entropy_secret" in opaque.categories
+
+    msgs = [
+        ChatMessage(role="system", content="System prompt"),
+        ChatMessage(role="user", content="[private] My PAN is ABCDE1234F"),
+    ]
+    redacted_msgs = guard.redact_messages(msgs)
+    assert len(redacted_msgs) == 2
+    assert "ABCDE1234F" not in redacted_msgs[1].content
+    assert guard.scan_messages(redacted_msgs).sensitive is False
 
 
 async def test_router_never_sends_sensitive_payload_to_gemini_and_fails_closed() -> None:

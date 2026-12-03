@@ -12,7 +12,12 @@ from datetime import UTC, datetime, timedelta, timezone, tzinfo
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from sushi.core.config import SushiConfig
-from sushi.core.memory import CronJobRecord, MemoryStore
+from sushi.core.memory import (
+    MAX_MEMORY_MD_CHARS,
+    MAX_USER_MD_CHARS,
+    CronJobRecord,
+    MemoryStore,
+)
 from sushi.core.redaction import redact_secrets
 
 logger = logging.getLogger(__name__)
@@ -95,6 +100,8 @@ class TelosDriftReport:
     user_chars: int
     recent_audit_count: int
     generated_at: str
+    memory_chars: int = 0
+    blind_spots: tuple[str, ...] = ()
 
 
 def resolve_timezone(tz_name: str = DEFAULT_TIMEZONE) -> tzinfo:
@@ -372,18 +379,52 @@ class PersonalCronEngine:
             )
 
     async def run_telos_drift_audit(self) -> TelosDriftReport:
-        """Run the built-in TELOS & Memory Drift Audit against SOUL.md, USER.md, and audit_log."""
+        """Run the built-in TELOS Blind-Spot & Drift Audit without mutating Tier-3 Markdown."""
         now_dt = self._now()
         soul_path = self._config.config_dir / "SOUL.md"
         user_path = self._config.data_dir / "USER.md"
+        mem_path = self._config.data_dir / "MEMORY.md"
         soul_text = soul_path.read_text(encoding="utf-8") if soul_path.is_file() else ""
         user_text = user_path.read_text(encoding="utf-8") if user_path.is_file() else ""
+        mem_text = mem_path.read_text(encoding="utf-8") if mem_path.is_file() else ""
         since_iso = (now_dt - timedelta(days=30)).astimezone(UTC).isoformat()
         recent_audits = self._memory.count_recent_audit_events(since_iso=since_iso)
+
+        recent_obs = self._memory.list_recent_observations(limit=50)
+        obs_corpus = " ".join(f"{o.title} {o.snippet}" for o in recent_obs).lower()
+
+        blind_spots: list[str] = []
+        if len(user_text) > MAX_USER_MD_CHARS:
+            blind_spots.append(
+                f"USER.md exceeds {MAX_USER_MD_CHARS} char cap ({len(user_text)} chars)."
+            )
+        if len(mem_text) > MAX_MEMORY_MD_CHARS:
+            blind_spots.append(
+                f"MEMORY.md exceeds {MAX_MEMORY_MD_CHARS} char cap ({len(mem_text)} chars)."
+            )
+
+        for raw_line in user_text.splitlines():
+            stripped = raw_line.strip()
+            if not stripped.startswith("-"):
+                continue
+            goal_text = stripped.lstrip("-").strip()
+            if not goal_text or len(goal_text) < 4:
+                continue
+            keywords = [
+                w.lower()
+                for w in re.findall(r"[A-Za-z]{4,}", goal_text)
+                if w.lower() not in {"goal", "keep", "with", "that", "this", "from", "under"}
+            ]
+            if keywords and not any(kw in obs_corpus for kw in keywords):
+                blind_spots.append(f"Unobserved TELOS item: {goal_text[:100]}")
+
+        bs_note = f" BlindSpots={len(blind_spots)}." if blind_spots else " BlindSpots=0."
         summary = (
             f"Monthly TELOS & Memory Drift Audit ({now_dt.date().isoformat()}): "
-            f"SOUL={len(soul_text)} chars, USER={len(user_text)} chars, "
-            f"audit_events_30d={recent_audits}. Tier-3 Markdown unchanged (write_approval=true)."
+            f"SOUL={len(soul_text)} chars, USER={len(user_text)}/{MAX_USER_MD_CHARS} chars, "
+            f"MEMORY={len(mem_text)}/{MAX_MEMORY_MD_CHARS} chars, "
+            f"audit_events_30d={recent_audits}.{bs_note} "
+            "Tier-3 Markdown unchanged (write_approval=true)."
         )
         self._memory.log_audit(
             "telos_drift_audit",
@@ -391,7 +432,9 @@ class PersonalCronEngine:
             {
                 "soul_chars": len(soul_text),
                 "user_chars": len(user_text),
+                "memory_chars": len(mem_text),
                 "recent_audit_count": recent_audits,
+                "blind_spots": blind_spots[:10],
             },
         )
         return TelosDriftReport(
@@ -400,6 +443,8 @@ class PersonalCronEngine:
             user_chars=len(user_text),
             recent_audit_count=recent_audits,
             generated_at=now_dt.astimezone(UTC).isoformat(),
+            memory_chars=len(mem_text),
+            blind_spots=tuple(blind_spots),
         )
 
     def _build_isolated_context(self, job: CronJobRecord) -> str:
