@@ -352,3 +352,148 @@ def test_canva_connector_disabled_gracefully_when_unconfigured_and_registers_whe
         assert hub_canva.active_server_count == 0
     finally:
         mem.close()
+
+
+# ---------------------------------------------------------------------------
+# 4. Gate 5B Regressions: P7-C2, P7-H7 (gh kill), P7-M3 (HTTP client reuse)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "bad_id",
+    ["../drafts/send#", "msg/sub", "abc?alt=json", "", "a..b"],
+)
+async def test_gmail_connector_rejects_path_traversal_message_ids(
+    tmp_path: Path,
+    bad_id: str,
+) -> None:
+    """P7-C2: Invalid/traversal Gmail IDs fail closed before HTTP or SafetyGate execution."""
+    from sushi.connectors.gmail import GmailConnector
+
+    mem = _make_memory(tmp_path)
+    calls: list[str] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        calls.append(f"{request.method} {request.url.path}")
+        return httpx.Response(200, json={})
+
+    try:
+        gate = SafetyGate(mem, default_ttl_seconds=0.1)
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(_handler), trust_env=False
+        ) as client:
+            gmail = GmailConnector(
+                safety_gate=gate,
+                access_token_provider=lambda: asyncio.sleep(0, result="ya29.test"),
+                http_client=client,
+            )
+            with pytest.raises(ValueError, match="Gmail"):
+                await gmail.get_message(bad_id)
+            with pytest.raises(ValueError, match="Gmail"):
+                await gmail.modify_labels(bad_id, add_labels=["STARRED"])
+            with pytest.raises(ValueError, match="Gmail"):
+                await gmail.delete_message(bad_id, permanent=False)
+            assert calls == []
+    finally:
+        mem.close()
+
+
+async def test_github_cli_default_runner_kills_process_on_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P7-H7: _default_gh_runner terminates/kills child proc on timeout to prevent orphan gh."""
+    from sushi.connectors import github_cli
+
+    killed = {"flag": False, "waited": False}
+
+    class _FakeProc:
+        returncode: int | None = None
+
+        async def communicate(self) -> tuple[bytes, bytes]:
+            await asyncio.sleep(5.0)
+            return b"", b""
+
+        def kill(self) -> None:
+            killed["flag"] = True
+            self.returncode = -9
+
+        async def wait(self) -> int:
+            killed["waited"] = True
+            return -9
+
+    async def _fake_exec(*_args: Any, **_kwargs: Any) -> _FakeProc:
+        return _FakeProc()
+
+    real_wait_for = asyncio.wait_for
+
+    async def _fast_wait_for(coro: Any, timeout: float | None = None) -> Any:
+        # Force the 30s subprocess wait to time out immediately
+        return await real_wait_for(coro, timeout=0.01 if timeout == 30.0 else timeout)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", _fake_exec)
+    monkeypatch.setattr(github_cli.asyncio, "wait_for", _fast_wait_for)
+
+    with pytest.raises(TimeoutError):
+        await github_cli._default_gh_runner(["gh", "pr", "list"], env={}, shell=False)
+    assert killed["flag"] is True
+    assert killed["waited"] is True
+
+
+async def test_google_connectors_reuse_internal_http_client_and_close_cleanly(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P7-M3: Connectors pool one internal AsyncClient across requests and expose aclose()."""
+    from sushi.connectors.calendar import CalendarConnector
+    from sushi.connectors.gmail import GmailConnector
+    from sushi.connectors.google_oauth import GoogleOAuthClient
+
+    created_clients: list[httpx.AsyncClient] = []
+    real_async_client = httpx.AsyncClient
+
+    def _counting_client(*args: Any, **kwargs: Any) -> httpx.AsyncClient:
+        cli = real_async_client(
+            transport=httpx.MockTransport(
+                lambda _req: httpx.Response(
+                    200, json={"access_token": "tok", "messages": [], "items": []}
+                )
+            ),
+            trust_env=False,
+        )
+        created_clients.append(cli)
+        return cli
+
+    monkeypatch.setattr(httpx, "AsyncClient", _counting_client)
+
+    store = _MemoryTokenStore()
+    store.set_token("sushi.google.oauth", "default", "1//refresh")
+    oauth = GoogleOAuthClient(client_id="cid", token_store=store)
+    await oauth.get_access_token(force_refresh=True)
+    await oauth.get_access_token(force_refresh=True)
+    await oauth.aclose()  # type: ignore[attr-defined]
+
+    mem = _make_memory(tmp_path)
+    try:
+        gate = SafetyGate(mem)
+        gmail = GmailConnector(
+            safety_gate=gate,
+            access_token_provider=lambda: asyncio.sleep(0, result="ya29.test"),
+        )
+        await gmail.search_messages("inbox")
+        await gmail.search_messages("unread")
+        await gmail.aclose()  # type: ignore[attr-defined]
+
+        cal = CalendarConnector(
+            safety_gate=gate,
+            access_token_provider=lambda: asyncio.sleep(0, result="ya29.test"),
+        )
+        await cal.list_upcoming_events()
+        await cal.list_upcoming_events()
+        await cal.aclose()  # type: ignore[attr-defined]
+    finally:
+        mem.close()
+
+    # Exactly 1 pooled client per component (3 total), not 6 per-request clients
+    assert len(created_clients) == 3
+    assert all(c.is_closed for c in created_clients)
+

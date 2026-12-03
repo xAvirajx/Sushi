@@ -171,3 +171,54 @@ async def test_monthly_telos_blind_spot_and_drift_audit(tmp_path: Path) -> None:
         assert any("marathon" in b.lower() for b in report.blind_spots)
     finally:
         store.close()
+
+
+# ---------------------------------------------------------------------------
+# Gate 5B Regressions: P7-M1 (PRAGMA busy_timeout) & P7-M2 (Tier-3 Redact/Cap)
+# ---------------------------------------------------------------------------
+
+
+def test_memory_configures_sqlite_busy_timeout_and_hardens_tier3_writes(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """P7-M1 + P7-M2: busy_timeout>=5000 configured; Tier-3 redacts secrets & warns on cap."""
+    import logging
+
+    store, _cfg_dir, data_dir = _make_store(tmp_path)
+    try:
+        busy = int(store._conn.execute("PRAGMA busy_timeout;").fetchone()[0])
+        assert busy >= 5000
+
+        # Propose Tier-3 write containing an API secret -> must be redacted before storage/write
+        req = store.propose_tier3_write(
+            session_id="s1",
+            target_file="MEMORY.md",
+            new_content="# MEMORY\nKey AIzaSyLeakSecretKey123456789\n",
+            summary="Save key",
+        )
+        assert "AIzaSyLeakSecretKey123456789" not in str(req.details.get("new_content", ""))
+        store.resolve_approval(req.request_id, decision="approve")
+        mem_text = (data_dir / "MEMORY.md").read_text(encoding="utf-8")
+        assert "AIzaSyLeakSecretKey123456789" not in mem_text
+
+        # Tampered DB approval exceeding MAX_MEMORY_MD_CHARS must fail closed at resolve time
+        oversize = store.create_pending_approval(
+            session_id="s1",
+            tier="red",
+            action="tier3_markdown_write",
+            summary="Bypass attempt",
+            details={"target_file": "MEMORY.md", "new_content": "X" * (MAX_MEMORY_MD_CHARS + 5)},
+        )
+        with pytest.raises(ApprovalError, match="2200"):
+            store.resolve_approval(oversize.request_id, decision="approve")
+
+        # Reading pre-existing oversized MEMORY.md emits a warning instead of silent slicing
+        (data_dir / "MEMORY.md").write_text("M" * (MAX_MEMORY_MD_CHARS + 200), encoding="utf-8")
+        with caplog.at_level(logging.WARNING):
+            capped_mem, _ = store.read_curated_memory()
+        assert len(capped_mem) == MAX_MEMORY_MD_CHARS
+        assert any("MEMORY.md" in rec.getMessage() for rec in caplog.records)
+    finally:
+        store.close()
+

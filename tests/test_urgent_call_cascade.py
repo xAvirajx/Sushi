@@ -237,8 +237,26 @@ async def test_escalation_cancels_on_ack_and_fires_twilio_when_unacked(tmp_path:
         public_base_url="https://sushi.example.ts.net",
         alert_escalation_s=0.05,
     )
+    sleep_started = asyncio.Event()
+    release_sleep = asyncio.Event()
+    escalated_done = asyncio.Event()
+
+    async def _det_sleep(_sec: float) -> None:
+        sleep_started.set()
+        await release_sleep.wait()
+
+    async def _on_status(ev: dict[str, str]) -> None:
+        if ev.get("tier") == "twilio" and ev.get("status") == "escalated":
+            escalated_done.set()
+
     client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
-    cascade = UrgentCallCascade(cfg, memory=mem, client=client)
+    cascade = UrgentCallCascade(
+        cfg,
+        memory=mem,
+        client=client,
+        sleep_fn=_det_sleep,
+        on_status=_on_status,  # type: ignore[arg-type]
+    )
     try:
         # 1. Acknowledged before timer fires -> zero Twilio calls
         await cascade.dispatch_urgent(
@@ -247,20 +265,25 @@ async def test_escalation_cancels_on_ack_and_fires_twilio_when_unacked(tmp_path:
             message="Approve deploy",
             escalate=True,
         )
+        await sleep_started.wait()
         acked = await cascade.acknowledge("alert-acked")
         assert acked is True
-        await asyncio.sleep(0.1)
+        await asyncio.sleep(0)
         assert twilio_calls == []
         assert mem.is_alert_acknowledged("alert-acked") is True
 
-        # 2. Unacknowledged -> escalates to Twilio after timer
+        # 2. Unacknowledged -> escalates to Twilio deterministically when sleep releases
+        sleep_started.clear()
+        release_sleep.clear()
         await cascade.dispatch_urgent(
             alert_id="alert-escalated",
             title="Unacked Test",
             message="Approve wire transfer",
             escalate=True,
         )
-        await asyncio.sleep(0.12)
+        await sleep_started.wait()
+        release_sleep.set()
+        await asyncio.wait_for(escalated_done.wait(), timeout=1.0)
         assert len(twilio_calls) == 1
         assert twilio_calls[0]["From"] == "+14155550199"
         assert twilio_calls[0]["To"] == "+919876543210"
@@ -493,3 +516,194 @@ async def test_cascade_handles_callmebot_and_twilio_http_and_transport_errors(
         await cascade2.aclose()
         await c_net.aclose()
         mem.close()
+
+
+# ---------------------------------------------------------------------------
+# Gate 5B Regressions: P7-H6 (+91 forms/graceful dispatch), P7-M3
+# ---------------------------------------------------------------------------
+
+
+def test_twilio_rejects_noncanonical_indian_from_number_variants_and_degrades_cleanly(
+    tmp_path: Path,
+) -> None:
+    """P7-H6: Block +91, 0091, 91XXXXXXXXXX sender numbers and avoid crashing dispatch_urgent."""
+    for bad_from in ("+91 98765-43210", "00919876543210", "919876543210"):
+        with pytest.raises(ConfigError, match=r"\+91"):
+            SushiConfig(
+                twilio_account_sid="AC123",
+                twilio_auth_token="tok123",
+                twilio_from_number=bad_from,
+                twilio_to_number="+919123456789",
+            ).validate()
+
+    async def _run() -> None:
+        mem = _make_memory(tmp_path)
+
+        async def handler(_req: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, text="ok")
+
+        cfg = SushiConfig(
+            ntfy_topic="test_topic_1234",
+            callmebot_telegram_user="tg_handle_valid",
+            twilio_account_sid="AC123",
+            twilio_auth_token="tok123",
+            twilio_from_number="+14155550100",
+            twilio_to_number="+919123456789",
+        )
+        object.__setattr__(cfg, "twilio_from_number", "00919876543210")
+        client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        cascade = UrgentCallCascade(cfg, memory=mem, client=client)
+        try:
+            res = await cascade.dispatch_urgent(
+                alert_id="alert-bad-tw",
+                title="Urgent",
+                message="Need review",
+                escalate=True,
+            )
+            assert res.ntfy.status == "sent"
+            assert res.callmebot.status == "sent"
+            assert res.twilio_scheduled is False
+        finally:
+            await cascade.aclose()
+            await client.aclose()
+            mem.close()
+
+    asyncio.run(_run())
+
+
+async def test_callmebot_scrubs_pii_and_short_handles_and_bounds_acked_cache(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """P7-M3: CallMeBot scrubs PAN/Aadhaar PII, protects short handles (<8 chars), bounds cache."""
+    from sushi.channels.urgent_alerts import sanitize_callmebot_message
+
+    cfg = SushiConfig(callmebot_telegram_user="tg_u1")
+    sanitized = sanitize_callmebot_message(
+        "Approve PAN ABCDE1234F and Aadhaar 2345 6789 0123",
+        config=cfg,
+    )
+    assert "ABCDE1234F" not in sanitized
+    assert "2345 6789 0123" not in sanitized
+    assert "[REDACTED]" in sanitized
+
+    mem = _make_memory(tmp_path)
+
+    async def err_handler(request: httpx.Request) -> httpx.Response:
+        if "api.callmebot.com" in str(request.url):
+            return httpx.Response(500, text=f"bad request for {request.url}")
+        return httpx.Response(200)
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(err_handler))
+    cascade = UrgentCallCascade(cfg, memory=mem, client=client)
+    try:
+        with caplog.at_level(logging.ERROR):
+            res = await cascade.dispatch_urgent(
+                alert_id="short-tg",
+                title="Alert",
+                message="user tg_u1 needs attention",
+                escalate=False,
+            )
+        assert res.callmebot.status == "failed"
+        logs = "\n".join(rec.getMessage() for rec in caplog.records)
+        assert "tg_u1" not in logs
+        assert "tg_u1" not in res.callmebot.detail
+
+        # Bounded cache prevents unbounded memory growth over long uptimes
+        for idx in range(2500):
+            await cascade.acknowledge(f"ack-{idx}")
+        assert len(cascade._acked_alerts) <= 2048
+    finally:
+        await cascade.aclose()
+        await client.aclose()
+        mem.close()
+
+
+def test_server_twilio_blocks_replay_requires_callsid_alert_id_and_works_in_hybrid_mode(
+    tmp_path: Path,
+) -> None:
+    """P7-H6: Require alert_id+CallSid, block replay of gather webhooks, allow Twilio in HYBRID."""
+    from sushi.core.config import SushiMode
+
+    mem = _make_memory(tmp_path)
+    cfg = SushiConfig(
+        mode=SushiMode.HYBRID,
+        data_dir=tmp_path / "data",
+        config_dir=tmp_path / "cfg",
+        app_secret="hybrid-secret-1234",
+        relay_url="https://relay.example.workers.dev",
+        relay_secret="relay-secret-1234",
+        twilio_account_sid="AC123",
+        twilio_auth_token="twilio-webhook-secret",
+        twilio_from_number="+14155550100",
+        twilio_to_number="+919876543210",
+        public_base_url="https://sushi.example.ts.net",
+    )
+    app = create_app(cfg, memory=mem)
+    try:
+        # Simulate external Twilio callback IP (not loopback!) in HYBRID mode
+        with TestClient(app, client=("198.51.100.10", 443)) as client:
+            # Hybrid OriginAuthMiddleware must STILL block unauthenticated /api/health
+            assert client.get("/api/health").status_code == 401
+
+            # Bad Twilio signature still fails closed with 403
+            bad_twiml = client.post(
+                "/api/twilio/twiml?alert_id=a-1",
+                data={"CallSid": "CA-HYB"},
+                headers={"X-Twilio-Signature": "invalid-sig"},
+            )
+            assert bad_twiml.status_code == 403
+
+            # Missing alert_id (formerly silent "urgent" default) must fail closed 400
+            url_no_aid = "https://sushi.example.ts.net/api/twilio/twiml"
+            sig_no_aid = _twilio_sig(
+                url_no_aid, {"CallSid": "CA-NO-AID"}, "twilio-webhook-secret"
+            )
+            res_no_aid = client.post(
+                "/api/twilio/twiml",
+                data={"CallSid": "CA-NO-AID"},
+                headers={"X-Twilio-Signature": sig_no_aid},
+            )
+            assert res_no_aid.status_code == 400
+
+            # Missing CallSid on /gather must return 400
+            pending = mem.create_pending_approval(
+                session_id="default",
+                tier="red",
+                action="gmail_send",
+                summary="Send wire email",
+            )
+            url_g = (
+                f"https://sushi.example.ts.net/api/twilio/gather?alert_id={pending.request_id}"
+            )
+            sig_no_sid = _twilio_sig(url_g, {"Digits": "1"}, "twilio-webhook-secret")
+            res_no_sid = client.post(
+                f"/api/twilio/gather?alert_id={pending.request_id}",
+                data={"Digits": "1"},
+                headers={"X-Twilio-Signature": sig_no_sid},
+            )
+            assert res_no_sid.status_code == 400
+
+            # First valid signed gather approves and consumes (CallSid, alert_id)
+            params = {"Digits": "1", "CallSid": "CA-REPLAY-1"}
+            sig = _twilio_sig(url_g, params, "twilio-webhook-secret")
+            res1 = client.post(
+                f"/api/twilio/gather?alert_id={pending.request_id}",
+                data=params,
+                headers={"X-Twilio-Signature": sig},
+            )
+            assert res1.status_code == 200
+            assert "approved" in res1.text.lower()
+
+            # Replaying the exact same signed request is detected and blocked from re-executing
+            res2 = client.post(
+                f"/api/twilio/gather?alert_id={pending.request_id}",
+                data=params,
+                headers={"X-Twilio-Signature": sig},
+            )
+            assert res2.status_code == 200
+            assert "already" in res2.text.lower()
+    finally:
+        mem.close()
+
+

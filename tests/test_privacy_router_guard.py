@@ -300,3 +300,123 @@ def test_server_ws_privacy_blocked_and_redacted_retry(tmp_path: Path) -> None:
                 break
         assert any(m["type"] == "assistant_done" for m in chunks)
         assert len(seen_urls) == 1
+
+
+# ---------------------------------------------------------------------------
+# Gate 5B Regressions: P7-H2 (Evasion + Critic Block) & P7-L1 (Dynamic Preview)
+# ---------------------------------------------------------------------------
+
+
+def test_privacy_guard_catches_case_encoding_zerowidth_dsn_jwt_and_split_evasion() -> None:
+    """P7-H2: Detect lowercase PAN/IFSC, zero-width/split/URL/Base64 secrets, DSNs, JWTs."""
+    import base64
+
+    guard = PrivacyRouterGuard()
+    b64_key = base64.b64encode(b"AIzaSyEncodedGoogleKey123456").decode("ascii")
+    b64_pan = base64.b64encode(b"PAN ABCDE1234F").decode("ascii")
+
+    evasions = [
+        ("lowercase pan abcde1234f", "indian_pan", "abcde1234f"),
+        ("ifsc code hdfc0001234", "indian_ifsc", "hdfc0001234"),
+        ("zero width AB\u200bCDE1234F", "indian_pan", "CDE1234F"),
+        ("split pan A B C D E 1 2 3 4 F", "indian_pan", "1 2 3 4"),
+        ("split key AIza SySplitSecretGoogle12345", "api_key_google", "SySplitSecretGoogle12345"),
+        ("url %41%49%7a%61SySecretGoogleKey123456", "api_key_google", "%41%49%7a%61"),
+        (f"blob {b64_key}", "api_key_google", b64_key),
+        (f"note {b64_pan}", "indian_pan", b64_pan),
+        ("postgres://alice:SuperPass99@db.internal:5432/prod", "dsn_credential", "SuperPass99"),
+        (
+            "token eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1c2VyMSJ9.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV",
+            "jwt_token",
+            "eyJhbGciOiJIUzI1NiJ9",
+        ),
+        ("config MY_API_KEY=prodSecretValue9876", "env_secret", "prodSecretValue9876"),
+    ]
+    for sample, expected_cat, leaked_sub in evasions:
+        res = guard.scan_text(sample)
+        assert res.sensitive is True, f"Missed evasion sample: {sample!r}"
+        assert expected_cat in res.categories, (
+            f"Missing {expected_cat} in {res.categories} for {sample!r}"
+        )
+        assert leaked_sub not in res.redacted_text, (
+            f"Leaked {leaked_sub!r} in {res.redacted_text!r}"
+        )
+
+
+def test_privacy_guard_preview_strips_dynamic_context_envelope() -> None:
+    """P7-L1: Retry Redacted preview includes user text only, not <dynamic_context> wrapper."""
+    guard = PrivacyRouterGuard()
+    msg = ChatMessage(
+        role="user",
+        content=(
+            "<dynamic_context>\n[Recall 1] Internal memo note\n</dynamic_context>\n\n"
+            "My PAN is ABCDE1234F, check tax"
+        ),
+    )
+    res = guard.scan_messages([msg])
+    assert res.sensitive is True
+    assert "<dynamic_context>" not in res.redacted_text
+    assert "Internal memo note" not in res.redacted_text
+    assert "ABCDE1234F" not in res.redacted_text
+    assert "check tax" in res.redacted_text
+
+
+async def test_verification_pipeline_handles_critic_privacy_block_without_crashing(
+    tmp_path: Path,
+) -> None:
+    """P7-H2: Azure run with verify=True degrades instead of raising PrivacyBlockedError."""
+    from sushi.body.safety import SafetyTier
+    from sushi.verification.critic import CrossModelCritic
+    from sushi.verification.evidence import capture_evidence
+    from sushi.verification.models import (
+        EvidenceBundle,
+        VerificationSpec,
+        VerificationStatus,
+    )
+    from sushi.verification.pipeline import VerificationPipeline
+
+    mem = _make_memory(tmp_path)
+
+    async def handler(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={})
+
+    cfg = SushiConfig(
+        data_dir=tmp_path / "data",
+        config_dir=tmp_path / "cfg",
+        gemini_api_key="AIzaSyFreeTierKey123456",
+        groq_api_key="gsk_FreeTierKey123456",
+        azure_foundry_endpoint="https://my-foundry.services.ai.azure.com/models",
+        azure_foundry_api_key="az-secret",
+        privacy_guard_enabled=True,
+        privacy_allow_cf=False,
+    )
+    http_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    router = LLMRouter(cfg, client=http_client)
+    try:
+        pipeline = VerificationPipeline(
+            config=cfg,
+            memory=mem,
+            router=router,
+            critic=CrossModelCritic(router),
+        )
+        spec = VerificationSpec(
+            task_id="priv-crit-1",
+            session_id="default",
+            goal="Process PAN ABCDE1234F tax draft",
+            safety_tier=SafetyTier.GREEN,
+            generator_provider="azure_foundry",
+            generator_model="gpt-4o-mini",
+            max_attempts=1,
+        )
+
+        async def _action(_attempt: int, _fb: object) -> EvidenceBundle:
+            return capture_evidence(attempt=1, exit_code=0, stdout="Processed safely")
+
+        result = await pipeline.run(spec, _action)
+        assert result.ok is False
+        assert result.status == VerificationStatus.CRITIC_UNAVAILABLE
+    finally:
+        await router.aclose()
+        await http_client.aclose()
+        mem.close()
+
