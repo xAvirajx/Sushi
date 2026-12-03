@@ -177,6 +177,21 @@ def _build_parser() -> argparse.ArgumentParser:
         default=".env",
         help="Path to .env configuration file (default: .env).",
     )
+
+    mcp_os_parser = subparsers.add_parser(
+        "mcp-os",
+        help="Run the thin `sushi-os-mcp` FastMCP/MCPServer stdio server over os_primitives.",
+    )
+    mcp_os_parser.add_argument(
+        "--env-file",
+        default=".env",
+        help="Path to .env configuration file (default: .env).",
+    )
+    mcp_os_parser.add_argument(
+        "--workspace",
+        default=None,
+        help="Optional workspace directory override (default: <data_dir>/workspace).",
+    )
     return parser
 
 
@@ -264,6 +279,16 @@ def main(argv: Sequence[str] | None = None) -> int:
                 summary=str(args.summary),
             )
         )
+
+    if args.command == "mcp-os":
+        import asyncio
+        from pathlib import Path
+
+        from sushi.mcp.os_mcp_server import run_os_mcp_stdio
+
+        cfg = load_config(env_file=args.env_file)
+        ws_dir = Path(args.workspace) if args.workspace else None
+        return asyncio.run(run_os_mcp_stdio(cfg, workspace_dir=ws_dir))
 
     parser.print_help()
     return 0

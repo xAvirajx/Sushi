@@ -45,6 +45,11 @@ _TIER0_GREEN = frozenset(
         "read_clipboard",
         "read_workspace_file",
         "list_workspace",
+        "mcp_read",
+        "gmail_read",
+        "calendar_read",
+        "github_read",
+        "canva_read",
     }
 )
 _TIER0_YELLOW = frozenset(
@@ -60,6 +65,12 @@ _TIER0_YELLOW = frozenset(
         "create_folder",
         "create_new_file",
         "create_workspace_item",
+        "mcp_write",
+        "gmail_draft",
+        "gmail_label",
+        "calendar_write",
+        "github_draft",
+        "canva_write",
     }
 )
 _TIER0_RED = frozenset(
@@ -76,6 +87,10 @@ _TIER0_RED = frozenset(
         "edit_task_scheduler",
         "edit_settings",
         "tier3_markdown_write",
+        "mcp_red",
+        "gmail_send",
+        "gmail_delete",
+        "calendar_delete",
     }
 )
 
@@ -307,6 +322,8 @@ def is_reversible_action(request: ExecutionRequest) -> bool:
         if tool in _TIER0_YELLOW:
             if bool(args.get("overwrite")):
                 return False
+            if tool in {"gmail_draft", "gmail_label", "calendar_write", "github_draft"}:
+                return True
             all_strings = _all_arg_strings(args)
             return not any(
                 _SENSITIVE_PATH_RE.search(s)
@@ -480,6 +497,8 @@ class SafetyGate:
             if tool in _TIER0_YELLOW:
                 if bool(args.get("overwrite")):
                     return SafetyTier.RED
+                if tool in {"gmail_draft", "gmail_label", "calendar_write", "github_draft"}:
+                    return SafetyTier.YELLOW
                 all_strings = _all_arg_strings(args)
                 if any(
                     _SENSITIVE_PATH_RE.search(s)

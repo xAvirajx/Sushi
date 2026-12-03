@@ -226,6 +226,35 @@ class SushiConfig:
     clipboard_watch_enabled: bool = False
     disk_low_mb: int = 1024
 
+    # Phase 7 MCP Hub, Personal Cron, Urgent Calls & Privacy Guard
+    mcp_servers_path: str = ""
+    google_oauth_client_id: str = ""
+    canva_mcp_url: str = ""
+    cron_enabled: bool = True
+    morning_brief_cron: str = "30 8 * * *"
+    trigger_poll_interval_s: int = 180
+    reply_buffer_minutes: int = 7
+    local_trigger_secret: str = ""
+    alert_escalation_s: float = 60.0
+    twilio_account_sid: str = ""
+    twilio_auth_token: str = ""
+    twilio_from_number: str = ""
+    twilio_to_number: str = ""
+    twilio_max_per_hour: int = 3
+    twilio_max_per_day: int = 10
+    callmebot_telegram_user: str = ""
+    public_base_url: str = ""
+    privacy_guard_enabled: bool = True
+    privacy_allow_cf: bool = False
+    azure_foundry_endpoint: str = ""
+    azure_foundry_api_key: str = ""
+    azure_foundry_model: str = "gpt-4o-mini"
+
+    @property
+    def local_webhook_secret(self) -> str:
+        """Alias for `local_trigger_secret` (`SUSHI_LOCAL_WEBHOOK_SECRET`)."""
+        return self.local_trigger_secret
+
     @property
     def watchdog_soft_mb(self) -> int:
         """Canonical Phase 2 alias for target_ram_mb."""
@@ -383,6 +412,23 @@ class SushiConfig:
             raise ConfigError(
                 f"SUSHI_BEDROCK_DAILY_USD_CAP={self.bedrock_daily_usd_cap} must be >= 0.0."
             )
+        if self.trigger_poll_interval_s < 1:
+            raise ConfigError("SUSHI_TRIGGER_POLL_INTERVAL_S must be >= 1.")
+        if self.reply_buffer_minutes < 0:
+            raise ConfigError("SUSHI_REPLY_BUFFER_MINUTES must be >= 0.")
+        if not math.isfinite(self.alert_escalation_s) or self.alert_escalation_s <= 0.0:
+            raise ConfigError("SUSHI_ALERT_ESCALATION_S must be a finite positive number.")
+        if self.twilio_max_per_hour < 1:
+            raise ConfigError("SUSHI_TWILIO_MAX_PER_HOUR must be >= 1.")
+        if self.twilio_max_per_day < 1:
+            raise ConfigError("SUSHI_TWILIO_MAX_PER_DAY must be >= 1.")
+        if self.twilio_from_number.strip().startswith("+91"):
+            raise ConfigError(
+                "TWILIO_FROM_NUMBER cannot start with +91 (Twilio India sender block; "
+                "use a US +1 caller ID or leave empty to disable Tier 2)."
+            )
+        if self.azure_foundry_model.strip():
+            validate_model_allowed(self.azure_foundry_model)
 
 
 def load_config(
@@ -577,6 +623,54 @@ def load_config(
             get("SUSHI_DISK_LOW_MB", "1024"),
             field_name="SUSHI_DISK_LOW_MB",
         ),
+        mcp_servers_path=get("SUSHI_MCP_SERVERS_PATH", ""),
+        google_oauth_client_id=get("GOOGLE_OAUTH_CLIENT_ID", ""),
+        canva_mcp_url=get("CANVA_MCP_URL", "").rstrip("/"),
+        cron_enabled=_parse_bool(
+            get("SUSHI_CRON_ENABLED", "true"),
+            field_name="SUSHI_CRON_ENABLED",
+        ),
+        morning_brief_cron=get("SUSHI_MORNING_BRIEF_CRON", "30 8 * * *"),
+        trigger_poll_interval_s=_parse_int(
+            get("SUSHI_TRIGGER_POLL_INTERVAL_S", "180"),
+            field_name="SUSHI_TRIGGER_POLL_INTERVAL_S",
+        ),
+        reply_buffer_minutes=_parse_int(
+            get("SUSHI_REPLY_BUFFER_MINUTES", "7"),
+            field_name="SUSHI_REPLY_BUFFER_MINUTES",
+        ),
+        local_trigger_secret=get_alias(
+            "SUSHI_LOCAL_TRIGGER_SECRET", "SUSHI_LOCAL_WEBHOOK_SECRET", ""
+        ),
+        alert_escalation_s=_parse_float(
+            get("SUSHI_ALERT_ESCALATION_S", "60.0"),
+            field_name="SUSHI_ALERT_ESCALATION_S",
+        ),
+        twilio_account_sid=get("TWILIO_ACCOUNT_SID", ""),
+        twilio_auth_token=get("TWILIO_AUTH_TOKEN", ""),
+        twilio_from_number=get("TWILIO_FROM_NUMBER", ""),
+        twilio_to_number=get("TWILIO_TO_NUMBER", ""),
+        twilio_max_per_hour=_parse_int(
+            get("SUSHI_TWILIO_MAX_PER_HOUR", "3"),
+            field_name="SUSHI_TWILIO_MAX_PER_HOUR",
+        ),
+        twilio_max_per_day=_parse_int(
+            get("SUSHI_TWILIO_MAX_PER_DAY", "10"),
+            field_name="SUSHI_TWILIO_MAX_PER_DAY",
+        ),
+        callmebot_telegram_user=get("CALLMEBOT_TELEGRAM_USER", ""),
+        public_base_url=get("SUSHI_PUBLIC_BASE_URL", "").rstrip("/"),
+        privacy_guard_enabled=_parse_bool(
+            get("SUSHI_PRIVACY_GUARD_ENABLED", "true"),
+            field_name="SUSHI_PRIVACY_GUARD_ENABLED",
+        ),
+        privacy_allow_cf=_parse_bool(
+            get("SUSHI_PRIVACY_ALLOW_CF", "false"),
+            field_name="SUSHI_PRIVACY_ALLOW_CF",
+        ),
+        azure_foundry_endpoint=get("AZURE_FOUNDRY_ENDPOINT", "").rstrip("/"),
+        azure_foundry_api_key=get("AZURE_FOUNDRY_API_KEY", ""),
+        azure_foundry_model=get("AZURE_FOUNDRY_MODEL", "gpt-4o-mini"),
     )
     cfg.validate()
     return cfg
