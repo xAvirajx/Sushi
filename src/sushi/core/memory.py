@@ -211,6 +211,48 @@ class VerificationRunRecord:
     created_at: str
 
 
+@dataclass(frozen=True, slots=True)
+class CronJobRecord:
+    """Persisted personal cron job row."""
+
+    job_id: str
+    name: str
+    cron_expr: str
+    prompt: str
+    catch_up_missed: bool
+    enabled: bool
+    timezone: str
+    last_run_at: str | None
+    next_run_at: str
+    last_status: str | None
+    created_at: str
+
+
+@dataclass(frozen=True, slots=True)
+class TriggerRuleRecord:
+    """Persisted deterministic local trigger rule."""
+
+    rule_id: str
+    source: str
+    match_criteria: dict[str, Any]
+    action: str
+    buffer_minutes: int
+    enabled: bool
+
+
+@dataclass(frozen=True, slots=True)
+class TriggerQueueItem:
+    """Persisted buffered trigger action (e.g., 7-minute human reply buffer)."""
+
+    item_id: str
+    source_msg_id: str
+    rule_id: str
+    draft_payload: dict[str, Any]
+    ready_at: str
+    status: str
+    created_at: str
+
+
 def _utc_now() -> datetime:
     return datetime.now(UTC)
 
@@ -470,9 +512,62 @@ class MemoryStore:
             INSERT INTO knowledge_notes_fts(rowid, topic, content)
             VALUES (new.id, new.topic, new.content);
         END;
+
+        CREATE TABLE IF NOT EXISTS cron_jobs (
+            job_id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            cron_expr TEXT NOT NULL,
+            prompt TEXT NOT NULL,
+            catch_up_missed INTEGER NOT NULL DEFAULT 0,
+            enabled INTEGER NOT NULL DEFAULT 1,
+            timezone TEXT NOT NULL DEFAULT 'Asia/Kolkata',
+            last_run_at TEXT,
+            next_run_at TEXT NOT NULL,
+            last_status TEXT,
+            created_at TEXT NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_cron_jobs_enabled_next
+            ON cron_jobs(enabled, next_run_at);
+
+        CREATE TABLE IF NOT EXISTS trigger_rules (
+            rule_id TEXT PRIMARY KEY,
+            source TEXT NOT NULL,
+            match_json TEXT NOT NULL,
+            action TEXT NOT NULL,
+            buffer_minutes INTEGER NOT NULL DEFAULT 0,
+            enabled INTEGER NOT NULL DEFAULT 1
+        );
+
+        CREATE TABLE IF NOT EXISTS trigger_queue (
+            item_id TEXT PRIMARY KEY,
+            source_msg_id TEXT UNIQUE NOT NULL,
+            rule_id TEXT NOT NULL,
+            draft_payload_json TEXT NOT NULL,
+            ready_at TEXT NOT NULL,
+            status TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_trigger_queue_status_ready
+            ON trigger_queue(status, ready_at);
+
+        CREATE TABLE IF NOT EXISTS trigger_dedup (
+            dedup_key TEXT PRIMARY KEY,
+            source TEXT NOT NULL,
+            processed_at TEXT NOT NULL
+        );
         """
         with self._lock:
             self._conn.executescript(schema)
+            cron_cols = {
+                str(r["name"])
+                for r in self._conn.execute("PRAGMA table_info(cron_jobs)").fetchall()
+            }
+            if "timezone" not in cron_cols:
+                self._conn.execute(
+                    "ALTER TABLE cron_jobs ADD COLUMN timezone TEXT NOT NULL DEFAULT 'Asia/Kolkata'"
+                )
             self._conn.commit()
 
     def close(self) -> None:
@@ -1409,3 +1504,291 @@ class MemoryStore:
                     (session_id, limit),
                 ).fetchall()
         return [self._row_to_verification_run(row) for row in rows]
+
+    def _row_to_cron_job(self, row: sqlite3.Row) -> CronJobRecord:
+        return CronJobRecord(
+            job_id=str(row["job_id"]),
+            name=str(row["name"]),
+            cron_expr=str(row["cron_expr"]),
+            prompt=str(row["prompt"]),
+            catch_up_missed=bool(row["catch_up_missed"]),
+            enabled=bool(row["enabled"]),
+            timezone=str(row["timezone"] or "Asia/Kolkata"),
+            last_run_at=str(row["last_run_at"]) if row["last_run_at"] else None,
+            next_run_at=str(row["next_run_at"]),
+            last_status=str(row["last_status"]) if row["last_status"] else None,
+            created_at=str(row["created_at"]),
+        )
+
+    def upsert_cron_job(
+        self,
+        *,
+        job_id: str,
+        name: str,
+        cron_expr: str,
+        prompt: str,
+        next_run_at: str,
+        catch_up_missed: bool = False,
+        enabled: bool = True,
+        timezone_name: str = "Asia/Kolkata",
+    ) -> CronJobRecord:
+        """Insert or update a personal cron job in SQLite."""
+        now_iso = _format_iso(self._now())
+        safe_prompt = redact_secrets(prompt, extra_secrets=self._secrets)
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO cron_jobs(
+                    job_id, name, cron_expr, prompt, catch_up_missed,
+                    enabled, timezone, last_run_at, next_run_at, last_status, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, NULL, ?)
+                ON CONFLICT(job_id) DO UPDATE SET
+                    name = excluded.name,
+                    cron_expr = excluded.cron_expr,
+                    prompt = excluded.prompt,
+                    catch_up_missed = excluded.catch_up_missed,
+                    enabled = excluded.enabled,
+                    timezone = excluded.timezone,
+                    next_run_at = excluded.next_run_at
+                """,
+                (
+                    job_id,
+                    name,
+                    cron_expr,
+                    safe_prompt,
+                    1 if catch_up_missed else 0,
+                    1 if enabled else 0,
+                    timezone_name,
+                    next_run_at,
+                    now_iso,
+                ),
+            )
+            self._commit_unlocked()
+            row = self._conn.execute(
+                "SELECT * FROM cron_jobs WHERE job_id = ?", (job_id,)
+            ).fetchone()
+            assert row is not None
+            return self._row_to_cron_job(row)
+
+    def get_cron_job(self, job_id: str) -> CronJobRecord | None:
+        """Return a single persisted cron job by ID, or None."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM cron_jobs WHERE job_id = ?", (job_id,)
+            ).fetchone()
+        return self._row_to_cron_job(row) if row is not None else None
+
+    def list_cron_jobs(self, *, enabled_only: bool = False) -> list[CronJobRecord]:
+        """List persisted personal cron jobs ordered by next_run_at."""
+        sql = "SELECT * FROM cron_jobs"
+        if enabled_only:
+            sql += " WHERE enabled = 1"
+        sql += " ORDER BY next_run_at ASC, job_id ASC"
+        with self._lock:
+            rows = self._conn.execute(sql).fetchall()
+        return [self._row_to_cron_job(row) for row in rows]
+
+    def record_cron_run(
+        self,
+        job_id: str,
+        *,
+        next_run_at: str,
+        last_status: str,
+        last_run_at: str | None = None,
+    ) -> None:
+        """Atomically update `last_run_at`, `next_run_at`, and `last_status`."""
+        with self._lock:
+            if last_run_at is not None:
+                self._conn.execute(
+                    """
+                    UPDATE cron_jobs
+                    SET last_run_at = ?, next_run_at = ?, last_status = ?
+                    WHERE job_id = ?
+                    """,
+                    (last_run_at, next_run_at, last_status, job_id),
+                )
+            else:
+                self._conn.execute(
+                    """
+                    UPDATE cron_jobs
+                    SET next_run_at = ?, last_status = ?
+                    WHERE job_id = ?
+                    """,
+                    (next_run_at, last_status, job_id),
+                )
+            self._commit_unlocked()
+
+    def upsert_trigger_rule(
+        self,
+        *,
+        rule_id: str,
+        source: str,
+        match_criteria: Mapping[str, Any],
+        action: str,
+        buffer_minutes: int = 0,
+        enabled: bool = True,
+    ) -> TriggerRuleRecord:
+        """Persist or update a deterministic local trigger rule."""
+        safe_match = redact_value(dict(match_criteria), extra_secrets=self._secrets)
+        match_json = json.dumps(safe_match, sort_keys=True)
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO trigger_rules(
+                    rule_id, source, match_json, action, buffer_minutes, enabled
+                )
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(rule_id) DO UPDATE SET
+                    source = excluded.source,
+                    match_json = excluded.match_json,
+                    action = excluded.action,
+                    buffer_minutes = excluded.buffer_minutes,
+                    enabled = excluded.enabled
+                """,
+                (
+                    rule_id,
+                    source,
+                    match_json,
+                    action,
+                    max(0, int(buffer_minutes)),
+                    1 if enabled else 0,
+                ),
+            )
+            self._commit_unlocked()
+        return TriggerRuleRecord(
+            rule_id=rule_id,
+            source=source,
+            match_criteria=dict(safe_match) if isinstance(safe_match, dict) else {},
+            action=action,
+            buffer_minutes=max(0, int(buffer_minutes)),
+            enabled=enabled,
+        )
+
+    def list_trigger_rules(
+        self, *, source: str | None = None, enabled_only: bool = True
+    ) -> list[TriggerRuleRecord]:
+        """List deterministic local trigger rules."""
+        clauses: list[str] = []
+        params: list[Any] = []
+        if enabled_only:
+            clauses.append("enabled = 1")
+        if source is not None:
+            clauses.append("source = ?")
+            params.append(source)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT * FROM trigger_rules {where} ORDER BY rule_id ASC",
+                params,
+            ).fetchall()
+        return [
+            TriggerRuleRecord(
+                rule_id=str(row["rule_id"]),
+                source=str(row["source"]),
+                match_criteria=dict(json.loads(str(row["match_json"]))),
+                action=str(row["action"]),
+                buffer_minutes=int(row["buffer_minutes"]),
+                enabled=bool(row["enabled"]),
+            )
+            for row in rows
+        ]
+
+    def claim_trigger_dedup(self, dedup_key: str, *, source: str = "gmail") -> bool:
+        """Atomically claim `dedup_key`; returns False if already processed."""
+        now_iso = _format_iso(self._now())
+        with self._lock:
+            cursor = self._conn.execute(
+                """
+                INSERT OR IGNORE INTO trigger_dedup(dedup_key, source, processed_at)
+                VALUES (?, ?, ?)
+                """,
+                (dedup_key, source, now_iso),
+            )
+            self._commit_unlocked()
+            return int(cursor.rowcount or 0) > 0
+
+    def _row_to_trigger_item(self, row: sqlite3.Row) -> TriggerQueueItem:
+        return TriggerQueueItem(
+            item_id=str(row["item_id"]),
+            source_msg_id=str(row["source_msg_id"]),
+            rule_id=str(row["rule_id"]),
+            draft_payload=dict(json.loads(str(row["draft_payload_json"]))),
+            ready_at=str(row["ready_at"]),
+            status=str(row["status"]),
+            created_at=str(row["created_at"]),
+        )
+
+    def enqueue_trigger_item(
+        self,
+        *,
+        source_msg_id: str,
+        rule_id: str,
+        draft_payload: Mapping[str, Any],
+        ready_at: str,
+        status: str = "buffered",
+    ) -> TriggerQueueItem:
+        """Stage a buffered trigger item (idempotent on unique `source_msg_id`)."""
+        now_iso = _format_iso(self._now())
+        item_id = str(uuid.uuid4())
+        safe_payload = redact_value(dict(draft_payload), extra_secrets=self._secrets)
+        payload_json = json.dumps(safe_payload, sort_keys=True)
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT OR IGNORE INTO trigger_queue(
+                    item_id, source_msg_id, rule_id, draft_payload_json,
+                    ready_at, status, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (item_id, source_msg_id, rule_id, payload_json, ready_at, status, now_iso),
+            )
+            self._commit_unlocked()
+            row = self._conn.execute(
+                "SELECT * FROM trigger_queue WHERE source_msg_id = ?",
+                (source_msg_id,),
+            ).fetchone()
+            assert row is not None
+            return self._row_to_trigger_item(row)
+
+    def list_trigger_queue(self, *, status: str | None = None) -> list[TriggerQueueItem]:
+        """List items in `trigger_queue`, optionally filtered by status."""
+        with self._lock:
+            if status is None:
+                rows = self._conn.execute(
+                    "SELECT * FROM trigger_queue ORDER BY created_at ASC"
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT * FROM trigger_queue WHERE status = ? ORDER BY created_at ASC",
+                    (status,),
+                ).fetchall()
+        return [self._row_to_trigger_item(row) for row in rows]
+
+    def list_due_trigger_items(self, now_iso: str) -> list[TriggerQueueItem]:
+        """Return buffered items whose `ready_at <= now_iso`."""
+        now_dt = _parse_iso(now_iso)
+        items = self.list_trigger_queue(status="buffered")
+        return [item for item in items if _parse_iso(item.ready_at) <= now_dt]
+
+    def update_trigger_item_status(self, item_id: str, status: str) -> bool:
+        """Transition a `trigger_queue` item status (`ready` | `dispatched` | `cancelled`)."""
+        with self._lock:
+            cursor = self._conn.execute(
+                "UPDATE trigger_queue SET status = ? WHERE item_id = ?",
+                (status, item_id),
+            )
+            self._commit_unlocked()
+            return int(cursor.rowcount or 0) > 0
+
+    def count_recent_audit_events(self, *, since_iso: str | None = None) -> int:
+        """Count audit_log rows (optionally since `since_iso`) for health/drift summaries."""
+        with self._lock:
+            if since_iso:
+                row = self._conn.execute(
+                    "SELECT COUNT(*) FROM audit_log WHERE created_at >= ?", (since_iso,)
+                ).fetchone()
+            else:
+                row = self._conn.execute("SELECT COUNT(*) FROM audit_log").fetchone()
+        return int(row[0]) if row is not None else 0

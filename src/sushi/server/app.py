@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
+import hmac
 import inspect
 import json
 import logging
@@ -53,6 +55,10 @@ from sushi.body.user_control import UserControlEvent, UserControlMonitor
 from sushi.body.vision_grounding import VisionGroundingEngine
 from sushi.body.windows_mcp import WindowsMcpAdapter
 from sushi.bridge import AntigravityBridge
+from sushi.connectors.calendar import CalendarConnector
+from sushi.connectors.canva import register_canva_connector
+from sushi.connectors.gmail import GmailConnector
+from sushi.connectors.google_oauth import GoogleOAuthClient
 from sushi.core.config import (
     BannedModelError,
     SushiConfig,
@@ -72,9 +78,15 @@ from sushi.core.router import (
     RouterExhaustedError,
     TaskProfile,
 )
+from sushi.mcp.hub import McpHub
 from sushi.relay.client import RelayClient
-from sushi.relay.middleware import OriginAuthMiddleware
+from sushi.relay.middleware import OriginAuthMiddleware, _is_direct_true_loopback
 from sushi.relay.wake_drain import WakeDrainWorker
+from sushi.scheduler import (
+    LocalTriggerEngine,
+    MorningBriefAssembler,
+    PersonalCronEngine,
+)
 from sushi.server.auth import (
     SESSION_COOKIE_NAME,
     SESSION_TTL_SECONDS,
@@ -195,6 +207,15 @@ class ChatPayload(BaseModel):
     critical: bool = False
 
 
+class LocalTriggerWebhookPayload(BaseModel):
+    """JSON body for POST /api/webhooks/local-trigger."""
+
+    source: str = "n8n"
+    event_type: str = "trigger"
+    event_id: str = ""
+    payload: dict[str, Any] = Field(default_factory=dict)
+
+
 def _approval_to_event(record: ApprovalRecord) -> dict[str, Any]:
     return {
         "type": "approval_request",
@@ -298,6 +319,8 @@ def create_app(
     )
     if memory is not None:
         memory_store.register_redaction_secrets(collect_configured_secrets(config))
+    if config.local_trigger_secret:
+        memory_store.register_redaction_secrets((config.local_trigger_secret,))
     expired_orphans = memory_store.expire_orphaned_approvals()
     if expired_orphans:
         logger.info("server.expired_orphaned_approvals count=%d", expired_orphans)
@@ -407,6 +430,42 @@ def create_app(
         config=config,
         pwa_emit_fn=_broadcast,
     )
+    active_mcp_hub = McpHub(config=config, safety_gate=active_safety_gate)
+    register_canva_connector(active_mcp_hub, config)
+    active_google_oauth = GoogleOAuthClient(config=config)
+    active_gmail_connector = GmailConnector(
+        safety_gate=active_safety_gate,
+        oauth_client=active_google_oauth,
+        config=config,
+    )
+    active_calendar_connector = CalendarConnector(
+        safety_gate=active_safety_gate,
+        oauth_client=active_google_oauth,
+        config=config,
+    )
+    active_morning_brief = MorningBriefAssembler(
+        config=config,
+        memory=memory_store,
+        calendar=active_calendar_connector,
+        gmail=active_gmail_connector,
+        broadcast_fn=_broadcast,
+    )
+
+    async def _run_morning_brief_job() -> str:
+        push_ntfy = bool(config.ntfy_topic.strip())
+        report = await active_morning_brief.build_and_push(push_ntfy=push_ntfy)
+        return report.text
+
+    active_personal_cron = PersonalCronEngine(
+        config=config,
+        memory=memory_store,
+        morning_brief_fn=_run_morning_brief_job,
+    )
+    active_local_triggers = LocalTriggerEngine(
+        config=config,
+        memory=memory_store,
+        gmail=active_gmail_connector,
+    )
 
     active_relay_client: RelayClient | None = None
     wake_drain_worker: WakeDrainWorker | None = None
@@ -475,12 +534,20 @@ def create_app(
         fastapi_app.state.wake_drain_worker = wake_drain_worker
         fastapi_app.state.wake_worker = active_wake_worker
         fastapi_app.state.proactive_monitor = active_proactive_monitor
+        fastapi_app.state.mcp_hub = active_mcp_hub
+        fastapi_app.state.personal_cron = active_personal_cron
+        fastapi_app.state.local_triggers = active_local_triggers
+        fastapi_app.state.morning_brief = active_morning_brief
         if wake_drain_worker is not None:
             wake_drain_worker.start()
         if active_wake_worker is not None:
             active_wake_worker.start()
         if active_proactive_monitor.clipboard_watch_enabled:
             await active_proactive_monitor.start()
+        if config.cron_enabled:
+            active_personal_cron.start()
+        if active_gmail_connector.is_configured:
+            active_local_triggers.start()
         try:
             yield
         finally:
@@ -495,6 +562,9 @@ def create_app(
                     await sock.close()
             active_sockets.clear()
             socket_locks.clear()
+            await _run_cleanup_step("local_triggers.stop", active_local_triggers.stop)
+            await _run_cleanup_step("personal_cron.stop", active_personal_cron.stop)
+            await _run_cleanup_step("mcp_hub.aclose", active_mcp_hub.aclose)
             if active_wake_worker is not None:
                 await _run_cleanup_step("wake_worker.stop", active_wake_worker.stop)
             if wake_drain_worker is not None:
@@ -539,6 +609,10 @@ def create_app(
     app.state.verification_pipeline = active_verification_pipeline
     app.state.antigravity_bridge = active_antigravity_bridge
     app.state.proactive_monitor = active_proactive_monitor
+    app.state.mcp_hub = active_mcp_hub
+    app.state.personal_cron = active_personal_cron
+    app.state.local_triggers = active_local_triggers
+    app.state.morning_brief = active_morning_brief
     extra_ws_hosts: tuple[str, ...] = ()
     if config.mode == SushiMode.HYBRID and config.relay_url:
         parsed_relay = urlparse(config.relay_url)
@@ -1104,6 +1178,82 @@ def create_app(
                 status_code=404, detail=redact_secrets(str(exc), config=config)
             ) from exc
         return JSONResponse(resolved)
+
+    @app.post("/api/webhooks/local-trigger")
+    async def local_trigger_webhook(request: Request) -> JSONResponse:
+        if not _is_direct_true_loopback(request.scope):
+            raise HTTPException(
+                status_code=403,
+                detail="Local trigger webhook requires direct loopback access.",
+            )
+        configured_secret = config.local_trigger_secret.strip()
+        if not configured_secret:
+            raise HTTPException(
+                status_code=401,
+                detail="Local trigger webhook secret is not configured.",
+            )
+
+        raw_cl = request.headers.get("content-length")
+        if raw_cl is not None:
+            try:
+                parsed_cl = int(raw_cl)
+            except ValueError as exc:
+                raise HTTPException(
+                    status_code=400, detail="Invalid Content-Length header."
+                ) from exc
+            if parsed_cl < 0 or parsed_cl > MAX_JSON_BODY_BYTES:
+                raise HTTPException(status_code=413, detail="JSON payload exceeds size limit.")
+
+        chunks: list[bytes] = []
+        total = 0
+        async for chunk in request.stream():
+            total += len(chunk)
+            if total > MAX_JSON_BODY_BYTES:
+                raise HTTPException(status_code=413, detail="JSON payload exceeds size limit.")
+            if chunk:
+                chunks.append(chunk)
+        raw_bytes = b"".join(chunks)
+
+        provided_secret = request.headers.get("x-sushi-trigger-secret", "").strip()
+        provided_sig = request.headers.get("x-sushi-trigger-signature", "").strip().lower()
+        if provided_sig.startswith("sha256="):
+            provided_sig = provided_sig[7:]
+
+        secret_ok = bool(
+            provided_secret and verify_app_secret(provided_secret, configured_secret)
+        )
+        expected_sig = hmac.new(
+            configured_secret.encode("utf-8"), raw_bytes, hashlib.sha256
+        ).hexdigest()
+        sig_ok = bool(provided_sig and hmac.compare_digest(provided_sig, expected_sig))
+        if not (secret_ok or sig_ok):
+            raise HTTPException(
+                status_code=401,
+                detail="Invalid or missing local trigger secret/signature.",
+            )
+
+        try:
+            parsed_json = json.loads(raw_bytes.decode("utf-8"))
+            payload = LocalTriggerWebhookPayload.model_validate(parsed_json)
+        except (UnicodeDecodeError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail="Invalid JSON body.") from exc
+        except ValidationError as exc:
+            raise HTTPException(status_code=422, detail=exc.errors()) from exc
+
+        result = active_local_triggers.handle_webhook_event(
+            source=payload.source,
+            event_type=payload.event_type,
+            payload=payload.payload,
+            event_id=payload.event_id,
+        )
+        return JSONResponse(
+            {
+                "accepted": result.accepted,
+                "deduplicated": result.deduplicated,
+                "event_id": result.event_id,
+                "wrapped_payload": result.wrapped_payload,
+            }
+        )
 
     @app.post("/api/voice")
     async def voice_transcribe(request: Request) -> JSONResponse:
