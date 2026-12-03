@@ -7,6 +7,7 @@ from sushi.learning.youtube_transcript import (
     TranscriptValidationError,
     extract_video_id,
     fetch_youtube_transcript,
+    fetch_youtube_transcript_envelope,
 )
 
 __all__ = [
@@ -20,4 +21,5 @@ __all__ = [
     "TranscriptValidationError",
     "extract_video_id",
     "fetch_youtube_transcript",
+    "fetch_youtube_transcript_envelope",
 ]

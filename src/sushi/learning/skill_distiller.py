@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from sushi.body.path_jail import is_symlink_or_junction
 from sushi.body.safety import SafetyGate
 from sushi.core.config import SecurityPolicyError, SushiConfig
 from sushi.core.memory import ApprovalError, MemoryStore, SkillDraftRecord
@@ -20,6 +21,7 @@ from sushi.learning.skill_scanner import MAX_DESCRIPTION_CHARS, SkillScanner
 logger = logging.getLogger(__name__)
 
 _SLUG_CLEAN_RE = re.compile(r"[^a-z0-9]+")
+_VALID_SKILL_NAME_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 
 
 @dataclass(frozen=True, slots=True)
@@ -57,6 +59,7 @@ def _default_git_commit(file_path: Path, message: str) -> None:
         shell=False,
         capture_output=True,
         text=True,
+        timeout=15.0,
         check=False,
     )
     subprocess.run(
@@ -65,6 +68,7 @@ def _default_git_commit(file_path: Path, message: str) -> None:
         shell=False,
         capture_output=True,
         text=True,
+        timeout=15.0,
         check=False,
     )
 
@@ -146,6 +150,25 @@ class SkillDistiller:
         except Exception:
             logger.exception("skill_distiller.emit_failed draft_id=%s", draft.draft_id)
 
+    def _validate_target_path(self, skill_name: str) -> Path:
+        if not _VALID_SKILL_NAME_RE.fullmatch(skill_name) or len(skill_name) > 64:
+            raise ApprovalError(
+                f"Invalid skill name '{skill_name}': must be lowercase [a-z0-9-] slug."
+            )
+        if is_symlink_or_junction(self._skills_dir):
+            raise ApprovalError(f"Skills root '{self._skills_dir}' cannot be a symlink/junction.")
+        base_dir = self._skills_dir.resolve()
+        unres_dir = self._skills_dir / skill_name
+        if is_symlink_or_junction(unres_dir):
+            raise ApprovalError(f"Skill directory '{unres_dir}' cannot be a symlink/junction.")
+        unres_file = unres_dir / "SKILL.md"
+        if is_symlink_or_junction(unres_file):
+            raise ApprovalError(f"Skill file '{unres_file}' cannot be a symlink/junction.")
+        target_path = unres_file.resolve()
+        if not target_path.is_relative_to(base_dir):
+            raise ApprovalError(f"Skill path '{target_path}' escapes '{base_dir}'.")
+        return target_path
+
     async def propose_custom_draft(
         self,
         *,
@@ -158,7 +181,7 @@ class SkillDistiller:
             raise SecurityPolicyError(
                 "SUSHI_SKILLS_WRITE_APPROVAL is permanently locked to true."
             )
-        target_path = (self._skills_dir / skill_name / "SKILL.md").resolve()
+        target_path = self._validate_target_path(skill_name)
         scan = self._scanner.scan(
             content_md,
             expected_dir_name=skill_name,
@@ -254,7 +277,13 @@ class SkillDistiller:
             session_id=candidate.session_id,
         )
 
-    def resolve_draft_approval(self, draft_id: str, *, decision: str) -> SkillDraftRecord:
+    def resolve_draft_approval(
+        self,
+        draft_id: str,
+        *,
+        decision: str,
+        allow_overwrite: bool = False,
+    ) -> SkillDraftRecord:
         """Apply approved draft to disk + Git audit trail, or mark denied fail-closed."""
         if not self._config.skills_write_approval:
             raise SecurityPolicyError(
@@ -268,13 +297,21 @@ class SkillDistiller:
         if draft.approval_request_id is None:
             raise ApprovalError(f"Skill draft '{draft_id}' has no approval request.")
 
+        if decision.strip().lower() == "approve":
+            target_path = self._validate_target_path(draft.skill_name)
+            if not allow_overwrite and target_path.exists():
+                raise ApprovalError(
+                    f"Skill '{draft.skill_name}' already exists; "
+                    "overwriting requires allow_overwrite=True."
+                )
+
         resolved = self._memory.resolve_approval(draft.approval_request_id, decision=decision)
         if resolved.status != "approved":
             updated = self._memory.update_skill_draft_status(draft_id, status="denied")
             assert updated is not None
             return updated
 
-        # Defense-in-depth re-scan & path jail before writing
+        # Defense-in-depth re-scan & path/symlink jail before writing
         re_scan = self._scanner.scan(
             draft.content_md,
             expected_dir_name=draft.skill_name,
@@ -284,10 +321,12 @@ class SkillDistiller:
             self._memory.update_skill_draft_status(draft_id, status="rejected_scan")
             raise ApprovalError(f"Skill draft '{draft_id}' failed pre-write security re-scan.")
 
-        base_dir = self._skills_dir.resolve()
-        target_path = (base_dir / draft.skill_name / "SKILL.md").resolve()
-        if not target_path.is_relative_to(base_dir):
-            raise ApprovalError(f"Skill path '{target_path}' escapes '{base_dir}'.")
+        target_path = self._validate_target_path(draft.skill_name)
+        if not allow_overwrite and target_path.exists():
+            raise ApprovalError(
+                f"Skill '{draft.skill_name}' already exists; "
+                "overwriting requires allow_overwrite=True."
+            )
 
         target_path.parent.mkdir(parents=True, exist_ok=True)
         target_path.write_text(draft.content_md, encoding="utf-8")

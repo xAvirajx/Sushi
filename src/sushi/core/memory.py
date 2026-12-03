@@ -437,6 +437,7 @@ class MemoryStore:
 
     def _configure_pragmas(self) -> None:
         with self._lock:
+            self._conn.execute("PRAGMA busy_timeout=5000;")
             self._conn.execute("PRAGMA journal_mode=WAL;")
             self._conn.execute("PRAGMA synchronous=NORMAL;")
             self._conn.execute("PRAGMA cache_size=-8000;")
@@ -955,6 +956,18 @@ class MemoryStore:
         user_path = self._data_dir / "USER.md"
         mem = mem_path.read_text(encoding="utf-8").strip() if mem_path.is_file() else ""
         user = user_path.read_text(encoding="utf-8").strip() if user_path.is_file() else ""
+        if len(mem) > MAX_MEMORY_MD_CHARS:
+            logger.warning(
+                "memory.curated_cap_exceeded file=MEMORY.md len=%s cap=%s",
+                len(mem),
+                MAX_MEMORY_MD_CHARS,
+            )
+        if len(user) > MAX_USER_MD_CHARS:
+            logger.warning(
+                "memory.curated_cap_exceeded file=USER.md len=%s cap=%s",
+                len(user),
+                MAX_USER_MD_CHARS,
+            )
         return mem[:MAX_MEMORY_MD_CHARS], user[:MAX_USER_MD_CHARS]
 
     def _read_tier3_text(self) -> tuple[str, str]:
@@ -1205,11 +1218,10 @@ class MemoryStore:
         request_id = str(uuid.uuid4())
         safe_summary = redact_secrets(summary, extra_secrets=self._secrets)
         raw_details = details or {}
-        if action == "tier3_markdown_write":
-            details_payload: dict[str, Any] = dict(raw_details)
-        else:
-            scrubbed = redact_value(raw_details, extra_secrets=self._secrets)
-            details_payload = dict(scrubbed) if isinstance(scrubbed, dict) else {}
+        scrubbed = redact_value(raw_details, extra_secrets=self._secrets)
+        details_payload: dict[str, Any] = (
+            dict(scrubbed) if isinstance(scrubbed, dict) else {}
+        )
         now_iso = _format_iso(now_dt)
         expires_iso = _format_iso(expires_dt)
 
@@ -1326,6 +1338,14 @@ class MemoryStore:
             """,
             (_format_iso(now_dt), request_id),
         )
+        self._conn.execute(
+            """
+            UPDATE skill_drafts
+            SET status = 'expired'
+            WHERE approval_request_id = ? AND status = 'pending'
+            """,
+            (request_id,),
+        )
         self._log_audit_unlocked("approval_expired", "system", {"request_id": request_id})
         self._commit_unlocked()
         updated = self._conn.execute(
@@ -1372,6 +1392,15 @@ class MemoryStore:
                     """,
                     (now_iso, req_id),
                 )
+                if action == "skill_write":
+                    self._conn.execute(
+                        """
+                        UPDATE skill_drafts
+                        SET status = 'expired'
+                        WHERE approval_request_id = ? AND status = 'pending'
+                        """,
+                        (req_id,),
+                    )
                 self._log_audit_unlocked(
                     "approval_orphaned_expired",
                     "system",
@@ -1419,9 +1448,28 @@ class MemoryStore:
                 resolved_iso = _format_iso(now_dt)
 
                 if new_status == "approved" and existing.action == "tier3_markdown_write":
+                    from sushi.body.path_jail import is_symlink_or_junction
+
                     target_file = str(existing.details.get("target_file", ""))
-                    new_content = str(existing.details.get("new_content", ""))
+                    raw_content = str(existing.details.get("new_content", ""))
+                    if target_file == "MEMORY.md" and len(raw_content) > MAX_MEMORY_MD_CHARS:
+                        raise ApprovalError(
+                            f"MEMORY.md exceeds {MAX_MEMORY_MD_CHARS} char cap "
+                            f"({len(raw_content)} chars)."
+                        )
+                    if target_file == "USER.md" and len(raw_content) > MAX_USER_MD_CHARS:
+                        raise ApprovalError(
+                            f"USER.md exceeds {MAX_USER_MD_CHARS} char cap "
+                            f"({len(raw_content)} chars)."
+                        )
                     target_path = self._resolve_tier3_path(target_file)
+                    if is_symlink_or_junction(target_path.parent) or is_symlink_or_junction(
+                        target_path
+                    ):
+                        raise ApprovalError(
+                            f"Tier-3 target '{target_path}' cannot traverse symlinks or junctions."
+                        )
+                    new_content = redact_secrets(raw_content, extra_secrets=self._secrets)
                     target_path.parent.mkdir(parents=True, exist_ok=True)
                     target_path.write_text(new_content, encoding="utf-8")
 
@@ -1935,13 +1983,25 @@ class MemoryStore:
         items = self.list_trigger_queue(status="buffered")
         return [item for item in items if _parse_iso(item.ready_at) <= now_dt]
 
-    def update_trigger_item_status(self, item_id: str, status: str) -> bool:
-        """Transition a `trigger_queue` item status (`ready` | `dispatched` | `cancelled`)."""
+    def update_trigger_item_status(
+        self,
+        item_id: str,
+        status: str,
+        *,
+        expected_status: str | None = None,
+    ) -> bool:
+        """Transition a `trigger_queue` item status atomically with optional CAS guard."""
         with self._lock:
-            cursor = self._conn.execute(
-                "UPDATE trigger_queue SET status = ? WHERE item_id = ?",
-                (status, item_id),
-            )
+            if expected_status is None:
+                cursor = self._conn.execute(
+                    "UPDATE trigger_queue SET status = ? WHERE item_id = ?",
+                    (status, item_id),
+                )
+            else:
+                cursor = self._conn.execute(
+                    "UPDATE trigger_queue SET status = ? WHERE item_id = ? AND status = ?",
+                    (status, item_id, expected_status),
+                )
             self._commit_unlocked()
             return int(cursor.rowcount or 0) > 0
 

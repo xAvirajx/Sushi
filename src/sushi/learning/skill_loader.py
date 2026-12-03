@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 
+from sushi.body.path_jail import is_symlink_or_junction
 from sushi.learning.skill_scanner import SkillScanner, parse_skill_frontmatter
 
 
@@ -42,20 +43,23 @@ class RuntimeSkillLoader:
             self._index = index
             return []
         for skill_md in sorted(self._skills_dir.glob("*/SKILL.md")):
+            if is_symlink_or_junction(skill_md.parent) or is_symlink_or_junction(skill_md):
+                continue
             raw = skill_md.read_text(encoding="utf-8")
             fields, raw_fm, _ = parse_skill_frontmatter(raw)
             if not raw_fm:
                 continue
-            name = fields.get("name", skill_md.parent.name).strip()
+            name = fields.get("name", "").strip()
             desc = fields.get("description", "").strip()
+            if not name or name != skill_md.parent.name or not desc:
+                continue
             dmi = fields.get("disable-model-invocation", "").strip().lower() == "true"
-            if name and desc:
-                index[name] = RuntimeSkillMeta(
-                    name=name,
-                    description=desc,
-                    path=skill_md,
-                    disable_model_invocation=dmi,
-                )
+            index[name] = RuntimeSkillMeta(
+                name=name,
+                description=desc,
+                path=skill_md,
+                disable_model_invocation=dmi,
+            )
         self._index = index
         return list(index.values())
 
@@ -87,9 +91,13 @@ class RuntimeSkillLoader:
         meta = self._index.get(name)
         if meta is None or not meta.path.is_file():
             return None
-        content = meta.path.read_text(encoding="utf-8")
-        scan = self._scanner.scan(content, expected_dir_name=meta.name)
+        if is_symlink_or_junction(meta.path.parent) or is_symlink_or_junction(meta.path):
+            return None
+        scan = self._scanner.scan_directory(
+            meta.path.parent, expected_dir_name=meta.path.parent.name
+        )
         if not scan.passed:
             return None
+        content = meta.path.read_text(encoding="utf-8")
         _, _, body = parse_skill_frontmatter(content)
         return body
