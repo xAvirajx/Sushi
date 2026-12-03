@@ -9,10 +9,14 @@ import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from enum import StrEnum
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import urlparse
 
 from sushi.body.os_primitives import APP_ALLOWLIST
+
+if TYPE_CHECKING:
+    from sushi.body.consent_overlay import ConsentOverlayProtocol
+    from sushi.body.user_control import UserControlEvent, UserControlMonitor
 from sushi.body.path_jail import (
     PROTECTED_PATH_PREFIXES as PROTECTED_PATH_PREFIXES,
 )
@@ -362,7 +366,29 @@ class SafetyGate:
         self._pending_events: dict[str, tuple[asyncio.AbstractEventLoop, asyncio.Event]] = {}
         self._pending_tasks: dict[str, asyncio.Task[Any]] = {}
         self._resolved_records: dict[str, ApprovalRecord] = {}
+        self._user_control_active: bool = False
+        self._last_user_control_event: UserControlEvent | None = None
         self._unsubscribe = self._memory.register_approval_listener(self._handle_approval_event)
+
+    @property
+    def user_control_active(self) -> bool:
+        """Return True when human physical takeover (`USER_CONTROL`) has interrupted actuation."""
+        return self._user_control_active
+
+    @property
+    def last_user_control_event(self) -> UserControlEvent | None:
+        """Return the latest physical takeover telemetry event, if any."""
+        return self._last_user_control_event
+
+    def record_user_control(self, event: UserControlEvent) -> None:
+        """Transition gate state into `USER_CONTROL` after physical user interrupt."""
+        self._user_control_active = True
+        self._last_user_control_event = event
+
+    def clear_user_control(self) -> None:
+        """Reset `USER_CONTROL` state before resuming automated execution."""
+        self._user_control_active = False
+        self._last_user_control_event = None
 
     @property
     def pending_event_count(self) -> int:
@@ -519,6 +545,22 @@ class SafetyGate:
         if inspect.isawaitable(result):
             await result
 
+    def _raise_yellow_abort(
+        self,
+        summary: str,
+        user_control_monitor: UserControlMonitor | None,
+    ) -> None:
+        if user_control_monitor is not None and user_control_monitor.triggered_event is not None:
+            from sushi.body.user_control import UserControlInterruptError
+
+            ev = user_control_monitor.triggered_event
+            self.record_user_control(ev)
+            raise UserControlInterruptError(
+                f"USER_CONTROL_TAKEN ({ev.reason}) aborted Amber action '{summary}'.",
+                event=ev,
+            )
+        raise ApprovalDeniedError(f"Amber action '{summary}' aborted by user.")
+
     async def _invoke_executor(self, executor: Callable[[], Awaitable[Any] | Any]) -> Any:
         result = executor()
         if inspect.isawaitable(result):
@@ -534,6 +576,8 @@ class SafetyGate:
         abort_event: asyncio.Event | None = None,
         ttl_seconds: float | None = None,
         min_tier: SafetyTier | None = None,
+        consent_overlay: ConsentOverlayProtocol | None = None,
+        user_control_monitor: UserControlMonitor | None = None,
     ) -> ExecutionResult:
         """Enforce Green/Yellow/Red safety policy around `executor`."""
         effective_ttl = (
@@ -586,19 +630,47 @@ class SafetyGate:
                 },
             )
             await self._emit(self._on_toast, summary, SafetyTier.YELLOW)
-            if countdown_s > 0.0:
-                if abort_event is not None:
-                    if abort_event.is_set():
-                        raise ApprovalDeniedError(f"Amber action '{summary}' aborted by user.")
-                    try:
-                        await asyncio.wait_for(abort_event.wait(), timeout=countdown_s)
-                        raise ApprovalDeniedError(f"Amber action '{summary}' aborted by user.")
-                    except TimeoutError:
-                        pass
-                else:
-                    await asyncio.sleep(countdown_s)
 
-            output = await self._invoke_executor(executor)
+            effective_abort = abort_event
+            if user_control_monitor is not None and effective_abort is None:
+                effective_abort = asyncio.Event()
+
+            async def _run_yellow_countdown_and_exec() -> Any:
+                if countdown_s > 0.0:
+                    if consent_overlay is not None:
+                        consent_overlay.show(summary, countdown_s)
+                    try:
+                        if effective_abort is not None:
+                            if effective_abort.is_set():
+                                self._raise_yellow_abort(summary, user_control_monitor)
+                            try:
+                                await asyncio.wait_for(effective_abort.wait(), timeout=countdown_s)
+                                self._raise_yellow_abort(summary, user_control_monitor)
+                            except TimeoutError:
+                                pass
+                        else:
+                            await asyncio.sleep(countdown_s)
+                    finally:
+                        if consent_overlay is not None:
+                            consent_overlay.close()
+
+                out = await self._invoke_executor(executor)
+                if (
+                    user_control_monitor is not None
+                    and user_control_monitor.triggered_event is not None
+                ):
+                    self._raise_yellow_abort(summary, user_control_monitor)
+                return out
+
+            if user_control_monitor is not None:
+                async with user_control_monitor.watch(
+                    abort_event=effective_abort,
+                    task_id=request.tool_name,
+                ):
+                    output = await _run_yellow_countdown_and_exec()
+            else:
+                output = await _run_yellow_countdown_and_exec()
+
             return ExecutionResult(
                 ok=True,
                 tier_level=request.tier_level,

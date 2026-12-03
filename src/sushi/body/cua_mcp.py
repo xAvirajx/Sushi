@@ -4,14 +4,19 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import ctypes
+import inspect
 import logging
+import math
 import re
+import sys
 import time
 from collections.abc import Awaitable, Callable, Sequence
+from ctypes import wintypes
 from dataclasses import dataclass, field
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any
 
-from mcp import ClientSession, StdioServerParameters, stdio_client
+from mcp import ClientSession, stdio_client
 
 from sushi.body.os_primitives import (
     OSPrimitiveError,
@@ -29,8 +34,22 @@ from sushi.body.safety import (
     SafetyGate,
     SafetyTier,
 )
+from sushi.body.windows_mcp import (
+    BridgeUnavailableError as BridgeUnavailableError,
+)
+from sushi.body.windows_mcp import (
+    McpSessionProtocol as McpSessionProtocol,
+)
+from sushi.body.windows_mcp import (
+    StdioMcpSession,
+    WindowsMcpAdapter,
+    build_windows_mcp_server_params,
+)
 from sushi.core.config import SushiConfig
-from sushi.core.redaction import scrub_child_env
+
+if TYPE_CHECKING:
+    from sushi.body.consent_overlay import ConsentOverlayProtocol
+    from sushi.body.user_control import UserControlMonitor
 
 logger = logging.getLogger(__name__)
 
@@ -334,27 +353,11 @@ def discover_tools(
     return [item[3] for item in scored[:limit]]
 
 
-class BridgeUnavailableError(RuntimeError):
-    """Raised when Tier 2 UIA/Cua drivers cannot run (missing binary or Session 0)."""
-
-    error_code = "BRIDGE_UNAVAILABLE"
-
-    def __init__(self, message: str, *, details: dict[str, Any] | None = None) -> None:
-        self.message = message
-        self.details = details or {}
-        super().__init__(f"[{self.error_code}] {message}")
+_IS_WIN = sys.platform == "win32"
 
 
-class McpSessionProtocol(Protocol):
-    """Minimal async MCP session interface for stdio and mock test transports."""
-
-    async def call_tool(self, name: str, arguments: dict[str, Any] | None = None) -> Any: ...
-
-    async def close(self) -> None: ...
-
-
-class _StdioMcpSession:
-    """Managed `mcp.ClientSession` over `stdio_client` inside a dedicated owner task."""
+class _StdioMcpSession(StdioMcpSession):
+    """Module-scoped stdio MCP session preserving `cua_mcp` monkeypatch seams."""
 
     def __init__(
         self,
@@ -364,102 +367,74 @@ class _StdioMcpSession:
         connect_timeout_s: float = 15.0,
         call_timeout_s: float = 30.0,
     ) -> None:
-        self._params = StdioServerParameters(
+        super().__init__(
             command=command,
-            args=args or [],
-            env=scrub_child_env(),
+            args=args,
+            connect_timeout_s=connect_timeout_s,
+            call_timeout_s=call_timeout_s,
+            stdio_client_fn=lambda p: stdio_client(p),
+            client_session_cls=lambda r, w: ClientSession(r, w),
         )
-        self._connect_timeout_s = connect_timeout_s
-        self._call_timeout_s = call_timeout_s
-        self._session: ClientSession | None = None
-        self._runner_task: asyncio.Task[None] | None = None
-        self._ready_event: asyncio.Event | None = None
-        self._close_event: asyncio.Event | None = None
-        self._start_error: BaseException | None = None
-
-    async def _run_owner(self) -> None:
-        assert self._ready_event is not None and self._close_event is not None
-        try:
-            async with (
-                stdio_client(self._params) as (read_stream, write_stream),
-                ClientSession(read_stream, write_stream) as session,
-            ):
-                await session.initialize()
-                self._session = session
-                self._ready_event.set()
-                await self._close_event.wait()
-        except BaseException as exc:
-            self._start_error = exc
-            self._ready_event.set()
-        finally:
-            self._session = None
-
-    async def connect(self) -> None:
-        if self._runner_task is not None and not self._runner_task.done():
-            return
-        self._start_error = None
-        self._ready_event = asyncio.Event()
-        self._close_event = asyncio.Event()
-        self._runner_task = asyncio.create_task(self._run_owner())
-        try:
-            await asyncio.wait_for(self._ready_event.wait(), timeout=self._connect_timeout_s)
-        except Exception as exc:
-            await self.close()
-            raise BridgeUnavailableError(
-                f"Failed to initialize MCP stdio bridge '{self._params.command}': {exc}",
-                details={"command": self._params.command},
-            ) from exc
-
-        if self._start_error is not None or self._session is None:
-            err = self._start_error or RuntimeError("MCP owner task exited during initialization")
-            await self.close()
-            raise BridgeUnavailableError(
-                f"Failed to initialize MCP stdio bridge '{self._params.command}': {err}",
-                details={"command": self._params.command},
-            ) from err
-
-    async def call_tool(self, name: str, arguments: dict[str, Any] | None = None) -> Any:
-        if self._session is None:
-            raise BridgeUnavailableError(
-                "MCP session is not connected.",
-                details={"command": self._params.command, "tool": name},
-            )
-        result = await asyncio.wait_for(
-            self._session.call_tool(name, arguments or {}),
-            timeout=self._call_timeout_s,
-        )
-        if getattr(result, "isError", False):
-            raise RuntimeError(f"MCP tool '{name}' returned error: {result.content}")
-        content = [
-            getattr(item, "text", str(item)) for item in getattr(result, "content", [])
-        ]
-        return {"driver": self._params.command, "tool": name, "content": content}
-
-    async def close(self) -> None:
-        if self._close_event is not None:
-            self._close_event.set()
-        task = self._runner_task
-        self._runner_task = None
-        if task is not None and not task.done():
-            try:
-                await asyncio.wait_for(task, timeout=5.0)
-            except TimeoutError:
-                task.cancel()
-                with contextlib.suppress(BaseException):
-                    await task
-            except Exception as exc:
-                logger.warning(
-                    "cua_mcp.owner_task_close_failed cmd=%s err=%s",
-                    self._params.command,
-                    exc,
-                )
-        self._session = None
 
 
-async def _default_session_factory(_driver: str, command: str) -> McpSessionProtocol:
-    session = _StdioMcpSession(command=command)
+async def _default_session_factory(driver: str, command: str) -> McpSessionProtocol:
+    args = (
+        list(build_windows_mcp_server_params(command).args)
+        if driver == PRIMARY_DRIVER
+        else []
+    )
+    session = _StdioMcpSession(command=command, args=args)
     await session.connect()
     return session
+
+
+def _default_get_cursor_pos() -> tuple[int, int]:
+    if not _IS_WIN:
+        return (0, 0)
+    u32 = ctypes.windll.user32
+    u32.GetCursorPos.argtypes = [ctypes.POINTER(wintypes.POINT)]
+    u32.GetCursorPos.restype = wintypes.BOOL
+    pt = wintypes.POINT()
+    if not u32.GetCursorPos(ctypes.byref(pt)):
+        return (0, 0)
+    return (int(pt.x), int(pt.y))
+
+
+def _default_win32_mouse_click(x: int, y: int) -> str:
+    if not _IS_WIN:
+        raise OSPrimitiveError(
+            "UNSUPPORTED_PLATFORM", "Win32 mouse click is only available on Windows."
+        )
+    from sushi.body.os_primitives import _INPUT, _INPUT_UNION
+
+    u32 = ctypes.windll.user32
+    u32.SetCursorPos.argtypes = [ctypes.c_int, ctypes.c_int]
+    u32.SetCursorPos.restype = wintypes.BOOL
+    u32.SendInput.argtypes = [wintypes.UINT, ctypes.c_void_p, ctypes.c_int]
+    u32.SendInput.restype = wintypes.UINT
+    if not u32.SetCursorPos(int(x), int(y)):
+        raise OSPrimitiveError("MOUSE_MOVE_FAILED", f"SetCursorPos({x}, {y}) failed.")
+
+    down = _INPUT(type=0, union=_INPUT_UNION())
+    down.union.mi.dwFlags = 0x0002  # MOUSEEVENTF_LEFTDOWN
+    up = _INPUT(type=0, union=_INPUT_UNION())
+    up.union.mi.dwFlags = 0x0004  # MOUSEEVENTF_LEFTUP
+    arr = (_INPUT * 2)(down, up)
+    sent = int(u32.SendInput(2, ctypes.byref(arr), ctypes.sizeof(_INPUT)))
+    if sent != 2:
+        raise OSPrimitiveError("SENDINPUT_FAILED", f"Win32 mouse click failed at ({x}, {y}).")
+    return f"Clicked ({x}, {y}) via Win32 SendInput."
+
+
+@dataclass(frozen=True, slots=True)
+class CuaCursorProbeResult:
+    """Telemetry from probing `cua-driver` synthetic cursor / overlay (`trycua/cua#8031`)."""
+
+    active: bool
+    degraded: bool
+    reason: str
+    delta_px: float = 0.0
+    overlay_active: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -497,6 +472,14 @@ class CuaMcpBridge:
         clock: Callable[[], float] | None = None,
         amber_countdown_s: float = DEFAULT_AMBER_COUNTDOWN_S,
         win32_keyboard_fallback: bool = False,
+        cursor_pos_fn: Callable[[], tuple[int, int]] | None = None,
+        cursor_probe_fn: Callable[[McpSessionProtocol], Awaitable[CuaCursorProbeResult]]
+        | None = None,
+        win32_mouse_click_fn: Callable[[int, int], str] | None = None,
+        auto_probe_cua: bool | None = None,
+        windows_mcp_adapter: WindowsMcpAdapter | None = None,
+        consent_overlay: ConsentOverlayProtocol | None = None,
+        user_control_monitor: UserControlMonitor | None = None,
     ) -> None:
         self._config = config
         self._safety_gate = safety_gate
@@ -508,6 +491,22 @@ class CuaMcpBridge:
         self._idle_ttl_s = float(config.bridge_idle_ttl_s)
         self._amber_countdown_s = amber_countdown_s
         self._win32_keyboard_fallback = win32_keyboard_fallback
+        self._cursor_pos_fn = cursor_pos_fn or _default_get_cursor_pos
+        self._cursor_probe_fn = cursor_probe_fn
+        self._win32_mouse_click_fn = win32_mouse_click_fn or _default_win32_mouse_click
+        self._auto_probe_cua = (
+            (
+                cursor_pos_fn is not None
+                or cursor_probe_fn is not None
+                or (win32_keyboard_fallback and _IS_WIN)
+            )
+            if auto_probe_cua is None
+            else auto_probe_cua
+        )
+        self._windows_mcp_adapter = windows_mcp_adapter
+        self._consent_overlay = consent_overlay
+        self._user_control_monitor = user_control_monitor
+        self._cua_cursor_status: CuaCursorProbeResult | None = None
         self._bridges: dict[str, _ActiveBridge] = {}
         self._lock = asyncio.Lock()
 
@@ -515,6 +514,16 @@ class CuaMcpBridge:
     def active_drivers(self) -> tuple[str, ...]:
         """Return currently spawned Tier 2 driver names."""
         return tuple(self._bridges.keys())
+
+    @property
+    def cua_cursor_status(self) -> CuaCursorProbeResult | None:
+        """Return latest `cua-driver` synthetic cursor / overlay probe telemetry."""
+        return self._cua_cursor_status
+
+    @property
+    def cua_degraded(self) -> bool:
+        """Return True when `cua-driver` synthetic cursor probe detected a silent no-op."""
+        return bool(self._cua_cursor_status and self._cua_cursor_status.degraded)
 
     def discover_tools(
         self,
@@ -551,6 +560,68 @@ class CuaMcpBridge:
             return [FALLBACK_DRIVER, PRIMARY_DRIVER]
         return [PRIMARY_DRIVER, FALLBACK_DRIVER]
 
+    async def _probe_cua_session(self, session: McpSessionProtocol) -> CuaCursorProbeResult:
+        if self._cursor_probe_fn is not None:
+            try:
+                res = self._cursor_probe_fn(session)
+                probe_res = await res if inspect.isawaitable(res) else res
+            except Exception as exc:
+                probe_res = CuaCursorProbeResult(
+                    active=False,
+                    degraded=True,
+                    reason=f"trycua/cua#8031 synthetic cursor probe failed: {exc}",
+                    delta_px=0.0,
+                    overlay_active=False,
+                )
+            self._cua_cursor_status = probe_res
+            return probe_res
+
+        with (
+            self._user_control_monitor.suppress_synthetic_input()
+            if self._user_control_monitor is not None
+            else contextlib.nullcontext()
+        ):
+            before = self._cursor_pos_fn()
+            try:
+                await session.call_tool("move_cursor", {"dx": 1, "dy": 0})
+                after = self._cursor_pos_fn()
+                delta_px = math.hypot(after[0] - before[0], after[1] - before[1])
+                if delta_px >= 1.0:
+                    await session.call_tool("move_cursor", {"dx": -1, "dy": 0})
+                    probe_res = CuaCursorProbeResult(
+                        active=True,
+                        degraded=False,
+                        reason="Cua synthetic cursor overlay probe verified.",
+                        delta_px=delta_px,
+                        overlay_active=True,
+                    )
+                else:
+                    probe_res = CuaCursorProbeResult(
+                        active=False,
+                        degraded=True,
+                        reason="trycua/cua#8031 synthetic cursor silent no-op (0 px delta).",
+                        delta_px=delta_px,
+                        overlay_active=False,
+                    )
+            except Exception as exc:
+                probe_res = CuaCursorProbeResult(
+                    active=False,
+                    degraded=True,
+                    reason=f"trycua/cua#8031 synthetic cursor probe error: {exc}",
+                    delta_px=0.0,
+                    overlay_active=False,
+                )
+        self._cua_cursor_status = probe_res
+        if probe_res.degraded:
+            logger.warning("cua_mcp.cursor_probe_degraded reason=%s", probe_res.reason)
+        return probe_res
+
+    async def probe_cua_cursor(self) -> CuaCursorProbeResult:
+        """Explicitly spawn (if needed) and probe `cua-driver` synthetic cursor capability."""
+        async with self._lock:
+            bridge = await self._get_or_spawn(FALLBACK_DRIVER)
+            return await self._probe_cua_session(bridge.session)
+
     async def _get_or_spawn(self, driver: str) -> _ActiveBridge:
         existing = self._bridges.get(driver)
         if existing is not None:
@@ -573,6 +644,8 @@ class CuaMcpBridge:
         )
         self._bridges[driver] = active
         logger.info("cua_mcp.spawned driver=%s command=%s", driver, command)
+        if driver == FALLBACK_DRIVER and self._auto_probe_cua:
+            await self._probe_cua_session(session)
         return active
 
     async def _evict_bridge(self, driver: str) -> None:
@@ -614,8 +687,21 @@ class CuaMcpBridge:
         errors: dict[str, str] = {}
         async with self._lock:
             for driver in self._driver_order(action.prefer_driver):
+                if driver == PRIMARY_DRIVER:
+                    WindowsMcpAdapter.assert_tool_allowed(action.tool_name)
                 try:
+                    if driver == PRIMARY_DRIVER and self._windows_mcp_adapter is not None:
+                        return await self._windows_mcp_adapter.call_tool(
+                            action.tool_name, driver_args
+                        )
                     bridge = await self._get_or_spawn(driver)
+                    if (
+                        driver == FALLBACK_DRIVER
+                        and self.cua_degraded
+                        and self._win32_keyboard_fallback
+                        and action.tool_name in {"click", "hotkey", "type"}
+                    ):
+                        break
                     result = await bridge.session.call_tool(action.tool_name, driver_args)
                     bridge.last_used_at = self._clock()
                     return result
@@ -639,14 +725,43 @@ class CuaMcpBridge:
                         await self._evict_bridge(driver)
                     errors[driver] = str(exc)
 
-        if self._win32_keyboard_fallback and action.tool_name in {"hotkey", "type"}:
+        if self._win32_keyboard_fallback and action.tool_name in {"click", "hotkey", "type"}:
+            if action.tool_name == "click":
+                raw_x = driver_args.get("x")
+                raw_y = driver_args.get("y")
+                if isinstance(raw_x, int) and isinstance(raw_y, int):
+                    with (
+                        self._user_control_monitor.suppress_synthetic_input(
+                            next_cursor=(raw_x, raw_y)
+                        )
+                        if self._user_control_monitor is not None
+                        else contextlib.nullcontext()
+                    ):
+                        msg = await asyncio.to_thread(self._win32_mouse_click_fn, raw_x, raw_y)
+                    return {
+                        "driver": "win32-sendinput",
+                        "tool": "click",
+                        "content": [msg],
+                        "ok": True,
+                    }
             if action.tool_name == "hotkey":
                 keys = str(driver_args.get("keys") or "")
-                msg = await asyncio.to_thread(send_win32_hotkey, keys)
+                with (
+                    self._user_control_monitor.suppress_synthetic_input()
+                    if self._user_control_monitor is not None
+                    else contextlib.nullcontext()
+                ):
+                    msg = await asyncio.to_thread(send_win32_hotkey, keys)
                 return {"driver": "win32-sendinput", "tool": "hotkey", "content": [msg], "ok": True}
-            text = str(driver_args.get("text") or "")
-            msg = await asyncio.to_thread(send_win32_text, text)
-            return {"driver": "win32-sendinput", "tool": "type", "content": [msg], "ok": True}
+            if action.tool_name == "type":
+                text = str(driver_args.get("text") or "")
+                with (
+                    self._user_control_monitor.suppress_synthetic_input()
+                    if self._user_control_monitor is not None
+                    else contextlib.nullcontext()
+                ):
+                    msg = await asyncio.to_thread(send_win32_text, text)
+                return {"driver": "win32-sendinput", "tool": "type", "content": [msg], "ok": True}
 
         raise BridgeUnavailableError(
             f"All Tier 2 drivers failed for '{action.tool_name}' "
@@ -676,6 +791,8 @@ class CuaMcpBridge:
             countdown_s=self._amber_countdown_s,
             abort_event=abort_event,
             ttl_seconds=ttl_seconds,
+            consent_overlay=self._consent_overlay,
+            user_control_monitor=self._user_control_monitor,
         )
 
     async def get_desktop_state(self, *, session_id: str = "default") -> ExecutionResult:
@@ -783,6 +900,8 @@ class CuaMcpBridge:
                 else:
                     logger.info("cua_mcp.reaped driver=%s force=%s", driver, force)
                 reaped += 1
+            if self._windows_mcp_adapter is not None:
+                reaped += await self._windows_mcp_adapter.reap_idle(force=force)
             return reaped
 
 
