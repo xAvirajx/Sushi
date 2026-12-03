@@ -62,6 +62,20 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Explicitly allow binding to a non-loopback interface.",
     )
+    tray_group = start_parser.add_mutually_exclusive_group()
+    tray_group.add_argument(
+        "--with-tray",
+        dest="tray_override",
+        action="store_true",
+        default=None,
+        help="Enable the native Windows system tray & floating status pill.",
+    )
+    tray_group.add_argument(
+        "--no-tray",
+        dest="tray_override",
+        action="store_false",
+        help="Disable the native Windows system tray & floating status pill.",
+    )
 
     status_parser = subparsers.add_parser(
         "status",
@@ -192,11 +206,23 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional workspace directory override (default: <data_dir>/workspace).",
     )
+
+    pair_parser = subparsers.add_parser(
+        "pair",
+        help="Generate a 6-digit single-use Side-Panel pairing code via loopback IPC.",
+    )
+    pair_parser.add_argument(
+        "--env-file",
+        default=".env",
+        help="Path to .env configuration file (default: .env).",
+    )
     return parser
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     """CLI entry point wired to `[project.scripts] sushi = 'sushi:main'`."""
+    from dataclasses import replace
+
     from sushi.core.config import load_config
 
     parser = _build_parser()
@@ -204,6 +230,8 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.command == "start":
         cfg = load_config(env_file=args.env_file)
+        if getattr(args, "tray_override", None) is not None:
+            cfg = replace(cfg, tray_enabled=bool(args.tray_override))
         host = args.host or cfg.host
         port = args.port or cfg.port
         if host not in LOOPBACK_HOSTS and not args.allow_lan:
@@ -289,6 +317,27 @@ def main(argv: Sequence[str] | None = None) -> int:
         cfg = load_config(env_file=args.env_file)
         ws_dir = Path(args.workspace) if args.workspace else None
         return asyncio.run(run_os_mcp_stdio(cfg, workspace_dir=ws_dir))
+
+    if args.command == "pair":
+        import asyncio
+
+        from sushi.presence.ipc_client import LoopbackIpcClient
+
+        cfg = load_config(env_file=args.env_file)
+
+        async def _pair() -> int:
+            client = LoopbackIpcClient(
+                app_secret=cfg.app_secret,
+                base_url=f"http://{cfg.host}:{cfg.port}",
+            )
+            try:
+                res = await client.create_pairing_code()
+            finally:
+                await client.aclose()
+            print(f"Pairing code: {res['code']} (expires in {res.get('ttl_s', 120)}s)")
+            return 0
+
+        return asyncio.run(_pair())
 
     parser.print_help()
     return 0

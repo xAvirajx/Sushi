@@ -260,6 +260,20 @@ class SushiConfig:
     azure_foundry_api_key: str = ""
     azure_foundry_model: str = "gpt-4o-mini"
 
+    # Phase 8 Native Windows Presence, Voice Stack & Side-Panel (ADR-012)
+    tray_enabled: bool = False
+    pill_hotkey: str = "ctrl+alt+s"
+    extension_id: str = ""
+    wakeword_model: str = "data/models/hey_sushi.onnx"
+    wakeword_threshold: float = 0.5
+    wakeword_cooldown_s: float = 2.0
+    speech_idle_ttl_s: float = 75.0
+    tts_backend: str = "piper"
+    piper_voice: str = "en_US-lessac-low"
+    live_model: str = "gemini-3.8-live"
+    live_duplex: bool = False
+    live_screen_fps: float = 1.0
+
     @property
     def local_webhook_secret(self) -> str:
         """Alias for `local_trigger_secret` (`SUSHI_LOCAL_WEBHOOK_SECRET`)."""
@@ -354,10 +368,10 @@ class SushiConfig:
             raise ConfigError("SUSHI_AMBER_COUNTDOWN_S must be a finite number >= 0.0.")
         if self.disk_low_mb < 1:
             raise ConfigError("SUSHI_DISK_LOW_MB must be >= 1.")
-        if self.voice_backend.strip().lower() not in {"wispr", "groq", "handy"}:
+        if self.voice_backend.strip().lower() not in {"wispr", "groq", "handy", "local_whisper"}:
             raise ConfigError(
                 f"Invalid VOICE_BACKEND='{self.voice_backend}'. "
-                "Expected one of: wispr, groq, handy."
+                "Expected one of: wispr, groq, handy, local_whisper."
             )
         if not math.isfinite(self.clap_peak_min) or not (0.0 < self.clap_peak_min <= 1.0):
             raise ConfigError("SUSHI_CLAP_PEAK_MIN must be in (0.0, 1.0].")
@@ -439,6 +453,26 @@ class SushiConfig:
             )
         if self.azure_foundry_model.strip():
             validate_model_allowed(self.azure_foundry_model)
+        if not self.pill_hotkey.strip():
+            raise ConfigError("SUSHI_PILL_HOTKEY cannot be empty.")
+        if not math.isfinite(self.wakeword_threshold) or not (0.0 < self.wakeword_threshold <= 1.0):
+            raise ConfigError("SUSHI_WAKEWORD_THRESHOLD must be in (0.0, 1.0].")
+        if not math.isfinite(self.wakeword_cooldown_s) or self.wakeword_cooldown_s < 0.0:
+            raise ConfigError("SUSHI_WAKEWORD_COOLDOWN_S must be >= 0.0.")
+        if not math.isfinite(self.speech_idle_ttl_s) or self.speech_idle_ttl_s <= 0.0:
+            raise ConfigError("SUSHI_SPEECH_IDLE_TTL_S must be a finite positive number.")
+        if self.tts_backend.strip().lower() not in {"piper", "kokoro"}:
+            raise ConfigError(
+                f"Invalid SUSHI_TTS_BACKEND='{self.tts_backend}'. "
+                "Expected one of: piper, kokoro."
+            )
+        if not self.piper_voice.strip():
+            raise ConfigError("SUSHI_PIPER_VOICE cannot be empty.")
+        if not self.live_model.strip():
+            raise ConfigError("SUSHI_LIVE_MODEL cannot be empty.")
+        validate_model_allowed(self.live_model)
+        if not math.isfinite(self.live_screen_fps) or not (0.0 < self.live_screen_fps <= 5.0):
+            raise ConfigError("SUSHI_LIVE_SCREEN_FPS must be in (0.0, 5.0].")
 
 
 def load_config(
@@ -681,6 +715,36 @@ def load_config(
         azure_foundry_endpoint=get("AZURE_FOUNDRY_ENDPOINT", "").rstrip("/"),
         azure_foundry_api_key=get("AZURE_FOUNDRY_API_KEY", ""),
         azure_foundry_model=get("AZURE_FOUNDRY_MODEL", "gpt-4o-mini"),
+        tray_enabled=_parse_bool(
+            get("SUSHI_TRAY_ENABLED", "true"),
+            field_name="SUSHI_TRAY_ENABLED",
+        ),
+        pill_hotkey=get("SUSHI_PILL_HOTKEY", "ctrl+alt+s"),
+        extension_id=get("SUSHI_EXTENSION_ID", ""),
+        wakeword_model=get("SUSHI_WAKEWORD_MODEL", "data/models/hey_sushi.onnx"),
+        wakeword_threshold=_parse_float(
+            get("SUSHI_WAKEWORD_THRESHOLD", "0.5"),
+            field_name="SUSHI_WAKEWORD_THRESHOLD",
+        ),
+        wakeword_cooldown_s=_parse_float(
+            get("SUSHI_WAKEWORD_COOLDOWN_S", "2.0"),
+            field_name="SUSHI_WAKEWORD_COOLDOWN_S",
+        ),
+        speech_idle_ttl_s=_parse_float(
+            get("SUSHI_SPEECH_IDLE_TTL_S", "75.0"),
+            field_name="SUSHI_SPEECH_IDLE_TTL_S",
+        ),
+        tts_backend=get("SUSHI_TTS_BACKEND", "piper").lower(),
+        piper_voice=get("SUSHI_PIPER_VOICE", "en_US-lessac-low"),
+        live_model=get("SUSHI_LIVE_MODEL", "gemini-3.8-live"),
+        live_duplex=_parse_bool(
+            get("SUSHI_LIVE_DUPLEX", "false"),
+            field_name="SUSHI_LIVE_DUPLEX",
+        ),
+        live_screen_fps=_parse_float(
+            get("SUSHI_LIVE_SCREEN_FPS", "1.0"),
+            field_name="SUSHI_LIVE_SCREEN_FPS",
+        ),
     )
     cfg.validate()
     return cfg

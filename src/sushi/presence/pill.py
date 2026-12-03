@@ -1,0 +1,766 @@
+"""Pure Win32 ctypes always-on-top Floating Status Pill (`WS_EX_NOACTIVATE`, native EDIT)."""
+
+from __future__ import annotations
+
+import contextlib
+import ctypes
+import logging
+import sys
+import threading
+import time
+from collections.abc import Callable
+from ctypes import wintypes
+from typing import Any, Protocol
+
+from sushi.presence.tray import PresenceState
+
+logger = logging.getLogger(__name__)
+
+_IS_WIN = sys.platform == "win32"
+
+WS_EX_LAYERED = 0x00080000
+WS_EX_TOPMOST = 0x00000008
+WS_EX_TOOLWINDOW = 0x00000080
+WS_EX_NOACTIVATE = 0x08000000
+PILL_EX_STYLE_IDLE = WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE
+
+WS_POPUP = 0x80000000
+WS_VISIBLE = 0x10000000
+WS_CHILD = 0x40000000
+ES_AUTOHSCROLL = 0x0080
+
+GWL_EXSTYLE = -20
+SW_SHOWNOACTIVATE = 4
+SW_SHOW = 5
+SW_HIDE = 0
+SWP_NOMOVE = 0x0002
+SWP_NOSIZE = 0x0001
+SWP_NOZORDER = 0x0004
+SWP_NOACTIVATE = 0x0010
+SWP_FRAMECHANGED = 0x0020
+
+WM_DESTROY = 0x0002
+WM_CLOSE = 0x0010
+WM_MOUSEACTIVATE = 0x0021
+WM_HOTKEY = 0x0312
+WM_DPICHANGED = 0x02E0
+WM_LBUTTONUP = 0x0202
+WM_KEYDOWN = 0x0100
+MA_NOACTIVATE = 3
+VK_RETURN = 0x0D
+VK_ESCAPE = 0x1B
+MOD_ALT = 0x0001
+MOD_CONTROL = 0x0002
+MOD_SHIFT = 0x0004
+MOD_WIN = 0x0008
+ULW_ALPHA = 0x00000002
+AC_SRC_OVER = 0x00
+AC_SRC_ALPHA = 0x01
+
+_STATE_DOT_RGB: dict[PresenceState, tuple[int, int, int]] = {
+    PresenceState.IDLE: (16, 185, 129),
+    PresenceState.LISTENING: (6, 182, 212),
+    PresenceState.THINKING: (245, 158, 11),
+    PresenceState.SPEAKING: (59, 130, 246),
+    PresenceState.APPROVAL_NEEDED: (239, 68, 68),
+    PresenceState.OFFLINE_ERROR: (107, 114, 128),
+}
+
+
+class PresencePillProtocol(Protocol):
+    """Lifecycle and dictation focus interface for the floating status pill."""
+
+    def show_state(self, state: PresenceState, label: str = "") -> None: ...
+
+    def request_dictation_focus(self, timeout_s: float) -> str: ...
+
+    def hide_input(self) -> None: ...
+
+    def close(self) -> None: ...
+
+
+class PillBackendProtocol(Protocol):
+    """Testable Win32/headless backend interface for the layered floating pill."""
+
+    def create_pill_window(
+        self,
+        ex_style: int,
+        width: int,
+        height: int,
+        on_submit: Callable[[str], None],
+        on_click: Callable[[], None],
+        on_escape: Callable[[], None],
+        on_hotkey: Callable[[], None],
+        hotkey: str,
+    ) -> int: ...
+
+    def render_pill(
+        self,
+        hwnd: int,
+        state: PresenceState,
+        label: str,
+        input_visible: bool,
+        dpi_scale: float,
+    ) -> None: ...
+
+    def set_noactivate(self, hwnd: int, noactivate: bool) -> None: ...
+
+    def get_edit_text(self, hwnd: int) -> str: ...
+
+    def clear_edit_text(self, hwnd: int) -> None: ...
+
+    def pump_until_closed(self, hwnd: int, stop_event: threading.Event) -> None: ...
+
+    def destroy_pill_window(self, hwnd: int) -> None: ...
+
+
+class _HeadlessPillBackend:
+    """CI/non-Windows headless Pill backend preserving `WS_EX_NOACTIVATE` contract."""
+
+    def __init__(self) -> None:
+        self._next_hwnd = 1
+        self.noactivate = True
+        self.input_visible = False
+        self.state = PresenceState.IDLE
+        self.label = ""
+        self.edit_text = ""
+
+    def create_pill_window(
+        self,
+        ex_style: int,
+        width: int,
+        height: int,
+        on_submit: Callable[[str], None],
+        on_click: Callable[[], None],
+        on_escape: Callable[[], None],
+        on_hotkey: Callable[[], None],
+        hotkey: str,
+    ) -> int:
+        del width, height, on_submit, on_click, on_escape, on_hotkey, hotkey
+        self.noactivate = bool(ex_style & WS_EX_NOACTIVATE)
+        hwnd = self._next_hwnd
+        self._next_hwnd += 1
+        return hwnd
+
+    def render_pill(
+        self,
+        hwnd: int,
+        state: PresenceState,
+        label: str,
+        input_visible: bool,
+        dpi_scale: float,
+    ) -> None:
+        del hwnd, dpi_scale
+        self.state = state
+        self.label = label
+        self.input_visible = input_visible
+
+    def set_noactivate(self, hwnd: int, noactivate: bool) -> None:
+        del hwnd
+        self.noactivate = noactivate
+
+    def get_edit_text(self, hwnd: int) -> str:
+        del hwnd
+        return self.edit_text
+
+    def clear_edit_text(self, hwnd: int) -> None:
+        del hwnd
+        self.edit_text = ""
+
+    def pump_until_closed(self, hwnd: int, stop_event: threading.Event) -> None:
+        del hwnd
+        stop_event.wait(timeout=3600.0)
+
+    def destroy_pill_window(self, hwnd: int) -> None:
+        del hwnd
+
+
+_WNDPROC_TYPE = ctypes.WINFUNCTYPE(
+    ctypes.c_ssize_t, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM
+)
+
+
+class _WNDCLASSEXW(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.UINT),
+        ("style", wintypes.UINT),
+        ("lpfnWndProc", _WNDPROC_TYPE),
+        ("cbClsExtra", ctypes.c_int),
+        ("cbWndExtra", ctypes.c_int),
+        ("hInstance", wintypes.HMODULE),
+        ("hIcon", wintypes.HICON),
+        ("hCursor", wintypes.HANDLE),
+        ("hbrBackground", wintypes.HBRUSH),
+        ("lpszMenuName", wintypes.LPCWSTR),
+        ("lpszClassName", wintypes.LPCWSTR),
+        ("hIconSm", wintypes.HICON),
+    ]
+
+
+class _BLENDFUNCTION(ctypes.Structure):
+    _fields_ = [
+        ("BlendOp", wintypes.BYTE),
+        ("BlendFlags", wintypes.BYTE),
+        ("SourceConstantAlpha", wintypes.BYTE),
+        ("AlphaFormat", wintypes.BYTE),
+    ]
+
+
+class _BITMAPINFOHEADER(ctypes.Structure):
+    _fields_ = [
+        ("biSize", wintypes.DWORD),
+        ("biWidth", wintypes.LONG),
+        ("biHeight", wintypes.LONG),
+        ("biPlanes", wintypes.WORD),
+        ("biBitCount", wintypes.WORD),
+        ("biCompression", wintypes.DWORD),
+        ("biSizeImage", wintypes.DWORD),
+        ("biXPelsPerMeter", wintypes.LONG),
+        ("biYPelsPerMeter", wintypes.LONG),
+        ("biClrUsed", wintypes.DWORD),
+        ("biClrImportant", wintypes.DWORD),
+    ]
+
+
+class _BITMAPINFO(ctypes.Structure):
+    _fields_ = [
+        ("bmiHeader", _BITMAPINFOHEADER),
+        ("bmiColors", wintypes.DWORD * 3),
+    ]
+
+
+def _parse_hotkey(hotkey: str) -> tuple[int, int]:
+    mods = 0
+    vk = 0x53  # 'S'
+    for tok in (t.strip().lower() for t in hotkey.split("+") if t.strip()):
+        if tok in {"ctrl", "control"}:
+            mods |= MOD_CONTROL
+        elif tok == "alt":
+            mods |= MOD_ALT
+        elif tok == "shift":
+            mods |= MOD_SHIFT
+        elif tok in {"win", "lwin", "rwin"}:
+            mods |= MOD_WIN
+        elif tok == "space":
+            vk = 0x20
+        elif len(tok) == 1 and tok.isalnum():
+            vk = ord(tok.upper())
+    return mods, vk
+
+
+class _Win32PillBackend:
+    """Pure `ctypes` `UpdateLayeredWindow` BGRA Floating Pill + native `EDIT` bar."""
+
+    _CLASS_NAME = "SushiPresencePillWindow"
+    _HOTKEY_ID = 7701
+
+    def __init__(self) -> None:
+        if not _IS_WIN:
+            raise RuntimeError("Win32 pill requires Windows.")
+        self._u32 = ctypes.windll.user32
+        self._g32 = ctypes.windll.gdi32
+        self._k32 = ctypes.windll.kernel32
+        self._bind_types()
+        self._edit_hwnds: dict[int, int] = {}
+        self._classes: dict[int, str] = {}
+        self._noactivate = True
+        self._width = 240
+        self._height = 44
+        self._wndproc_ref: Any = None
+        self._on_submit: Callable[[str], None] | None = None
+        self._on_click: Callable[[], None] | None = None
+        self._on_escape: Callable[[], None] | None = None
+        self._on_hotkey: Callable[[], None] | None = None
+
+    def _bind_types(self) -> None:
+        u32, g32, k32 = self._u32, self._g32, self._k32
+        k32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
+        k32.GetModuleHandleW.restype = wintypes.HMODULE
+        k32.GetCurrentThreadId.argtypes = []
+        k32.GetCurrentThreadId.restype = wintypes.DWORD
+        u32.RegisterClassExW.argtypes = [ctypes.POINTER(_WNDCLASSEXW)]
+        u32.RegisterClassExW.restype = wintypes.ATOM
+        u32.UnregisterClassW.argtypes = [wintypes.LPCWSTR, wintypes.HMODULE]
+        u32.UnregisterClassW.restype = wintypes.BOOL
+        u32.CreateWindowExW.argtypes = [
+            wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD,
+            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+            wintypes.HWND, wintypes.HMENU, wintypes.HMODULE, wintypes.LPVOID,
+        ]
+        u32.CreateWindowExW.restype = wintypes.HWND
+        u32.DefWindowProcW.argtypes = [
+            wintypes.HWND,
+            wintypes.UINT,
+            wintypes.WPARAM,
+            wintypes.LPARAM,
+        ]
+        u32.DefWindowProcW.restype = ctypes.c_ssize_t
+        u32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+        u32.ShowWindow.restype = wintypes.BOOL
+        u32.GetWindowLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int]
+        u32.GetWindowLongPtrW.restype = ctypes.c_ssize_t
+        u32.SetWindowLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_ssize_t]
+        u32.SetWindowLongPtrW.restype = ctypes.c_ssize_t
+        u32.SetWindowPos.argtypes = [
+            wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int,
+            ctypes.c_int, ctypes.c_int, wintypes.UINT,
+        ]
+        u32.SetWindowPos.restype = wintypes.BOOL
+        u32.GetForegroundWindow.argtypes = []
+        u32.GetForegroundWindow.restype = wintypes.HWND
+        u32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+        u32.GetWindowThreadProcessId.restype = wintypes.DWORD
+        u32.AttachThreadInput.argtypes = [wintypes.DWORD, wintypes.DWORD, wintypes.BOOL]
+        u32.AttachThreadInput.restype = wintypes.BOOL
+        u32.SetForegroundWindow.argtypes = [wintypes.HWND]
+        u32.SetForegroundWindow.restype = wintypes.BOOL
+        u32.SetFocus.argtypes = [wintypes.HWND]
+        u32.SetFocus.restype = wintypes.HWND
+        u32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+        u32.GetWindowTextLengthW.restype = ctypes.c_int
+        u32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+        u32.GetWindowTextW.restype = ctypes.c_int
+        u32.SetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPCWSTR]
+        u32.SetWindowTextW.restype = wintypes.BOOL
+        u32.RegisterHotKey.argtypes = [wintypes.HWND, ctypes.c_int, wintypes.UINT, wintypes.UINT]
+        u32.RegisterHotKey.restype = wintypes.BOOL
+        u32.UnregisterHotKey.argtypes = [wintypes.HWND, ctypes.c_int]
+        u32.UnregisterHotKey.restype = wintypes.BOOL
+        u32.GetMessageW.argtypes = [
+            ctypes.POINTER(wintypes.MSG), wintypes.HWND, wintypes.UINT, wintypes.UINT
+        ]
+        u32.GetMessageW.restype = ctypes.c_int
+        u32.TranslateMessage.argtypes = [ctypes.POINTER(wintypes.MSG)]
+        u32.TranslateMessage.restype = wintypes.BOOL
+        u32.DispatchMessageW.argtypes = [ctypes.POINTER(wintypes.MSG)]
+        u32.DispatchMessageW.restype = ctypes.c_ssize_t
+        u32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+        u32.PostMessageW.restype = wintypes.BOOL
+        u32.PostQuitMessage.argtypes = [ctypes.c_int]
+        u32.PostQuitMessage.restype = None
+        u32.DestroyWindow.argtypes = [wintypes.HWND]
+        u32.DestroyWindow.restype = wintypes.BOOL
+        u32.GetSystemMetrics.argtypes = [ctypes.c_int]
+        u32.GetSystemMetrics.restype = ctypes.c_int
+        u32.GetDC.argtypes = [wintypes.HWND]
+        u32.GetDC.restype = wintypes.HDC
+        u32.ReleaseDC.argtypes = [wintypes.HWND, wintypes.HDC]
+        u32.ReleaseDC.restype = ctypes.c_int
+        u32.UpdateLayeredWindow.argtypes = [
+            wintypes.HWND, wintypes.HDC, ctypes.POINTER(wintypes.POINT),
+            ctypes.POINTER(wintypes.SIZE), wintypes.HDC, ctypes.POINTER(wintypes.POINT),
+            wintypes.DWORD, ctypes.POINTER(_BLENDFUNCTION), wintypes.DWORD,
+        ]
+        u32.UpdateLayeredWindow.restype = wintypes.BOOL
+        g32.CreateCompatibleDC.argtypes = [wintypes.HDC]
+        g32.CreateCompatibleDC.restype = wintypes.HDC
+        g32.DeleteDC.argtypes = [wintypes.HDC]
+        g32.DeleteDC.restype = wintypes.BOOL
+        g32.CreateDIBSection.argtypes = [
+            wintypes.HDC, ctypes.POINTER(_BITMAPINFO), wintypes.UINT,
+            ctypes.POINTER(ctypes.c_void_p), wintypes.HANDLE, wintypes.DWORD,
+        ]
+        g32.CreateDIBSection.restype = wintypes.HBITMAP
+        g32.SelectObject.argtypes = [wintypes.HDC, wintypes.HGDIOBJ]
+        g32.SelectObject.restype = wintypes.HGDIOBJ
+        g32.DeleteObject.argtypes = [wintypes.HGDIOBJ]
+        g32.DeleteObject.restype = wintypes.BOOL
+
+    def create_pill_window(
+        self,
+        ex_style: int,
+        width: int,
+        height: int,
+        on_submit: Callable[[str], None],
+        on_click: Callable[[], None],
+        on_escape: Callable[[], None],
+        on_hotkey: Callable[[], None],
+        hotkey: str,
+    ) -> int:
+        self._width = width
+        self._height = height
+        self._on_submit = on_submit
+        self._on_click = on_click
+        self._on_escape = on_escape
+        self._on_hotkey = on_hotkey
+        self._noactivate = bool(ex_style & WS_EX_NOACTIVATE)
+
+        hinst = self._k32.GetModuleHandleW(None)
+        cls_name = f"{self._CLASS_NAME}_{threading.get_ident()}"
+
+        def _wndproc(hwnd: int, msg: int, wparam: int, lparam: int) -> int:
+            if msg == WM_MOUSEACTIVATE and self._noactivate:
+                return MA_NOACTIVATE
+            if msg == WM_LBUTTONUP and self._on_click is not None:
+                self._on_click()
+                return 0
+            if msg == WM_HOTKEY and wparam == self._HOTKEY_ID and self._on_hotkey is not None:
+                self._on_hotkey()
+                return 0
+            if msg == WM_DPICHANGED:
+                self.render_pill(hwnd, PresenceState.IDLE, "DPI", False, 1.0)
+                return 0
+            if msg in (WM_CLOSE, WM_DESTROY):
+                self._u32.PostQuitMessage(0)
+                return 0
+            return int(self._u32.DefWindowProcW(hwnd, msg, wparam, lparam))
+
+        self._wndproc_ref = _WNDPROC_TYPE(_wndproc)
+        wc = _WNDCLASSEXW()
+        wc.cbSize = ctypes.sizeof(_WNDCLASSEXW)
+        wc.lpfnWndProc = self._wndproc_ref
+        wc.hInstance = hinst
+        wc.lpszClassName = cls_name
+        self._u32.RegisterClassExW(ctypes.byref(wc))
+
+        screen_w = int(self._u32.GetSystemMetrics(0) or 1920)
+        x = max(16, screen_w - width - 24)
+        y = 20
+        hwnd = int(
+            self._u32.CreateWindowExW(
+                ex_style, cls_name, "Sushi Pill", WS_POPUP | WS_VISIBLE,
+                x, y, width, height, None, None, hinst, None,
+            )
+            or 0
+        )
+        if not hwnd:
+            self._u32.UnregisterClassW(cls_name, hinst)
+            raise RuntimeError("CreateWindowExW failed for PresencePill.")
+        self._classes[hwnd] = cls_name
+
+        edit_hwnd = int(
+            self._u32.CreateWindowExW(
+                0, "EDIT", "", WS_CHILD | ES_AUTOHSCROLL,
+                38, 10, max(60, width - 52), 24, hwnd, None, hinst, None,
+            )
+            or 0
+        )
+        if edit_hwnd:
+            self._edit_hwnds[hwnd] = edit_hwnd
+            self._u32.ShowWindow(edit_hwnd, SW_HIDE)
+
+        mods, vk = _parse_hotkey(hotkey)
+        self._u32.RegisterHotKey(hwnd, self._HOTKEY_ID, mods, vk)
+        self._u32.ShowWindow(hwnd, SW_SHOWNOACTIVATE)
+        return hwnd
+
+    def render_pill(
+        self,
+        hwnd: int,
+        state: PresenceState,
+        label: str,
+        input_visible: bool,
+        dpi_scale: float,
+    ) -> None:
+        from PIL import Image, ImageDraw
+
+        w = max(120, int(round(self._width * dpi_scale)))
+        h = max(32, int(round(self._height * dpi_scale)))
+        img = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(img)
+        dot_rgb = _STATE_DOT_RGB.get(state, (16, 185, 129))
+        draw.rounded_rectangle(
+            (0, 0, w - 1, h - 1),
+            radius=h // 2,
+            fill=(18, 22, 30, 232),
+            outline=(*dot_rgb, 210),
+            width=2,
+        )
+        draw.ellipse((12, h // 2 - 7, 26, h // 2 + 7), fill=(*dot_rgb, 255))
+        if not input_visible:
+            txt = (label or state.value.replace("_", " ").title())[:28]
+            draw.text((34, max(6, h // 2 - 7)), txt, fill=(241, 245, 249, 255))
+
+        # Pre-multiply alpha for UpdateLayeredWindow BGRA
+        r, g, b, a = img.split()
+        premul = Image.merge("RGBA", (b, g, r, a)).tobytes()
+
+        bmi = _BITMAPINFO()
+        bmi.bmiHeader.biSize = ctypes.sizeof(_BITMAPINFOHEADER)
+        bmi.bmiHeader.biWidth = w
+        bmi.bmiHeader.biHeight = -h
+        bmi.bmiHeader.biPlanes = 1
+        bmi.bmiHeader.biBitCount = 32
+
+        hdc_screen = self._u32.GetDC(None)
+        hdc_mem = self._g32.CreateCompatibleDC(hdc_screen)
+        bits = ctypes.c_void_p()
+        hbmp = self._g32.CreateDIBSection(
+            hdc_mem, ctypes.byref(bmi), 0, ctypes.byref(bits), None, 0
+        )
+        old_obj = None
+        try:
+            if hbmp and bits.value:
+                ctypes.memmove(bits.value, premul, len(premul))
+                old_obj = self._g32.SelectObject(hdc_mem, hbmp)
+                sz = wintypes.SIZE(w, h)
+                src_pt = wintypes.POINT(0, 0)
+                blend = _BLENDFUNCTION(AC_SRC_OVER, 0, 255, AC_SRC_ALPHA)
+                self._u32.UpdateLayeredWindow(
+                    hwnd, hdc_screen, None, ctypes.byref(sz), hdc_mem, ctypes.byref(src_pt),
+                    0, ctypes.byref(blend), ULW_ALPHA,
+                )
+        finally:
+            if old_obj:
+                self._g32.SelectObject(hdc_mem, old_obj)
+            if hbmp:
+                self._g32.DeleteObject(hbmp)
+            self._g32.DeleteDC(hdc_mem)
+            self._u32.ReleaseDC(None, hdc_screen)
+
+        edit_hwnd = self._edit_hwnds.get(hwnd)
+        if edit_hwnd:
+            self._u32.ShowWindow(edit_hwnd, SW_SHOW if input_visible else SW_HIDE)
+
+    def set_noactivate(self, hwnd: int, noactivate: bool) -> None:
+        self._noactivate = noactivate
+        cur_style = int(self._u32.GetWindowLongPtrW(hwnd, GWL_EXSTYLE))
+        new_style = (
+            (cur_style | WS_EX_NOACTIVATE) if noactivate else (cur_style & ~WS_EX_NOACTIVATE)
+        )
+        self._u32.SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_style)
+        self._u32.SetWindowPos(
+            hwnd, None, 0, 0, 0, 0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        )
+        if not noactivate:
+            fg = self._u32.GetForegroundWindow()
+            fg_tid = int(self._u32.GetWindowThreadProcessId(fg, None)) if fg else 0
+            cur_tid = int(self._k32.GetCurrentThreadId())
+            attached = False
+            if fg_tid and fg_tid != cur_tid:
+                attached = bool(self._u32.AttachThreadInput(cur_tid, fg_tid, True))
+            try:
+                self._u32.SetForegroundWindow(hwnd)
+                edit_hwnd = self._edit_hwnds.get(hwnd) or hwnd
+                self._u32.SetFocus(edit_hwnd)
+            finally:
+                if attached:
+                    self._u32.AttachThreadInput(cur_tid, fg_tid, False)
+
+    def get_edit_text(self, hwnd: int) -> str:
+        edit_hwnd = self._edit_hwnds.get(hwnd)
+        if not edit_hwnd:
+            return ""
+        length = int(self._u32.GetWindowTextLengthW(edit_hwnd))
+        if length <= 0:
+            return ""
+        buf = ctypes.create_unicode_buffer(length + 1)
+        self._u32.GetWindowTextW(edit_hwnd, buf, length + 1)
+        return buf.value
+
+    def clear_edit_text(self, hwnd: int) -> None:
+        edit_hwnd = self._edit_hwnds.get(hwnd)
+        if edit_hwnd:
+            self._u32.SetWindowTextW(edit_hwnd, "")
+
+    def pump_until_closed(self, hwnd: int, stop_event: threading.Event) -> None:
+        msg = wintypes.MSG()
+        edit_hwnd = self._edit_hwnds.get(hwnd)
+        while not stop_event.is_set():
+            res = int(self._u32.GetMessageW(ctypes.byref(msg), None, 0, 0))
+            if res <= 0:
+                break
+            if msg.message == WM_KEYDOWN and msg.hwnd == edit_hwnd:
+                if msg.wParam == VK_RETURN and self._on_submit is not None:
+                    self._on_submit(self.get_edit_text(hwnd))
+                    continue
+                if msg.wParam == VK_ESCAPE and self._on_escape is not None:
+                    self._on_escape()
+                    continue
+            self._u32.TranslateMessage(ctypes.byref(msg))
+            self._u32.DispatchMessageW(ctypes.byref(msg))
+
+    def destroy_pill_window(self, hwnd: int) -> None:
+        with contextlib.suppress(Exception):
+            self._u32.UnregisterHotKey(hwnd, self._HOTKEY_ID)
+            self._u32.PostMessageW(hwnd, WM_CLOSE, 0, 0)
+            self._u32.DestroyWindow(hwnd)
+        self._edit_hwnds.pop(hwnd, None)
+        cls_name = self._classes.pop(hwnd, None)
+        if cls_name:
+            self._u32.UnregisterClassW(cls_name, self._k32.GetModuleHandleW(None))
+
+
+class PresencePill:
+    """Always-on-top Floating Status Pill preserving idle `WS_EX_NOACTIVATE` discipline."""
+
+    def __init__(
+        self,
+        *,
+        headless: bool = False,
+        backend: PillBackendProtocol | None = None,
+        hotkey: str = "ctrl+alt+s",
+        width: int = 260,
+        height: int = 44,
+        on_submit: Callable[[str], None] | None = None,
+        on_barge_in: Callable[[], None] | None = None,
+    ) -> None:
+        self._headless = headless or (not _IS_WIN and backend is None)
+        self._backend: PillBackendProtocol = backend or (
+            _HeadlessPillBackend() if self._headless else _Win32PillBackend()
+        )
+        self._hotkey = hotkey
+        self._width = width
+        self._height = height
+        self._on_submit_cb = on_submit
+        self._on_barge_in = on_barge_in
+
+        self._lock = threading.Lock()
+        self._stop_event = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._hwnd: int | None = None
+        self._state = PresenceState.IDLE
+        self._label = "Ready"
+        self._input_visible = False
+        self._submitted_event = threading.Event()
+        self._submitted_text = ""
+
+    def _ensure_started(self) -> int:
+        with self._lock:
+            if self._hwnd is not None and self._thread is not None and self._thread.is_alive():
+                return self._hwnd
+            self._stop_event.clear()
+            ready_ev = threading.Event()
+            err_box: list[BaseException] = []
+
+            def _worker() -> None:
+                hwnd = 0
+                try:
+                    hwnd = self._backend.create_pill_window(
+                        PILL_EX_STYLE_IDLE,
+                        self._width,
+                        self._height,
+                        self._handle_submit,
+                        self._handle_click,
+                        self._handle_escape,
+                        self._handle_hotkey,
+                        self._hotkey,
+                    )
+                    with self._lock:
+                        self._hwnd = hwnd
+                    ready_ev.set()
+                    self._backend.pump_until_closed(hwnd, self._stop_event)
+                except BaseException as exc:
+                    err_box.append(exc)
+                    ready_ev.set()
+                finally:
+                    with self._lock:
+                        cur = self._hwnd
+                        self._hwnd = None
+                    if cur:
+                        with contextlib.suppress(Exception):
+                            self._backend.destroy_pill_window(cur)
+
+            self._thread = threading.Thread(target=_worker, name="sushi-presence-pill", daemon=True)
+            self._thread.start()
+        ready_ev.wait(timeout=2.0)
+        if err_box:
+            raise RuntimeError(f"Failed to start PresencePill: {err_box[0]}") from err_box[0]
+        with self._lock:
+            return self._hwnd or 0
+
+    def _handle_submit(self, text: str) -> None:
+        cleaned = text.strip()
+        with self._lock:
+            self._submitted_text = cleaned
+            self._input_visible = False
+            hwnd = self._hwnd
+        self._submitted_event.set()
+        if hwnd:
+            self._backend.set_noactivate(hwnd, True)
+            self._backend.render_pill(hwnd, self._state, self._label, False, 1.0)
+        if cleaned and self._on_submit_cb is not None:
+            self._on_submit_cb(cleaned)
+
+    def _handle_click(self) -> None:
+        if self._state == PresenceState.SPEAKING and self._on_barge_in is not None:
+            self._on_barge_in()
+            return
+        self.focus()
+
+    def _handle_escape(self) -> None:
+        self._submitted_text = ""
+        self._submitted_event.set()
+        self.hide_input()
+
+    def _handle_hotkey(self) -> None:
+        self.focus()
+
+    def show_state(self, state: PresenceState, label: str = "") -> None:
+        """Render live status on the pill without ever stealing window focus."""
+        hwnd = self._ensure_started()
+        with self._lock:
+            self._state = state
+            self._label = label or state.value.replace("_", " ").title()
+            input_vis = self._input_visible
+        if hwnd:
+            self._backend.render_pill(hwnd, state, self._label, input_vis, 1.0)
+
+    def focus(self) -> None:
+        """Explicitly clear `WS_EX_NOACTIVATE` and focus the native `EDIT` bar."""
+        hwnd = self._ensure_started()
+        with self._lock:
+            self._input_visible = True
+            self._submitted_text = ""
+            self._submitted_event.clear()
+        if hwnd:
+            self._backend.clear_edit_text(hwnd)
+            self._backend.render_pill(hwnd, PresenceState.LISTENING, "Ask Sushi...", True, 1.0)
+            self._backend.set_noactivate(hwnd, False)
+
+    def await_text(self, timeout_s: float) -> str:
+        """Wait for dictation/typed submission up to `timeout_s`, then restore `NOACTIVATE`."""
+        deadline = time.monotonic() + max(0.05, timeout_s)
+        last_val = ""
+        last_change: float | None = None
+        hwnd = self._hwnd or 0
+        try:
+            while not self._submitted_event.is_set() and time.monotonic() < deadline:
+                cur = self._backend.get_edit_text(hwnd).strip() if hwnd else ""
+                now = time.monotonic()
+                if cur and cur != last_val:
+                    last_val = cur
+                    last_change = now
+                elif cur and last_change is not None and (now - last_change) >= 0.6:
+                    self._submitted_text = cur
+                    break
+                self._submitted_event.wait(timeout=0.02)
+            fallback_txt = self._backend.get_edit_text(hwnd).strip() if hwnd else ""
+            return (self._submitted_text or fallback_txt).strip()
+        finally:
+            self.hide_input()
+
+    def request_dictation_focus(self, timeout_s: float) -> str:
+        """Focus the native `EDIT` input bar, await text, and restore `WS_EX_NOACTIVATE`."""
+        self.focus()
+        return self.await_text(timeout_s)
+
+    def hide_input(self) -> None:
+        """Hide the native `EDIT` bar and immediately restore `WS_EX_NOACTIVATE`."""
+        with self._lock:
+            self._input_visible = False
+            hwnd = self._hwnd
+            state = self._state
+            label = self._label
+        if hwnd:
+            self._backend.set_noactivate(hwnd, True)
+            self._backend.render_pill(hwnd, state, label, False, 1.0)
+
+    def destroy(self) -> None:
+        """Alias for `close()` satisfying `CapturePillProtocol`."""
+        self.hide_input()
+
+    def close(self) -> None:
+        """Destroy the floating pill window and stop its UI thread cleanly."""
+        with self._lock:
+            self._stop_event.set()
+            hwnd = self._hwnd
+            self._hwnd = None
+            thread = self._thread
+            self._thread = None
+        if hwnd:
+            with contextlib.suppress(Exception):
+                self._backend.destroy_pill_window(hwnd)
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=2.0)

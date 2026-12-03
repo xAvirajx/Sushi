@@ -9,13 +9,14 @@ import hmac
 import inspect
 import json
 import logging
+import secrets
 import sys
 import time
 import uuid
 from collections import deque
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, quote, urlparse
@@ -55,6 +56,7 @@ from sushi.body.proactive_monitor import ProactiveMonitor
 from sushi.body.safety import ExecutionRequest, SafetyError, SafetyGate, SafetyTier
 from sushi.body.user_control import UserControlEvent, UserControlMonitor
 from sushi.body.vision_grounding import VisionGroundingEngine
+from sushi.body.watchdog import process_tree_rss_mb
 from sushi.body.windows_mcp import WindowsMcpAdapter
 from sushi.bridge import AntigravityBridge
 from sushi.channels.urgent_alerts import (
@@ -91,6 +93,10 @@ from sushi.core.router import (
 from sushi.learning.skill_distiller import SkillDistiller
 from sushi.learning.skill_loader import RuntimeSkillLoader
 from sushi.mcp.hub import McpHub
+from sushi.presence.dpi_and_dll import OrtShadowingError, init_dpi_and_ort_dll_guard
+from sushi.presence.pill import PresencePill, PresencePillProtocol
+from sushi.presence.red_modal import NativeRedModal
+from sushi.presence.tray import PairingTicket, PresenceState, TrayController, TrayControllerProtocol
 from sushi.relay.client import RelayClient
 from sushi.relay.middleware import OriginAuthMiddleware, _is_direct_true_loopback
 from sushi.relay.wake_drain import WakeDrainWorker
@@ -145,9 +151,23 @@ class SecurityHeadersAndCsrfMiddleware:
         app: ASGIApp,
         *,
         extra_allowed_hosts: tuple[str, ...] = (),
+        allowed_extension_id: str = "",
     ) -> None:
         self.app = app
         self.extra_allowed_hosts = extra_allowed_hosts
+        self.allowed_extension_id = allowed_extension_id.strip().lower()
+
+    def _is_pinned_extension_origin(self, req: Request) -> bool:
+        if not self.allowed_extension_id:
+            return False
+        origin = req.headers.get("origin", "").strip().lower()
+        if not origin.startswith("chrome-extension://"):
+            return False
+        expected = f"chrome-extension://{self.allowed_extension_id}"
+        if origin != expected:
+            return False
+        referer = req.headers.get("referer", "").strip().lower()
+        return not referer or referer.startswith(f"{expected}/")
 
     def _apply_security_headers(self, headers: MutableHeaders, *, path: str) -> None:
         headers["X-Content-Type-Options"] = "nosniff"
@@ -164,21 +184,24 @@ class SecurityHeadersAndCsrfMiddleware:
 
         path = str(scope.get("path", ""))
         method = str(scope.get("method", "GET")).upper()
-        if (
-            method == "POST"
-            and path.startswith("/api/")
-            and not is_allowed_http_origin(
-                Request(scope), extra_allowed_hosts=self.extra_allowed_hosts
-            )
-        ):
-            body = json.dumps({"detail": "Cross-origin POST request forbidden."}).encode("utf-8")
-            hdrs = MutableHeaders()
-            hdrs["Content-Type"] = "application/json"
-            hdrs["Content-Length"] = str(len(body))
-            self._apply_security_headers(hdrs, path=path)
-            await send({"type": "http.response.start", "status": 403, "headers": hdrs.raw})
-            await send({"type": "http.response.body", "body": body, "more_body": False})
-            return
+        if method == "POST" and path.startswith("/api/"):
+            req = Request(scope)
+            if not (
+                self._is_pinned_extension_origin(req)
+                or is_allowed_http_origin(
+                    req, extra_allowed_hosts=self.extra_allowed_hosts
+                )
+            ):
+                body = json.dumps(
+                    {"detail": "Cross-origin POST request forbidden."}
+                ).encode("utf-8")
+                hdrs = MutableHeaders()
+                hdrs["Content-Type"] = "application/json"
+                hdrs["Content-Length"] = str(len(body))
+                self._apply_security_headers(hdrs, path=path)
+                await send({"type": "http.response.start", "status": 403, "headers": hdrs.raw})
+                await send({"type": "http.response.body", "body": body, "more_body": False})
+                return
 
         async def _send_wrapper(message: Message) -> None:
             if message["type"] == "http.response.start":
@@ -226,6 +249,19 @@ class LocalTriggerWebhookPayload(BaseModel):
     event_type: str = "trigger"
     event_id: str = ""
     payload: dict[str, Any] = Field(default_factory=dict)
+
+
+class PairingClaimPayload(BaseModel):
+    """JSON body for POST /api/presence/pair/claim."""
+
+    code: str = Field(min_length=6, max_length=12)
+
+
+class PresenceActionPayload(BaseModel):
+    """JSON body for POST /api/presence/action."""
+
+    action: str
+    text: str = Field(default="", max_length=2000)
 
 
 def _approval_to_event(record: ApprovalRecord) -> dict[str, Any]:
@@ -312,6 +348,9 @@ def create_app(
     verification_pipeline: VerificationPipeline | None = None,
     antigravity_bridge: AntigravityBridge | None = None,
     wake_worker: Any | None = None,
+    tray_controller: TrayControllerProtocol | None = None,
+    presence_pill: PresencePillProtocol | None = None,
+    red_modal: NativeRedModal | None = None,
     clock: Callable[[], float] | None = None,
 ) -> FastAPI:
     """Build and configure the FastAPI application for the Sushi PWA."""
@@ -509,6 +548,29 @@ def create_app(
         )
 
     active_wake_worker = wake_worker
+    presence_headless = (not config.tray_enabled) or (sys.platform != "win32")
+    active_red_modal = red_modal or NativeRedModal(headless=presence_headless)
+    active_pill: PresencePillProtocol = presence_pill or PresencePill(
+        headless=presence_headless,
+        hotkey=config.pill_hotkey,
+    )
+    active_tray: TrayControllerProtocol = tray_controller or TrayController(
+        headless=presence_headless,
+        on_click=lambda: active_pill.show_state(PresenceState.IDLE, "Ready"),
+    )
+    presence_flags: dict[str, Any] = {
+        "wake_enabled": bool(config.wake_enabled),
+        "hey_sushi_loaded": Path(config.wakeword_model).is_file(),
+        "live_voice_active": False,
+        "screen_share_active": False,
+        "tts_muted": False,
+        "active_speech_worker": "none",
+        "private_mode": False,
+    }
+    pairing_state: dict[str, Any] = {
+        "ticket": None,
+        "expires_mono": 0.0,
+    }
     if active_wake_worker is None and config.wake_enabled:
         from sushi.voice.clap_vad import DoubleClapDetector, VoiceWakeWorker
         from sushi.voice.wispr_bridge import WisprBridge
@@ -566,6 +628,18 @@ def create_app(
         fastapi_app.state.local_triggers = active_local_triggers
         fastapi_app.state.morning_brief = active_morning_brief
         fastapi_app.state.urgent_cascade = active_urgent_cascade
+        fastapi_app.state.tray_controller = active_tray
+        fastapi_app.state.presence_pill = active_pill
+        fastapi_app.state.red_modal = active_red_modal
+        if config.tray_enabled:
+            try:
+                init_dpi_and_ort_dll_guard()
+            except OrtShadowingError as exc:
+                logger.error("presence.ort_dll_shadowing err=%s", exc)
+                active_tray.set_state(PresenceState.OFFLINE_ERROR, "ORT DLL shadowed")
+                active_tray.show_alert("Sushi Win11 ORT Preflight Error", str(exc))
+            active_tray.start()
+            active_pill.show_state(PresenceState.IDLE, "Ready")
         if wake_drain_worker is not None:
             wake_drain_worker.start()
         if active_wake_worker is not None:
@@ -610,6 +684,8 @@ def create_app(
             await _run_cleanup_step("proactive_monitor.stop", active_proactive_monitor.stop)
             await _run_cleanup_step("user_control_monitor.stop", active_user_control_monitor.stop)
             await _run_cleanup_step("consent_overlay.close", active_consent_overlay.close)
+            await _run_cleanup_step("presence_pill.close", active_pill.close)
+            await _run_cleanup_step("tray_controller.stop", active_tray.stop)
             await _run_cleanup_step("antigravity_bridge.aclose", active_antigravity_bridge.aclose)
             if owns_cua_bridge:
                 await _run_cleanup_step(
@@ -648,6 +724,10 @@ def create_app(
     app.state.urgent_cascade = active_urgent_cascade
     app.state.skill_distiller = active_skill_distiller
     app.state.skill_loader = active_skill_loader
+    app.state.tray_controller = active_tray
+    app.state.presence_pill = active_pill
+    app.state.red_modal = active_red_modal
+    app.state.presence_flags = presence_flags
     extra_ws_hosts: tuple[str, ...] = ()
     if config.mode == SushiMode.HYBRID and config.relay_url:
         parsed_relay = urlparse(config.relay_url)
@@ -673,6 +753,7 @@ def create_app(
     app.add_middleware(
         SecurityHeadersAndCsrfMiddleware,
         extra_allowed_hosts=extra_ws_hosts,
+        allowed_extension_id=config.extension_id,
     )
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
@@ -680,6 +761,17 @@ def create_app(
         token = request.cookies.get(SESSION_COOKIE_NAME)
         if not verify_session_token(token, config.app_secret):
             raise HTTPException(status_code=401, detail="Authentication required.")
+
+    def _require_cookie_or_bearer_auth(request: Request) -> None:
+        token = request.cookies.get(SESSION_COOKIE_NAME)
+        if verify_session_token(token, config.app_secret):
+            return
+        auth_hdr = request.headers.get("authorization", "").strip()
+        if auth_hdr.lower().startswith("bearer "):
+            bearer = auth_hdr[7:].strip()
+            if verify_app_secret(bearer, config.app_secret):
+                return
+        raise HTTPException(status_code=401, detail="Authentication required.")
 
     def _parse_profile(raw_profile: str) -> TaskProfile:
         try:
@@ -1397,6 +1489,138 @@ def create_app(
                 "escalation_cancelled": cancelled,
             }
         )
+
+    def _issue_pairing_ticket(*, ttl_s: float = 120.0) -> PairingTicket:
+        code = f"{secrets.randbelow(900_000) + 100_000:06d}"
+        now_mono = clock() if clock is not None else time.monotonic()
+        expires_iso = (datetime.now(UTC) + timedelta(seconds=ttl_s)).isoformat()
+        ticket = PairingTicket(code=code, expires_at=expires_iso, attempts=0)
+        pairing_state["ticket"] = ticket
+        pairing_state["expires_mono"] = now_mono + ttl_s
+        active_tray.show_pairing_code(code, ttl_s)
+        active_pill.show_state(PresenceState.IDLE, f"Pair: {code}")
+        return ticket
+
+    def _current_presence_status() -> dict[str, Any]:
+        state_val = getattr(active_tray, "state", PresenceState.IDLE)
+        state_str = state_val.value if isinstance(state_val, PresenceState) else str(state_val)
+        return {
+            "state": state_str,
+            "wake_enabled": bool(presence_flags["wake_enabled"]),
+            "hey_sushi_loaded": bool(presence_flags["hey_sushi_loaded"]),
+            "live_voice_active": bool(presence_flags["live_voice_active"]),
+            "screen_share_active": bool(presence_flags["screen_share_active"]),
+            "tts_muted": bool(presence_flags["tts_muted"]),
+            "active_speech_worker": str(presence_flags["active_speech_worker"]),
+            "tree_rss_mb": round(process_tree_rss_mb(process.pid), 2),
+        }
+
+    @app.post("/api/presence/pair/create")
+    async def presence_pair_create(request: Request) -> JSONResponse:
+        _require_cookie_or_bearer_auth(request)
+        ticket = _issue_pairing_ticket(ttl_s=120.0)
+        return JSONResponse(
+            {"code": ticket.code, "expires_at": ticket.expires_at, "ttl_s": 120.0}
+        )
+
+    @app.post("/api/presence/pair/claim")
+    async def presence_pair_claim(request: Request) -> JSONResponse:
+        if not _is_direct_true_loopback(request.scope):
+            raise HTTPException(
+                status_code=403,
+                detail="Pairing claim requires direct loopback access.",
+            )
+        if not config.app_secret:
+            raise HTTPException(
+                status_code=503,
+                detail="SUSHI_APP_SECRET is not configured on the server.",
+            )
+        ip = extract_client_ip(request, trust_cf_ip=False)
+        locked, retry_after = rate_limiter.is_locked(ip)
+        if locked:
+            return JSONResponse(
+                status_code=429,
+                content={"detail": f"Too many failed attempts. Retry in {retry_after}s."},
+                headers={"Retry-After": str(retry_after)},
+            )
+        payload = await _read_json_payload(request, PairingClaimPayload)
+        ticket = pairing_state.get("ticket")
+        expires_mono = float(pairing_state.get("expires_mono") or 0.0)
+        now_mono = clock() if clock is not None else time.monotonic()
+        valid = (
+            isinstance(ticket, PairingTicket)
+            and now_mono <= expires_mono
+            and hmac.compare_digest(payload.code.strip(), ticket.code)
+        )
+        if not valid:
+            now_locked, retry_after = rate_limiter.record_failure(ip)
+            if now_locked:
+                return JSONResponse(
+                    status_code=429,
+                    content={"detail": f"Too many failed attempts. Locked for {retry_after}s."},
+                    headers={"Retry-After": str(retry_after)},
+                )
+            raise HTTPException(status_code=401, detail="Invalid or expired pairing code.")
+
+        pairing_state["ticket"] = None
+        pairing_state["expires_mono"] = 0.0
+        rate_limiter.reset(ip)
+        return JSONResponse(
+            {
+                "secret": config.app_secret,
+                "extension_id": config.extension_id,
+            }
+        )
+
+    @app.get("/api/presence/status")
+    async def presence_status(request: Request) -> JSONResponse:
+        _require_cookie_or_bearer_auth(request)
+        return JSONResponse(_current_presence_status())
+
+    @app.post("/api/presence/action")
+    async def presence_action(request: Request) -> JSONResponse:
+        _require_cookie_or_bearer_auth(request)
+        payload = await _read_json_payload(request, PresenceActionPayload)
+        action = payload.action.strip().lower()
+        if action == "toggle_wake":
+            presence_flags["wake_enabled"] = not bool(presence_flags["wake_enabled"])
+        elif action == "toggle_live":
+            presence_flags["live_voice_active"] = not bool(presence_flags["live_voice_active"])
+        elif action == "toggle_screen_share":
+            if presence_flags["private_mode"]:
+                raise HTTPException(
+                    status_code=403, detail="Screen share refused while [private] mode is active."
+                )
+            presence_flags["screen_share_active"] = not bool(
+                presence_flags["screen_share_active"]
+            )
+        elif action == "mute_tts":
+            presence_flags["tts_muted"] = not bool(presence_flags["tts_muted"])
+        elif action == "stop_speaking":
+            active_tray.set_state(PresenceState.IDLE, "Ready")
+            active_pill.show_state(PresenceState.IDLE, "Ready")
+        elif action == "show_pairing_code":
+            ticket = _issue_pairing_ticket(ttl_s=120.0)
+            status = _current_presence_status()
+            status["pairing_code_issued"] = True
+            status["expires_at"] = ticket.expires_at
+            return JSONResponse(status)
+        elif action == "pill_command":
+            cmd_text = payload.text.strip()
+            if not cmd_text:
+                raise HTTPException(status_code=400, detail="Pill command text cannot be empty.")
+            fp_res = await fast_path_router.handle(cmd_text, session_id="pill")
+            return JSONResponse(
+                {
+                    "ok": True,
+                    "fast_path_matched": fp_res.matched,
+                    "reply": fp_res.reply,
+                    "status": _current_presence_status(),
+                }
+            )
+        else:
+            raise HTTPException(status_code=400, detail=f"Unsupported presence action '{action}'.")
+        return JSONResponse(_current_presence_status())
 
     async def _read_twilio_params_and_verify(request: Request) -> dict[str, str]:
         raw_cl = request.headers.get("content-length")
