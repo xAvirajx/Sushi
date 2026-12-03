@@ -1,7 +1,7 @@
 # Project Sushi (`sushi`) — Implementation Progress
 
-**Current Active Phase:** Phase 7 — Daily Jarvis Brain (`MCP Hub`, `Personal Cron`, `₹0 Urgent Calls`, `Self-Learning` & `Privacy Guard`) (`[~]` Gates 0–3 Complete)
-**Next Action (`NEXT`):** `Phase 7 Gate 4A (Chat 2: Slices 1–2 — McpHub, sushi-os-mcp, Personal Connectors, PersonalCronEngine & LocalTriggerEngine)`
+**Current Active Phase:** Phase 7 — Daily Jarvis Brain (`MCP Hub`, `Personal Cron`, `₹0 Urgent Calls`, `Self-Learning` & `Privacy Guard`) (`[~]` Gate 4A Complete)
+**Next Action (`NEXT`):** `Phase 7 Gate 4B (Chat 3: Slices 3–4 — Urgent Calls, Privacy Router, SkillDistiller, 3-Layer Memory, Runtime Skills & verify_phase7)`
 
 ---
 
@@ -134,4 +134,7 @@
 - [x] Gate 1 — Relentless Design Grill (Rounds 1–3 resolved 12 architectural forks across lazy `McpHub` + BM25 discovery, DPAPI OAuth, draft-only Gmail, `PersonalCronEngine` catch-up + local `npx n8n` webhook, CallMeBot/Twilio `+1`->`+91` cascade, `SkillDistiller` static scan, 3-layer `MemoryStore`, `PrivacyRouterGuard`, and runtime `SKILL.md` pack)
 - [x] Gate 2 — Locked [ADR 011](docs/adr/011-mcp-hub-personal-cron-urgent-calls-self-learning-and-privacy.md) *(numbered `011` because `010` is occupied by Phase 6)*, `spec.md`, `design.md`, `GLOSSARY.md`, and `.env.example`
 - [x] Gate 3 — Vertical-slice `plan.md` & `tasks.md` (`speckit-analyze` + `gstack-plan-eng-review` passed; Part A Gate 4A Slices 1–2 strictly file-disjoint, Part B Gate 4B Slices 3–4)
-- [ ] **NEXT:** `Gate 4A (Chat 2: Slices 1–2 — McpHub, sushi-os-mcp, Personal Connectors, PersonalCronEngine & LocalTriggerEngine)`
+- [x] Gate 4A (Chat 2: Slices 1–2) — External Tool Hub & Native ₹0 Automation Engine complete (`460 passed in 398.47s`, `ruff` + `mypy --strict` across `63` files + `audit_harness_budget.py` + `agentshield_audit.py` clean, `85.93 MB` RSS `<= 384 MB`, `1.631 ms` fast-path `< 50 ms`, `keyring` strictly lazy):
+  - Slice 1 (`79ba174`): Added Phase 7 `SushiConfig` fields & `+91` `TWILIO_FROM_NUMBER` fail-closed guard (`config.py`), `sushi mcp-os` CLI (`__init__.py`), lazy `McpHub` + SSRF/stdio `registry.py` + `discover_mcp_tools`/`search_tools` token-capped discovery + `<untrusted_evidence>` wrapping + `os_mcp_server.py` (`MCPServer` over `os_primitives.py`), and personal connectors (`google_oauth.py` lazy DPAPI `keyring`, draft-only `gmail.py`, `calendar.py`, `github_cli.py`, `canva.py`), verified by `tests/test_mcp_hub.py` & `tests/test_personal_connectors.py`.
+  - Slice 2: Added idempotent SQLite migrations (`cron_jobs`, `trigger_rules`, `trigger_queue`, `trigger_dedup`) in `memory.py`, `PersonalCronEngine` (`Asia/Kolkata`, NL parser, 4h catch-up vs skip, isolated context, Monthly TELOS Drift Audit), `MorningBriefAssembler`, `LocalTriggerEngine` (spam/newsletter/lead rules, draft-only, 7-min reply buffer with instant cancel, SQLite dedup), and true-loopback constant-time HMAC `POST /api/webhooks/local-trigger` + lifespan cleanup in `server/app.py`, verified by `tests/test_personal_cron.py` & `tests/test_local_triggers.py`.
+- [ ] **NEXT:** `Gate 4B (Chat 3: Slices 3–4 — 3-Tier CallMeBot/Twilio Urgent Calls, PrivacyRouterGuard, SkillDistiller, 3-Layer Memory, Runtime Skills & verify_phase7.py)`
