@@ -51,8 +51,10 @@ MAX_DIFF_CHARS = 3000
 _TRUNC_MARKER = "...[truncated]"
 _HASH_CHUNK_BYTES = 65_536
 
+_ZERO_WIDTH_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060\ufeff]")
 _UNTRUSTED_TAG_RE = re.compile(
-    r"<\s*(/?)\s*(untrusted_evidence|task_context|system|instructions|assistant|user|developer)\b",
+    r"<\s*(/?)\s*(untrusted_evidence|task_context|tool_result|dynamic_context|"
+    r"function_calls|system|instructions|assistant|user|developer)\b",
     re.IGNORECASE,
 )
 _CONTROL_TOKEN_RE = re.compile(r"<\|([^|>]+)\|>")
@@ -175,12 +177,23 @@ def evidence_digest(evidence: EvidenceBundle) -> str:
 
 
 def sanitize_untrusted_text(text: str) -> str:
-    """Escape embedded `<untrusted_evidence>`, `<task_context>`, and chat control tokens."""
+    """Strip zero-width obfuscation & escape embedded delimiter/control tags."""
+    cleaned = _ZERO_WIDTH_RE.sub("", text)
     escaped = _UNTRUSTED_TAG_RE.sub(
         lambda m: f"&lt;{m.group(1)}{m.group(2)}",
-        text,
+        cleaned,
     )
     return _CONTROL_TOKEN_RE.sub(lambda m: f"&lt;|{m.group(1)}|&gt;", escaped)
+
+
+def _sanitize_nested(value: Any) -> Any:
+    if isinstance(value, str):
+        return sanitize_untrusted_text(value)
+    if isinstance(value, Mapping):
+        return {sanitize_untrusted_text(str(k)): _sanitize_nested(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_sanitize_nested(item) for item in value]
+    return value
 
 
 def wrap_untrusted_block(
@@ -240,6 +253,7 @@ def render_sandboxed_evidence(
         ),
         "captured_at": sanitize_untrusted_text(evidence.captured_at),
         "soft_denials": [sanitize_untrusted_text(d) for d in evidence.soft_denials],
+        "collector_reports": [_sanitize_nested(r) for r in evidence.collector_reports],
         "collector_errors": [sanitize_untrusted_text(e) for e in evidence.collector_errors],
     }
     serialized = json.dumps(payload, indent=2, ensure_ascii=False)

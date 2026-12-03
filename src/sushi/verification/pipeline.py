@@ -505,7 +505,11 @@ class VerificationPipeline:
                 hint_fb = AttemptFeedback(
                     attempt=attempts_used + 1,
                     discrepancies=last_discrepancies,
-                    retry_hint=esc_dec.hint or "Follow human escalation hint.",
+                    retry_hint=(
+                        sanitize_untrusted_text(esc_dec.hint)
+                        if esc_dec.hint
+                        else "Follow human escalation hint."
+                    ),
                     failed_checks=last_det.failed_checks,
                     tail_logs=_build_tail_failure_logs(last_evidence, last_det),
                     tier_level=hint_tier,

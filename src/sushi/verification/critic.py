@@ -347,7 +347,14 @@ class VisualVlmCritic:
         g_prov = spec.generator_provider.strip().lower()
         g_mod = spec.generator_model.strip().lower()
 
-        if g_prov and c_prov == g_prov:
+        if (
+            g_prov in {"", "none", "unknown", "antigravity", "gemini"} or "gemini" in g_mod
+        ) and (c_prov == "gemini" or "gemini" in c_mod):
+            raise CriticUnavailableError(
+                "Cross-model policy violation: Visual Critic cannot use Gemini "
+                f"for generator '{g_prov or 'unknown'}'."
+            )
+        if g_prov and g_prov not in {"none", "unknown"} and c_prov == g_prov:
             raise CriticUnavailableError(
                 f"Self-grading forbidden: visual critic ({c_prov}:{c_mod}) "
                 "shares generator provider."
@@ -397,6 +404,8 @@ class VisualVlmCritic:
         g_prov = spec.generator_provider.strip().lower()
         g_mod = spec.generator_model.strip().lower()
         excluded_providers: set[str] = {"groq", "nvidia_nim", "cloudflare", "bedrock"}
+        if g_prov in {"", "none", "unknown", "antigravity", "gemini"} or "gemini" in g_mod:
+            excluded_providers.add("gemini")
         if g_prov and g_prov not in {"antigravity", "none", "unknown"}:
             excluded_providers.add(g_prov)
         excluded_models: set[str] | None = {g_mod} if g_mod else None
