@@ -9,7 +9,38 @@ import secrets
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
+from sushi.verification.collectors import (
+    DirectoryDiffEvidence as DirectoryDiffEvidence,
+)
+from sushi.verification.collectors import (
+    HttpReceiptEvidence as HttpReceiptEvidence,
+)
+from sushi.verification.collectors import (
+    PdfEvidence as PdfEvidence,
+)
+from sushi.verification.collectors import (
+    XlsxEvidence as XlsxEvidence,
+)
+from sushi.verification.collectors import (
+    collect_directory_diff as collect_directory_diff,
+)
+from sushi.verification.collectors import (
+    collect_http_receipt as collect_http_receipt,
+)
+from sushi.verification.collectors import (
+    collect_pdf_evidence as collect_pdf_evidence,
+)
+from sushi.verification.collectors import (
+    collect_xlsx_evidence as collect_xlsx_evidence,
+)
+from sushi.verification.collectors import (
+    snapshot_directory as snapshot_directory,
+)
+from sushi.verification.collectors import (
+    verify_http_receipt as verify_http_receipt,
+)
 from sushi.verification.models import EvidenceBundle
 
 MAX_STDOUT_CHARS = 4000
@@ -71,12 +102,16 @@ def capture_evidence(
     http_status: int | None = None,
     dom_text: str = "",
     uia_text: str = "",
+    ocr_text: str = "",
     git_diff_stat: str = "",
     paths: Sequence[Path] = (),
     pre_file_hashes: Mapping[str, str] | None = None,
     screenshot_ref: str | None = None,
+    after_screenshot_ref: str | None = None,
     captured_at: str | None = None,
     soft_denials: Sequence[str] = (),
+    collector_reports: Sequence[Mapping[str, Any]] = (),
+    collector_errors: Sequence[str] = (),
 ) -> EvidenceBundle:
     """Build a bounded `EvidenceBundle` from post-action ground-truth signals."""
     file_hashes = compute_paths_sha256(paths)
@@ -86,6 +121,10 @@ def capture_evidence(
     denials = tuple(
         truncate_excerpt(str(d).strip(), 300) for d in soft_denials if str(d).strip()
     )[:8]
+    reports = tuple(dict(r) for r in collector_reports)[:12]
+    c_errors = tuple(
+        truncate_excerpt(str(e).strip(), 300) for e in collector_errors if str(e).strip()
+    )[:16]
     return EvidenceBundle(
         attempt=attempt,
         exit_code=exit_code,
@@ -94,12 +133,16 @@ def capture_evidence(
         http_status=http_status,
         dom_excerpt=truncate_excerpt(dom_text, MAX_DOM_CHARS),
         uia_excerpt=truncate_excerpt(uia_text, MAX_UIA_CHARS),
+        ocr_excerpt=truncate_excerpt(ocr_text, MAX_UIA_CHARS),
         git_diff_stat=truncate_excerpt(git_diff_stat, MAX_DIFF_CHARS),
         file_hashes=file_hashes,
         pre_file_hashes=pre_hashes,
         screenshot_ref=screenshot_ref,
+        after_screenshot_ref=after_screenshot_ref,
         captured_at=timestamp,
         soft_denials=denials,
+        collector_reports=reports,
+        collector_errors=c_errors,
     )
 
 
@@ -114,12 +157,16 @@ def evidence_digest(evidence: EvidenceBundle) -> str:
             "http_status": evidence.http_status,
             "dom_excerpt": evidence.dom_excerpt,
             "uia_excerpt": evidence.uia_excerpt,
+            "ocr_excerpt": evidence.ocr_excerpt,
             "git_diff_stat": evidence.git_diff_stat,
             "file_hashes": evidence.file_hashes,
             "pre_file_hashes": evidence.pre_file_hashes,
             "screenshot_ref": evidence.screenshot_ref,
+            "after_screenshot_ref": evidence.after_screenshot_ref,
             "captured_at": evidence.captured_at,
             "soft_denials": list(evidence.soft_denials),
+            "collector_reports": list(evidence.collector_reports),
+            "collector_errors": list(evidence.collector_errors),
         },
         sort_keys=True,
         separators=(",", ":"),
@@ -134,6 +181,24 @@ def sanitize_untrusted_text(text: str) -> str:
         text,
     )
     return _CONTROL_TOKEN_RE.sub(lambda m: f"&lt;|{m.group(1)}|&gt;", escaped)
+
+
+def wrap_untrusted_block(
+    source: str,
+    raw_text: str,
+    *,
+    nonce: str | None = None,
+    max_chars: int = MAX_DOM_CHARS,
+) -> str:
+    """Wrap scraped DOM/PDF/email/OCR text in nonce-delimited tags neutralizing injections."""
+    active_nonce = nonce or secrets.token_hex(8)
+    safe_source = re.sub(r"[^a-zA-Z0-9_.-]+", "_", source.strip() or "external")[:32]
+    sanitized = sanitize_untrusted_text(truncate_excerpt(raw_text, max_chars))
+    return (
+        f'<untrusted_evidence nonce="{active_nonce}" source="{safe_source}">\n'
+        f"{sanitized}\n"
+        "</untrusted_evidence>"
+    )
 
 
 def render_sandboxed_evidence(
@@ -159,6 +224,7 @@ def render_sandboxed_evidence(
         "stderr_excerpt": sanitize_untrusted_text(evidence.stderr_excerpt),
         "dom_excerpt": sanitize_untrusted_text(evidence.dom_excerpt),
         "uia_excerpt": sanitize_untrusted_text(evidence.uia_excerpt),
+        "ocr_excerpt": sanitize_untrusted_text(evidence.ocr_excerpt),
         "git_diff_stat": sanitize_untrusted_text(evidence.git_diff_stat),
         "file_hashes": safe_hashes,
         "pre_file_hashes": safe_pre_hashes,
@@ -167,8 +233,14 @@ def render_sandboxed_evidence(
             if evidence.screenshot_ref is not None
             else None
         ),
+        "after_screenshot_ref": (
+            sanitize_untrusted_text(evidence.after_screenshot_ref)
+            if evidence.after_screenshot_ref is not None
+            else None
+        ),
         "captured_at": sanitize_untrusted_text(evidence.captured_at),
         "soft_denials": [sanitize_untrusted_text(d) for d in evidence.soft_denials],
+        "collector_errors": [sanitize_untrusted_text(e) for e in evidence.collector_errors],
     }
     serialized = json.dumps(payload, indent=2, ensure_ascii=False)
     return (

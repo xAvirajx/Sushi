@@ -11,6 +11,7 @@ import sys
 import uuid
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -84,6 +85,7 @@ from sushi.server.auth import (
 from sushi.verification import (
     AttemptFeedback,
     AttemptOutcome,
+    EscalationWaiter,
     VerificationPipeline,
     VerificationSpec,
     capture_evidence,
@@ -167,6 +169,13 @@ class ApprovalDecisionPayload(BaseModel):
     """JSON body for POST /api/approvals/{request_id}."""
 
     decision: str
+
+
+class EscalationDecisionPayload(BaseModel):
+    """JSON body for POST /api/verifications/{ticket_id}/respond."""
+
+    decision: str
+    hint: str = ""
 
 
 class ChatPayload(BaseModel):
@@ -340,11 +349,17 @@ def create_app(
         handlers=active_os_handlers,
         cua_bridge=active_cua_bridge,
     )
+    active_escalation_waiter = EscalationWaiter(
+        on_escalate=_broadcast,
+        on_resolved=_broadcast,
+        default_ttl_seconds=config.approval_ttl_s,
+    )
     active_verification_pipeline = verification_pipeline or VerificationPipeline(
         config=config,
         memory=memory_store,
         router=llm_router,
         on_verification_failed=_broadcast,
+        escalation_waiter=active_escalation_waiter,
     )
     active_antigravity_bridge = antigravity_bridge or AntigravityBridge(
         config=config,
@@ -453,6 +468,7 @@ def create_app(
                     lambda: active_cua_bridge.reap_idle(force=True),
                 )
             await _run_cleanup_step("fast_path.timers.aclose", fast_path_router.timers.aclose)
+            await _run_cleanup_step("escalation_waiter.close", active_escalation_waiter.close)
             if owns_safety_gate:
                 await _run_cleanup_step("safety_gate.close", active_safety_gate.close)
             if owns_memory:
@@ -471,6 +487,7 @@ def create_app(
     app.state.safety_gate = active_safety_gate
     app.state.fast_path = fast_path_router
     app.state.cua_bridge = active_cua_bridge
+    app.state.escalation_waiter = active_escalation_waiter
     app.state.verification_pipeline = active_verification_pipeline
     app.state.antigravity_bridge = active_antigravity_bridge
     extra_ws_hosts: tuple[str, ...] = ()
@@ -955,6 +972,68 @@ def create_app(
         await _broadcast(event)
         return JSONResponse(event)
 
+    async def _resolve_escalation_action(
+        ticket_id: str,
+        *,
+        decision: str,
+        hint: str = "",
+    ) -> dict[str, Any]:
+        resolved = await active_escalation_waiter.resolve(
+            ticket_id,
+            decision=decision,
+            hint=hint,
+        )
+        if resolved.get("decision") == "take_over":
+            from sushi.body.user_control import UserControlEvent
+
+            active_safety_gate.record_user_control(
+                UserControlEvent(
+                    reason="pwa_takeover",
+                    delta_px=0.0,
+                    timestamp=datetime.now(UTC).isoformat(),
+                )
+            )
+            await _broadcast(
+                {
+                    "type": "user_control_changed",
+                    "state": "USER_CONTROL",
+                    "reason": "pwa_takeover",
+                    "task_id": str(resolved.get("task_id") or ""),
+                }
+            )
+        return resolved
+
+    @app.get("/api/verifications/pending")
+    async def list_pending_escalations(request: Request) -> JSONResponse:
+        _require_cookie_auth(request)
+        items = [
+            EscalationWaiter.ticket_to_event(ticket, ttl_s=config.approval_ttl_s)
+            for ticket in active_escalation_waiter.list_pending()
+        ]
+        return JSONResponse({"escalations": items})
+
+    @app.post("/api/verifications/{ticket_id}/respond")
+    async def respond_escalation_http(
+        ticket_id: str, request: Request
+    ) -> JSONResponse:
+        _require_cookie_auth(request)
+        payload = await _read_json_payload(request, EscalationDecisionPayload)
+        try:
+            resolved = await _resolve_escalation_action(
+                ticket_id,
+                decision=payload.decision,
+                hint=payload.hint,
+            )
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=400, detail=redact_secrets(str(exc), config=config)
+            ) from exc
+        except KeyError as exc:
+            raise HTTPException(
+                status_code=404, detail=redact_secrets(str(exc), config=config)
+            ) from exc
+        return JSONResponse(resolved)
+
     @app.post("/api/voice")
     async def voice_transcribe(request: Request) -> JSONResponse:
         _require_cookie_auth(request)
@@ -1156,9 +1235,14 @@ def create_app(
 
             socket_locks[websocket] = asyncio.Lock()
             active_sockets.add(websocket)
-            # Replay all unresolved pending Red-tier Action Cards on connect
+            # Replay all unresolved pending Red-tier Action Cards & Escalation Cards on connect
             for rec in memory_store.list_pending_approvals():
                 await _send_ws_json(websocket, _approval_to_event(rec))
+            for ticket in active_escalation_waiter.list_pending():
+                await _send_ws_json(
+                    websocket,
+                    EscalationWaiter.ticket_to_event(ticket, ttl_s=config.approval_ttl_s),
+                )
 
             async def _run_user_turn(
                 sid: str,
@@ -1247,6 +1331,28 @@ def create_app(
                         )
                         continue
                     await _broadcast(_resolved_to_event(resolved, decision))
+                    continue
+
+                if msg_type == "escalation_response":
+                    ticket_id = str(msg.get("ticket_id", ""))
+                    decision = str(msg.get("decision", "")).strip().lower()
+                    hint = str(msg.get("hint", "") or "")
+                    try:
+                        await _resolve_escalation_action(
+                            ticket_id,
+                            decision=decision,
+                            hint=hint,
+                        )
+                    except (ValueError, KeyError) as exc:
+                        await _send_ws_json(
+                            websocket,
+                            {
+                                "type": "error",
+                                "code": "escalation_error",
+                                "message": redact_secrets(str(exc), config=config),
+                                "details": {"ticket_id": ticket_id},
+                            },
+                        )
                     continue
 
                 if msg_type == "user_message":

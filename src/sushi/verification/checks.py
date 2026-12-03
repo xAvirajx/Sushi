@@ -112,11 +112,12 @@ def _has_non_empty_evidence(evidence: EvidenceBundle, output_payload: Any) -> bo
             evidence.stdout_excerpt,
             evidence.dom_excerpt,
             evidence.uia_excerpt,
+            evidence.ocr_excerpt,
             evidence.git_diff_stat,
         )
     ):
         return True
-    return bool(evidence.file_hashes)
+    return bool(evidence.file_hashes or evidence.collector_reports)
 
 
 def run_deterministic_checks(
@@ -139,6 +140,10 @@ def run_deterministic_checks(
     if evidence.soft_denials:
         failed.append("soft_denial_detected")
         details["soft_denials"] = list(evidence.soft_denials)
+
+    if evidence.collector_errors:
+        failed.append("collector_error_detected")
+        details["collector_errors"] = list(evidence.collector_errors)
 
     if spec.require_non_empty_output and not _has_non_empty_evidence(evidence, output_payload):
         failed.append("empty_output")

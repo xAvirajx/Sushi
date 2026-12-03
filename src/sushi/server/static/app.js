@@ -92,6 +92,7 @@ function showApp() {
   loginView.classList.add("hidden");
   appView.classList.remove("hidden");
   hydratePendingApprovals();
+  hydratePendingEscalations();
   checkRelayHealth().finally(() => connectWebSocket());
 }
 
@@ -233,6 +234,216 @@ async function hydratePendingApprovals() {
   } catch {
     // Offline banner or WS reconnect will retry hydration
   }
+}
+
+function removeEscalationCard(ticketId) {
+  clearApprovalTimer(`esc:${ticketId}`);
+  const card = document.getElementById(`escalation-${ticketId}`);
+  if (card) {
+    card.remove();
+  }
+}
+
+function markEscalationExpired(ticketId) {
+  clearApprovalTimer(`esc:${ticketId}`);
+  const card = document.getElementById(`escalation-${ticketId}`);
+  if (!card) {
+    return;
+  }
+  card.classList.add("expired");
+  card.dataset.expired = "1";
+  const countdownEl = card.querySelector(".escalation-countdown");
+  if (countdownEl) {
+    countdownEl.textContent = "EXPIRED — FAIL-CLOSED (Not Executed)";
+  }
+  card.querySelectorAll(".btn-retry-hint, .btn-take-over, .btn-abort").forEach((btn) => {
+    btn.disabled = true;
+  });
+}
+
+function updateEscalationCountdown(card, ticketId, expiresMs) {
+  const countdownEl = card.querySelector(".escalation-countdown");
+  if (!countdownEl) {
+    return;
+  }
+  if (!Number.isFinite(expiresMs)) {
+    countdownEl.textContent = "Expires in 120s";
+    return;
+  }
+  const remainingSec = Math.ceil((expiresMs - Date.now()) / 1000);
+  if (remainingSec <= 0) {
+    markEscalationExpired(ticketId);
+    return;
+  }
+  countdownEl.textContent = `Expires in ${remainingSec}s`;
+}
+
+async function hydratePendingEscalations() {
+  try {
+    const res = await fetch("/api/verifications/pending");
+    if (!res.ok) {
+      return;
+    }
+    const data = await res.json();
+    if (data && Array.isArray(data.escalations)) {
+      data.escalations.forEach((ev) => renderEscalationCard(ev));
+    }
+  } catch {
+    // WS reconnect retries hydration
+  }
+}
+
+async function sendEscalation(ticketId, decision, hint = "") {
+  const card = document.getElementById(`escalation-${ticketId}`);
+  if (card && (card.dataset.submitting === "1" || card.dataset.expired === "1")) {
+    return;
+  }
+  if (card) {
+    card.dataset.submitting = "1";
+    card.querySelectorAll(".btn-retry-hint, .btn-take-over, .btn-abort").forEach((b) => {
+      b.disabled = true;
+    });
+  }
+  if (ws && ws.readyState === WebSocket.OPEN) {
+    ws.send(
+      JSON.stringify({
+        type: "escalation_response",
+        ticket_id: ticketId,
+        decision,
+        hint,
+      })
+    );
+    return;
+  }
+  try {
+    const res = await fetch(`/api/verifications/${encodeURIComponent(ticketId)}/respond`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ decision, hint }),
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({ detail: "Escalation response failed" }));
+      appendMessage("error", err.detail || "Escalation response failed", "Verification");
+      if (card) {
+        delete card.dataset.submitting;
+        card.querySelectorAll(".btn-retry-hint, .btn-take-over, .btn-abort").forEach((b) => {
+          b.disabled = false;
+        });
+      }
+      return;
+    }
+    const resolved = await res.json();
+    if (resolved.decision === "expired") {
+      markEscalationExpired(ticketId);
+    } else {
+      removeEscalationCard(ticketId);
+    }
+  } catch {
+    appendMessage("error", "Unable to reach Sushi for escalation response.", "Verification");
+  }
+}
+
+function renderEscalationCard(ev) {
+  if (!ev || !ev.ticket_id || !approvalsTray) {
+    return;
+  }
+  if (document.getElementById(`escalation-${ev.ticket_id}`)) {
+    return;
+  }
+  const card = document.createElement("article");
+  card.className = "escalation-card";
+  card.id = `escalation-${ev.ticket_id}`;
+
+  const header = document.createElement("div");
+  header.className = "approval-header";
+  const titleGroup = document.createElement("div");
+  titleGroup.className = "approval-title-group";
+  const badge = document.createElement("span");
+  badge.className = "escalation-badge";
+  badge.textContent = "VERIFICATION ESCALATED";
+  const metaEl = document.createElement("span");
+  metaEl.className = "approval-action";
+  metaEl.textContent = `Attempt ${ev.attempt || 3} · Tier ${ev.tier_level || 1}`;
+  titleGroup.append(badge, metaEl);
+
+  const countdown = document.createElement("span");
+  countdown.className = "escalation-countdown";
+  header.append(titleGroup, countdown);
+
+  const summary = document.createElement("p");
+  summary.className = "approval-summary";
+  summary.textContent = String(ev.reason || "Verification halted");
+
+  const detailsEl = document.createElement("details");
+  detailsEl.className = "approval-details";
+  const detailsSummary = document.createElement("summary");
+  detailsSummary.textContent = "Unmet criteria & assumptions";
+  const detailsPre = document.createElement("pre");
+  detailsPre.className = "approval-details-pre";
+  detailsPre.textContent = JSON.stringify(
+    {
+      task_id: ev.task_id,
+      confidence: ev.confidence,
+      unmet_criteria: ev.unmet_criteria || [],
+      weakest_assumptions: ev.weakest_assumptions || [],
+    },
+    null,
+    2
+  );
+  detailsEl.append(detailsSummary, detailsPre);
+
+  const hintLabel = document.createElement("label");
+  hintLabel.className = "field-label";
+  const hintId = `escalation-hint-${ev.ticket_id}`;
+  hintLabel.htmlFor = hintId;
+  hintLabel.textContent = "Optional retry hint";
+
+  const hintInput = document.createElement("input");
+  hintInput.id = hintId;
+  hintInput.type = "text";
+  hintInput.className = "escalation-hint-input";
+  hintInput.placeholder = "Optional hint for Retry with Hint...";
+
+  const actions = document.createElement("footer");
+  actions.className = "escalation-actions";
+
+  const retryBtn = document.createElement("button");
+  retryBtn.type = "button";
+  retryBtn.className = "btn-retry-hint";
+  retryBtn.textContent = "Retry with Hint";
+  retryBtn.addEventListener("click", () =>
+    sendEscalation(ev.ticket_id, "retry_hint", hintInput.value.trim())
+  );
+
+  const takeOverBtn = document.createElement("button");
+  takeOverBtn.type = "button";
+  takeOverBtn.className = "btn-take-over";
+  takeOverBtn.textContent = "Take Over";
+  takeOverBtn.addEventListener("click", () => sendEscalation(ev.ticket_id, "take_over", ""));
+
+  const abortBtn = document.createElement("button");
+  abortBtn.type = "button";
+  abortBtn.className = "btn-abort";
+  abortBtn.textContent = "Abort";
+  abortBtn.addEventListener("click", () => sendEscalation(ev.ticket_id, "abort", ""));
+
+  actions.append(retryBtn, takeOverBtn, abortBtn);
+  card.append(header, summary, detailsEl, hintLabel, hintInput, actions);
+  approvalsTray.appendChild(card);
+
+  const expiresMs = ev.expires_at ? Date.parse(ev.expires_at) : NaN;
+  updateEscalationCountdown(card, ev.ticket_id, expiresMs);
+  if (card.dataset.expired !== "1" && Number.isFinite(expiresMs)) {
+    const timerId = setInterval(() => {
+      if (!document.body.contains(card)) {
+        clearApprovalTimer(`esc:${ev.ticket_id}`);
+        return;
+      }
+      updateEscalationCountdown(card, ev.ticket_id, expiresMs);
+    }, 1000);
+    approvalTimers.set(`esc:${ev.ticket_id}`, timerId);
+  }
+  approvalsTray.focus();
 }
 
 function renderApprovalCard(ev) {
@@ -393,6 +604,7 @@ function connectWebSocket() {
     setSleepMode(false, 0);
     setWsBadge("online", "Online");
     hydratePendingApprovals();
+    hydratePendingEscalations();
   });
 
   ws.addEventListener("close", (event) => {
@@ -462,6 +674,21 @@ function connectWebSocket() {
         "error",
         `Verification ${data.status || "failed"} (${data.attempts_used || 1} attempt(s)): ${reasons || data.task_id}`,
         "Verification"
+      );
+    } else if (data.type === "verification_escalated") {
+      renderEscalationCard(data);
+    } else if (data.type === "escalation_resolved") {
+      if (data.decision === "expired") {
+        markEscalationExpired(data.ticket_id);
+      } else {
+        removeEscalationCard(data.ticket_id);
+      }
+      appendMessage("assistant", `Escalation ${data.decision}: ${data.ticket_id}`, "Verification");
+    } else if (data.type === "user_control_changed") {
+      appendMessage(
+        "assistant",
+        `Desktop control state: ${data.state} (${data.reason || "user"})`,
+        "Control"
       );
     } else if (data.type === "error") {
       if (data.details && data.details.message_id) {

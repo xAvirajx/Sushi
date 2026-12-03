@@ -15,9 +15,11 @@ dependencies = [
     "mss>=10.0.0",
     "numpy>=2.5.5",
     "onnxruntime>=1.32.0",
+    "openpyxl>=3.1.5",
     "pillow>=11.0.0",
     "psutil>=7.2.2",
     "pycaw>=20260927 ; sys_platform == 'win32'",
+    "pypdf>=5.1.0",
     "python-multipart>=0.0.34",
     "qrcode>=8.2",
     "sounddevice>=0.5.6",
@@ -52,6 +54,7 @@ asyncio_default_fixture_loop_scope = "function"
 [tool.ruff]
 line-length = 100
 target-version = "py312"
+extend-exclude = [".agents"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B", "SIM"]
@@ -71,6 +74,8 @@ module = [
     "comtypes.*",
     "onnxruntime",
     "onnxruntime.*",
+    "openpyxl",
+    "openpyxl.*",
     "sounddevice",
 ]
 ignore_missing_imports = true

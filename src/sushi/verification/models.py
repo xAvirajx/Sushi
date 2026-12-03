@@ -10,6 +10,8 @@ from typing import Any, Literal
 from sushi.body.safety import SafetyTier
 
 MAX_VERIFICATION_ATTEMPTS_CAP = 3
+VisualVerdictAction = Literal["PASS", "PATCH", "ESCALATE"]
+EscalationDecisionType = Literal["retry_hint", "take_over", "abort", "expired"]
 
 
 class VerificationStatus(StrEnum):
@@ -44,6 +46,13 @@ class CriticUnavailableError(VerificationError):
         super().__init__("CRITIC_UNAVAILABLE", message)
 
 
+class EscalationTimeoutError(VerificationError):
+    """Raised fail-closed when an interactive PWA escalation ticket expires."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__("ESCALATION_TIMEOUT_FAIL_CLOSED", message)
+
+
 @dataclass(frozen=True, slots=True)
 class VerificationSpec:
     """Immutable specification binding a task run, safety tier, and verification checks."""
@@ -61,12 +70,17 @@ class VerificationSpec:
     generator_model: str = ""
     require_non_empty_output: bool = True
     require_workspace_mutations: bool = False
+    initial_tier_level: int = 1
+    enable_tier_shift: bool = False
+    visual_critic: bool = False
 
     def __post_init__(self) -> None:
         normalized_tier = SafetyTier.normalize(str(self.safety_tier))
         clamped = max(1, min(MAX_VERIFICATION_ATTEMPTS_CAP, int(self.max_attempts)))
+        clamped_lvl = max(0, min(3, int(self.initial_tier_level)))
         object.__setattr__(self, "safety_tier", normalized_tier)
         object.__setattr__(self, "max_attempts", clamped)
+        object.__setattr__(self, "initial_tier_level", clamped_lvl)
 
 
 @dataclass(frozen=True, slots=True)
@@ -80,12 +94,27 @@ class EvidenceBundle:
     http_status: int | None = None
     dom_excerpt: str = ""
     uia_excerpt: str = ""
+    ocr_excerpt: str = ""
     git_diff_stat: str = ""
     file_hashes: dict[str, str] = field(default_factory=dict)
     pre_file_hashes: dict[str, str] = field(default_factory=dict)
     screenshot_ref: str | None = None
+    after_screenshot_ref: str | None = None
     captured_at: str = ""
     soft_denials: tuple[str, ...] = ()
+    collector_reports: tuple[dict[str, Any], ...] = ()
+    collector_errors: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class CollectorEvidence:
+    """Generic non-code collector report summary."""
+
+    kind: str
+    ok: bool
+    summary: str
+    details: dict[str, Any] = field(default_factory=dict)
+    errors: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -110,6 +139,44 @@ class CriticVerdict:
 
 
 @dataclass(frozen=True, slots=True)
+class VisualCriticVerdict:
+    """Strict structured Outskill ACR verdict emitted by Stage 3 Visual VLM Critic."""
+
+    action: VisualVerdictAction
+    confidence: float
+    unmet_criteria: tuple[str, ...] = ()
+    weakest_assumptions: tuple[str, ...] = ()
+    retry_hint: str = ""
+    critic_provider: str = ""
+    critic_model: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class EscalationTicket:
+    """Interactive PWA escalation payload emitted when verification halts or stalls."""
+
+    ticket_id: str
+    task_id: str
+    session_id: str
+    reason: str
+    attempt: int
+    tier_level: int
+    unmet_criteria: tuple[str, ...] = ()
+    weakest_assumptions: tuple[str, ...] = ()
+    confidence: float = 0.0
+    expires_at: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class EscalationDecision:
+    """User resolution or fail-closed expiry for an `EscalationTicket`."""
+
+    decision: EscalationDecisionType
+    hint: str = ""
+    resolved_at: str = ""
+
+
+@dataclass(frozen=True, slots=True)
 class VerificationResult:
     """Aggregate result returned by `VerificationPipeline.run()`."""
 
@@ -121,3 +188,6 @@ class VerificationResult:
     critic: CriticVerdict | None = None
     escalated: bool = False
     audit_id: int | None = None
+    visual_critic: VisualCriticVerdict | None = None
+    escalation_ticket_id: str | None = None
+    escalation_decision: str | None = None
