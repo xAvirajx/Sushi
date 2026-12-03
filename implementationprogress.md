@@ -1,7 +1,7 @@
 # Project Sushi (`sushi`) — Implementation Progress
 
-**Current Active Phase:** Phase 6 — Universal GUI, Tier 3 Cloud Vision, Verification v2 & Night Watch (`[x]` Gates 0–3 Complete — Ready for Gate 4A Chat 2)
-**Next Action (`NEXT`):** `Manual git push origin main in normal Windows PowerShell, then start Chat 2 for Phase 6 Gate 4A (Slices 1–2)`
+**Current Active Phase:** Phase 6 — Universal GUI, Tier 3 Cloud Vision, Verification v2 & Night Watch (`[x]` Gate 4A Slices 1–2 Complete — Ready for Gate 4B Chat 3)
+**Next Action (`NEXT`):** `Open Chat 3 for Phase 6 Gate 4B (Slices 3–4: Verification v2, Night Watch, Proactive Monitor & verify_phase6.py)`
 
 ---
 
@@ -116,9 +116,12 @@
 
 ---
 
-## Phase 6 — Universal GUI, Tier 3 Cloud Vision, Verification Loop v2 & Night Watch (`[ ]` In Progress — Gates 0–3 Complete)
+## Phase 6 — Universal GUI, Tier 3 Cloud Vision, Verification Loop v2 & Night Watch (`[ ]` In Progress — Gate 4A Complete)
 - [x] Gate 0 — Context Boot & Read-Only Recon (`389 passed in 127.80s`, `ruff` + `mypy --strict` clean, HEAD `7a1c03a`)
 - [x] Gate 1 — Relentless Design Grill (Rounds 1–2, `Q1–Q10` resolved across Tier 3 DPI/privacy capture, `Windows-MCP` + Cua cursor probe, Win32 Amber overlay + non-Admin `USER_CONTROL`, Verification v2 collectors/Visual VLM Critic/Attempt-3 tier-shift/PWA Escalation Card, `Night Watch`, and lazy-import packaging)
 - [x] Gate 2 — Locked [ADR 010](docs/adr/010-universal-gui-vision-verification-v2-and-night-watch.md), `spec.md`, `design.md`, `GLOSSARY.md`, `.env.example` (`009` retained for Phase 5)
 - [x] Gate 3 — Vertical-slice `plan.md` & `tasks.md` (`speckit-analyze` + `gstack-plan-eng-review` passed; Part A Gate 4A Slices 1–2 strictly file-disjoint, Part B Gate 4B Slices 3–4)
-- [ ] **NEXT:** `Gate 4A (Chat 2): Implement Slices 1–2 (VisionGroundingEngine + WindowsMcpAdapter, Cua probe, ConsentOverlay & UserControlMonitor)`
+- [x] Gate 4A (Chat 2: Slices 1–2) — Visual Eyes & Safe Interactive Hands complete (`413 passed in 133.06s`, `ruff` + `mypy --strict` clean, zero `torch`/`torchaudio`, `0.00 MB` lazy-import idle delta):
+  - Slice 1 (`d2b7d7b`): Added `mss`/`pillow` (strictly lazy-imported), Phase 6 `SushiConfig` bounds (`vision_max_steps`, `amber_countdown_s`, `night_watch_lock_on_exit`, `clipboard_watch_enabled`, `disk_low_mb`), multimodal `ImagePart`/`ChatMessage.images` in `router.py` (Gemini `inlineData`, OpenRouter `image_url`, non-vision provider blocks), and `src/sushi/body/vision_grounding.py` (`VisionGroundingEngine` with Win32 `PrintWindow` GDI cleanup + `mss` fallback, Per-Monitor v2 DPI mapping, strict JSON validation, sensitive-window `VISION_PRIVACY_BLOCKED`, step cap, click-and-reverify, and `pyramid_escalate_tier3()`), verified by `tests/test_vision_grounding.py`.
+  - Slice 2 (`09f3dab`): Added `src/sushi/body/windows_mcp.py` (`WindowsMcpAdapter` with `--exclude-tools PowerShell,Registry`, owner-task reap, `kill_proc_tree`), `src/sushi/body/consent_overlay.py` (Win32 `WS_EX_LAYERED|TRANSPARENT|TOPMOST|TOOLWINDOW` Amber overlay), `src/sushi/body/user_control.py` (`UserControlMonitor` active-only `40 ms` `GetLastInputInfo`/`GetCursorPos`/`VK_ESCAPE & 0x8000` takeover + `USER_CONTROL_TAKEOVER` audit), Cua synthetic cursor probe (`trycua/cua#8031` -> Win32 `SendInput` fallback) in `cua_mcp.py`, `SafetyGate` `USER_CONTROL` integration preserving `< 50 ms` Tier-0 fast-path, and lazy `body/__init__.py` exports, verified by `tests/test_windows_mcp_and_takeover.py`.
+- [ ] **NEXT:** `Gate 4B (Chat 3): Implement Slices 3–4 (Verification v2 collectors, Visual VLM Critic, Attempt-3 tier-shift, PWA Escalation Card, NightWatchController, ProactiveMonitor & verify_phase6.py)`

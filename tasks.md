@@ -11,42 +11,42 @@
 ## Slice 1 — Tier 3 Cloud Vision Grounding, DPI Mapping & Multimodal Router
 **Dependencies:** Phase 5 baseline (`389 passed`).
 **Exact Files Touched:**
-- Create: `src/sushi/body/vision_grounding.py`, `tests/test_phase6_vision_grounding.py`
-- Modify: `src/sushi/core/router.py`, `src/sushi/core/config.py`, `pyproject.toml`
+- Create: `src/sushi/body/vision_grounding.py`, `tests/test_vision_grounding.py`
+- Modify: `src/sushi/core/router.py`, `src/sushi/core/config.py`, `pyproject.toml`, `uv.lock`
 **Simplicity Check:** Pure-Python `mss` + Win32 `ctypes` `PrintWindow(PW_RENDERFULLCONTENT=2)` + lazy-imported `Pillow` resize (`0.00 MB` idle); zero `torch`, zero local OmniParser v2, zero WGC Rust wheels.
 
-- [ ] **T1.1 (Red-First Vision & Multimodal Router Tests):** Create `tests/test_phase6_vision_grounding.py` and confirm failure (`NO_PROXY=127.0.0.1,localhost uv run pytest tests/test_phase6_vision_grounding.py`) covering:
+- [x] **T1.1 (Red-First Vision & Multimodal Router Tests):** Created `tests/test_vision_grounding.py` and confirmed Red-first failure (`18 failed`) covering:
   - `SushiConfig` parses Phase 6 defaults/overrides (`SUSHI_VISION_MAX_STEPS=5`, `SUSHI_AMBER_COUNTDOWN_S=3.0`, `SUSHI_NIGHT_WATCH_LOCK_ON_EXIT=true`, `SUSHI_CLIPBOARD_WATCH_ENABLED=false`, `SUSHI_DISK_LOW_MB=1024`) and rejects out-of-range bounds.
   - `LLMRouter` encodes `ChatMessage.images` (`ImagePart`) into Gemini `inlineData` and OpenRouter `image_url` payloads while rejecting image payloads on non-vision providers (`groq`, `nvidia_nim`, `cloudflare`, `bedrock`).
   - `VisionGroundingEngine` enables Per-Monitor v2 DPI awareness (`SetProcessDpiAwarenessContext(-4)`), maps `[0..1000]` normalized coords accurately across `100%/125%/150%` DPI and negative/offset multi-monitor coordinates, prefers `PrintWindow` for target HWND with `mss` monitor fallback, enforces `VISION_PRIVACY_BLOCKED` on sensitive window titles (`1Password`, `Bitwarden`, `KeePass`, `.env`, `Windows Security`, etc.), enforces `VISION_STEP_LIMIT_EXCEEDED`, executes verify-after-click (`before_b64` vs `after_b64`), and verifies `mss`/`PIL` are NOT imported at module import time.
-- [ ] **T1.2 (Config, Multimodal Router & Dependencies):**
-  - Add `mss>=10.0.0` and `pillow>=11.0.0` to `[project.dependencies]` in `pyproject.toml` (strictly lazy-imported).
-  - Add Phase 6 validated config fields to `src/sushi/core/config.py`.
-  - Add `ImagePart` and `ChatMessage.images` serialization (`_build_gemini_body()` `inlineData`, OpenRouter `image_url`) to `src/sushi/core/router.py`.
-- [ ] **T1.3 (Implement `src/sushi/body/vision_grounding.py`):**
-  - Implement `VisionTarget`, `VisionGroundingResult`, `VisionPrivacyBlockedError`, `VisionStepLimitError`, `VisionGroundingError`, `VisionGroundingEngine` (`capture()`, `ground_target()`, `ground_and_act()`, `pyramid_escalate_tier3()`), `try/finally` GDI handle cleanup, and sensitive-window blocklist.
-- [ ] **T1.4 (Slice 1 Gate & Atomic Commit):** Run `NO_PROXY=127.0.0.1,localhost uv run pytest`, `uv run ruff check .`, `uv run mypy src`; commit `feat(vision): add Tier 3 VisionGroundingEngine, DPI mapping, and router ImagePart`.
+- [x] **T1.2 (Config, Multimodal Router & Dependencies):**
+  - Added `mss>=10.0.0` and `pillow>=11.0.0` to `[project.dependencies]` in `pyproject.toml` (strictly lazy-imported).
+  - Added Phase 6 validated config fields to `src/sushi/core/config.py`.
+  - Added `ImagePart` and `ChatMessage.images` serialization (`_build_gemini_body()` `inlineData`, OpenRouter `image_url`) to `src/sushi/core/router.py`.
+- [x] **T1.3 (Implement `src/sushi/body/vision_grounding.py`):**
+  - Implemented `VisionTarget`, `VisionGroundingResult`, `VisionPrivacyBlockedError`, `VisionStepLimitError`, `VisionGroundingError`, `VisionGroundingEngine` (`capture()`, `ground_target()`, `ground_and_act()`, `pyramid_escalate_tier3()`), `try/finally` GDI handle cleanup, and sensitive-window blocklist.
+- [x] **T1.4 (Slice 1 Gate & Atomic Commit):** `NO_PROXY=127.0.0.1,localhost uv run pytest tests/test_vision_grounding.py tests/test_router.py tests/test_config.py` (`78 passed`), `uv run ruff check .`, `uv run mypy src` clean; committed `d2b7d7b` (`feat(body): add Tier 3 cloud vision grounding fallback and DPI mapping`).
 
 ---
 
 ## Slice 2 — `WindowsMcpAdapter`, Cua Cursor Probe, `ConsentOverlay` & `USER_CONTROL` Takeover
 **Dependencies:** Phase 5 baseline (`389 passed`). *(Disjoint from Slice 1.)*
 **Exact Files Touched:**
-- Create: `src/sushi/body/windows_mcp.py`, `src/sushi/body/consent_overlay.py`, `src/sushi/body/user_control.py`, `tests/test_phase6_gui_hands.py`
+- Create: `src/sushi/body/windows_mcp.py`, `src/sushi/body/consent_overlay.py`, `src/sushi/body/user_control.py`, `tests/test_windows_mcp_and_takeover.py`
 - Modify: `src/sushi/body/cua_mcp.py`, `src/sushi/body/safety.py`, `src/sushi/body/__init__.py`
 **Simplicity Check:** Pure `ctypes` Win32 click-through layered border (`< 1 MB`), active-only `40 ms` polling with `state & 0x8000` (zero global hooks, zero Admin), lazy `windows-mcp --exclude-tools PowerShell,Registry` + `60s` idle reap.
 
-- [ ] **T2.1 (Red-First Tier 2 & Live UX Tests):** Create `tests/test_phase6_gui_hands.py` and confirm failure (`NO_PROXY=127.0.0.1,localhost uv run pytest tests/test_phase6_gui_hands.py`) covering:
+- [x] **T2.1 (Red-First Tier 2 & Live UX Tests):** Created `tests/test_windows_mcp_and_takeover.py` and confirmed Red-first failure (`4 failed`) covering:
   - `WindowsMcpAdapter` builds `windows-mcp serve --transport stdio --exclude-tools PowerShell,Registry` (`shell=False`, `scrub_child_env()`, `60s` idle reap) and blocks shell/registry tool invocations.
   - `CuaMcpBridge` runs post-spawn synthetic cursor probe (`GetCursorPos` delta check for `trycua/cua#8031` silent no-op): on no-op, marks `cua-driver` degraded and falls back cleanly to Win32 `SendInput`.
   - `ConsentOverlay` creates/destroys pure Win32 layered click-through border (`WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW`) deterministically in `try/finally` without blocking the asyncio loop or leaking handles.
   - `UserControlMonitor` triggers `UserControlInterruptError` (`USER_CONTROL_TAKEN`) on `VK_ESCAPE` (`state & 0x8000`, ignoring sticky `0x0001` bit) or physical `GetCursorPos` divergence (`> 15 px`) / `GetLastInputInfo()` delta, cancels cleanly in `finally` (`0` leaked tasks), and wires into `CuaMcpBridge` + `SafetyGate` (`USER_CONTROL` state hook).
-- [ ] **T2.2 (Implement `windows_mcp.py`, `consent_overlay.py`, `user_control.py` & Wire `cua_mcp.py` / `safety.py`):**
-  - Implement `WindowsMcpAdapter` in `src/sushi/body/windows_mcp.py`.
-  - Implement `ConsentOverlayProtocol` and `Win32ConsentOverlay` in `src/sushi/body/consent_overlay.py`.
-  - Implement `UserControlEvent`, `UserControlInterruptError`, and `UserControlMonitor` in `src/sushi/body/user_control.py`.
-  - Wire Cua synthetic cursor probe + `WindowsMcpAdapter` + `ConsentOverlay` + `UserControlMonitor` into `src/sushi/body/cua_mcp.py`, `USER_CONTROL` cancellation/state into `src/sushi/body/safety.py`, and exports in `src/sushi/body/__init__.py`.
-- [ ] **T2.3 (Slice 2 Gate & Atomic Commit):** Run `NO_PROXY=127.0.0.1,localhost uv run pytest`, `uv run ruff check .`, `uv run mypy src`; commit `feat(body): add WindowsMcpAdapter, Cua cursor probe, ConsentOverlay, and USER_CONTROL takeover`.
+- [x] **T2.2 (Implement `windows_mcp.py`, `consent_overlay.py`, `user_control.py` & Wire `cua_mcp.py` / `safety.py`):**
+  - Implemented `WindowsMcpAdapter` in `src/sushi/body/windows_mcp.py`.
+  - Implemented `ConsentOverlayProtocol` and `Win32ConsentOverlay` (`ConsentOverlay`) in `src/sushi/body/consent_overlay.py`.
+  - Implemented `UserControlEvent`, `UserControlInterruptError`, and `UserControlMonitor` in `src/sushi/body/user_control.py`.
+  - Wired Cua synthetic cursor probe + `WindowsMcpAdapter` + `ConsentOverlay` + `UserControlMonitor` into `src/sushi/body/cua_mcp.py`, `USER_CONTROL` cancellation/state into `src/sushi/body/safety.py`, and lazy exports in `src/sushi/body/__init__.py`.
+- [x] **T2.3 (Slice 2 Gate & Atomic Commit):** `NO_PROXY=127.0.0.1,localhost uv run pytest` (`413 passed in 133.06s`), `uv run ruff check .`, `uv run mypy src` clean, zero `torch`/`torchaudio`; committed `09f3dab` (`feat(body): add Windows-MCP adapter, amber consent overlay, and USER_CONTROL takeover`).
 
 ---
 
