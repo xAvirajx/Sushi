@@ -751,6 +751,7 @@ class VoiceWakeWorker:
         self._thread: threading.Thread | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
         self._dispatch_tasks: set[asyncio.Task[None]] = set()
+        self._dispatch_active = threading.Event()
         self._stream_lock = threading.Lock()
         self._active_stream: Any = None
 
@@ -767,25 +768,83 @@ class VoiceWakeWorker:
         loop = self._loop
         if loop is None or loop.is_closed():
             return
+        if self._dispatch_active.is_set():
+            logger.debug("voice_wake.dispatch_skipped_active")
+            return
+        self._dispatch_active.set()
 
         async def _dispatch() -> None:
+            from sushi.voice.wispr_bridge import EmptyDictationError
+
+            bus = self._audio_bus
+            collected: list[np.ndarray] = []
+            speech_blocks = 0
+            rec_task: asyncio.Task[None] | None = None
+
+            if wav_bytes is None and bus is not None:
+
+                async def _record_fallback() -> None:
+                    nonlocal speech_blocks
+                    async for pcm_bytes in bus.subscribe_mic("wispr_fallback"):
+                        arr = np.frombuffer(pcm_bytes, dtype=np.int16)
+                        if arr.size:
+                            collected.append(arr)
+                            f32 = _to_float32(arr)
+                            if float(np.sqrt(np.mean(f32 * f32))) >= 0.015:
+                                speech_blocks += 1
+                        if len(collected) >= 625:
+                            break
+
+                rec_task = asyncio.create_task(_record_fallback(), name="sushi-wispr-fallback-rec")
+                await asyncio.sleep(0)
+
+            async def _collect_fallback_wav() -> bytes | None:
+                if rec_task is None:
+                    return None
+                await asyncio.sleep(0.02)
+                if not rec_task.done():
+                    rec_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await rec_task
+                if speech_blocks < 4 or not collected:
+                    return None
+                return pcm_to_wav_bytes(np.concatenate(collected), sample_rate=SAMPLE_RATE)
+
             try:
-                res = await self._bridge.capture_and_route(wav_bytes=wav_bytes)
+                if rec_task is not None:
+                    res = await self._bridge.capture_and_route(
+                        wav_bytes=wav_bytes, wav_supplier=_collect_fallback_wav
+                    )
+                else:
+                    res = await self._bridge.capture_and_route(wav_bytes=wav_bytes)
                 logger.info(
                     "voice_wake.dispatched backend=%s text=%r",
                     res.backend,
                     res.text[:80],
                 )
+            except EmptyDictationError as exc:
+                logger.info("voice_wake.dictation_empty_or_cancelled err=%s", exc)
             except Exception as exc:
                 logger.warning("voice_wake.dispatch_failed err=%s", exc)
+            finally:
+                if rec_task is not None and not rec_task.done():
+                    rec_task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError, Exception):
+                        await rec_task
+                self._dispatch_active.clear()
 
         def _spawn() -> None:
+            if self._stop_event.is_set():
+                self._dispatch_active.clear()
+                return
             task = loop.create_task(_dispatch(), name="sushi-voice-dispatch")
             self._dispatch_tasks.add(task)
             task.add_done_callback(self._dispatch_tasks.discard)
 
-        with contextlib.suppress(RuntimeError):
+        try:
             loop.call_soon_threadsafe(_spawn)
+        except RuntimeError:
+            self._dispatch_active.clear()
 
     def _wait_retry_backoff(self, attempt: int) -> tuple[float, int]:
         delay = min(
@@ -816,6 +875,9 @@ class VoiceWakeWorker:
                         reprobe_attempt = 0
                         if self._audio_bus is not None:
                             self._audio_bus.process_input_block(blk)
+                            mode_val = getattr(self._audio_bus.mode, "value", "passive_wake")
+                            if mode_val != "passive_wake":
+                                continue
                         ev = detector.process_block(blk)
                         wake_word_hit = False
                         if (
@@ -843,6 +905,9 @@ class VoiceWakeWorker:
                                         if self._on_wake_word is not None:
                                             self._on_wake_word(det)
                         if ev is None and not wake_word_hit:
+                            continue
+                        if self._dispatch_active.is_set():
+                            logger.debug("voice_wake.dispatch_skipped_active")
                             continue
                         if ev is not None:
                             logger.info(

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import ctypes
 import inspect
 import logging
@@ -63,6 +64,10 @@ class VoiceBackendError(RuntimeError):
     def __init__(self, message: str) -> None:
         self.message = message
         super().__init__(f"[{self.error_code}] {message}")
+
+
+class EmptyDictationError(VoiceBackendError):
+    """Raised when dictation capture produces empty or whitespace-only text."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -382,9 +387,16 @@ class WisprBridge:
     def _capture_via_wispr(self) -> str:
         if self._presence_pill is not None:
             self._presence_pill.focus()
-            if self._focus_settle_s > 0:
-                time.sleep(self._focus_settle_s)
-            self._hotkey_fn(self._config.wispr_hotkey)
+            try:
+                if self._focus_settle_s > 0:
+                    time.sleep(self._focus_settle_s)
+                self._hotkey_fn(self._config.wispr_hotkey)
+            except Exception:
+                hide_fn = getattr(self._presence_pill, "hide_input", None)
+                if callable(hide_fn):
+                    with contextlib.suppress(Exception):
+                        hide_fn()
+                raise
             return self._await_pill_dictation(self._presence_pill, self._pill_timeout_s)
 
         pill = self._pill_factory()
@@ -413,7 +425,7 @@ class WisprBridge:
         t0 = started_at if started_at is not None else time.perf_counter()
         cleaned = text.strip()
         if not cleaned:
-            raise VoiceBackendError("Captured dictation text was empty.")
+            raise EmptyDictationError("Captured dictation text was empty.")
 
         fp_res = await self._fast_path.handle(cleaned)
         agent_reply: str | None = None
@@ -436,6 +448,15 @@ class WisprBridge:
     async def _transcribe_with_groq_or_local(
         self, wav_bytes: bytes, *, primary_backend: str, t0: float
     ) -> DictationResult:
+        if not self._config.groq_api_key and self._offline_stt is not None:
+            logger.info("wispr_bridge.offline_stt_fallback reason=groq_key_unset")
+            local_text = await self._offline_stt.transcribe(wav_bytes, language="en")
+            return await self.handle_dictated_text(
+                local_text,
+                backend="local_whisper",
+                fallback_used=True,
+                started_at=t0,
+            )
         try:
             text = await transcribe_groq_wav(
                 wav_bytes,
@@ -467,6 +488,7 @@ class WisprBridge:
         self,
         *,
         wav_bytes: bytes | None = None,
+        wav_supplier: Callable[[], Awaitable[bytes | None] | bytes | None] | None = None,
     ) -> DictationResult:
         """Capture dictation via `wispr|groq|local_whisper|handy` and route."""
         t0 = time.perf_counter()
@@ -475,9 +497,25 @@ class WisprBridge:
         if mode == "wispr":
             if self._is_wispr_running():
                 text = await asyncio.to_thread(self._capture_via_wispr)
-                return await self.handle_dictated_text(
-                    text, backend="wispr", fallback_used=False, started_at=t0
-                )
+                if text.strip():
+                    return await self.handle_dictated_text(
+                        text, backend="wispr", fallback_used=False, started_at=t0
+                    )
+                fallback_wav = wav_bytes
+                if fallback_wav is None and wav_supplier is not None:
+                    supplied = wav_supplier()
+                    fallback_wav = (
+                        await supplied if inspect.isawaitable(supplied) else supplied
+                    )
+                if fallback_wav and (self._config.groq_api_key or self._offline_stt is not None):
+                    logger.warning(
+                        "wispr_bridge.empty_wispr_fallback_stt wav_bytes=%d",
+                        len(fallback_wav),
+                    )
+                    return await self._transcribe_with_groq_or_local(
+                        fallback_wav, primary_backend="wispr", t0=t0
+                    )
+                raise EmptyDictationError("Captured dictation text was empty.")
             if wav_bytes is None:
                 raise VoiceBackendError(
                     "Wispr Flow process not running and no VAD WAV audio provided "

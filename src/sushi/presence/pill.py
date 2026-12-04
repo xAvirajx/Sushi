@@ -40,6 +40,11 @@ SWP_NOSIZE = 0x0001
 SWP_NOZORDER = 0x0004
 SWP_NOACTIVATE = 0x0010
 SWP_FRAMECHANGED = 0x0020
+SWP_SHOWWINDOW = 0x0040
+_HWND_TOPMOST = -1
+_VK_MENU = 0x12
+_INPUT_KEYBOARD = 1
+_KEYEVENTF_KEYUP = 0x0002
 
 WM_DESTROY = 0x0002
 WM_CLOSE = 0x0010
@@ -268,6 +273,47 @@ def _parse_hotkey(hotkey: str) -> tuple[int, int]:
     return mods, vk
 
 
+class _PillMouseInput(ctypes.Structure):
+    _fields_ = [
+        ("dx", wintypes.LONG),
+        ("dy", wintypes.LONG),
+        ("mouseData", wintypes.DWORD),
+        ("dwFlags", wintypes.DWORD),
+        ("time", wintypes.DWORD),
+        ("dwExtraInfo", ctypes.c_size_t),
+    ]
+
+
+class _PillKeybdInput(ctypes.Structure):
+    _fields_ = [
+        ("wVk", wintypes.WORD),
+        ("wScan", wintypes.WORD),
+        ("dwFlags", wintypes.DWORD),
+        ("time", wintypes.DWORD),
+        ("dwExtraInfo", ctypes.c_size_t),
+    ]
+
+
+class _PillHardwareInput(ctypes.Structure):
+    _fields_ = [
+        ("uMsg", wintypes.DWORD),
+        ("wParamL", wintypes.WORD),
+        ("wParamH", wintypes.WORD),
+    ]
+
+
+class _PillInputUnion(ctypes.Union):
+    _fields_ = [
+        ("mi", _PillMouseInput),
+        ("ki", _PillKeybdInput),
+        ("hi", _PillHardwareInput),
+    ]
+
+
+class _PillInput(ctypes.Structure):
+    _fields_ = [("type", wintypes.DWORD), ("union", _PillInputUnion)]
+
+
 class _Win32PillBackend:
     """Pure `ctypes` `UpdateLayeredWindow` BGRA Floating Pill + native `EDIT` bar."""
 
@@ -285,6 +331,8 @@ class _Win32PillBackend:
         self._classes: dict[int, str] = {}
         self._lock = threading.Lock()
         self._ui_thread_ident = 0
+        self._pumping_loop = False
+        self._focus_sync_event = threading.Event()
         self._pending_render: dict[int, tuple[PresenceState, str, bool, float]] = {}
         self._noactivate = True
         self._width = 240
@@ -335,6 +383,12 @@ class _Win32PillBackend:
         u32.GetWindowThreadProcessId.restype = wintypes.DWORD
         u32.AttachThreadInput.argtypes = [wintypes.DWORD, wintypes.DWORD, wintypes.BOOL]
         u32.AttachThreadInput.restype = wintypes.BOOL
+        if hasattr(u32, "BringWindowToTop"):
+            u32.BringWindowToTop.argtypes = [wintypes.HWND]
+            u32.BringWindowToTop.restype = wintypes.BOOL
+        if hasattr(u32, "SendInput"):
+            u32.SendInput.argtypes = [wintypes.UINT, ctypes.POINTER(_PillInput), ctypes.c_int]
+            u32.SendInput.restype = wintypes.UINT
         u32.SetForegroundWindow.argtypes = [wintypes.HWND]
         u32.SetForegroundWindow.restype = wintypes.BOOL
         u32.SetFocus.argtypes = [wintypes.HWND]
@@ -431,7 +485,11 @@ class _Win32PillBackend:
                     self._render_pill_ui(hwnd, *params)
                 return 0
             if msg == WM_APP_PILL_NOACTIVATE:
-                self._set_noactivate_ui(hwnd, bool(lparam))
+                try:
+                    self._set_noactivate_ui(hwnd, bool(lparam))
+                finally:
+                    if not lparam:
+                        self._focus_sync_event.set()
                 return 0
             if msg == WM_APP_PILL_CLEAR_EDIT:
                 self._clear_edit_text_ui(hwnd)
@@ -568,7 +626,11 @@ class _Win32PillBackend:
 
     def set_noactivate(self, hwnd: int, noactivate: bool) -> None:
         if threading.get_ident() != self._ui_thread_ident:
+            if not noactivate:
+                self._focus_sync_event.clear()
             self._u32.PostMessageW(hwnd, WM_APP_PILL_NOACTIVATE, 0, 1 if noactivate else 0)
+            if not noactivate and self._pumping_loop:
+                self._focus_sync_event.wait(timeout=0.5)
             return
         self._set_noactivate_ui(hwnd, noactivate)
 
@@ -579,24 +641,58 @@ class _Win32PillBackend:
             (cur_style | WS_EX_NOACTIVATE) if noactivate else (cur_style & ~WS_EX_NOACTIVATE)
         )
         self._u32.SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_style)
+        if noactivate:
+            self._u32.SetWindowPos(
+                hwnd, None, 0, 0, 0, 0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            )
+            return
+
+        edit_hwnd = self._edit_hwnds.get(hwnd) or hwnd
+        if edit_hwnd != hwnd:
+            self._u32.ShowWindow(edit_hwnd, SW_SHOW)
         self._u32.SetWindowPos(
-            hwnd, None, 0, 0, 0, 0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            hwnd, wintypes.HWND(_HWND_TOPMOST), 0, 0, 0, 0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_FRAMECHANGED,
         )
-        if not noactivate:
-            fg = self._u32.GetForegroundWindow()
-            fg_tid = int(self._u32.GetWindowThreadProcessId(fg, None)) if fg else 0
-            cur_tid = int(self._k32.GetCurrentThreadId())
-            attached = False
-            if fg_tid and fg_tid != cur_tid:
-                attached = bool(self._u32.AttachThreadInput(cur_tid, fg_tid, True))
-            try:
-                self._u32.SetForegroundWindow(hwnd)
-                edit_hwnd = self._edit_hwnds.get(hwnd) or hwnd
-                self._u32.SetFocus(edit_hwnd)
-            finally:
-                if attached:
-                    self._u32.AttachThreadInput(cur_tid, fg_tid, False)
+        self._u32.ShowWindow(hwnd, SW_SHOW)
+        bring_fn = getattr(self._u32, "BringWindowToTop", None)
+        if callable(bring_fn):
+            bring_fn(hwnd)
+
+        fg = self._u32.GetForegroundWindow()
+        fg_tid = int(self._u32.GetWindowThreadProcessId(fg, None)) if fg else 0
+        cur_tid = int(self._k32.GetCurrentThreadId())
+        attached = False
+        if fg_tid and cur_tid and fg_tid != cur_tid:
+            attached = bool(self._u32.AttachThreadInput(cur_tid, fg_tid, True))
+        try:
+            fg_ok = bool(self._u32.SetForegroundWindow(hwnd))
+            if not fg_ok:
+                send_input_fn = getattr(self._u32, "SendInput", None)
+                if callable(send_input_fn):
+                    alt_rel = _PillInput(
+                        type=_INPUT_KEYBOARD,
+                        union=_PillInputUnion(
+                            ki=_PillKeybdInput(
+                                wVk=_VK_MENU,
+                                wScan=0,
+                                dwFlags=_KEYEVENTF_KEYUP,
+                                time=0,
+                                dwExtraInfo=0,
+                            )
+                        ),
+                    )
+                    send_input_fn(1, ctypes.byref(alt_rel), ctypes.sizeof(_PillInput))
+                if callable(bring_fn):
+                    bring_fn(hwnd)
+                fg_ok = bool(self._u32.SetForegroundWindow(hwnd))
+            if not fg_ok:
+                logger.warning("pill.set_foreground_denied hwnd=%s", hwnd)
+            self._u32.SetFocus(edit_hwnd)
+        finally:
+            if attached:
+                self._u32.AttachThreadInput(cur_tid, fg_tid, False)
 
     def get_edit_text(self, hwnd: int) -> str:
         edit_hwnd = self._edit_hwnds.get(hwnd)
@@ -623,19 +719,24 @@ class _Win32PillBackend:
     def pump_until_closed(self, hwnd: int, stop_event: threading.Event) -> None:
         msg = wintypes.MSG()
         edit_hwnd = self._edit_hwnds.get(hwnd)
-        while not stop_event.is_set():
-            res = int(self._u32.GetMessageW(ctypes.byref(msg), None, 0, 0))
-            if res <= 0:
-                break
-            if msg.message == WM_KEYDOWN and msg.hwnd == edit_hwnd:
-                if msg.wParam == VK_RETURN and self._on_submit is not None:
-                    self._on_submit(self.get_edit_text(hwnd))
-                    continue
-                if msg.wParam == VK_ESCAPE and self._on_escape is not None:
-                    self._on_escape()
-                    continue
-            self._u32.TranslateMessage(ctypes.byref(msg))
-            self._u32.DispatchMessageW(ctypes.byref(msg))
+        self._pumping_loop = True
+        try:
+            while not stop_event.is_set():
+                res = int(self._u32.GetMessageW(ctypes.byref(msg), None, 0, 0))
+                if res <= 0:
+                    break
+                if msg.message == WM_KEYDOWN and msg.hwnd == edit_hwnd:
+                    if msg.wParam == VK_RETURN and self._on_submit is not None:
+                        self._on_submit(self.get_edit_text(hwnd))
+                        continue
+                    if msg.wParam == VK_ESCAPE and self._on_escape is not None:
+                        self._on_escape()
+                        continue
+                self._u32.TranslateMessage(ctypes.byref(msg))
+                self._u32.DispatchMessageW(ctypes.byref(msg))
+        finally:
+            self._pumping_loop = False
+            self._focus_sync_event.set()
 
     def _cleanup_pill_handle(self, hwnd: int) -> None:
         self._edit_hwnds.pop(hwnd, None)
