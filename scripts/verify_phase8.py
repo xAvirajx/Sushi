@@ -169,8 +169,10 @@ def _check_mv3_sidepanel_security() -> None:
         raise AssertionError("Extension must declare manifest_version 3")
     if set(manifest.get("permissions", [])) != {"sidePanel", "activeTab", "scripting", "storage"}:
         raise AssertionError(f"Unexpected MV3 permissions: {manifest.get('permissions')}")
-    if manifest.get("host_permissions") != ["http://127.0.0.1:8090/*"]:
-        raise AssertionError(f"Non-loopback host_permissions: {manifest.get('host_permissions')}")
+    if manifest.get("host_permissions", []):
+        raise AssertionError(
+            f"Extension must not declare host_permissions: {manifest.get('host_permissions')}"
+        )
     if "content_scripts" in manifest:
         raise AssertionError("Silent background content_scripts forbidden")
     if not manifest.get("side_panel", {}).get("default_path"):
@@ -182,7 +184,7 @@ def _check_mv3_sidepanel_security() -> None:
     if "http://127.0.0.1:8090" not in csp or "ws://127.0.0.1:8090" not in csp:
         raise AssertionError(f"Loopback connect-src missing from CSP: {csp}")
 
-    for js_file in EXT_DIR.glob("*.js"):
+    for js_file in EXT_DIR.rglob("*.js"):
         src = js_file.read_text(encoding="utf-8")
         for forbidden in (
             "innerHTML",

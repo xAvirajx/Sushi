@@ -242,7 +242,18 @@ async def test_live_voice_session_connect_config_pcm_and_reaper_kill_all(tmp_pat
 
         # Feed 16 kHz speech block -> sent with audio/pcm;rate=16000
         await session.feed_audio_pcm(_speech_block().tobytes())
-        await asyncio.sleep(0.08)
+        deadline = asyncio.get_running_loop().time() + 2.0
+        while asyncio.get_running_loop().time() < deadline:
+            if (
+                any(c.get("audio") is not None for c in transport.sent_realtime)
+                and len(out_backend.written) == len(pcm24_part1) + len(pcm24_part2)
+                and any(
+                    ev["type"] == "live_voice_transcript" and "Hi there!" in ev["text"]
+                    for ev in transcripts
+                )
+            ):
+                break
+            await asyncio.sleep(0.01)
 
         audio_sends = [c for c in transport.sent_realtime if c.get("audio") is not None]
         assert len(audio_sends) >= 1
@@ -335,7 +346,13 @@ async def test_live_voice_anti_echo_vad_gating_and_barge_in(tmp_path: Path) -> N
                 session_resumption_update=None,
             )
         )
-        await asyncio.sleep(0.06)
+        deadline = asyncio.get_running_loop().time() + 2.0
+        while asyncio.get_running_loop().time() < deadline:
+            if out_backend.flushed >= 1 and tray.state == PresenceState.LISTENING and any(
+                ev["type"] == "barge_in" for ev in events
+            ):
+                break
+            await asyncio.sleep(0.01)
         assert out_backend.flushed >= 1
         assert tray.state == PresenceState.LISTENING
         assert any(ev["type"] == "barge_in" for ev in events)
@@ -467,7 +484,12 @@ async def test_live_voice_tool_calls_safety_gate_and_red_modal(tmp_path: Path) -
 
     try:
         await session.start(LiveSessionConfig.from_sushi_config(cfg))
-        await asyncio.sleep(0.1)
+        deadline = asyncio.get_running_loop().time() + 2.0
+        while (
+            asyncio.get_running_loop().time() < deadline
+            and len(transport.sent_tool_responses) < 2
+        ):
+            await asyncio.sleep(0.01)
         assert len(transport.sent_tool_responses) == 2
         green_resp = transport.sent_tool_responses[0][0]
         red_resp = transport.sent_tool_responses[1][0]
@@ -499,7 +521,12 @@ async def test_live_voice_tool_calls_safety_gate_and_red_modal(tmp_path: Path) -
                 session_resumption_update=None,
             )
         )
-        await asyncio.sleep(0.1)
+        deadline = asyncio.get_running_loop().time() + 2.0
+        while (
+            asyncio.get_running_loop().time() < deadline
+            and len(transport.sent_tool_responses) < 3
+        ):
+            await asyncio.sleep(0.01)
         assert len(transport.sent_tool_responses) == 3
         red_resp2 = transport.sent_tool_responses[2][0]
         assert red_resp2["id"] == "call-red-2"
@@ -656,7 +683,9 @@ async def test_live_voice_resumption_1007_reseed_and_offline_fallback(tmp_path: 
         vad_gate=_fake_vad(),
     )
     await session.start(LiveSessionConfig.from_sushi_config(cfg, max_reconnects=2))
-    await asyncio.sleep(0.1)
+    deadline = asyncio.get_running_loop().time() + 2.0
+    while asyncio.get_running_loop().time() < deadline and not t2.sent_client_content:
+        await asyncio.sleep(0.01)
     assert len(t2.sent_client_content) >= 1
     assert "milk" in json.dumps(t2.sent_client_content[0])
     await session.stop()
@@ -898,7 +927,11 @@ async def test_live_voice_genai_adapter_feed_text_goaway_cancellation_and_durati
         # Exercise silence overhang -> activity_end
         for _ in range(25):
             await sess.feed_audio_pcm(bytes(BLOCK_SAMPLES * 2))
-        await asyncio.sleep(0.08)
+        deadline = asyncio.get_running_loop().time() + 2.0
+        while asyncio.get_running_loop().time() < deadline and (
+            not t1.sent_realtime or not out_audio_chunks
+        ):
+            await asyncio.sleep(0.01)
         assert len(t1.sent_realtime) >= 1
         assert len(out_audio_chunks) == 1
     finally:

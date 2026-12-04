@@ -88,26 +88,32 @@ async def test_audio_bus_upstream_vad_preroll_and_single_stream() -> None:
         on_wake_word=lambda det: detections.append(det),
     )
 
-    # Silent phase alone triggers 0 WakeWordEngine calls
-    for _ in range(30):
-        bus.process_input_block(silent_blk)
-    assert wake.calls == 0
+    try:
+        # Silent phase alone triggers 0 WakeWordEngine calls
+        for _ in range(30):
+            bus.process_input_block(silent_blk)
+        assert await asyncio.to_thread(bus.wait_wake_idle, 2.0)
+        assert wake.calls == 0
 
-    # Speech onset flushes pre-roll + triggers wake detection
-    for _ in range(6):
-        bus.process_input_block(speech_blk)
-    assert wake.calls >= 2
-    assert len(detections) == 1
-    assert detections[0].keyword == "hey_sushi"
-    # Pre-roll flushed > 6 speech blocks worth of samples
-    assert wake.received_samples > 6 * BLOCK_SAMPLES
+        # Speech onset flushes pre-roll + triggers wake detection
+        for _ in range(6):
+            bus.process_input_block(speech_blk)
+        assert await asyncio.to_thread(bus.wait_wake_idle, 2.0)
+        assert wake.calls >= 2
+        assert len(detections) == 1
+        assert detections[0].keyword == "hey_sushi"
+        # Pre-roll flushed > 6 speech blocks worth of samples
+        assert wake.received_samples > 6 * BLOCK_SAMPLES
 
-    # GEMINI_LIVE mode pauses wake triggers while still streaming mic subscribers
-    bus.set_mode(AudioBusMode.GEMINI_LIVE)
-    before_calls = wake.calls
-    for _ in range(6):
-        bus.process_input_block(speech_blk)
-    assert wake.calls == before_calls
+        # GEMINI_LIVE mode pauses wake triggers while still streaming mic subscribers
+        bus.set_mode(AudioBusMode.GEMINI_LIVE)
+        before_calls = wake.calls
+        for _ in range(6):
+            bus.process_input_block(speech_blk)
+        assert await asyncio.to_thread(bus.wait_wake_idle, 2.0)
+        assert wake.calls == before_calls
+    finally:
+        await bus.stop()
 
 
 def test_wakeword_engine_3stage_onnx_graceful_degradation_and_wav_fixture(tmp_path: Path) -> None:
@@ -224,7 +230,12 @@ async def test_idle_model_reaper_mutual_exclusion_ttl_and_watchdog_hook(tmp_path
     assert tts_proc.pid not in killed_pids
 
     # TTL automatically reaps idle worker back to NONE (0 MB worker RSS)
-    await asyncio.sleep(0.2)
+    deadline = asyncio.get_running_loop().time() + 2.0
+    while (
+        reaper.active_kind != SpeechWorkerKind.NONE
+        and asyncio.get_running_loop().time() < deadline
+    ):
+        await asyncio.sleep(0.01)
     assert tts_proc.pid in killed_pids
     assert reaper.active_kind == SpeechWorkerKind.NONE
 
@@ -283,12 +294,16 @@ async def test_offline_stt_local_tts_barge_in_and_wispr_fallback_chain(tmp_path:
 
     bus = AudioBus(output_backend=_FakeOutputBackend(), block_source=lambda: iter(()))
 
+    first_chunk_ev = asyncio.Event()
+
     async def _slow_synth(text: str, cancel_ev: asyncio.Event) -> Any:
         del text
-        for _ in range(20):
+        for idx in range(20):
             if cancel_ev.is_set():
                 return
             yield PcmChunk(pcm_int16=b"\x01\x00" * 320, sample_rate=16_000)
+            if idx == 0:
+                first_chunk_ev.set()
             await asyncio.sleep(0.02)
 
     tts = LocalTtsEngine(
@@ -300,7 +315,7 @@ async def test_offline_stt_local_tts_barge_in_and_wispr_fallback_chain(tmp_path:
     speak_task = asyncio.create_task(
         tts.speak("Hello Boss, running offline TTS.", cancel_event=cancel_ev)
     )
-    await asyncio.sleep(0.03)
+    await asyncio.wait_for(first_chunk_ev.wait(), timeout=1.0)
     t0 = asyncio.get_running_loop().time()
     barge_ev = tts.barge_in(reason="pill_stop", cancel_event=cancel_ev)
     barge_ms = (asyncio.get_running_loop().time() - t0) * 1000.0
@@ -311,8 +326,9 @@ async def test_offline_stt_local_tts_barge_in_and_wispr_fallback_chain(tmp_path:
 
     # 3. WisprBridge uses PresencePill (zero Tkinter) and falls back Wispr->Groq->local_whisper
     mem = _make_memory(tmp_path)
+    gate = SafetyGate(mem)
     try:
-        fp = FastPathRouter(safety_gate=SafetyGate(mem), handlers=OSHandlers())
+        fp = FastPathRouter(safety_gate=gate, handlers=OSHandlers())
         pill = PresencePill(headless=True)
 
         class _OfflineStub:
@@ -345,6 +361,7 @@ async def test_offline_stt_local_tts_barge_in_and_wispr_fallback_chain(tmp_path:
         assert res.fast_path is not None and res.fast_path.matched is True
         pill.close()
     finally:
+        gate.close()
         mem.close()
 
 

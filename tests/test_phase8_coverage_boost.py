@@ -151,69 +151,82 @@ def test_dpi_and_dll_guard_branches(
 
 def _make_fake_windll() -> Any:
     class _FakeFn:
-        def __init__(self, ret: Any = 1) -> None:
+        def __init__(self, name: str, ret: Any = 1, *, require_argtypes: bool = True) -> None:
+            self.name = name
             self.ret = ret
+            self.require_argtypes = require_argtypes
             self.calls: list[tuple[Any, ...]] = []
             self.argtypes: Any = None
             self.restype: Any = None
 
         def __call__(self, *args: Any) -> Any:
+            if self.require_argtypes:
+                assert self.argtypes is not None, f"Win32 API '{self.name}' missing argtypes"
+                assert len(args) == len(self.argtypes), (
+                    f"Win32 API '{self.name}' arity mismatch: {len(args)} != {len(self.argtypes)}"
+                )
             self.calls.append(args)
             return self.ret(args) if callable(self.ret) else self.ret
 
     u32 = SimpleNamespace(
-        RegisterWindowMessageW=_FakeFn(0xC123),
-        RegisterClassExW=_FakeFn(1),
-        UnregisterClassW=_FakeFn(1),
-        CreateWindowExW=_FakeFn(101),
-        DefWindowProcW=_FakeFn(0),
-        PostMessageW=_FakeFn(1),
-        PostQuitMessage=_FakeFn(None),
-        DestroyWindow=_FakeFn(1),
-        GetMessageW=_FakeFn(0),
-        TranslateMessage=_FakeFn(1),
-        DispatchMessageW=_FakeFn(0),
-        CreatePopupMenu=_FakeFn(55),
-        AppendMenuW=_FakeFn(1),
-        TrackPopupMenu=_FakeFn(1),
-        DestroyMenu=_FakeFn(1),
-        GetCursorPos=_FakeFn(1),
-        SetForegroundWindow=_FakeFn(1),
-        CreateIconIndirect=_FakeFn(77),
-        DestroyIcon=_FakeFn(1),
-        ShowWindow=_FakeFn(1),
-        GetWindowLongPtrW=_FakeFn(0x08000000),
-        SetWindowLongPtrW=_FakeFn(0),
-        SetWindowPos=_FakeFn(1),
-        GetForegroundWindow=_FakeFn(202),
-        GetWindowThreadProcessId=_FakeFn(999),
-        AttachThreadInput=_FakeFn(1),
-        SetFocus=_FakeFn(1),
-        GetWindowTextLengthW=_FakeFn(4),
-        GetWindowTextW=_FakeFn(lambda args: setattr(args[1], "value", "ping") or 4),
-        SetWindowTextW=_FakeFn(1),
-        RegisterHotKey=_FakeFn(1),
-        UnregisterHotKey=_FakeFn(1),
-        GetSystemMetrics=_FakeFn(1920),
-        GetDC=_FakeFn(303),
-        ReleaseDC=_FakeFn(1),
-        UpdateLayeredWindow=_FakeFn(1),
-        MessageBoxW=_FakeFn(6),  # IDYES
-    )
-    s32 = SimpleNamespace(Shell_NotifyIconW=_FakeFn(1))
-    g32 = SimpleNamespace(
-        CreateBitmap=_FakeFn(88),
-        CreateCompatibleDC=_FakeFn(404),
-        DeleteDC=_FakeFn(1),
-        CreateDIBSection=_FakeFn(
-            lambda args: setattr(args[3]._obj, "value", 0) or 0
+        RegisterWindowMessageW=_FakeFn("RegisterWindowMessageW", 0xC123),
+        RegisterClassExW=_FakeFn("RegisterClassExW", 1),
+        UnregisterClassW=_FakeFn("UnregisterClassW", 1),
+        CreateWindowExW=_FakeFn("CreateWindowExW", 101),
+        DefWindowProcW=_FakeFn("DefWindowProcW", 0),
+        PostMessageW=_FakeFn("PostMessageW", 1),
+        PostQuitMessage=_FakeFn("PostQuitMessage", None),
+        DestroyWindow=_FakeFn("DestroyWindow", 1),
+        GetMessageW=_FakeFn("GetMessageW", 0),
+        TranslateMessage=_FakeFn("TranslateMessage", 1),
+        DispatchMessageW=_FakeFn("DispatchMessageW", 0),
+        CreatePopupMenu=_FakeFn("CreatePopupMenu", 55),
+        AppendMenuW=_FakeFn("AppendMenuW", 1),
+        TrackPopupMenu=_FakeFn("TrackPopupMenu", 1),
+        DestroyMenu=_FakeFn("DestroyMenu", 1),
+        GetCursorPos=_FakeFn("GetCursorPos", 1),
+        SetForegroundWindow=_FakeFn("SetForegroundWindow", 1),
+        CreateIconIndirect=_FakeFn("CreateIconIndirect", 77),
+        DestroyIcon=_FakeFn("DestroyIcon", 1),
+        ShowWindow=_FakeFn("ShowWindow", 1),
+        GetWindowLongPtrW=_FakeFn("GetWindowLongPtrW", 0x08000000),
+        SetWindowLongPtrW=_FakeFn("SetWindowLongPtrW", 0),
+        SetWindowPos=_FakeFn("SetWindowPos", 1),
+        GetForegroundWindow=_FakeFn("GetForegroundWindow", 202),
+        GetWindowThreadProcessId=_FakeFn("GetWindowThreadProcessId", 999),
+        AttachThreadInput=_FakeFn("AttachThreadInput", 1),
+        SetFocus=_FakeFn("SetFocus", 1),
+        GetWindowTextLengthW=_FakeFn("GetWindowTextLengthW", 4),
+        GetWindowTextW=_FakeFn(
+            "GetWindowTextW",
+            lambda args: setattr(args[1], "value", "ping") or 4,
         ),
-        SelectObject=_FakeFn(1),
-        DeleteObject=_FakeFn(1),
+        SetWindowTextW=_FakeFn("SetWindowTextW", 1),
+        RegisterHotKey=_FakeFn("RegisterHotKey", 1),
+        UnregisterHotKey=_FakeFn("UnregisterHotKey", 1),
+        GetSystemMetrics=_FakeFn("GetSystemMetrics", 1920),
+        GetDC=_FakeFn("GetDC", 303),
+        ReleaseDC=_FakeFn("ReleaseDC", 1),
+        UpdateLayeredWindow=_FakeFn("UpdateLayeredWindow", 1),
+        MessageBoxW=_FakeFn("MessageBoxW", 6),  # IDYES
+        EnumThreadWindows=_FakeFn("EnumThreadWindows", 1),
+        GetClassNameW=_FakeFn("GetClassNameW", 6),
+    )
+    s32 = SimpleNamespace(Shell_NotifyIconW=_FakeFn("Shell_NotifyIconW", 1))
+    g32 = SimpleNamespace(
+        CreateBitmap=_FakeFn("CreateBitmap", 88),
+        CreateCompatibleDC=_FakeFn("CreateCompatibleDC", 404),
+        DeleteDC=_FakeFn("DeleteDC", 1),
+        CreateDIBSection=_FakeFn(
+            "CreateDIBSection",
+            lambda args: setattr(args[3]._obj, "value", 0) or 0,
+        ),
+        SelectObject=_FakeFn("SelectObject", 1),
+        DeleteObject=_FakeFn("DeleteObject", 1),
     )
     k32 = SimpleNamespace(
-        GetModuleHandleW=_FakeFn(12),
-        GetCurrentThreadId=_FakeFn(111),
+        GetModuleHandleW=_FakeFn("GetModuleHandleW", 12),
+        GetCurrentThreadId=_FakeFn("GetCurrentThreadId", 111),
     )
     return SimpleNamespace(user32=u32, shell32=s32, gdi32=g32, kernel32=k32)
 
@@ -371,7 +384,9 @@ async def test_audio_bus_miniaudio_and_wakeword_full_pipeline(
                 break
 
     sub_task = asyncio.create_task(_consume())
-    await asyncio.sleep(0.02)
+    deadline = asyncio.get_running_loop().time() + 1.0
+    while "test-consumer" not in bus._subscribers and asyncio.get_running_loop().time() < deadline:
+        await asyncio.sleep(0.005)
     bus.start()
     await asyncio.wait_for(sub_task, timeout=2.0)
     await bus.stop()

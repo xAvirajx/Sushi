@@ -226,9 +226,13 @@ def test_tray_and_pill_headless_focus_discipline_taskbar_recovery_and_nim_delete
         ) -> None:
             pill_events.append(("render", (hwnd, state, label, input_visible, dpi_scale)))
 
+        noactivate_false_ev = threading.Event()
+
         def set_noactivate(self, hwnd: int, noactivate: bool) -> None:
             self.noactivate = noactivate
             pill_events.append(("noactivate", (hwnd, noactivate)))
+            if not noactivate:
+                self.noactivate_false_ev.set()
 
         def get_edit_text(self, hwnd: int) -> str:
             del hwnd
@@ -277,7 +281,7 @@ def test_tray_and_pill_headless_focus_discipline_taskbar_recovery_and_nim_delete
 
     # Explicit dictation clears NOACTIVATE, captures text, and restores NOACTIVATE
     def _submit_soon() -> None:
-        time.sleep(0.05)
+        pill_backend.noactivate_false_ev.wait(timeout=1.5)
         pill_backend._on_submit("what is the current time")
 
     threading.Thread(target=_submit_soon, daemon=True).start()

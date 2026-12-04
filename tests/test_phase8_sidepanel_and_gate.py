@@ -35,7 +35,7 @@ def test_mv3_manifest_permissions_csp_and_static_security_audit() -> None:
 
     assert manifest["manifest_version"] == 3
     assert set(manifest["permissions"]) == {"sidePanel", "activeTab", "scripting", "storage"}
-    assert manifest["host_permissions"] == ["http://127.0.0.1:8090/*"]
+    assert manifest.get("host_permissions", []) == []
     assert "content_scripts" not in manifest
     assert isinstance(manifest.get("key"), str) and len(manifest["key"]) > 32
     assert manifest.get("side_panel", {}).get("default_path") == "sidepanel.html"
@@ -59,7 +59,7 @@ def test_mv3_manifest_permissions_csp_and_static_security_audit() -> None:
         assert (EXT_DIR / required_file).is_file(), f"Missing {required_file}"
 
     # Zero XSS sinks, eval, inline scripts, <all_urls>, cookies, or chrome.storage.sync
-    for js_file in EXT_DIR.glob("*.js"):
+    for js_file in EXT_DIR.rglob("*.js"):
         src = js_file.read_text(encoding="utf-8")
         assert "innerHTML" not in src
         assert "outerHTML" not in src
