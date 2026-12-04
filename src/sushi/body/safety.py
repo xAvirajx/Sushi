@@ -392,6 +392,7 @@ class SafetyGate:
         self._pending_events: dict[str, tuple[asyncio.AbstractEventLoop, asyncio.Event]] = {}
         self._pending_tasks: dict[str, asyncio.Task[Any]] = {}
         self._resolved_records: dict[str, ApprovalRecord] = {}
+        self._pending_created_waiters: set[asyncio.Event] = set()
         self._user_control_active: bool = False
         self._last_user_control_event: UserControlEvent | None = None
         self._unsubscribe = self._memory.register_approval_listener(self._handle_approval_event)
@@ -424,6 +425,43 @@ class SafetyGate:
     def is_task_awaiting_approval(self, task: asyncio.Task[Any]) -> bool:
         """Return True if `task` is currently suspended inside a Red-tier approval wait."""
         return task in self._pending_tasks.values()
+
+    def find_pending_request_id(self, task: asyncio.Task[Any]) -> str | None:
+        """Return exact pending `request_id` bound to `task`, or None."""
+        for req_id, pending_task in list(self._pending_tasks.items()):
+            if pending_task is task and req_id in self._pending_events:
+                return req_id
+        return None
+
+    async def wait_for_pending_request_id(self, task: asyncio.Task[Any]) -> str | None:
+        """Wait until `task` registers a pending Red-tier `request_id` or finishes."""
+        req_id = self.find_pending_request_id(task)
+        if req_id is not None or task.done():
+            return req_id
+        waiter = asyncio.Event()
+        self._pending_created_waiters.add(waiter)
+
+        def _wake_on_done(_t: asyncio.Task[Any]) -> None:
+            waiter.set()
+
+        task.add_done_callback(_wake_on_done)
+        try:
+            while not task.done():
+                req_id = self.find_pending_request_id(task)
+                if req_id is not None:
+                    return req_id
+                waiter.clear()
+                req_id = self.find_pending_request_id(task)
+                if req_id is not None or task.done():
+                    return req_id
+                await waiter.wait()
+            return self.find_pending_request_id(task)
+        finally:
+            self._pending_created_waiters.discard(waiter)
+
+    def resolve_approval(self, request_id: str, *, decision: str) -> ApprovalRecord:
+        """Resolve an active Red-tier approval record cleanly via owned memory store."""
+        return self._memory.resolve_approval(request_id, decision=decision)
 
     def close(self) -> None:
         """Detach the approval listener and wake any pending Red waiters fail-closed."""
@@ -762,6 +800,8 @@ class SafetyGate:
         cur_task = asyncio.current_task()
         if cur_task is not None:
             self._pending_tasks[record.request_id] = cur_task
+        for waiter in list(self._pending_created_waiters):
+            waiter.set()
         try:
             card_payload: dict[str, Any] = {
                 "type": "approval_request",

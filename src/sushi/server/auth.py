@@ -157,19 +157,26 @@ def verify_session_token(
     return hmac.compare_digest(provided_sig, expected_sig)
 
 
-def extract_client_ip(conn: HTTPConnection, *, trust_cf_ip: bool = True) -> str:
+def extract_client_ip(
+    conn: HTTPConnection,
+    *,
+    trust_cf_ip: bool = True,
+    trust_forwarded_for: bool | None = None,
+) -> str:
     """Extract client IP using trusted loopback-proxy headers without leftmost XFF spoofing."""
+    trust_xff = trust_cf_ip if trust_forwarded_for is None else trust_forwarded_for
     client_host = conn.client.host if conn.client else "127.0.0.1"
     if client_host in _LOOPBACK_PROXIES:
         if trust_cf_ip and not conn.headers.get("tailscale-user-login"):
             cf_ip = conn.headers.get("cf-connecting-ip", "").strip()
             if cf_ip:
                 return cf_ip[:64]
-        forwarded_for = conn.headers.get("x-forwarded-for", "").strip()
-        if forwarded_for:
-            hops = [part.strip() for part in forwarded_for.split(",") if part.strip()]
-            if hops:
-                return hops[-1][:64]
+        if trust_xff:
+            forwarded_for = conn.headers.get("x-forwarded-for", "").strip()
+            if forwarded_for:
+                hops = [part.strip() for part in forwarded_for.split(",") if part.strip()]
+                if hops:
+                    return hops[-1][:64]
     return client_host[:64]
 
 
@@ -251,30 +258,54 @@ def is_allowed_host_header(
     conn: HTTPConnection,
     *,
     extra_allowed_hosts: Iterable[str] | None = None,
+    allowed_ports: Iterable[int] | None = None,
 ) -> bool:
-    """Anti-DNS-rebinding check: allow loopback hosts and explicit trusted Funnel hosts only."""
+    """Anti-DNS-rebinding check: reject missing/mismatched-port/non-loopback Host headers."""
     host_hdr = conn.headers.get("host", "").strip().lower()
-    if not host_hdr:
-        return True
-    parsed = urlparse(f"http://{host_hdr}")
+    if not host_hdr or "@" in host_hdr:
+        return False
+    try:
+        parsed = urlparse(f"http://{host_hdr}")
+        req_port = parsed.port
+    except ValueError:
+        return False
     hostname = (parsed.hostname or "").lower()
+    if not hostname:
+        return False
+
+    valid_ports: set[int] | None = None
+    if allowed_ports is not None:
+        valid_ports = {int(p) for p in allowed_ports if int(p) > 0}
+        scope_server = conn.scope.get("server")
+        if (
+            isinstance(scope_server, (tuple, list))
+            and len(scope_server) >= 2
+            and isinstance(scope_server[1], int)
+            and scope_server[1] > 0
+        ):
+            valid_ports.add(int(scope_server[1]))
+
     if hostname in _LOOPBACK_HOST_NAMES:
-        return True
+        port_mismatch = (
+            req_port is not None
+            and valid_ports is not None
+            and hostname not in {"testserver", "testclient"}
+            and req_port not in valid_ports
+        )
+        return not port_mismatch
     if extra_allowed_hosts:
-        allowed_netlocs: set[str] = set()
+        allowed_hosts: set[tuple[str, int | None]] = set()
         for extra in extra_allowed_hosts:
             cleaned = extra.strip().lower()
             if not cleaned:
                 continue
-            if "://" in cleaned:
-                p_extra = urlparse(cleaned)
+            try:
+                p_extra = urlparse(cleaned if "://" in cleaned else f"http://{cleaned}")
                 if p_extra.hostname:
-                    allowed_netlocs.add(p_extra.hostname.lower())
-            else:
-                p_extra = urlparse(f"http://{cleaned}")
-                if p_extra.hostname:
-                    allowed_netlocs.add(p_extra.hostname.lower())
-        if hostname in allowed_netlocs:
+                    allowed_hosts.add((p_extra.hostname.lower(), p_extra.port))
+            except ValueError:
+                continue
+        if (hostname, req_port) in allowed_hosts or (hostname, None) in allowed_hosts:
             return True
     return False
 

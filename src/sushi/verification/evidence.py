@@ -53,7 +53,7 @@ _HASH_CHUNK_BYTES = 65_536
 
 _ZERO_WIDTH_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060\ufeff]")
 _UNTRUSTED_TAG_RE = re.compile(
-    r"<\s*(/?)\s*(untrusted_evidence|task_context|tool_result|dynamic_context|"
+    r"<\s*(/?)\s*(untrusted_evidence|untrusted_dom|task_context|tool_result|dynamic_context|"
     r"function_calls|system|instructions|assistant|user|developer)\b",
     re.IGNORECASE,
 )

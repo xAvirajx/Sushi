@@ -14,7 +14,7 @@ import secrets
 import sys
 import time
 import uuid
-from collections import deque
+from collections import OrderedDict, deque
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
@@ -139,6 +139,7 @@ logger = logging.getLogger(__name__)
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 MAX_JSON_BODY_BYTES = 65_536  # 64 KiB cap for JSON control/chat payloads
 MAX_SIDEPANEL_CONTEXT_BYTES = 16_384  # 16 KiB cap for sanitized Side-Panel DOM context
+MAX_SIDEPANEL_CONTEXTS = 16
 _AMBER_SENSITIVE_RE = re.compile(
     r"\b(?:password|passwd|passcode|otp|2fa|payment|checkout|pay|credit|card|cvv|"
     r"bank|submit|send|delete|remove|transfer)\b",
@@ -167,9 +168,11 @@ class SecurityHeadersAndCsrfMiddleware:
         extra_allowed_hosts: tuple[str, ...] = (),
         allowed_extension_id: str = "",
         allowed_extension_origins: tuple[str, ...] = (),
+        allowed_ports: tuple[int, ...] = (),
     ) -> None:
         self.app = app
         self.extra_allowed_hosts = extra_allowed_hosts
+        self.allowed_ports = allowed_ports
         ext_origins: list[str] = [
             o.strip().lower().rstrip("/") for o in allowed_extension_origins if o.strip()
         ]
@@ -214,7 +217,11 @@ class SecurityHeadersAndCsrfMiddleware:
         method = str(scope.get("method", "GET")).upper()
         req = Request(scope)
 
-        if not is_allowed_host_header(req, extra_allowed_hosts=self.extra_allowed_hosts):
+        if not is_allowed_host_header(
+            req,
+            extra_allowed_hosts=self.extra_allowed_hosts,
+            allowed_ports=self.allowed_ports or None,
+        ):
             body = json.dumps({"detail": "Host header forbidden (anti-DNS-rebinding)."}).encode(
                 "utf-8"
             )
@@ -484,6 +491,7 @@ def create_app(
     llm_router = router or LLMRouter(config)
     voice_http = stt_client or httpx.AsyncClient(timeout=30.0)
     rate_limiter = IPRateLimiter(clock=clock)
+    pairing_rate_limiter = IPRateLimiter(clock=clock)
     trigger_rate_window: deque[float] = deque()
     active_sockets: set[WebSocket] = set()
     socket_locks: dict[WebSocket, asyncio.Lock] = {}
@@ -659,23 +667,119 @@ def create_app(
             interval_seconds=float(config.relay_drain_interval_s),
         )
 
+    from sushi.voice.audio_bus import AudioBus, AudioBusMode, _HeadlessOutputBackend
+    from sushi.voice.clap_vad import DoubleClapDetector, SileroVadGate, VoiceWakeWorker
+    from sushi.voice.reaper import IdleModelReaper
+    from sushi.voice.stt_engine import OfflineSttEngine
+    from sushi.voice.wakeword import WakeWordEngine
+
     active_wake_worker = wake_worker
     active_live_session: Any = None
-    active_audio_bus: Any = None
-    active_speech_reaper: Any = None
+    active_speech_reaper = IdleModelReaper(idle_ttl_s=config.speech_idle_ttl_s)
+    active_offline_stt = OfflineSttEngine(config=config, reaper=active_speech_reaper)
     presence_headless = (not config.tray_enabled) or (sys.platform != "win32")
+    silero_model_path = Path(config.data_dir) / "models" / "silero_vad.onnx"
+    shared_vad_gate: SileroVadGate | None = None
+    if silero_model_path.is_file():
+        with contextlib.suppress(Exception):
+            shared_vad_gate = SileroVadGate(model_path=silero_model_path)
+    active_wake_engine = (
+        WakeWordEngine(
+            model_path=Path(config.wakeword_model),
+            melspec_path=Path(config.data_dir) / "models" / "melspectrogram.onnx",
+            embedding_path=Path(config.data_dir) / "models" / "embedding_model.onnx",
+            threshold=config.wakeword_threshold,
+        )
+        if config.wake_enabled
+        else None
+    )
+    app_loop: asyncio.AbstractEventLoop | None = None
+    active_pill: PresencePillProtocol
+    active_tray: TrayControllerProtocol
+
+    def _schedule_on_loop(coro_factory: Callable[[], Any]) -> None:
+        if app_loop is None or app_loop.is_closed():
+            return
+        with contextlib.suppress(RuntimeError):
+            app_loop.call_soon_threadsafe(
+                lambda: asyncio.create_task(coro_factory(), name="sushi-presence-cb")
+            )
+
+    def _handle_pill_submit(raw_text: str) -> None:
+        cleaned = raw_text.strip()
+        if not cleaned:
+            return
+        _schedule_on_loop(lambda: fast_path_router.handle(cleaned, session_id="pill"))
+
+    def _handle_pill_barge_in() -> None:
+        _schedule_on_loop(lambda: _handle_live_control("barge_in"))
+
+    def _handle_tray_action(action: str) -> None:
+        act = action.strip().lower()
+        if act == "mute_tts":
+            presence_flags["tts_muted"] = not bool(presence_flags["tts_muted"])
+        elif act == "toggle_wake":
+            presence_flags["wake_enabled"] = not bool(presence_flags["wake_enabled"])
+            active_audio_bus.set_mode(
+                AudioBusMode.PASSIVE_WAKE
+                if presence_flags["wake_enabled"]
+                else AudioBusMode.MUTED
+            )
+        elif act == "toggle_live":
+            _schedule_on_loop(lambda: presence_action_toggle_live())
+        elif act == "toggle_screen_share":
+            _schedule_on_loop(
+                lambda: _handle_live_control(
+                    "screen_share_off"
+                    if presence_flags["screen_share_active"]
+                    else "screen_share_on"
+                )
+            )
+        elif act == "stop_speaking":
+            _schedule_on_loop(lambda: _handle_live_control("barge_in"))
+        elif act == "type_ask":
+            active_pill.focus()
+        elif act == "show_pairing_code":
+            _issue_pairing_ticket(ttl_s=120.0)
+        elif act == "open_pwa":
+            active_tray.show_alert("Sushi PWA", f"Open http://127.0.0.1:{config.port}/")
+        elif act in ("quit", "exit_app"):
+            active_pill.close()
+            active_tray.stop()
+            active_speech_reaper.kill_all_sync()
+
     active_red_modal = red_modal or NativeRedModal(headless=presence_headless)
-    active_pill: PresencePillProtocol = presence_pill or PresencePill(
+    active_pill = presence_pill or PresencePill(
         headless=presence_headless,
         hotkey=config.pill_hotkey,
+        on_submit=_handle_pill_submit,
+        on_barge_in=_handle_pill_barge_in,
     )
-    active_tray: TrayControllerProtocol = tray_controller or TrayController(
+    active_tray = tray_controller or TrayController(
         headless=presence_headless,
+        on_action=_handle_tray_action,
         on_click=lambda: active_pill.show_state(PresenceState.IDLE, "Ready"),
+    )
+    active_audio_bus: AudioBus = AudioBus(
+        device=config.resolved_mic_device,
+        detector=DoubleClapDetector(
+            peak_min=config.clap_peak_min,
+            rms_ratio=config.clap_rms_ratio,
+            max_duration_ms=config.clap_max_duration_ms,
+            min_gap_ms=config.clap_min_gap_ms,
+            max_gap_ms=config.clap_max_gap_ms,
+            cooldown_s=config.clap_cooldown_s,
+        ),
+        vad_gate=shared_vad_gate,
+        wake_engine=active_wake_engine,
+        output_backend=_HeadlessOutputBackend() if presence_headless else None,
     )
     presence_flags: dict[str, Any] = {
         "wake_enabled": bool(config.wake_enabled),
-        "hey_sushi_loaded": Path(config.wakeword_model).is_file(),
+        "hey_sushi_loaded": bool(
+            active_wake_engine is not None and active_wake_engine.is_model_loaded
+        )
+        or Path(config.wakeword_model).is_file(),
         "live_voice_active": False,
         "screen_share_active": False,
         "tts_muted": False,
@@ -686,31 +790,38 @@ def create_app(
         "ticket": None,
         "expires_mono": 0.0,
     }
-    sidepanel_contexts: dict[str, str] = {}
+    sidepanel_contexts: OrderedDict[str, str] = OrderedDict()
     sidepanel_amber_aborts: dict[str, asyncio.Event] = {}
     sidepanel_amber_tasks: set[asyncio.Task[None]] = set()
 
+    async def presence_action_toggle_live() -> None:
+        sess = active_live_session or getattr(app.state, "live_session", None)
+        if sess is not None and sess.is_running:
+            await _stop_live_session()
+        else:
+            await _get_or_start_live_session()
+
     async def _handle_live_event(ev: dict[str, Any]) -> None:
-        if ev.get("type") == "presence_state":
+        ev_type = ev.get("type")
+        if ev_type == "presence_state":
             presence_flags["live_voice_active"] = bool(ev.get("live_voice", False))
             presence_flags["screen_share_active"] = bool(ev.get("screen_share", False))
+        elif ev_type == "error" and ev.get("code") == "VISION_PRIVACY_BLOCKED":
+            presence_flags["screen_share_active"] = False
+        elif ev_type == "live_voice_fallback":
+            presence_flags["live_voice_active"] = False
+            presence_flags["screen_share_active"] = False
         await _broadcast(ev)
 
     async def _get_or_start_live_session() -> Any:
-        nonlocal active_live_session, active_audio_bus, active_speech_reaper
+        nonlocal active_live_session
         if active_live_session is None:
-            from sushi.voice.audio_bus import AudioBus, _HeadlessOutputBackend
             from sushi.voice.live_session import LiveVoiceSession
-            from sushi.voice.reaper import IdleModelReaper
 
-            if active_speech_reaper is None:
-                active_speech_reaper = IdleModelReaper(idle_ttl_s=config.speech_idle_ttl_s)
-            if active_audio_bus is None:
-                out_backend = _HeadlessOutputBackend() if presence_headless else None
-                active_audio_bus = AudioBus(
-                    device=config.resolved_mic_device,
-                    output_backend=out_backend,
-                )
+            if not active_audio_bus.is_running and not (
+                active_wake_worker is not None and active_wake_worker.is_running
+            ):
+                active_audio_bus.start()
             active_live_session = LiveVoiceSession(
                 config=config,
                 audio_bus=active_audio_bus,
@@ -721,9 +832,12 @@ def create_app(
                 tray_controller=active_tray,
                 red_modal=active_red_modal,
                 privacy_guard=active_privacy_guard,
+                vad_gate=shared_vad_gate,
+                offline_stt=active_offline_stt,
                 on_event=_handle_live_event,
             )
             app.state.live_session = active_live_session
+        active_live_session.set_private_mode(bool(presence_flags["private_mode"]))
         if not active_live_session.is_running:
             from sushi.voice.live_session import LiveSessionConfig
 
@@ -735,8 +849,9 @@ def create_app(
 
     async def _stop_live_session() -> None:
         nonlocal active_live_session
-        if active_live_session is not None:
-            await active_live_session.stop()
+        sess = active_live_session or getattr(app.state, "live_session", None)
+        if sess is not None:
+            await sess.stop()
             active_live_session = None
             app.state.live_session = None
         presence_flags["live_voice_active"] = False
@@ -744,6 +859,7 @@ def create_app(
 
     async def _handle_live_control(action: str) -> dict[str, Any]:
         act = action.strip().lower()
+        sess = active_live_session or getattr(app.state, "live_session", None)
         if act == "start":
             sess = await _get_or_start_live_session()
             payload: dict[str, Any] = {
@@ -767,8 +883,8 @@ def create_app(
             await _broadcast(payload)
             return payload
         if act == "barge_in":
-            if active_live_session is not None and active_live_session.is_running:
-                ev = await active_live_session.interrupt(reason="pill_stop")
+            if sess is not None and sess.is_running:
+                ev = await sess.interrupt(reason="pill_stop")
                 return {
                     "type": "barge_in",
                     "reason": ev.reason,
@@ -783,8 +899,8 @@ def create_app(
                     status_code=403,
                     detail="Screen share refused while [private] mode is active.",
                 )
-            if active_live_session is not None:
-                active_live_session.set_screen_share(True)
+            if sess is not None:
+                sess.set_screen_share(True)
             presence_flags["screen_share_active"] = True
             payload = {
                 "type": "presence_state",
@@ -796,8 +912,8 @@ def create_app(
             await _broadcast(payload)
             return payload
         if act == "screen_share_off":
-            if active_live_session is not None:
-                active_live_session.set_screen_share(False)
+            if sess is not None:
+                sess.set_screen_share(False)
             presence_flags["screen_share_active"] = False
             payload = {
                 "type": "presence_state",
@@ -810,7 +926,6 @@ def create_app(
             return payload
         raise ValueError(f"Unsupported live_voice_control action '{action}'.")
     if active_wake_worker is None and config.wake_enabled:
-        from sushi.voice.clap_vad import DoubleClapDetector, VoiceWakeWorker
         from sushi.voice.wispr_bridge import WisprBridge
 
         async def _voice_agent_fallback(spoken_text: str) -> str:
@@ -831,12 +946,16 @@ def create_app(
         voice_bridge = WisprBridge(
             config=config,
             fast_path=fast_path_router,
+            offline_stt_engine=active_offline_stt,
+            presence_pill=active_pill,
             agent_fallback_fn=_voice_agent_fallback,
             http_client=voice_http,
         )
         active_wake_worker = VoiceWakeWorker(
             bridge=voice_bridge,
-            model_path=Path(config.data_dir) / "models" / "silero_vad.onnx",
+            model_path=silero_model_path,
+            wake_engine=active_wake_engine,
+            audio_bus=active_audio_bus,
             device=config.resolved_mic_device,
             detector_factory=lambda: DoubleClapDetector(
                 peak_min=config.clap_peak_min,
@@ -858,6 +977,8 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(fastapi_app: FastAPI) -> AsyncIterator[None]:
+        nonlocal app_loop
+        app_loop = asyncio.get_running_loop()
         fastapi_app.state.wake_drain_worker = wake_drain_worker
         fastapi_app.state.wake_worker = active_wake_worker
         fastapi_app.state.proactive_monitor = active_proactive_monitor
@@ -869,6 +990,9 @@ def create_app(
         fastapi_app.state.tray_controller = active_tray
         fastapi_app.state.presence_pill = active_pill
         fastapi_app.state.red_modal = active_red_modal
+        fastapi_app.state.speech_reaper = active_speech_reaper
+        fastapi_app.state.audio_bus = active_audio_bus
+        fastapi_app.state.wake_engine = active_wake_engine
         if config.tray_enabled:
             try:
                 init_dpi_and_ort_dll_guard()
@@ -919,10 +1043,8 @@ def create_app(
             await _run_cleanup_step("google_oauth.aclose", active_google_oauth.aclose)
             await _run_cleanup_step("mcp_hub.aclose", active_mcp_hub.aclose)
             await _run_cleanup_step("live_session.stop", _stop_live_session)
-            if active_audio_bus is not None:
-                await _run_cleanup_step("audio_bus.stop", active_audio_bus.stop)
-            if active_speech_reaper is not None:
-                await _run_cleanup_step("speech_reaper.kill_all", active_speech_reaper.kill_all)
+            await _run_cleanup_step("audio_bus.stop", active_audio_bus.stop)
+            await _run_cleanup_step("speech_reaper.kill_all", active_speech_reaper.kill_all)
             if active_wake_worker is not None:
                 await _run_cleanup_step("wake_worker.stop", active_wake_worker.stop)
             if wake_drain_worker is not None:
@@ -980,7 +1102,11 @@ def create_app(
     app.state.presence_pill = active_pill
     app.state.red_modal = active_red_modal
     app.state.live_session = active_live_session
+    app.state.speech_reaper = active_speech_reaper
+    app.state.audio_bus = active_audio_bus
+    app.state.wake_engine = active_wake_engine
     app.state.presence_flags = presence_flags
+    app.state.sidepanel_contexts = sidepanel_contexts
     extra_ws_hosts: tuple[str, ...] = ()
     if config.mode == SushiMode.HYBRID and config.relay_url:
         parsed_relay = urlparse(config.relay_url)
@@ -1008,6 +1134,7 @@ def create_app(
         extra_allowed_hosts=extra_ws_hosts,
         allowed_extension_id=config.extension_id,
         allowed_extension_origins=config.allowed_extension_origins,
+        allowed_ports=(config.port,),
     )
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
@@ -1015,6 +1142,14 @@ def create_app(
         token = request.cookies.get(SESSION_COOKIE_NAME)
         if not verify_session_token(token, config.app_secret):
             raise HTTPException(status_code=401, detail="Authentication required.")
+
+    def _require_bearer_auth(request: Request) -> None:
+        auth_hdr = request.headers.get("authorization", "").strip()
+        if auth_hdr.lower().startswith("bearer "):
+            bearer = auth_hdr[7:].strip()
+            if verify_app_secret(bearer, config.app_secret):
+                return
+        raise HTTPException(status_code=401, detail="Bearer authentication required.")
 
     def _require_cookie_or_bearer_auth(request: Request) -> None:
         token = request.cookies.get(SESSION_COOKIE_NAME)
@@ -1490,13 +1625,19 @@ def create_app(
 
     @app.post("/api/auth/login")
     async def auth_login(request: Request, response: Response) -> JSONResponse:
+        if is_browser_extension_origin(request):
+            raise HTTPException(
+                status_code=403,
+                detail="Browser extensions must use pairing/Bearer auth, not PWA cookies.",
+            )
         if not config.app_secret:
             raise HTTPException(
                 status_code=503,
                 detail="SUSHI_APP_SECRET is not configured on the server.",
             )
+        is_hybrid = config.mode == SushiMode.HYBRID
         ip = extract_client_ip(
-            request, trust_cf_ip=(config.mode == SushiMode.HYBRID)
+            request, trust_cf_ip=is_hybrid, trust_forwarded_for=is_hybrid
         )
         locked, retry_after = rate_limiter.is_locked(ip)
         if locked:
@@ -1794,7 +1935,17 @@ def create_app(
 
     @app.post("/api/presence/pair/create")
     async def presence_pair_create(request: Request) -> JSONResponse:
-        _require_cookie_or_bearer_auth(request)
+        if not _is_direct_true_loopback(request.scope):
+            raise HTTPException(
+                status_code=403,
+                detail="Pairing creation requires direct loopback access.",
+            )
+        if request.headers.get("origin") or request.headers.get("referer"):
+            raise HTTPException(
+                status_code=403,
+                detail="Browser origins cannot mint pairing codes directly.",
+            )
+        _require_bearer_auth(request)
         ticket = _issue_pairing_ticket(ttl_s=120.0)
         return JSONResponse(
             {"code": ticket.code, "expires_at": ticket.expires_at, "ttl_s": 120.0}
@@ -1812,8 +1963,8 @@ def create_app(
                 status_code=503,
                 detail="SUSHI_APP_SECRET is not configured on the server.",
             )
-        ip = extract_client_ip(request, trust_cf_ip=False)
-        locked, retry_after = rate_limiter.is_locked(ip)
+        ip = extract_client_ip(request, trust_cf_ip=False, trust_forwarded_for=False)
+        locked, retry_after = pairing_rate_limiter.is_locked(ip)
         if locked:
             return JSONResponse(
                 status_code=429,
@@ -1830,7 +1981,7 @@ def create_app(
             and hmac.compare_digest(payload.code.strip(), ticket.code)
         )
         if not valid:
-            now_locked, retry_after = rate_limiter.record_failure(ip)
+            now_locked, retry_after = pairing_rate_limiter.record_failure(ip)
             if now_locked:
                 return JSONResponse(
                     status_code=429,
@@ -1841,7 +1992,7 @@ def create_app(
 
         pairing_state["ticket"] = None
         pairing_state["expires_mono"] = 0.0
-        rate_limiter.reset(ip)
+        pairing_rate_limiter.reset(ip)
         return JSONResponse(
             {
                 "secret": config.app_secret,
@@ -1911,13 +2062,28 @@ def create_app(
         payload = await _read_json_payload(request, SidePanelContextPayload)
         nonce = secrets.token_hex(8)
         bounded_excerpt = truncate_excerpt(payload.text_excerpt, 15_500)
-        safe_text = sanitize_untrusted_text(bounded_excerpt)
-        safe_text = _UNTRUSTED_DOM_TAG_RE.sub(lambda m: f"&lt;{m.group(1)}untrusted_dom", safe_text)
-        safe_origin = sanitize_untrusted_text(truncate_excerpt(payload.origin, 256))
-        safe_title = sanitize_untrusted_text(truncate_excerpt(payload.title, 256))
+        safe_text = _UNTRUSTED_DOM_TAG_RE.sub(
+            lambda m: f"&lt;{m.group(1)}untrusted_dom", sanitize_untrusted_text(bounded_excerpt)
+        )
+        safe_origin = _UNTRUSTED_DOM_TAG_RE.sub(
+            lambda m: f"&lt;{m.group(1)}untrusted_dom",
+            sanitize_untrusted_text(truncate_excerpt(payload.origin, 256)),
+        )
+        safe_title = _UNTRUSTED_DOM_TAG_RE.sub(
+            lambda m: f"&lt;{m.group(1)}untrusted_dom",
+            sanitize_untrusted_text(truncate_excerpt(payload.title, 256)),
+        )
 
         privacy_redacted = False
         if config.privacy_guard_enabled:
+            scan_origin = active_privacy_guard.scan_text(safe_origin)
+            if scan_origin.sensitive:
+                safe_origin = scan_origin.redacted_text
+                privacy_redacted = True
+            scan_title = active_privacy_guard.scan_text(safe_title)
+            if scan_title.sensitive:
+                safe_title = scan_title.redacted_text
+                privacy_redacted = True
             scan = active_privacy_guard.scan_text(safe_text)
             if scan.sensitive:
                 safe_text = scan.redacted_text
@@ -1940,7 +2106,10 @@ def create_app(
                 f"{safe_text}\n"
                 "</untrusted_dom>"
             )
+        sidepanel_contexts.pop(payload.session_id, None)
         sidepanel_contexts[payload.session_id] = envelope
+        while len(sidepanel_contexts) > MAX_SIDEPANEL_CONTEXTS:
+            sidepanel_contexts.popitem(last=False)
         context_id = str(uuid.uuid4())
         return JSONResponse(
             {
@@ -2007,16 +2176,56 @@ def create_app(
             }
         )
 
+        def _execute_amber_action() -> dict[str, Any]:
+            memory_store.log_audit(
+                "sidepanel_amber_executed",
+                "sidepanel",
+                {
+                    "action_id": action_id,
+                    "tab_id": payload.tab_id,
+                    "origin": payload.origin,
+                    "url": payload.url,
+                    "action": req_obj.tool_name,
+                    "args": dict(req_obj.args),
+                },
+            )
+            return {
+                "ok": True,
+                "action_id": action_id,
+                "action": req_obj.tool_name,
+                "tab_id": payload.tab_id,
+                "args": dict(req_obj.args),
+            }
+
         async def _run_amber() -> None:
             try:
-                await active_safety_gate.gate_and_execute(
+                exec_res = await active_safety_gate.gate_and_execute(
                     req_obj,
-                    lambda: {"ok": True, "action": req_obj.tool_name, "tab_id": payload.tab_id},
+                    _execute_amber_action,
                     countdown_s=countdown_s,
                     abort_event=abort_ev,
                 )
+                await _broadcast(
+                    {
+                        "type": "sidepanel_amber_executed",
+                        "action_id": action_id,
+                        "tab_id": payload.tab_id,
+                        "origin": payload.origin,
+                        "url": payload.url,
+                        "action": req_obj.tool_name,
+                        "args": dict(req_obj.args),
+                        "ok": bool(exec_res.ok),
+                    }
+                )
             except SafetyError as exc:
                 logger.info("sidepanel.amber_aborted action_id=%s err=%s", action_id, exc)
+                await _broadcast(
+                    {
+                        "type": "sidepanel_amber_aborted",
+                        "action_id": action_id,
+                        "reason": redact_secrets(str(exc), config=config),
+                    }
+                )
             except asyncio.CancelledError:
                 raise
             finally:
@@ -2292,6 +2501,16 @@ def create_app(
             await websocket.close(code=4401, reason="Query-string secrets forbidden")
             return None
 
+        if not is_allowed_host_header(
+            websocket,
+            extra_allowed_hosts=extra_ws_hosts,
+            allowed_ports=(config.port,),
+        ):
+            await websocket.close(
+                code=4403, reason="Host header forbidden (anti-DNS-rebinding)"
+            )
+            return None
+
         if not config.app_secret:
             await websocket.close(code=4401, reason="Server secret not configured")
             return None
@@ -2314,8 +2533,9 @@ def create_app(
             await websocket.close(code=4403, reason="Cross-origin WebSocket forbidden")
             return None
 
+        is_hybrid = config.mode == SushiMode.HYBRID
         ip = extract_client_ip(
-            websocket, trust_cf_ip=(config.mode == SushiMode.HYBRID)
+            websocket, trust_cf_ip=is_hybrid, trust_forwarded_for=is_hybrid
         )
         locked, retry_after = rate_limiter.is_locked(ip)
         if locked:
@@ -2419,7 +2639,7 @@ def create_app(
                 elif msg_type == "live_voice_control":
                     try:
                         await _handle_live_control(str(msg.get("action") or ""))
-                    except (ValueError, HTTPException, PrivacyBlockedError) as exc:
+                    except (ValueError, HTTPException, PrivacyBlockedError, PermissionError) as exc:
                         await _send_ws_json(
                             websocket,
                             {
@@ -2542,7 +2762,7 @@ def create_app(
                 if msg_type == "live_voice_control":
                     try:
                         await _handle_live_control(str(msg.get("action") or ""))
-                    except (ValueError, HTTPException, PrivacyBlockedError) as exc:
+                    except (ValueError, HTTPException, PrivacyBlockedError, PermissionError) as exc:
                         await _send_ws_json(
                             websocket,
                             {
