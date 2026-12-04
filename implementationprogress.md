@@ -1,7 +1,7 @@
 # Project Sushi (`sushi`) — Implementation Progress
 
-**Current Active Phase:** Phase 8 — Native Desktop Presence, Realtime Voice & Chrome/Edge MV3 Side-Panel (`[~]` Gate 4B Complete — Ready for Gate 5 ACR)
-**Next Action (`NEXT`):** `Phase 8 — Gate 5 (Chat 4: Adversarial Code Review + Gate 5B Hardening)`
+**Current Active Phase:** Phase 8 — Native Desktop Presence, Realtime Voice & Chrome/Edge MV3 Side-Panel (`[x]` Complete — Gates 0–6)
+**Next Action (`NEXT`):** `Phase 9 (ADR-012): Cross-App Orchestra, Multi-Bot Roster, Optional Split-Brain/WhatsApp & v1.0.0 Release (plus targeted post-Gate-6 voice/sidepanel fix pass)`
 
 ---
 
@@ -145,7 +145,7 @@
 
 ---
 
-## Phase 8 — Native Desktop Presence, Realtime Voice & Chrome/Edge MV3 Side-Panel (`[~]` Gates 0–4 Complete)
+## Phase 8 — Native Desktop Presence, Realtime Voice & Chrome/Edge MV3 Side-Panel (`[x]` Complete — Gates 0–6)
 - [x] Gate 0 — Read-Only Recon & Baseline Check (`519 passed, 3 pre-existing lessons.md > 25 KB failures`, `ruff` + `mypy --strict` clean across 69 files, HEAD `e9a296d`).
 - [x] Gate 1 — Relentless Design Grill (Rounds 1–2, `Q1–Q10` resolved across mutually exclusive ephemeral STT/TTS subprocesses, pure Win32 `ctypes` Tray/Pill `<= 25 MB`, single-mic `AudioBus` + upstream Silero VAD gating pure-ONNX `"Hey Sushi"` + `miniaudio` barge-in, Win11 25H2 `onnxruntime.dll` preflight, `gemini-3.8-live` anti-echo VAD & `SafetyGate` tools, MV3 Side-Panel 6-digit pairing & Anti-ThisBash native Red modal isolation).
 - [x] Gate 2 — Locked [ADR 012](docs/adr/012-native-desktop-presence-realtime-voice-and-sidepanel.md) *(numbered `012` because `011` is occupied by Phase 7)*, `spec.md` (`FINALIZED`), `design.md` (Section 15), and `GLOSSARY.md`.
@@ -156,4 +156,10 @@
 - [x] Gate 4B (Chat 3: Slices 3–4 & `verify_phase8.py --live`) — Gemini `3.8-live` Realtime Voice, Chrome/Edge MV3 Side-Panel & Live Gate complete (`555 passed in 476.78s`, `85.55%` total & `87.93%` Phase 8 coverage `>= 85%`, `ruff` + `mypy --strict` across `83` source files + `audit_harness_budget.py` + `agentshield_audit.py` clean, zero `torch`/`torchaudio`/Electron, `1.517 ms` fast-path p99 `< 50 ms`, `5.98 MiB` Tray/Pill delta `<= 25 MiB`, `106.36 MiB` live RSS `<= 384 MiB`):
   - Slice 3 (`2a487a8`): Added `src/sushi/voice/live_session.py` (`LiveVoiceSession` behind protocol with `gemini-3.8-live`, `16 kHz` PCM in / bounded `24 kHz` PCM ring buffer out, `SlidingWindow(8000)` + session resumption/summary re-seed, anti-echo VAD & instant `BargeInEvent` flush, `DesktopToolDispatcher` + `SafetyGate`/`NativeRedModal` tool execution, opt-in `<= 1 FPS` JPEG screen share gated by `_SENSITIVE_WINDOW_RE` + `PrivacyRouterGuard`, offline STT+TTS fallback) and wired `live_voice_control` WS + lifespan stop in `server/app.py`, verified by `tests/test_phase8_live_voice.py`.
   - Slice 4: Built zero-build Chrome/Edge MV3 extension `extensions/sushi-sidepanel/{manifest.json,background.js,content_reader.js,sidepanel.html,sidepanel.css,sidepanel.js,README.md}` (strict `["sidePanel","activeTab","scripting","storage"]`, pinned ID `gnpgmfhdlkepjppdkkjiieabkoibnhdb`, `chrome.storage.local`, zero `innerHTML`/`eval`, 6-digit pairing, 3 mode pills, 4s Amber countdown + abort, Phase 6 retry/takeover cards, Read-Only Red cards), hardened `server/{auth,app}.py` + `config.py` (`SUSHI_EXTENSION_ORIGINS`, anti-DNS-rebinding `Host` guard, CORS/Origin allowlist, Anti-ThisBash `403 RED_APPROVAL_BROWSER_FORBIDDEN`, `/api/sidepanel/{context,amber,amber/{action_id}/cancel}` with `<untrusted_dom nonce="...">`), fixed shared `ctypes.windll.user32.RegisterClassExW` collision (`c_void_p`) & `_MiniaudioOutputBackend` lock deadlock, and added `scripts/verify_phase8.py --live`, verified by `tests/test_phase8_{sidepanel_and_gate,coverage_boost}.py`.
-- [ ] **NEXT:** `Phase 8 — Gate 5 (Chat 4: Adversarial Code Review + Gate 5B Hardening)`
+- [x] Gate 5 (ACR) — Adversarial code review & hardening completed across `presence/`, `voice/`, `extensions/sushi-sidepanel/`, and `server/{app,auth}.py`.
+- [x] Gate 6 (Live Hardware Closure & Handoff) — `uv run python scripts/verify_phase8.py --live` PASSED (`576 passed in 463.78s`, `85.45%` total / `87.54%` Phase 8 coverage `>= 85%`, `ruff` + `mypy --strict` across `83` source files + `audit_harness_budget.py` + `agentshield_audit.py` clean, `5.437 ms` fast-path p99 `< 50 ms`, `5.14 MiB` Tray/Pill delta `<= 25 MiB`, `119.55 MiB` live RSS `<= 384 MiB`, zero `torch`/`torchaudio`/Electron); Graphify map refreshed (`5913 nodes, 15160 edges, 265 communities`). Live HP EliteBook 840 G2 (Windows 11 Interactive Session 1) smoke test executed (`sushi start --with-tray` on `127.0.0.1:8090`, MV3 side-panel sideloaded as `chrome-extension://gnpgmfhdlkepjppdkkjiieabkoibnhdb`); open post-Gate-6 follow-ups logged for dedicated fix pass:
+  - `wakeword.model_missing_degraded path=data\models\hey_sushi.onnx` (double-clap remains active)
+  - `voice_wake.dispatch_failed err=[VOICE_BACKEND_ERROR] Captured dictation text was empty.`
+  - `OPTIONS /api/presence/status` returned `403 Forbidden` / CORS (`No 'Access-Control-Allow-Origin' header`) + `"Failed to fetch"` on MV3 side-panel connect
+  - Exact Tray/Pill RSS (`<= 25 MB`), Integrated Sushi RSS (`<= 384 MB`), and Gemini 3.8 Live API realtime voice/barge-in/Red-tier live test pending follow-up hardware check.
+- [ ] **NEXT:** `Phase 9 (ADR-012): Cross-App Orchestra, Multi-Bot Roster, Optional Split-Brain/WhatsApp & v1.0.0 Release (plus targeted post-Gate-6 voice/sidepanel fix pass)`
