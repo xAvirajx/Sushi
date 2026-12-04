@@ -140,6 +140,9 @@ class _INPUT(ctypes.Structure):
 def _default_win32_key_event(vk: int, key_up: bool) -> None:
     if not _IS_WIN:
         raise VoiceBackendError("Win32 SendInput hotkey synthesis is only supported on Windows.")
+    u32 = ctypes.windll.user32
+    u32.SendInput.argtypes = [wintypes.UINT, ctypes.POINTER(_INPUT), ctypes.c_int]
+    u32.SendInput.restype = wintypes.UINT
     flags = _KEYEVENTF_KEYUP if key_up else 0
     if vk in _EXTENDED_VKS:
         flags |= _KEYEVENTF_EXTENDEDKEY
@@ -147,7 +150,7 @@ def _default_win32_key_event(vk: int, key_up: bool) -> None:
         type=_INPUT_KEYBOARD,
         union=_INPUT_UNION(ki=_KEYBDINPUT(wVk=vk, wScan=0, dwFlags=flags, time=0, dwExtraInfo=0)),
     )
-    sent = int(ctypes.windll.user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(_INPUT)))
+    sent = int(u32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(_INPUT)))
     if sent != 1:
         raise VoiceBackendError(f"Win32 SendInput failed for vk=0x{vk:02X} key_up={key_up}.")
 
@@ -366,13 +369,23 @@ class WisprBridge:
         self._pill_timeout_s = pill_timeout_s
         self._focus_settle_s = focus_settle_s
 
+    @staticmethod
+    def _await_pill_dictation(pill: Any, timeout_s: float) -> str:
+        try:
+            sig = inspect.signature(pill.await_text)
+            if "auto_settle_s" in sig.parameters:
+                return str(pill.await_text(timeout_s, auto_settle_s=0.6))
+        except (TypeError, ValueError):
+            pass
+        return str(pill.await_text(timeout_s))
+
     def _capture_via_wispr(self) -> str:
         if self._presence_pill is not None:
             self._presence_pill.focus()
             if self._focus_settle_s > 0:
                 time.sleep(self._focus_settle_s)
             self._hotkey_fn(self._config.wispr_hotkey)
-            return self._presence_pill.await_text(self._pill_timeout_s)
+            return self._await_pill_dictation(self._presence_pill, self._pill_timeout_s)
 
         pill = self._pill_factory()
         try:
@@ -380,7 +393,7 @@ class WisprBridge:
             if self._focus_settle_s > 0:
                 time.sleep(self._focus_settle_s)
             self._hotkey_fn(self._config.wispr_hotkey)
-            return pill.await_text(self._pill_timeout_s)
+            return self._await_pill_dictation(pill, self._pill_timeout_s)
         finally:
             close_fn = getattr(pill, "close", None)
             if callable(close_fn):

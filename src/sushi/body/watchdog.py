@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import collections
+import contextlib
 import gc
 import logging
 import subprocess
@@ -133,6 +134,8 @@ class WatchdogSupervisor:
         rss_fn: Callable[[int], float] | None = None,
         kill_fn: Callable[[int], bool] | None = None,
         soft_reap_fn: Callable[[], Awaitable[None] | None] | None = None,
+        child_pids_fn: Callable[[int], list[int]] | None = None,
+        kill_speech_pid_fn: Callable[[int], bool] | None = None,
         alert_fn: Callable[[str, str], Awaitable[Any]] | None = None,
         clock: Callable[[], float] | None = None,
         sleep_fn: Callable[[float], Awaitable[None]] | None = None,
@@ -153,6 +156,8 @@ class WatchdogSupervisor:
         self._rss_fn = rss_fn or process_tree_rss_mb
         self._kill_fn = kill_fn or kill_proc_tree
         self._soft_reap_fn = soft_reap_fn
+        self._child_pids_fn = child_pids_fn
+        self._kill_speech_pid_fn = kill_speech_pid_fn or kill_proc_tree
         self._alert_fn = alert_fn
         self._clock = clock or time.monotonic
         self._sleep_fn = sleep_fn or asyncio.sleep
@@ -213,7 +218,9 @@ class WatchdogSupervisor:
         except AlertDeliveryError as exc:
             logger.error("watchdog.alert_delivery_failed title=%s err=%s", title, exc)
 
-    async def _run_soft_reap(self, tree_rss_mb: float) -> None:
+    async def _run_soft_reap(
+        self, tree_rss_mb: float, *, root_pid: int | None = None
+    ) -> None:
         self.soft_reap_count += 1
         logger.warning(
             "watchdog.soft_reap tree_rss_mb=%.2f soft_mb=%.1f",
@@ -228,9 +235,17 @@ class WatchdogSupervisor:
             except Exception as exc:
                 logger.exception("watchdog.soft_reap_failed err=%s", exc)
         try:
-            from sushi.voice.reaper import reap_all_active_speech_workers
+            from sushi.voice.reaper import (
+                find_speech_worker_child_pids,
+                reap_all_active_speech_workers,
+            )
 
             reap_all_active_speech_workers()
+            if root_pid is not None:
+                find_fn = self._child_pids_fn or find_speech_worker_child_pids
+                for child_pid in find_fn(root_pid):
+                    with contextlib.suppress(Exception):
+                        self._kill_speech_pid_fn(child_pid)
         except Exception as exc:
             logger.debug("watchdog.speech_reap_note err=%s", exc)
         gc.collect()
@@ -270,7 +285,7 @@ class WatchdogSupervisor:
         if rss_mb >= self._hard_mb:
             self._consecutive_hard += 1
             if self._consecutive_hard < self._hard_consec_limit:
-                await self._run_soft_reap(rss_mb)
+                await self._run_soft_reap(rss_mb, root_pid=pid)
                 self.state = WatchdogState.SOFT_REAP
                 return WatchdogSnapshot(
                     state=WatchdogState.SOFT_REAP,
@@ -314,7 +329,7 @@ class WatchdogSupervisor:
 
         self._consecutive_hard = 0
         if rss_mb >= self._soft_mb:
-            await self._run_soft_reap(rss_mb)
+            await self._run_soft_reap(rss_mb, root_pid=pid)
             self.state = WatchdogState.SOFT_REAP
             return WatchdogSnapshot(
                 state=WatchdogState.SOFT_REAP,

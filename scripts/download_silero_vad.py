@@ -12,13 +12,14 @@ SILERO_VAD_TAG = "v5.1.2"
 SILERO_VAD_ONNX_URL = (
     f"https://github.com/snakers4/silero-vad/raw/{SILERO_VAD_TAG}/src/silero_vad/data/silero_vad.onnx"
 )
+SILERO_VAD_SHA256 = "2623a2953f6ff3d2c1e61740c6cdb7168133479b267dfef114a4a3cc5bdd788f"
 DEFAULT_MODEL_PATH = Path("data/models/silero_vad.onnx")
 
 
 def download_silero_vad(
     dest: Path = DEFAULT_MODEL_PATH,
     *,
-    expected_sha256: str | None = None,
+    expected_sha256: str | None = SILERO_VAD_SHA256,
 ) -> Path:
     """Download `silero_vad.onnx` into gitignored `data/models/` and verify SHA-256."""
     dest.parent.mkdir(parents=True, exist_ok=True)
@@ -48,8 +49,8 @@ def main() -> int:
     )
     parser.add_argument(
         "--expected-sha256",
-        default=None,
-        help="Optional expected hex SHA-256 digest to enforce after download or --check.",
+        default=SILERO_VAD_SHA256,
+        help="Expected hex SHA-256 digest to enforce after download or --check.",
     )
     args = parser.parse_args()
 

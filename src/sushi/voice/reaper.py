@@ -13,6 +13,8 @@ from collections.abc import Callable
 from enum import StrEnum
 from typing import Any
 
+import psutil
+
 from sushi.body.watchdog import kill_proc_tree
 from sushi.core.redaction import scrub_child_env
 
@@ -28,6 +30,24 @@ class SpeechWorkerKind(StrEnum):
 
 
 _ACTIVE_REAPERS: weakref.WeakSet[IdleModelReaper] = weakref.WeakSet()
+
+
+def find_speech_worker_child_pids(root_pid: int) -> list[int]:
+    """Return child PIDs under `root_pid` running `stt_worker` or `tts_worker`."""
+    pids: list[int] = []
+    try:
+        parent = psutil.Process(int(root_pid))
+        children = parent.children(recursive=True)
+    except (psutil.NoSuchProcess, psutil.AccessDenied, ValueError):
+        return pids
+    for child in children:
+        try:
+            cmdline = " ".join(child.cmdline()).lower()
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            continue
+        if "sushi.voice.stt_worker" in cmdline or "sushi.voice.tts_worker" in cmdline:
+            pids.append(int(child.pid))
+    return pids
 
 
 def reap_all_active_speech_workers() -> None:
@@ -147,9 +167,12 @@ class IdleModelReaper:
 
             # Strict mutual exclusion: kill opposite or stale worker before spawning
             if self._active_proc is not None:
-                self._terminate_proc(self._active_proc)
-                self._active_proc = None
-                self._active_kind = SpeechWorkerKind.NONE
+                stale_proc = self._active_proc
+                try:
+                    await asyncio.to_thread(self._terminate_proc, stale_proc)
+                finally:
+                    self._active_proc = None
+                    self._active_kind = SpeechWorkerKind.NONE
                 gc.collect()
 
             proc = await asyncio.to_thread(self._process_factory, kind)
@@ -168,10 +191,15 @@ class IdleModelReaper:
         async with self._lock:
             if self._active_kind == kind:
                 self._cancel_timer()
-                self._terminate_proc(self._active_proc)
-                self._active_proc = None
-                self._active_kind = SpeechWorkerKind.NONE
-                gc.collect()
+                proc = self._active_proc
+                try:
+                    if proc is not None:
+                        await asyncio.to_thread(self._terminate_proc, proc)
+                finally:
+                    self._active_proc = None
+                    self._active_kind = SpeechWorkerKind.NONE
+                if proc is not None:
+                    gc.collect()
 
     def kill_all_sync(self) -> None:
         """Synchronously terminate any active speech worker."""
@@ -188,8 +216,11 @@ class IdleModelReaper:
         async with self._lock:
             self._cancel_timer()
             proc = self._active_proc
-            self._active_proc = None
-            self._active_kind = SpeechWorkerKind.NONE
+            try:
+                if proc is not None:
+                    await asyncio.to_thread(self._terminate_proc, proc)
+            finally:
+                self._active_proc = None
+                self._active_kind = SpeechWorkerKind.NONE
             if proc is not None:
-                await asyncio.to_thread(self._terminate_proc, proc)
                 gc.collect()

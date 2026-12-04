@@ -47,21 +47,29 @@ class WakeDetection:
     timestamp_s: float
 
 
-def _create_low_mem_ort_session(model_path: Path) -> OrtSessionProtocol:
-    register_ort_dll_directories()
-    import onnxruntime as ort
+def _create_low_mem_ort_session(
+    model_path: Path, *, ort_module: Any | None = None
+) -> OrtSessionProtocol:
+    if ort_module is None:
+        register_ort_dll_directories()
+        import onnxruntime as ort
 
-    validate_ort_dll_path()
-    opts = ort.SessionOptions()
-    opts.intra_op_num_threads = 1
-    opts.inter_op_num_threads = 1
-    opts.enable_cpu_mem_arena = False
+        validate_ort_dll_path()
+    else:
+        ort = ort_module
+    opts_cls = getattr(ort, "SessionOptions", None)
+    kwargs: dict[str, Any] = {"providers": ["CPUExecutionProvider"]}
+    if callable(opts_cls):
+        opts = opts_cls()
+        opts.intra_op_num_threads = 1
+        opts.inter_op_num_threads = 1
+        opts.enable_cpu_mem_arena = False
+        kwargs["sess_options"] = opts
     return cast(
         OrtSessionProtocol,
         ort.InferenceSession(
             str(model_path),
-            sess_options=opts,
-            providers=["CPUExecutionProvider"],
+            **kwargs,
         ),
     )
 
@@ -92,6 +100,7 @@ class WakeWordEngine:
         melspec_session: OrtSessionProtocol | None = None,
         embedding_session: OrtSessionProtocol | None = None,
         classifier_session: OrtSessionProtocol | None = None,
+        ort_module: Any | None = None,
         clock: Callable[[], float] | None = None,
     ) -> None:
         self._model_path = Path(model_path)
@@ -102,9 +111,13 @@ class WakeWordEngine:
         self._cooldown_s = float(cooldown_s)
         self._clock = clock or time.monotonic
 
+        self._ort_module = ort_module
         self._melspec_sess = melspec_session
         self._embedding_sess = embedding_session
         self._classifier_sess = classifier_session
+        self._melspec_in = "input"
+        self._embedding_in = "input_1"
+        self._classifier_in = "input"
         self._model_loaded = False
         self._pcm_buffer = bytearray()
         self._mel_history: deque[np.ndarray] = deque(maxlen=76)
@@ -113,8 +126,17 @@ class WakeWordEngine:
 
         self._load_sessions()
 
+    def _cache_input_names(self) -> None:
+        if self._melspec_sess is not None:
+            self._melspec_in = _first_input_name(self._melspec_sess, "input")
+        if self._embedding_sess is not None:
+            self._embedding_in = _first_input_name(self._embedding_sess, "input_1")
+        if self._classifier_sess is not None:
+            self._classifier_in = _first_input_name(self._classifier_sess, "input")
+
     def _load_sessions(self) -> None:
         if self._classifier_sess is not None:
+            self._cache_input_names()
             self._model_loaded = True
             return
 
@@ -127,11 +149,18 @@ class WakeWordEngine:
             return
 
         try:
-            self._classifier_sess = _create_low_mem_ort_session(self._model_path)
+            self._classifier_sess = _create_low_mem_ort_session(
+                self._model_path, ort_module=self._ort_module
+            )
             if self._melspec_sess is None and self._melspec_path.is_file():
-                self._melspec_sess = _create_low_mem_ort_session(self._melspec_path)
+                self._melspec_sess = _create_low_mem_ort_session(
+                    self._melspec_path, ort_module=self._ort_module
+                )
             if self._embedding_sess is None and self._embedding_path.is_file():
-                self._embedding_sess = _create_low_mem_ort_session(self._embedding_path)
+                self._embedding_sess = _create_low_mem_ort_session(
+                    self._embedding_path, ort_module=self._ort_module
+                )
+            self._cache_input_names()
             self._model_loaded = True
         except Exception as exc:
             logger.warning("wakeword.load_failed_degraded err=%s", exc)
@@ -153,9 +182,8 @@ class WakeWordEngine:
         pcm_f32 = frame_i16.astype(np.float32).reshape(1, -1)
 
         if self._melspec_sess is not None and self._embedding_sess is not None:
-            mel_in = _first_input_name(self._melspec_sess, "input")
             mel_out = np.asarray(
-                self._melspec_sess.run(None, {mel_in: pcm_f32})[0],
+                self._melspec_sess.run(None, {self._melspec_in: pcm_f32})[0],
                 dtype=np.float32,
             )
             # openWakeWord transform: mel / 10 + 2
@@ -167,10 +195,9 @@ class WakeWordEngine:
             if mel_window.shape[0] < 76:
                 pad = np.zeros((76 - mel_window.shape[0], mel_window.shape[1]), dtype=np.float32)
                 mel_window = np.concatenate([pad, mel_window], axis=0)
-            emb_in = _first_input_name(self._embedding_sess, "input_1")
             emb_feed = mel_window[-76:].reshape(1, 76, mel_window.shape[1], 1)
             emb_out = np.asarray(
-                self._embedding_sess.run(None, {emb_in: emb_feed})[0],
+                self._embedding_sess.run(None, {self._embedding_in: emb_feed})[0],
                 dtype=np.float32,
             ).reshape(-1)
             self._emb_history.append(emb_out)
@@ -179,11 +206,11 @@ class WakeWordEngine:
                 pad_e = np.zeros((16 - emb_window.shape[0], emb_window.shape[1]), dtype=np.float32)
                 emb_window = np.concatenate([pad_e, emb_window], axis=0)
             cls_feed_arr = emb_window[-16:].reshape(1, 16, emb_window.shape[1])
-            cls_in = _first_input_name(self._classifier_sess, "input")
-            score_out = self._classifier_sess.run(None, {cls_in: cls_feed_arr})[0]
+            score_out = self._classifier_sess.run(None, {self._classifier_in: cls_feed_arr})[0]
         else:
-            cls_in = _first_input_name(self._classifier_sess, "input")
-            score_out = self._classifier_sess.run(None, {cls_in: pcm_f32 / 32768.0})[0]
+            score_out = self._classifier_sess.run(
+                None, {self._classifier_in: pcm_f32 / 32768.0}
+            )[0]
 
         return float(np.asarray(score_out, dtype=np.float32).reshape(-1)[0])
 

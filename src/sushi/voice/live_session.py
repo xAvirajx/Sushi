@@ -8,11 +8,13 @@ import hashlib
 import inspect
 import io
 import logging
+import sys
 import time
 from collections import deque
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 import numpy as np
@@ -325,29 +327,86 @@ async def _default_genai_connect(
         yield _GenaiSessionAdapter(sdk_session, types)
 
 
+def _encode_bounded_jpeg_image(img: Any) -> bytes:
+    """Resize/compress an open PIL image strictly `<= 1280px` edge and `<= 512 KB`."""
+    from PIL import Image
+
+    rgb = img.convert("RGB")
+    try:
+        w, h = rgb.size
+        max_edge = max(w, h)
+        if max_edge > MAX_SCREEN_EDGE_PX:
+            scale = MAX_SCREEN_EDGE_PX / float(max_edge)
+            rgb = rgb.resize(
+                (max(1, int(round(w * scale))), max(1, int(round(h * scale)))),
+                Image.Resampling.LANCZOS,
+            )
+        while True:
+            for quality in (80, 65, 50, 35):
+                out = io.BytesIO()
+                rgb.save(out, format="JPEG", quality=quality, optimize=True)
+                data = out.getvalue()
+                if len(data) <= MAX_SCREEN_JPEG_BYTES:
+                    return data
+            cur_w, cur_h = rgb.size
+            if max(cur_w, cur_h) <= 160:
+                return data
+            rgb = rgb.resize(
+                (max(1, int(round(cur_w * 0.75))), max(1, int(round(cur_h * 0.75)))),
+                Image.Resampling.LANCZOS,
+            )
+    finally:
+        rgb.close()
+
+
+def _select_screen_privacy_title() -> str:
+    """Inspect foreground + all visible non-Sushi windows; prioritize any sensitive title."""
+    from sushi.body.os_primitives import list_windows
+
+    guard = PrivacyRouterGuard()
+    candidates: list[str] = []
+    if sys.platform == "win32":
+        with contextlib.suppress(Exception):
+            import ctypes
+
+            u32 = ctypes.windll.user32
+            fg = u32.GetForegroundWindow()
+            if fg:
+                ln = int(u32.GetWindowTextLengthW(fg))
+                if ln > 0:
+                    buf = ctypes.create_unicode_buffer(ln + 1)
+                    u32.GetWindowTextW(fg, buf, ln + 1)
+                    fg_title = buf.value.strip()
+                    if fg_title:
+                        candidates.append(fg_title)
+
+    with contextlib.suppress(Exception):
+        for _hwnd, raw_title in list_windows():
+            t = str(raw_title or "").strip()
+            if t and t not in candidates:
+                candidates.append(t)
+
+    non_sushi = [t for t in candidates if t not in {"Sushi Pill", "Sushi Tray"}]
+    for t in non_sushi:
+        if _SENSITIVE_WINDOW_RE.search(t) or guard.scan_text(t).sensitive:
+            return t
+    if non_sushi:
+        return non_sushi[0]
+    return candidates[0] if candidates else ""
+
+
 def _default_screen_capture() -> tuple[bytes, str]:
-    """Capture active monitor/foreground title using lazy `mss` + `Pillow`."""
+    """Capture active monitor once as bounded JPEG alongside highest-risk visible window title."""
     import mss
     from PIL import Image
 
-    from sushi.body.os_primitives import list_windows
-
-    title = ""
-    try:
-        wins = list_windows()
-        if wins:
-            title = str(wins[0][1] or "")
-    except Exception as exc:
-        logger.debug("live_voice.list_windows_failed err=%s", exc)
-
+    title = _select_screen_privacy_title()
     with mss.mss() as sct:
         mon = sct.monitors[1] if len(sct.monitors) > 1 else sct.monitors[0]
         raw = sct.grab(mon)
         img = Image.frombytes("RGB", raw.size, raw.rgb)
     try:
-        buf = io.BytesIO()
-        img.save(buf, format="JPEG", quality=80)
-        return buf.getvalue(), title
+        return _encode_bounded_jpeg_image(img), title
     finally:
         img.close()
 
@@ -357,25 +416,31 @@ def _downscale_and_bound_jpeg(raw_bytes: bytes) -> bytes:
     from PIL import Image
 
     with Image.open(io.BytesIO(raw_bytes)) as img:
-        rgb = img.convert("RGB")
-        try:
-            w, h = rgb.size
-            max_edge = max(w, h)
-            if max_edge > MAX_SCREEN_EDGE_PX:
-                scale = MAX_SCREEN_EDGE_PX / float(max_edge)
-                rgb = rgb.resize(
-                    (max(1, int(round(w * scale))), max(1, int(round(h * scale)))),
-                    Image.Resampling.LANCZOS,
-                )
-            for quality in (80, 65, 50):
-                out = io.BytesIO()
-                rgb.save(out, format="JPEG", quality=quality, optimize=True)
-                data = out.getvalue()
-                if len(data) <= MAX_SCREEN_JPEG_BYTES:
-                    return data
-            return data
-        finally:
-            rgb.close()
+        return _encode_bounded_jpeg_image(img)
+
+
+class _LazySileroOrRmsVad:
+    """Silero VAD gate when `silero_vad.onnx` exists on disk, else low-overhead RMS gate."""
+
+    def __init__(self, model_path: Path, *, threshold: float = 0.5, rms_gate: float = 0.02) -> None:
+        self._model_path = model_path
+        self._threshold = threshold
+        self._rms_gate = rms_gate
+        self._gate: SileroVadGate | None = None
+        if self._model_path.is_file():
+            with contextlib.suppress(Exception):
+                self._gate = SileroVadGate(model_path=self._model_path, threshold=self._threshold)
+
+    def reset(self) -> None:
+        if self._gate is not None:
+            self._gate.reset()
+
+    def step_prob(self, block: np.ndarray) -> float:
+        if self._gate is not None:
+            return self._gate.step_prob(block)
+        arr = _to_float32(block)
+        rms = float(np.sqrt(np.mean(arr * arr))) if arr.size else 0.0
+        return 0.9 if rms >= self._rms_gate else 0.05
 
 
 class LiveVoiceSession:
@@ -416,8 +481,11 @@ class LiveVoiceSession:
         self._red_modal = red_modal
         self._privacy_guard = privacy_guard or PrivacyRouterGuard()
         self._connect_factory: ConnectFactory = connect_factory or _default_genai_connect
-        self._vad_gate = vad_gate
+        self._vad_gate: Any = vad_gate or _LazySileroOrRmsVad(
+            Path(config.data_dir) / "models" / "silero_vad.onnx"
+        )
         self._screen_capture_fn = screen_capture_fn or _default_screen_capture
+        self._uses_default_capture = screen_capture_fn is None
         self._offline_stt = offline_stt
         self._offline_tts = offline_tts
         self._offline_reply_fn = offline_reply_fn
@@ -430,6 +498,8 @@ class LiveVoiceSession:
         self._out_bytes = 0
         self._out_notify = asyncio.Event()
         self._play_cancel = asyncio.Event()
+        self._playback_gen = 0
+        self._suppress_turn_audio = False
 
         self._running = False
         self._in_offline_fallback = False
@@ -557,6 +627,8 @@ class LiveVoiceSession:
     def _enqueue_output_pcm(self, chunk: bytes) -> None:
         if not chunk:
             return
+        if not self._out_queue and self._play_cancel.is_set():
+            self._play_cancel = asyncio.Event()
         if len(chunk) >= self._max_out_bytes:
             self._out_queue.clear()
             tail = chunk[-self._max_out_bytes :]
@@ -661,6 +733,20 @@ class LiveVoiceSession:
 
     async def _activate_offline_fallback(self, reason: str) -> None:
         self._in_offline_fallback = True
+        self._running = False
+        self._screen_share_enabled = False
+        self._is_speaking = False
+        self._play_cancel.set()
+        self._clear_output_buffer()
+        self._out_notify.set()
+        current = asyncio.current_task()
+        to_cancel = [t for t in list(self._tasks) if t is not current and not t.done()]
+        for task in to_cancel:
+            task.cancel()
+        for task in to_cancel:
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await task
+        self._tasks.clear()
         await self._close_transport()
         self._audio_bus.set_mode(AudioBusMode.ACTIVE_STT)
         self._sync_presence(PresenceState.IDLE, "Offline Voice Fallback")
@@ -810,7 +896,11 @@ class LiveVoiceSession:
                 )
                 return False
 
-            bounded_jpeg = await asyncio.to_thread(_downscale_and_bound_jpeg, raw_bytes)
+            bounded_jpeg = (
+                raw_bytes
+                if self._uses_default_capture and len(raw_bytes) <= MAX_SCREEN_JPEG_BYTES
+                else await asyncio.to_thread(_downscale_and_bound_jpeg, raw_bytes)
+            )
             frame_hash = hashlib.sha256(bounded_jpeg).hexdigest()
             if frame_hash == self._last_frame_sha256:
                 return False
@@ -827,9 +917,14 @@ class LiveVoiceSession:
         reason: Literal["vad_speech", "double_clap", "hotkey", "pill_stop"] = "pill_stop",
     ) -> BargeInEvent:
         """Immediately cancel/flush 24 kHz playback & sync PresencePill -> LISTENING."""
+        self._playback_gen += 1
+        self._suppress_turn_audio = True
         self._play_cancel.set()
         self._clear_output_buffer()
         ev = self._audio_bus.trigger_barge_in(reason, cancel_event=self._play_cancel)
+        if reason != "vad_speech" and self._transport is not None and self._running:
+            with contextlib.suppress(Exception):
+                await self._transport.send_realtime_input(activity_start={})
         if self._offline_tts is not None:
             with contextlib.suppress(Exception):
                 self._offline_tts.barge_in(reason=reason)
@@ -862,8 +957,10 @@ class LiveVoiceSession:
             while self._running:
                 await asyncio.sleep(interval)
                 if self._screen_share_enabled:
-                    with contextlib.suppress(Exception):
+                    try:
                         await self.send_screen_frame_once()
+                    except Exception as exc:
+                        logger.warning("live_voice.screen_share_frame_failed err=%s", exc)
         except asyncio.CancelledError:
             raise
 
@@ -885,17 +982,34 @@ class LiveVoiceSession:
         try:
             while self._running:
                 if not self._out_queue:
+                    while (
+                        self._running
+                        and self._is_speaking
+                        and not self._play_cancel.is_set()
+                        and int(getattr(self._audio_bus, "output_queued_bytes", 0)) > 0
+                    ):
+                        await asyncio.sleep(0.02)
                     self._out_notify.clear()
                     if self._is_speaking:
                         self._mark_speaking(False)
-                    await self._out_notify.wait()
+                    if not self._out_queue and self._running:
+                        await self._out_notify.wait()
                     continue
 
-                self._play_cancel = asyncio.Event()
+                if self._play_cancel.is_set():
+                    self._play_cancel = asyncio.Event()
+                cancel_ev = self._play_cancel
+                batch_gen = self._playback_gen
                 self._mark_speaking(True)
 
-                async def _chunk_gen() -> AsyncIterator[bytes]:
-                    while self._running and not self._play_cancel.is_set():
+                async def _chunk_gen(
+                    ev: asyncio.Event = cancel_ev, gen_id: int = batch_gen
+                ) -> AsyncIterator[bytes]:
+                    while (
+                        self._running
+                        and not ev.is_set()
+                        and self._playback_gen == gen_id
+                    ):
                         if self._out_queue:
                             chunk = self._out_queue.popleft()
                             self._out_bytes = max(0, self._out_bytes - len(chunk))
@@ -914,77 +1028,92 @@ class LiveVoiceSession:
                 await self._audio_bus.play_pcm(
                     _chunk_gen(),
                     sample_rate=LIVE_OUTPUT_SAMPLE_RATE,
-                    cancel_event=self._play_cancel,
+                    cancel_event=cancel_ev,
                 )
         except asyncio.CancelledError:
             raise
+
+    @staticmethod
+    def _tool_tier_level(name: str) -> int | None:
+        low = name.strip().lower()
+        if low == "wait":
+            return None
+        if low in {"get_desktop_state", "click", "type", "scroll", "hotkey"}:
+            return 2
+        return 0
 
     async def _execute_tool_call(self, fc: Any) -> None:
         call_id = str(getattr(fc, "id", "") or "")
         name = str(getattr(fc, "name", "") or "").strip()
         raw_args = getattr(fc, "args", None)
         args = dict(raw_args) if isinstance(raw_args, Mapping) else {}
-        tier = self._safety_gate.classify(
-            ExecutionRequest(
-                tool_name=name,
-                tier_level=0,
-                args=args,
-                session_id=self._session_cfg.session_id,
-                source="live_voice",
+        tier_level = self._tool_tier_level(name)
+        tier = (
+            SafetyTier.GREEN
+            if tier_level is None
+            else self._safety_gate.classify(
+                ExecutionRequest(
+                    tool_name=name,
+                    tier_level=tier_level,
+                    args=args,
+                    session_id=self._session_cfg.session_id,
+                    source="live_voice",
+                )
             )
         )
 
         outcome: ToolCallOutcome
         try:
             if tier == SafetyTier.RED and self._red_modal is not None:
-                self._sync_presence(PresenceState.APPROVAL_NEEDED, f"Approve: {name}")
                 exec_task = asyncio.create_task(
                     self._dispatcher.execute(
                         name, args, session_id=self._session_cfg.session_id
                     ),
                     name=f"live-tool-{call_id or name}",
                 )
-                await asyncio.sleep(0)
-                pending_ids = list(self._safety_gate._pending_events.keys())
-                modal_req_id = pending_ids[-1] if pending_ids else (call_id or name)
-                modal_task = asyncio.create_task(
-                    self._red_modal.prompt_approval(
-                        modal_req_id,
-                        action=name,
-                        summary=f"Gemini Live tool '{name}' ({args})",
-                        timeout_s=self._session_cfg.approval_ttl_s,
-                    ),
-                    name=f"live-modal-{modal_req_id}",
-                )
-                done, _ = await asyncio.wait(
-                    {exec_task, modal_task}, return_when=asyncio.FIRST_COMPLETED
-                )
-                if modal_task in done and not exec_task.done():
-                    modal_res = await modal_task
-                    if modal_res.decision in ("approve", "deny"):
-                        with contextlib.suppress(Exception):
-                            self._safety_gate._memory.resolve_approval(
-                                modal_req_id, decision=modal_res.decision
-                            )
-                        outcome = await exec_task
-                    else:
-                        exec_task.cancel()
-                        with contextlib.suppress(asyncio.CancelledError, Exception):
-                            await exec_task
-                        outcome = ToolCallOutcome(
-                            tool=name,
-                            args=args,
-                            ok=False,
-                            error_code="APPROVAL_TIMEOUT_FAIL_CLOSED",
-                            error=f"Red-tier tool '{name}' timed out fail-closed.",
-                            safety_tier=SafetyTier.RED,
-                        )
-                else:
-                    if not modal_task.done():
-                        modal_task.cancel()
-                        with contextlib.suppress(asyncio.CancelledError, Exception):
-                            await modal_task
+                modal_req_id = await self._safety_gate.wait_for_pending_request_id(exec_task)
+                if modal_req_id is None or exec_task.done():
                     outcome = await exec_task
+                else:
+                    self._sync_presence(PresenceState.APPROVAL_NEEDED, f"Approve: {name}")
+                    modal_task = asyncio.create_task(
+                        self._red_modal.prompt_approval(
+                            modal_req_id,
+                            action=name,
+                            summary=f"Gemini Live tool '{name}' ({args})",
+                            timeout_s=self._session_cfg.approval_ttl_s,
+                        ),
+                        name=f"live-modal-{modal_req_id}",
+                    )
+                    done, _ = await asyncio.wait(
+                        {exec_task, modal_task}, return_when=asyncio.FIRST_COMPLETED
+                    )
+                    if modal_task in done and not exec_task.done():
+                        modal_res = await modal_task
+                        if modal_res.decision in ("approve", "deny"):
+                            with contextlib.suppress(Exception):
+                                self._safety_gate.resolve_approval(
+                                    modal_req_id, decision=modal_res.decision
+                                )
+                            outcome = await exec_task
+                        else:
+                            exec_task.cancel()
+                            with contextlib.suppress(asyncio.CancelledError, Exception):
+                                await exec_task
+                            outcome = ToolCallOutcome(
+                                tool=name,
+                                args=args,
+                                ok=False,
+                                error_code="APPROVAL_TIMEOUT_FAIL_CLOSED",
+                                error=f"Red-tier tool '{name}' timed out fail-closed.",
+                                safety_tier=SafetyTier.RED,
+                            )
+                    else:
+                        if not modal_task.done():
+                            modal_task.cancel()
+                            with contextlib.suppress(asyncio.CancelledError, Exception):
+                                await modal_task
+                        outcome = await exec_task
             else:
                 if tier == SafetyTier.RED:
                     self._sync_presence(PresenceState.APPROVAL_NEEDED, f"Approve: {name}")
@@ -1033,17 +1162,22 @@ class LiveVoiceSession:
 
         content = getattr(msg, "server_content", None)
         if content is not None:
-            if getattr(content, "interrupted", False) is True:
+            interrupted = getattr(content, "interrupted", False) is True
+            turn_complete = bool(getattr(content, "turn_complete", False))
+            if interrupted:
                 await self.interrupt(reason="vad_speech")
+                self._suppress_turn_audio = False
 
             model_turn = getattr(content, "model_turn", None)
             parts = getattr(model_turn, "parts", None) if model_turn is not None else None
-            if parts:
+            if parts and not self._suppress_turn_audio:
                 for part in parts:
                     inline_data = getattr(part, "inline_data", None)
                     data = getattr(inline_data, "data", None) if inline_data is not None else None
                     if isinstance(data, (bytes, bytearray)) and data:
                         self._enqueue_output_pcm(bytes(data))
+            if turn_complete:
+                self._suppress_turn_audio = False
 
             in_tx = getattr(content, "input_transcription", None)
             if in_tx is not None and getattr(in_tx, "text", None):
@@ -1154,7 +1288,7 @@ class LiveVoiceSession:
 
     async def stop(self) -> None:
         """Cleanly stop Live session, flush audio, and restore AudioBus to PASSIVE_WAKE."""
-        if not self._running and self._transport is None:
+        if not self._running and self._transport is None and not self._in_offline_fallback:
             return
         self._running = False
         self._screen_share_enabled = False

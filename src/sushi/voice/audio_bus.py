@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import queue
 import threading
 import time
 from collections import deque
@@ -106,14 +107,29 @@ class _HeadlessOutputBackend:
 
 
 class _MiniaudioOutputBackend:
-    """WASAPI/miniaudio push-driven PCM playback with <30 ms ring-buffer flush."""
+    """WASAPI/miniaudio push-driven PCM playback with <30 ms bounded ring-buffer flush."""
 
-    def __init__(self) -> None:
+    MAX_OUTPUT_QUEUE_BYTES = 960_000  # ~20s @ 24 kHz mono int16 hard memory cap
+
+    def __init__(self, *, max_queue_bytes: int = MAX_OUTPUT_QUEUE_BYTES) -> None:
         self._lock = threading.Lock()
         self._queue: deque[bytes] = deque()
+        self._queued_bytes = 0
+        self._max_queue_bytes = max(4096, int(max_queue_bytes))
         self._sample_rate = 16_000
         self._device: Any = None
         self._closed = False
+
+    @property
+    def queued_bytes(self) -> int:
+        """Current queued PCM byte count awaiting hardware playback."""
+        with self._lock:
+            return self._queued_bytes
+
+    @property
+    def max_queue_bytes(self) -> int:
+        """Hard byte cap enforced on the audio output ring buffer."""
+        return self._max_queue_bytes
 
     def start(self, sample_rate: int) -> None:
         sr = max(8000, int(sample_rate))
@@ -142,9 +158,11 @@ class _MiniaudioOutputBackend:
                             need = required * 2 - len(out)
                             if len(chunk) <= need:
                                 out.extend(chunk)
+                                self._queued_bytes = max(0, self._queued_bytes - len(chunk))
                             else:
                                 out.extend(chunk[:need])
                                 self._queue.appendleft(chunk[need:])
+                                self._queued_bytes = max(0, self._queued_bytes - need)
                     if len(out) < required * 2:
                         out.extend(bytes(required * 2 - len(out)))
                     required = yield bytes(out)
@@ -158,12 +176,23 @@ class _MiniaudioOutputBackend:
         if not pcm_int16:
             return
         with self._lock:
+            if len(pcm_int16) >= self._max_queue_bytes:
+                self._queue.clear()
+                tail = pcm_int16[-self._max_queue_bytes :]
+                self._queue.append(tail)
+                self._queued_bytes = len(tail)
+                return
             self._queue.append(pcm_int16)
+            self._queued_bytes += len(pcm_int16)
+            while self._queued_bytes > self._max_queue_bytes and len(self._queue) > 1:
+                dropped = self._queue.popleft()
+                self._queued_bytes = max(0, self._queued_bytes - len(dropped))
 
     def flush(self) -> float:
         with self._lock:
             total_bytes = sum(len(c) for c in self._queue)
             self._queue.clear()
+            self._queued_bytes = 0
             sr = self._sample_rate
         return ((total_bytes // 2) / sr) * 1000.0
 
@@ -173,6 +202,7 @@ class _MiniaudioOutputBackend:
             dev = self._device
             self._device = None
             self._queue.clear()
+            self._queued_bytes = 0
         if dev is not None:
             with contextlib.suppress(Exception):
                 dev.close()
@@ -215,6 +245,11 @@ class AudioBus:
         self._sub_lock = threading.Lock()
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
+        self._external_capture_active = False
+        self._wake_queue: queue.Queue[bytes | None] = queue.Queue(maxsize=64)
+        self._wake_cond = threading.Condition()
+        self._wake_outstanding = 0
+        self._wake_thread: threading.Thread | None = None
         self._active_cancel_event: asyncio.Event | None = None
         self._barge_lock = threading.Lock()
 
@@ -225,21 +260,56 @@ class AudioBus:
 
     @property
     def is_running(self) -> bool:
-        """True while the background microphone capture thread is active."""
-        return self._thread is not None and self._thread.is_alive()
+        """True while the background microphone capture thread or shared worker is active."""
+        return self._external_capture_active or (
+            self._thread is not None and self._thread.is_alive()
+        )
+
+    @property
+    def output_queued_bytes(self) -> int:
+        """Current queued output PCM byte count awaiting hardware playback."""
+        return int(getattr(self._output, "queued_bytes", 0))
+
+    def set_external_capture_active(self, active: bool) -> None:
+        """Mark capture as fed externally (e.g. shared VoiceWakeWorker stream)."""
+        self._external_capture_active = bool(active)
+
+    def _drain_wake_queue_locked(self) -> None:
+        while True:
+            try:
+                item = self._wake_queue.get_nowait()
+            except queue.Empty:
+                break
+            if item is not None:
+                self._wake_outstanding = max(0, self._wake_outstanding - 1)
+        self._wake_cond.notify_all()
 
     def set_mode(self, mode: AudioBusMode) -> None:
-        """Switch AudioBus routing mode."""
-        self._mode = mode
+        """Switch AudioBus routing mode and drop pending wake chunks if leaving wake mode."""
+        with self._wake_cond:
+            self._mode = mode
+            if mode != AudioBusMode.PASSIVE_WAKE:
+                self._drain_wake_queue_locked()
+
+    def wait_wake_idle(self, timeout_s: float = 2.0) -> bool:
+        """Block until queued wake chunks finish processing or `timeout_s` elapses."""
+        deadline = time.monotonic() + max(0.0, timeout_s)
+        with self._wake_cond:
+            while self._wake_outstanding > 0:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    return False
+                self._wake_cond.wait(timeout=remaining)
+        return True
 
     def _publish_to_subscribers(self, pcm_bytes: bytes) -> None:
         with self._sub_lock:
             targets = list(self._subscribers.values())
-        for loop, queue in targets:
+        for loop, sub_queue in targets:
             if loop.is_closed():
                 continue
 
-            def _put(q: asyncio.Queue[bytes] = queue, data: bytes = pcm_bytes) -> None:
+            def _put(q: asyncio.Queue[bytes] = sub_queue, data: bytes = pcm_bytes) -> None:
                 if q.full():
                     with contextlib.suppress(asyncio.QueueEmpty):
                         q.get_nowait()
@@ -283,22 +353,75 @@ class AudioBus:
         if speech_active:
             was_idle = self._vad_hangover <= 0
             self._vad_hangover = DEFAULT_VAD_HANGOVER_BLOCKS
+            self._ensure_wake_worker_running()
             if was_idle and self._pre_roll:
                 for pre_chunk in list(self._pre_roll):
-                    det = self._wake_engine.process_speech_pcm(pre_chunk)
-                    if det is not None and self._on_wake_word is not None:
-                        self._on_wake_word(det)
+                    self._enqueue_wake_pcm(pre_chunk)
                 self._pre_roll.clear()
-            det = self._wake_engine.process_speech_pcm(pcm_bytes)
-            if det is not None and self._on_wake_word is not None:
-                self._on_wake_word(det)
+            self._enqueue_wake_pcm(pcm_bytes)
         elif self._vad_hangover > 0:
             self._vad_hangover -= 1
-            det = self._wake_engine.process_speech_pcm(pcm_bytes)
-            if det is not None and self._on_wake_word is not None:
-                self._on_wake_word(det)
+            self._ensure_wake_worker_running()
+            self._enqueue_wake_pcm(pcm_bytes)
         else:
             self._pre_roll.append(pcm_bytes)
+
+    def _enqueue_wake_pcm(self, pcm_bytes: bytes) -> None:
+        with self._wake_cond:
+            if self._mode != AudioBusMode.PASSIVE_WAKE:
+                return
+            if self._wake_queue.full():
+                with contextlib.suppress(queue.Empty):
+                    dropped = self._wake_queue.get_nowait()
+                    if dropped is not None:
+                        self._wake_outstanding = max(0, self._wake_outstanding - 1)
+            try:
+                self._wake_queue.put_nowait(pcm_bytes)
+                self._wake_outstanding += 1
+            except queue.Full:
+                return
+
+    def _ensure_wake_worker_running(self) -> None:
+        if self._wake_thread is not None and self._wake_thread.is_alive():
+            return
+        self._stop_event.clear()
+        self._wake_thread = threading.Thread(
+            target=self._wake_worker_loop, name="sushi-wake-infer", daemon=True
+        )
+        self._wake_thread.start()
+
+    def _wake_worker_loop(self) -> None:
+        while not self._stop_event.is_set():
+            try:
+                chunk = self._wake_queue.get(timeout=0.1)
+            except queue.Empty:
+                continue
+            if chunk is None:
+                break
+            try:
+                if self._stop_event.is_set():
+                    break
+                if self._mode != AudioBusMode.PASSIVE_WAKE:
+                    continue
+                engine = self._wake_engine
+                if engine is None or not engine.is_model_loaded:
+                    continue
+                try:
+                    det = engine.process_speech_pcm(chunk)
+                except Exception as exc:
+                    logger.warning("audio_bus.wake_infer_error err=%s", exc)
+                    continue
+                if (
+                    det is not None
+                    and self._on_wake_word is not None
+                    and self._mode == AudioBusMode.PASSIVE_WAKE
+                ):
+                    with contextlib.suppress(Exception):
+                        self._on_wake_word(det)
+            finally:
+                with self._wake_cond:
+                    self._wake_outstanding = max(0, self._wake_outstanding - 1)
+                    self._wake_cond.notify_all()
 
     async def subscribe_mic(self, consumer: str) -> AsyncIterator[bytes]:
         """Yield live 16 kHz mono int16 PCM blocks for `consumer`."""
@@ -356,6 +479,7 @@ class AudioBus:
         )
 
     def _run_loop(self) -> None:
+        attempt = 0
         while not self._stop_event.is_set():
             try:
                 source = (
@@ -372,28 +496,41 @@ class AudioBus:
                 for blk in source:
                     if self._stop_event.is_set():
                         break
+                    attempt = 0
                     self.process_input_block(blk)
                 if self._block_source is not None:
                     break
             except Exception as exc:
                 if self._stop_event.is_set():
                     break
-                logger.warning("audio_bus.mic_loop_error err=%s", exc)
-                self._stop_event.wait(0.5)
+                delay = min(15.0, float(2**min(attempt, 4)))
+                attempt += 1
+                logger.warning("audio_bus.mic_loop_error delay_s=%.1f err=%s", delay, exc)
+                self._stop_event.wait(delay)
 
     def start(self) -> None:
         """Start the single-mic capture thread."""
-        if self.is_running:
+        if self._thread is not None and self._thread.is_alive():
             return
         self._stop_event.clear()
+        self._ensure_wake_worker_running()
         self._thread = threading.Thread(
             target=self._run_loop, name="sushi-audio-bus", daemon=True
         )
         self._thread.start()
 
     async def stop(self) -> None:
-        """Stop mic capture and close playback output cleanly."""
+        """Stop mic capture, wake worker, and close playback output cleanly."""
         self._stop_event.set()
+        self._external_capture_active = False
+        with self._wake_cond:
+            self._drain_wake_queue_locked()
+        with contextlib.suppress(queue.Full):
+            self._wake_queue.put_nowait(None)
+        wake_thread = self._wake_thread
+        if wake_thread is not None:
+            await asyncio.to_thread(wake_thread.join, 2.0)
+            self._wake_thread = None
         thread = self._thread
         if thread is not None:
             await asyncio.to_thread(thread.join, 2.0)

@@ -16,8 +16,9 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, cast
 
 import numpy as np
-import onnxruntime as ort
 import sounddevice as sd
+
+from sushi.presence.dpi_and_dll import register_ort_dll_directories, validate_ort_dll_path
 
 if TYPE_CHECKING:
     from sushi.voice.audio_bus import AudioBus
@@ -25,6 +26,24 @@ if TYPE_CHECKING:
     from sushi.voice.wispr_bridge import WisprBridge
 
 logger = logging.getLogger(__name__)
+
+
+def _get_ort_module() -> Any:
+    cached = globals().get("ort")
+    if cached is not None:
+        return cached
+    register_ort_dll_directories()
+    import onnxruntime as _ort
+
+    validate_ort_dll_path()
+    globals()["ort"] = _ort
+    return _ort
+
+
+def __getattr__(name: str) -> Any:
+    if name == "ort":
+        return _get_ort_module()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 SAMPLE_RATE = 16_000
 BLOCK_SAMPLES = 512
@@ -305,12 +324,13 @@ def _create_ort_session(model_path: Path) -> OrtSessionProtocol:
             f"Silero VAD ONNX model missing at '{model_path}'. "
             "Run `uv run python scripts/download_silero_vad.py` first."
         )
-    opts = ort.SessionOptions()
+    ort_mod = _get_ort_module()
+    opts = ort_mod.SessionOptions()
     opts.intra_op_num_threads = 1
     opts.inter_op_num_threads = 1
     return cast(
         OrtSessionProtocol,
-        ort.InferenceSession(
+        ort_mod.InferenceSession(
             str(model_path),
             sess_options=opts,
             providers=["CPUExecutionProvider"],
@@ -779,95 +799,105 @@ class VoiceWakeWorker:
         detector = self._detector_factory()
         vad: SileroVadGate | None = None
         reprobe_attempt = 0
-        while not self._stop_event.is_set():
-            try:
-                blocks = iter_microphone_blocks(
-                    max_seconds=None,
-                    device=self._device,
-                    stop_event=self._stop_event,
-                    on_stream_open=self._set_active_stream,
-                )
-                for blk in blocks:
+        if self._audio_bus is not None:
+            self._audio_bus.set_external_capture_active(True)
+        try:
+            while not self._stop_event.is_set():
+                try:
+                    blocks = iter_microphone_blocks(
+                        max_seconds=None,
+                        device=self._device,
+                        stop_event=self._stop_event,
+                        on_stream_open=self._set_active_stream,
+                    )
+                    for blk in blocks:
+                        if self._stop_event.is_set():
+                            break
+                        reprobe_attempt = 0
+                        if self._audio_bus is not None:
+                            self._audio_bus.process_input_block(blk)
+                        ev = detector.process_block(blk)
+                        wake_word_hit = False
+                        if (
+                            ev is None
+                            and self._audio_bus is None
+                            and self._wake_engine is not None
+                            and self._wake_engine.is_model_loaded
+                        ):
+                            blk_f32 = _to_float32(blk)
+                            rms = (
+                                float(np.sqrt(np.mean(blk_f32 * blk_f32)))
+                                if blk_f32.size
+                                else 0.0
+                            )
+                            if rms >= 0.003:
+                                if vad is None:
+                                    with contextlib.suppress(AudioDeviceUnavailableError):
+                                        vad = self._vad_factory()
+                                if vad is None or vad.step_prob(blk) >= vad._threshold:
+                                    det = self._wake_engine.process_speech_pcm(
+                                        _to_int16(blk).tobytes()
+                                    )
+                                    if det is not None:
+                                        wake_word_hit = True
+                                        if self._on_wake_word is not None:
+                                            self._on_wake_word(det)
+                        if ev is None and not wake_word_hit:
+                            continue
+                        if ev is not None:
+                            logger.info(
+                                "voice_wake.double_clap gap_ms=%.1f p1=%.3f p2=%.3f",
+                                ev.gap_ms,
+                                ev.first_peak,
+                                ev.second_peak,
+                            )
+                            if self._on_wake is not None:
+                                self._on_wake(ev)
+
+                        backend = self._bridge._config.voice_backend.strip().lower()
+                        needs_vad = backend == "groq" or (
+                            backend == "wispr" and not self._bridge._is_wispr_running()
+                        )
+                        wav_bytes: bytes | None = None
+                        if needs_vad:
+                            if vad is None:
+                                try:
+                                    vad = self._vad_factory()
+                                except AudioDeviceUnavailableError as exc:
+                                    logger.warning("voice_wake.vad_unavailable err=%s", exc)
+                                    continue
+                            wav_bytes = vad.capture_speech(blocks)
+                            if wav_bytes is None:
+                                continue
+                        self._schedule_route(wav_bytes)
+                except AudioDeviceUnavailableError as exc:
                     if self._stop_event.is_set():
                         break
-                    reprobe_attempt = 0
-                    if self._audio_bus is not None:
-                        self._audio_bus.process_input_block(blk)
-                    ev = detector.process_block(blk)
-                    wake_word_hit = False
-                    if (
-                        ev is None
-                        and self._audio_bus is None
-                        and self._wake_engine is not None
-                        and self._wake_engine.is_model_loaded
-                    ):
-                        blk_f32 = _to_float32(blk)
-                        rms = float(np.sqrt(np.mean(blk_f32 * blk_f32))) if blk_f32.size else 0.0
-                        if rms >= 0.003:
-                            if vad is None:
-                                with contextlib.suppress(AudioDeviceUnavailableError):
-                                    vad = self._vad_factory()
-                            if vad is None or vad.step_prob(blk) >= vad._threshold:
-                                det = self._wake_engine.process_speech_pcm(
-                                    _to_int16(blk).tobytes()
-                                )
-                                if det is not None:
-                                    wake_word_hit = True
-                                    if self._on_wake_word is not None:
-                                        self._on_wake_word(det)
-                    if ev is None and not wake_word_hit:
-                        continue
-                    if ev is not None:
-                        logger.info(
-                            "voice_wake.double_clap gap_ms=%.1f p1=%.3f p2=%.3f",
-                            ev.gap_ms,
-                            ev.first_peak,
-                            ev.second_peak,
+                    delay, reprobe_attempt = self._wait_retry_backoff(reprobe_attempt)
+                    if reprobe_attempt == 1:
+                        logger.warning(
+                            "voice_wake.mic_unavailable_reprobing delay_s=%.2f err=%s",
+                            delay,
+                            exc,
                         )
-                        if self._on_wake is not None:
-                            self._on_wake(ev)
-
-                    backend = self._bridge._config.voice_backend.strip().lower()
-                    needs_vad = backend == "groq" or (
-                        backend == "wispr" and not self._bridge._is_wispr_running()
-                    )
-                    wav_bytes: bytes | None = None
-                    if needs_vad:
-                        if vad is None:
-                            try:
-                                vad = self._vad_factory()
-                            except AudioDeviceUnavailableError as exc:
-                                logger.warning("voice_wake.vad_unavailable err=%s", exc)
-                                continue
-                        wav_bytes = vad.capture_speech(blocks)
-                        if wav_bytes is None:
-                            continue
-                    self._schedule_route(wav_bytes)
-            except AudioDeviceUnavailableError as exc:
-                if self._stop_event.is_set():
-                    break
-                delay, reprobe_attempt = self._wait_retry_backoff(reprobe_attempt)
-                if reprobe_attempt == 1:
-                    logger.warning(
-                        "voice_wake.mic_unavailable_reprobing delay_s=%.2f err=%s",
-                        delay,
-                        exc,
-                    )
-                else:
-                    logger.debug(
-                        "voice_wake.mic_reprobe attempt=%d delay_s=%.2f",
-                        reprobe_attempt,
-                        delay,
-                    )
-                if delay > 0:
-                    self._stop_event.wait(delay)
-            except Exception:
-                if self._stop_event.is_set():
-                    break
-                delay, reprobe_attempt = self._wait_retry_backoff(reprobe_attempt)
-                logger.exception("voice_wake.loop_error_retrying delay_s=%.2f", delay)
-                if delay > 0:
-                    self._stop_event.wait(delay)
+                    else:
+                        logger.debug(
+                            "voice_wake.mic_reprobe attempt=%d delay_s=%.2f",
+                            reprobe_attempt,
+                            delay,
+                        )
+                    if delay > 0:
+                        self._stop_event.wait(delay)
+                except Exception:
+                    if self._stop_event.is_set():
+                        break
+                    delay, reprobe_attempt = self._wait_retry_backoff(reprobe_attempt)
+                    logger.exception("voice_wake.loop_error_retrying delay_s=%.2f", delay)
+                    if delay > 0:
+                        self._stop_event.wait(delay)
+        finally:
+            if self._audio_bus is not None:
+                self._audio_bus.set_external_capture_active(False)
 
     def start(self) -> None:
         """Start the background audio wake listener thread."""

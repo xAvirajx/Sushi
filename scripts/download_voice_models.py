@@ -29,6 +29,7 @@ DEFAULT_VOICE_MODELS: tuple[VoiceModelSpec, ...] = (
             "src/silero_vad/data/silero_vad.onnx"
         ),
         min_bytes=100_000,
+        expected_sha256="2623a2953f6ff3d2c1e61740c6cdb7168133479b267dfef114a4a3cc5bdd788f",
     ),
     VoiceModelSpec(
         filename="melspectrogram.onnx",
@@ -37,6 +38,7 @@ DEFAULT_VOICE_MODELS: tuple[VoiceModelSpec, ...] = (
             "v0.5.1/melspectrogram.onnx"
         ),
         min_bytes=100_000,
+        expected_sha256="ba2b0e0f8b7b875369a2c89cb13360ff53bac436f2895cced9f479fa65eb176f",
     ),
     VoiceModelSpec(
         filename="embedding_model.onnx",
@@ -45,6 +47,7 @@ DEFAULT_VOICE_MODELS: tuple[VoiceModelSpec, ...] = (
             "v0.5.1/embedding_model.onnx"
         ),
         min_bytes=100_000,
+        expected_sha256="70d164290c1d095d1d4ee149bc5e00543250a7316b59f31d056cff7bd3075c1f",
     ),
     VoiceModelSpec(
         filename="en_US-lessac-low.onnx",
@@ -53,6 +56,7 @@ DEFAULT_VOICE_MODELS: tuple[VoiceModelSpec, ...] = (
             "en/en_US/lessac/low/en_US-lessac-low.onnx"
         ),
         min_bytes=1_000_000,
+        expected_sha256="f7d01dde371555732c4c314111ac79672b1a5ce2fc19266ab42178fd8df7f375",
     ),
     VoiceModelSpec(
         filename="en_US-lessac-low.onnx.json",
@@ -61,12 +65,21 @@ DEFAULT_VOICE_MODELS: tuple[VoiceModelSpec, ...] = (
             "en/en_US/lessac/low/en_US-lessac-low.onnx.json"
         ),
         min_bytes=500,
+        expected_sha256="45754dfdebb3b8661c3fc564713772deec6e064feeb5b4e9594857dc7305193a",
     ),
 )
 
 
+def _file_sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        while chunk := fh.read(65_536):
+            h.update(chunk)
+    return h.hexdigest()
+
+
 def check_voice_models(models_dir: Path) -> dict[str, str]:
-    """Return status map (`ok` | `missing` | `too_small`) for all base voice models."""
+    """Return status map (`ok` | `missing` | `too_small` | `sha256_mismatch`) for base models."""
     statuses: dict[str, str] = {}
     for spec in DEFAULT_VOICE_MODELS:
         target = models_dir / spec.filename
@@ -74,6 +87,8 @@ def check_voice_models(models_dir: Path) -> dict[str, str]:
             statuses[spec.filename] = "missing"
         elif target.stat().st_size < spec.min_bytes:
             statuses[spec.filename] = "too_small"
+        elif spec.expected_sha256 and _file_sha256(target).lower() != spec.expected_sha256.lower():
+            statuses[spec.filename] = "sha256_mismatch"
         else:
             statuses[spec.filename] = "ok"
     return statuses
@@ -90,7 +105,15 @@ def download_voice_models(
     with httpx.Client(follow_redirects=True, timeout=120.0) as client:
         for spec in DEFAULT_VOICE_MODELS:
             dest = models_dir / spec.filename
-            if not force and dest.is_file() and dest.stat().st_size >= spec.min_bytes:
+            if (
+                not force
+                and dest.is_file()
+                and dest.stat().st_size >= spec.min_bytes
+                and (
+                    not spec.expected_sha256
+                    or _file_sha256(dest).lower() == spec.expected_sha256.lower()
+                )
+            ):
                 saved.append(dest)
                 continue
             resp = client.get(spec.url)

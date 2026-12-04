@@ -7,6 +7,7 @@ import base64
 import contextlib
 import gc
 import json
+import logging
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -16,6 +17,8 @@ from sushi.core.config import SushiConfig
 from sushi.voice.audio_bus import AudioBus, BargeInEvent
 from sushi.voice.reaper import IdleModelReaper, SpeechWorkerKind
 from sushi.voice.stt_engine import SpeechWorkerError
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -63,6 +66,7 @@ class LocalTtsEngine:
         self._audio_bus = audio_bus
         self._stream_fn = stream_fn
         self._timeout_s = float(timeout_s)
+        self._io_lock = asyncio.Lock()
         self._active_cancel_event: asyncio.Event | None = None
         self._queue: asyncio.Queue[str] | None = None
         self._queue_task: asyncio.Task[None] | None = None
@@ -84,39 +88,50 @@ class LocalTtsEngine:
                 yield chunk
             return
 
-        proc = await self._reaper.acquire(SpeechWorkerKind.TTS)
-        if proc.stdin is None or proc.stdout is None:
-            raise SpeechWorkerError("TTS worker stdio pipes unavailable.")
+        async with self._io_lock:
+            if cancel_event.is_set():
+                return
+            proc = await self._reaper.acquire(SpeechWorkerKind.TTS)
+            if proc.stdin is None or proc.stdout is None:
+                raise SpeechWorkerError("TTS worker stdio pipes unavailable.")
 
-        req_line = (
-            json.dumps(
-                {
-                    "text": cleaned,
-                    "backend": self._config.tts_backend,
-                    "voice": self._config.piper_voice,
-                    "models_dir": str(Path(self._config.data_dir) / "models"),
-                }
-            ).encode("utf-8")
-            + b"\n"
-        )
-        await asyncio.to_thread(self._write_line_sync, proc.stdin, req_line)
-
-        while not cancel_event.is_set():
-            raw_line = await asyncio.wait_for(
-                asyncio.to_thread(proc.stdout.readline),
-                timeout=self._timeout_s,
+            req_line = (
+                json.dumps(
+                    {
+                        "text": cleaned,
+                        "backend": self._config.tts_backend,
+                        "voice": self._config.piper_voice,
+                        "models_dir": str(Path(self._config.data_dir) / "models"),
+                    }
+                ).encode("utf-8")
+                + b"\n"
             )
-            if not raw_line:
-                break
-            payload = json.loads(raw_line.decode("utf-8"))
-            if not payload.get("ok"):
-                raise SpeechWorkerError(str(payload.get("error") or "TTS synthesis failed."))
-            if payload.get("done"):
-                break
-            chunk_bytes = base64.b64decode(str(payload["chunk_b64"]))
-            sample_rate = int(payload.get("sample_rate") or 16_000)
-            yield PcmChunk(pcm_int16=chunk_bytes, sample_rate=sample_rate)
-        self._reaper.touch()
+            completed = False
+            try:
+                await asyncio.to_thread(self._write_line_sync, proc.stdin, req_line)
+
+                while not cancel_event.is_set():
+                    raw_line = await asyncio.wait_for(
+                        asyncio.to_thread(proc.stdout.readline),
+                        timeout=self._timeout_s,
+                    )
+                    if not raw_line:
+                        break
+                    payload = json.loads(raw_line.decode("utf-8"))
+                    if not payload.get("ok"):
+                        raise SpeechWorkerError(
+                            str(payload.get("error") or "TTS synthesis failed.")
+                        )
+                    if payload.get("done"):
+                        completed = True
+                        break
+                    chunk_bytes = base64.b64decode(str(payload["chunk_b64"]))
+                    sample_rate = int(payload.get("sample_rate") or 16_000)
+                    yield PcmChunk(pcm_int16=chunk_bytes, sample_rate=sample_rate)
+            finally:
+                if cancel_event.is_set() or not completed:
+                    await self._reaper.kill(SpeechWorkerKind.TTS)
+            self._reaper.touch()
 
     @staticmethod
     def _write_line_sync(stdin: Any, data: bytes) -> None:
@@ -171,6 +186,8 @@ class LocalTtsEngine:
             next_text = await self._queue.get()
             try:
                 await self.speak(next_text)
+            except Exception as exc:
+                logger.warning("tts.queued_speak_failed err=%s", exc)
             finally:
                 self._queue.task_done()
 
@@ -184,6 +201,11 @@ class LocalTtsEngine:
         ev = cancel_event or self._active_cancel_event
         if ev is not None:
             ev.set()
+        if self._reaper.active_kind == SpeechWorkerKind.TTS:
+            proc = getattr(self._reaper, "_active_proc", None)
+            if proc is not None and hasattr(proc, "kill"):
+                with contextlib.suppress(Exception):
+                    proc.kill()
         if self._queue is not None:
             while not self._queue.empty():
                 with contextlib.suppress(asyncio.QueueEmpty):
