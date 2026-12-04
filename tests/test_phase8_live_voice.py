@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import io
 import json
+import sys
 from collections.abc import AsyncIterator
 from pathlib import Path
 from types import SimpleNamespace
@@ -752,3 +753,237 @@ def test_server_live_voice_ws_endpoints_auth_and_lifespan_teardown(tmp_path: Pat
             ev = ws.receive_json()
             assert ev["type"] == "barge_in"
     mem.close()
+
+
+async def test_live_voice_genai_adapter_feed_text_goaway_cancellation_and_duration(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Exercise _GenaiSessionAdapter, _default_genai_connect, feed_text PII block & GoAway."""
+    from sushi.core.privacy_guard import PrivacyBlockedError
+    from sushi.voice.live_session import (
+        LiveSessionConfig,
+        LiveVoiceError,
+        LiveVoiceSession,
+        _default_genai_connect,
+        _GenaiSessionAdapter,
+    )
+
+    # 1. _default_genai_connect missing key fails loud
+    with pytest.raises(LiveVoiceError):
+        async with _default_genai_connect("gemini-3.8-live", {"api_key": ""}):
+            pass
+
+    # 2. _GenaiSessionAdapter & _default_genai_connect with stub google.genai
+    sent_calls: list[tuple[str, Any]] = []
+
+    class _FakeSdkSession:
+        async def send_realtime_input(self, **kw: Any) -> None:
+            sent_calls.append(("realtime", kw))
+
+        async def send_tool_response(self, **kw: Any) -> None:
+            sent_calls.append(("tool", kw))
+
+        async def send_client_content(self, **kw: Any) -> None:
+            sent_calls.append(("client", kw))
+
+        async def receive(self) -> AsyncIterator[Any]:
+            yield SimpleNamespace(go_away=True)
+
+    fake_types = SimpleNamespace(
+        Blob=lambda **kw: SimpleNamespace(**kw),
+        ActivityStart=lambda: "act_start",
+        ActivityEnd=lambda: "act_end",
+        FunctionResponse=lambda **kw: SimpleNamespace(**kw),
+        FunctionDeclaration=lambda **kw: SimpleNamespace(**kw),
+        Content=lambda **kw: SimpleNamespace(**kw),
+        Part=lambda **kw: SimpleNamespace(**kw),
+        Tool=lambda **kw: SimpleNamespace(**kw),
+        Modality=SimpleNamespace(AUDIO="AUDIO"),
+        AudioTranscriptionConfig=lambda: {},
+        SlidingWindow=lambda **kw: SimpleNamespace(**kw),
+        ContextWindowCompressionConfig=lambda **kw: SimpleNamespace(**kw),
+        SessionResumptionConfig=lambda **kw: SimpleNamespace(**kw),
+        AutomaticActivityDetection=lambda **kw: SimpleNamespace(**kw),
+        RealtimeInputConfig=lambda **kw: SimpleNamespace(**kw),
+        LiveConnectConfig=lambda **kw: SimpleNamespace(**kw),
+    )
+
+    class _FakeClient:
+        def __init__(self, **_kw: Any) -> None:
+            self.aio = SimpleNamespace(
+                live=SimpleNamespace(connect=lambda **_ckw: _ConnCtx())
+            )
+
+    class _ConnCtx:
+        async def __aenter__(self) -> _FakeSdkSession:
+            return _FakeSdkSession()
+
+        async def __aexit__(self, *_a: Any) -> None:
+            return None
+
+    fake_genai_pkg = SimpleNamespace(Client=_FakeClient, types=fake_types)
+    with monkeypatch.context() as mp:
+        mp.setitem(sys.modules, "google", SimpleNamespace(genai=fake_genai_pkg))
+        mp.setitem(sys.modules, "google.genai", fake_genai_pkg)
+        mp.setitem(sys.modules, "google.genai.types", fake_types)
+        async with _default_genai_connect(
+            "gemini-3.8-live",
+            {"api_key": "k", "duplex": True, "resumption_handle": "h1"},
+        ) as adapted:
+            assert isinstance(adapted, _GenaiSessionAdapter)
+            await adapted.send_realtime_input(
+                audio={"data": b"\x00\x01", "mime_type": "audio/pcm;rate=16000"},
+                video={"data": b"\xff\xd8", "mime_type": "image/jpeg"},
+                text="hi",
+                audio_stream_end=True,
+                activity_start=True,
+                activity_end=True,
+            )
+            await adapted.send_tool_response(
+                function_responses=[{"id": "1", "name": "get_volume", "response": {"ok": True}}]
+            )
+            await adapted.send_client_content(turns="resume", turn_complete=False)
+    assert len(sent_calls) == 3
+
+    # 3. feed_text PrivacyRouterGuard, tool_call_cancellation, GoAway & max_duration_s
+    mem = _make_memory(tmp_path)
+    gate = SafetyGate(mem)
+    cua = CuaMcpBridge(config=SushiConfig(gemini_api_key="test-key"), safety_gate=gate)
+    dispatcher = DesktopToolDispatcher(
+        safety_gate=gate,
+        handlers=OSHandlers(workspace_dir=tmp_path / "ws"),
+        cua_bridge=cua,
+    )
+    bus = AudioBus(vad_gate=_fake_vad(), output_backend=_FakeOutputBackend())
+    t1 = _FakeLiveTransport(
+        [
+            SimpleNamespace(
+                server_content=None,
+                tool_call=SimpleNamespace(
+                    function_calls=[
+                        SimpleNamespace(id="cancel-me", name="wait", args={"seconds": 2.0})
+                    ]
+                ),
+                tool_call_cancellation=SimpleNamespace(ids=["cancel-me"]),
+                go_away=SimpleNamespace(time_left="5s"),
+                session_resumption_update=None,
+            )
+        ]
+    )
+    t2 = _FakeLiveTransport([])
+    conns = iter([t1, t2])
+
+    @contextlib.asynccontextmanager
+    async def _goaway_connect(_m: str, _lc: dict[str, Any]) -> AsyncIterator[_FakeLiveTransport]:
+        yield next(conns)
+
+    cfg = SushiConfig(gemini_api_key="test-key")
+    out_audio_chunks: list[bytes] = []
+    sess = LiveVoiceSession(
+        config=cfg,
+        audio_bus=bus,
+        reaper=IdleModelReaper(),
+        dispatcher=dispatcher,
+        safety_gate=gate,
+        connect_factory=_goaway_connect,
+        vad_gate=_fake_vad(),
+        on_output_audio=lambda ch: out_audio_chunks.append(ch),
+    )
+    try:
+        await sess.start(LiveSessionConfig.from_sushi_config(cfg, max_duration_s=1.0))
+        await sess.feed_text("Hello live session")
+        with pytest.raises(PrivacyBlockedError):
+            await sess.feed_text("My PAN is ABCDE1234F")
+        sess._enqueue_output_pcm(b"\x01\x00" * 160)
+        # Exercise silence overhang -> activity_end
+        for _ in range(25):
+            await sess.feed_audio_pcm(bytes(BLOCK_SAMPLES * 2))
+        await asyncio.sleep(0.08)
+        assert len(t1.sent_realtime) >= 1
+        assert len(out_audio_chunks) == 1
+    finally:
+        await sess.stop()
+        await cua.reap_idle(force=True)
+        gate.close()
+        mem.close()
+
+    # 4. Exercise _default_screen_capture with stub mss
+    from sushi.voice.live_session import _default_screen_capture
+
+    class _FakeGrab:
+        size = (32, 32)
+        rgb = b"\x20\x40\x60" * (32 * 32)
+
+    class _FakeMssCtx:
+        monitors = [{"left": 0, "top": 0, "width": 32, "height": 32}]
+
+        def __enter__(self) -> _FakeMssCtx:
+            return self
+
+        def __exit__(self, *_a: Any) -> None:
+            return None
+
+        def grab(self, _mon: Any) -> _FakeGrab:
+            return _FakeGrab()
+
+    with monkeypatch.context() as mp:
+        mp.setitem(sys.modules, "mss", SimpleNamespace(mss=lambda: _FakeMssCtx()))
+        mp.setattr("sushi.body.os_primitives.list_windows", lambda: [(1, "Test Window")])
+        cap_bytes, cap_title = _default_screen_capture()
+        assert cap_bytes[:2] == b"\xff\xd8"
+        assert cap_title == "Test Window"
+
+
+def test_server_live_voice_ws_control_and_presence_actions(tmp_path: Path) -> None:
+    """Exercise /ws/live-voice control, text privacy block, and /api/presence/action paths."""
+    from sushi.server.app import create_app
+
+    mem = _make_memory(tmp_path)
+    cfg = SushiConfig(
+        data_dir=tmp_path / "data",
+        config_dir=tmp_path / "config",
+        app_secret="lv-ctrl-secret-123",
+        gemini_api_key="test-key",
+        tray_enabled=False,
+        wake_enabled=False,
+        cron_enabled=False,
+    )
+    app = create_app(cfg, memory=mem)
+    hdrs = {"Authorization": "Bearer lv-ctrl-secret-123"}
+
+    try:
+        with TestClient(app) as client:
+            for act in (
+                "toggle_wake",
+                "toggle_screen_share",
+                "mute_tts",
+                "stop_speaking",
+                "show_pairing_code",
+            ):
+                r = client.post("/api/presence/action", headers=hdrs, json={"action": act})
+                assert r.status_code == 200
+
+            pill_r = client.post(
+                "/api/presence/action",
+                headers=hdrs,
+                json={"action": "pill_command", "text": "set volume to 50%"},
+            )
+            assert pill_r.status_code == 200
+            assert pill_r.json()["fast_path_matched"] is True
+
+            bad_r = client.post(
+                "/api/presence/action", headers=hdrs, json={"action": "unknown_act"}
+            )
+            assert bad_r.status_code == 400
+
+            with client.websocket_connect("/ws/live-voice") as ws:
+                ws.send_json({"type": "auth", "secret": "lv-ctrl-secret-123"})
+                assert ws.receive_json()["type"] == "live_voice_ready"
+                ws.send_json({"type": "live_voice_control", "action": "screen_share_on"})
+                assert ws.receive_json()["screen_share"] is True
+                ws.send_json({"type": "live_voice_control", "action": "screen_share_off"})
+                assert ws.receive_json()["screen_share"] is False
+                ws.send_json({"type": "live_voice_control", "action": "invalid_act"})
+                assert ws.receive_json()["type"] == "error"
+    finally:
+        mem.close()
