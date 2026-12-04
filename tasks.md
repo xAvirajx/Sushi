@@ -59,30 +59,30 @@
 - Modify: `src/sushi/server/app.py`
 **Simplicity Check:** Direct `google-genai>=3.7.0` `client.aio.live.connect()` adapter reusing existing `AudioBus`, `DesktopToolDispatcher`, `SafetyGate`, `vision_grounding._SENSITIVE_WINDOW_RE`, and `PrivacyRouterGuard`.
 
-- [ ] **T3.1 (Red-First Gemini `3.8-live` Tests):** Create `tests/test_phase8_live_voice.py` and confirm Red-first failure covering:
+- [x] **T3.1 (Red-First Gemini `3.8-live` Tests):** Create `tests/test_phase8_live_voice.py` and confirm Red-first failure covering:
   - `LiveVoiceSession` connects with `gemini-3.8-live`, `response_modalities=["AUDIO"]`, `output_audio_transcription={}`, `SlidingWindow(8000)`, `session_resumption`, and streams `16 kHz` PCM in / `24 kHz` PCM out (killing offline STT/TTS workers via `IdleModelReaper.kill_all()` on start).
   - Anti-echo default (`SUSHI_LIVE_DUPLEX=false`) gates outgoing mic audio via `SileroVadGate` (`activity_start`/`activity_end`) and suppresses mic forwarding during `24 kHz` playback; `BargeInEvent` flushes playback buffer and sends interrupt immediately.
   - Live `function_call` dispatches strictly through `DesktopToolDispatcher` + `SafetyGate` (Red tools pause `FunctionResponse` behind `NativeRedModal` `120s` fail-closed TTL).
   - Opt-in `<= 1 FPS` JPEG screen share defaults `OFF`, deduplicates unchanged frames, pauses on `_SENSITIVE_WINDOW_RE` (`VISION_PRIVACY_BLOCKED`), blocks Live streaming under `[private]` / `PrivacyRouterGuard`, re-seeds on `GoAway`/`1011`/`1007`, and falls back to `OfflineSttEngine` + `LocalTtsEngine` on 429/disconnect.
-- [ ] **T3.2 (Implement `live_session.py` & Server WS Control):**
+- [x] **T3.2 (Implement `live_session.py` & Server WS Control):**
   - Implement `src/sushi/voice/live_session.py` and wire `live_voice_control` WS + `live_voice_transcript`/`barge_in`/`presence_state` broadcasts and clean `lifespan` stop in `src/sushi/server/app.py`.
-- [ ] **T3.3 (Slice 3 Gate & Atomic Commit):** Pass `NO_PROXY=127.0.0.1,localhost uv run pytest tests/test_phase8_live_voice.py`, `uv run ruff check .`, `uv run mypy src`, and commit atomically (`feat(live-voice): add Gemini 3.8 Live WSS session, anti-echo VAD, SafetyGate tools, and 1 FPS privacy share`).
+- [x] **T3.3 (Slice 3 Gate & Atomic Commit):** Pass `NO_PROXY=127.0.0.1,localhost uv run pytest tests/test_phase8_live_voice.py`, `uv run ruff check .`, `uv run mypy src`, and commit atomically (`feat(live-voice): add Gemini 3.8 Live WSS session, anti-echo VAD, SafetyGate tools, and 1 FPS privacy share`).
 
 ---
 
 ## Slice 4 — Chrome/Edge MV3 Side-Panel, Anti-ThisBash Guards & `verify_phase8.py`
 **Dependencies:** Slices 1–3 complete.
 **Exact Files Touched:**
-- Create: `extensions/sushi-sidepanel/{manifest.json,service-worker.js,sidepanel.html,sidepanel.css,sidepanel.js}`, `scripts/verify_phase8.py`, `tests/test_phase8_sidepanel_and_gate.py`
-- Modify: `src/sushi/server/auth.py`, `src/sushi/server/app.py`, `implementationprogress.md`, `lessons.md`, `docs/codebase-map/{GRAPH_REPORT.md,graph.json}`
+- Create: `extensions/sushi-sidepanel/{manifest.json,background.js,content_reader.js,sidepanel.html,sidepanel.css,sidepanel.js,README.md}`, `scripts/verify_phase8.py`, `tests/test_phase8_sidepanel_and_gate.py`, `tests/test_phase8_coverage_boost.py`
+- Modify: `src/sushi/server/auth.py`, `src/sushi/server/app.py`, `src/sushi/core/config.py`, `src/sushi/presence/{tray,pill}.py`, `src/sushi/body/consent_overlay.py`, `src/sushi/voice/audio_bus.py`, `.env.example`, `implementationprogress.md`, `lessons.md`, `docs/codebase-map/{GRAPH_REPORT.md,graph.json}`
 **Simplicity Check:** Zero-build HTML/CSS/JS MV3 extension (`["sidePanel","activeTab","scripting","storage"]`) with pure `textContent` rendering and strict FastAPI `Host`/Origin/Anti-ThisBash `403` enforcement.
 
-- [ ] **T4.1 (Red-First Side-Panel Security, DOM Isolation & Phase 8 Gate Tests):** Create `tests/test_phase8_sidepanel_and_gate.py` and confirm Red-first failure covering:
+- [x] **T4.1 (Red-First Side-Panel Security, DOM Isolation & Phase 8 Gate Tests):** Create `tests/test_phase8_sidepanel_and_gate.py` and confirm Red-first failure covering:
   - `manifest.json` declares strictly `["sidePanel","activeTab","scripting","storage"]`, `host_permissions: ["http://127.0.0.1:8090/*"]`, pinned `"key"`, global `side_panel.default_path`, and strict `CSP` (zero `<all_urls>`, `cookies`, `history`, `debugger`, `nativeMessaging`, `innerHTML`, `eval`, or `chrome.storage.sync`).
   - `auth.py` + `app.py` reject non-`127.0.0.1:8090` `Host` headers (`403`), reject unpinned `chrome-extension://*` or `http://evil` origins (`403`), require Bearer/WS-frame `SUSHI_APP_SECRET` (`401` without cookies), and enforce Anti-ThisBash `403 RED_APPROVAL_BROWSER_FORBIDDEN` when `chrome-extension://` submits `decision="approve"` for `SafetyTier.RED` (while allowing `"deny"` and native modal/PWA `"approve"`).
   - `POST /api/sidepanel/context` strips/bounds payloads (`<= 16 KB`) and wraps in `<untrusted_dom nonce="...">`; `POST /api/sidepanel/amber` requires `user_trusted=True`, rejects password/payment forms, and aborts on origin/URL change during the `4s` countdown.
-- [ ] **T4.2 (Implement `extensions/sushi-sidepanel/`, Server Side-Panel API & `scripts/verify_phase8.py`):**
-  - Build `extensions/sushi-sidepanel/{manifest.json,service-worker.js,sidepanel.html,sidepanel.css,sidepanel.js}` (including Edge #142 tab-tracking resilience, `ISOLATED`-world DOM scrubber, 6-digit pairing UI, `4s` Amber countdown, Phase 6 `[Retry with Hint]`/`[Take Over]`/`[Abort]` cards, and Read-Only Red cards).
-  - Harden `src/sushi/server/auth.py` + `src/sushi/server/app.py` (`/api/sidepanel/context`, `/api/sidepanel/amber`, `sidepanel_amber_*` WS events, Anti-ThisBash `403` guard).
+- [x] **T4.2 (Implement `extensions/sushi-sidepanel/`, Server Side-Panel API & `scripts/verify_phase8.py`):**
+  - Build `extensions/sushi-sidepanel/{manifest.json,background.js,content_reader.js,sidepanel.html,sidepanel.css,sidepanel.js,README.md}` (including Edge #142 tab-tracking resilience, `ISOLATED`-world DOM scrubber, 6-digit pairing UI, `4s` Amber countdown, Phase 6 `[Retry with Hint]`/`[Take Over]`/`[Abort]` cards, and Read-Only Red cards).
+  - Harden `src/sushi/server/auth.py` + `src/sushi/server/app.py` (`/api/sidepanel/context`, `/api/sidepanel/amber`, `/api/sidepanel/amber/{action_id}/cancel`, `sidepanel_amber_*` WS events, Anti-ThisBash `403` guard).
   - Create `scripts/verify_phase8.py` (`--live`, `NO_PROXY`, `trust_env=False`, zero `torch`, `< 50 ms` fast-path p99, `<= 384 MB` live RSS, `<= 25 MB` tray/pill delta, MV3 manifest/security audit, offline voice round-trip, Live API & Side-Panel contracts, `>= 85%` coverage, `ruff`, `mypy --strict`, `audit_harness_budget.py`, `agentshield_audit.py`).
-- [ ] **T4.3 (Full Gate Verification & Phase 8 Closure):** Run `uv run python scripts/verify_phase8.py --live`, refresh Graphify (`uv run python scripts/update_graph.py`), update `implementationprogress.md` and `lessons.md`, and commit atomically on `main`.
+- [x] **T4.3 (Full Gate Verification & Phase 8 Closure):** Run `uv run python scripts/verify_phase8.py --live`, refresh Graphify (`uv run python scripts/update_graph.py`), update `implementationprogress.md` and `lessons.md`, and commit atomically on `main`.
