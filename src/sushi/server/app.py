@@ -548,6 +548,9 @@ def create_app(
         )
 
     active_wake_worker = wake_worker
+    active_live_session: Any = None
+    active_audio_bus: Any = None
+    active_speech_reaper: Any = None
     presence_headless = (not config.tray_enabled) or (sys.platform != "win32")
     active_red_modal = red_modal or NativeRedModal(headless=presence_headless)
     active_pill: PresencePillProtocol = presence_pill or PresencePill(
@@ -571,6 +574,118 @@ def create_app(
         "ticket": None,
         "expires_mono": 0.0,
     }
+
+    async def _handle_live_event(ev: dict[str, Any]) -> None:
+        if ev.get("type") == "presence_state":
+            presence_flags["live_voice_active"] = bool(ev.get("live_voice", False))
+            presence_flags["screen_share_active"] = bool(ev.get("screen_share", False))
+        await _broadcast(ev)
+
+    async def _get_or_start_live_session() -> Any:
+        nonlocal active_live_session, active_audio_bus, active_speech_reaper
+        if active_live_session is None:
+            from sushi.voice.audio_bus import AudioBus, _HeadlessOutputBackend
+            from sushi.voice.live_session import LiveVoiceSession
+            from sushi.voice.reaper import IdleModelReaper
+
+            if active_speech_reaper is None:
+                active_speech_reaper = IdleModelReaper(idle_ttl_s=config.speech_idle_ttl_s)
+            if active_audio_bus is None:
+                out_backend = _HeadlessOutputBackend() if presence_headless else None
+                active_audio_bus = AudioBus(
+                    device=config.resolved_mic_device,
+                    output_backend=out_backend,
+                )
+            active_live_session = LiveVoiceSession(
+                config=config,
+                audio_bus=active_audio_bus,
+                reaper=active_speech_reaper,
+                dispatcher=desktop_dispatcher,
+                safety_gate=active_safety_gate,
+                presence_pill=active_pill,
+                tray_controller=active_tray,
+                red_modal=active_red_modal,
+                privacy_guard=active_privacy_guard,
+                on_event=_handle_live_event,
+            )
+            app.state.live_session = active_live_session
+        if not active_live_session.is_running:
+            from sushi.voice.live_session import LiveSessionConfig
+
+            await active_live_session.start(
+                LiveSessionConfig.from_sushi_config(config)
+            )
+            presence_flags["live_voice_active"] = not active_live_session.in_offline_fallback
+        return active_live_session
+
+    async def _stop_live_session() -> None:
+        nonlocal active_live_session
+        if active_live_session is not None:
+            await active_live_session.stop()
+            active_live_session = None
+            app.state.live_session = None
+        presence_flags["live_voice_active"] = False
+        presence_flags["screen_share_active"] = False
+
+    async def _handle_live_control(action: str) -> dict[str, Any]:
+        act = action.strip().lower()
+        if act == "start":
+            sess = await _get_or_start_live_session()
+            return {
+                "type": "presence_state",
+                "state": PresenceState.LISTENING.value,
+                "detail": "Live Voice",
+                "live_voice": not sess.in_offline_fallback,
+                "screen_share": sess.screen_share_enabled,
+            }
+        if act == "stop":
+            await _stop_live_session()
+            return {
+                "type": "presence_state",
+                "state": PresenceState.IDLE.value,
+                "detail": "Ready",
+                "live_voice": False,
+                "screen_share": False,
+            }
+        if act == "barge_in":
+            if active_live_session is not None and active_live_session.is_running:
+                ev = await active_live_session.interrupt(reason="pill_stop")
+                return {
+                    "type": "barge_in",
+                    "reason": ev.reason,
+                    "flushed_ms": ev.flushed_ms,
+                }
+            payload = {"type": "barge_in", "reason": "pill_stop", "flushed_ms": 0.0}
+            await _broadcast(payload)
+            return payload
+        if act == "screen_share_on":
+            if presence_flags["private_mode"]:
+                raise HTTPException(
+                    status_code=403,
+                    detail="Screen share refused while [private] mode is active.",
+                )
+            if active_live_session is not None:
+                active_live_session.set_screen_share(True)
+            presence_flags["screen_share_active"] = True
+            return {
+                "type": "presence_state",
+                "state": getattr(active_tray, "state", PresenceState.IDLE).value,
+                "detail": "Screen Share Active",
+                "live_voice": bool(presence_flags["live_voice_active"]),
+                "screen_share": True,
+            }
+        if act == "screen_share_off":
+            if active_live_session is not None:
+                active_live_session.set_screen_share(False)
+            presence_flags["screen_share_active"] = False
+            return {
+                "type": "presence_state",
+                "state": getattr(active_tray, "state", PresenceState.IDLE).value,
+                "detail": "Screen Share Off",
+                "live_voice": bool(presence_flags["live_voice_active"]),
+                "screen_share": False,
+            }
+        raise ValueError(f"Unsupported live_voice_control action '{action}'.")
     if active_wake_worker is None and config.wake_enabled:
         from sushi.voice.clap_vad import DoubleClapDetector, VoiceWakeWorker
         from sushi.voice.wispr_bridge import WisprBridge
@@ -671,6 +786,11 @@ def create_app(
             await _run_cleanup_step("calendar.aclose", active_calendar_connector.aclose)
             await _run_cleanup_step("google_oauth.aclose", active_google_oauth.aclose)
             await _run_cleanup_step("mcp_hub.aclose", active_mcp_hub.aclose)
+            await _run_cleanup_step("live_session.stop", _stop_live_session)
+            if active_audio_bus is not None:
+                await _run_cleanup_step("audio_bus.stop", active_audio_bus.stop)
+            if active_speech_reaper is not None:
+                await _run_cleanup_step("speech_reaper.kill_all", active_speech_reaper.kill_all)
             if active_wake_worker is not None:
                 await _run_cleanup_step("wake_worker.stop", active_wake_worker.stop)
             if wake_drain_worker is not None:
@@ -727,6 +847,7 @@ def create_app(
     app.state.tray_controller = active_tray
     app.state.presence_pill = active_pill
     app.state.red_modal = active_red_modal
+    app.state.live_session = active_live_session
     app.state.presence_flags = presence_flags
     extra_ws_hosts: tuple[str, ...] = ()
     if config.mode == SushiMode.HYBRID and config.relay_url:
@@ -1585,18 +1706,24 @@ def create_app(
         if action == "toggle_wake":
             presence_flags["wake_enabled"] = not bool(presence_flags["wake_enabled"])
         elif action == "toggle_live":
-            presence_flags["live_voice_active"] = not bool(presence_flags["live_voice_active"])
+            if active_live_session is not None and active_live_session.is_running:
+                await _stop_live_session()
+            else:
+                await _get_or_start_live_session()
         elif action == "toggle_screen_share":
             if presence_flags["private_mode"]:
                 raise HTTPException(
                     status_code=403, detail="Screen share refused while [private] mode is active."
                 )
-            presence_flags["screen_share_active"] = not bool(
-                presence_flags["screen_share_active"]
-            )
+            new_share = not bool(presence_flags["screen_share_active"])
+            if active_live_session is not None:
+                active_live_session.set_screen_share(new_share)
+            presence_flags["screen_share_active"] = new_share
         elif action == "mute_tts":
             presence_flags["tts_muted"] = not bool(presence_flags["tts_muted"])
         elif action == "stop_speaking":
+            if active_live_session is not None and active_live_session.is_running:
+                await active_live_session.interrupt(reason="pill_stop")
             active_tray.set_state(PresenceState.IDLE, "Ready")
             active_pill.show_state(PresenceState.IDLE, "Ready")
         elif action == "show_pairing_code":
@@ -1866,16 +1993,14 @@ def create_app(
 
         return StreamingResponse(event_stream(), media_type="text/event-stream")
 
-    @app.websocket("/ws")
-    async def websocket_endpoint(websocket: WebSocket) -> None:
-        # Query-string secrets are explicitly forbidden per ADR-004
+    async def _authenticate_websocket(websocket: WebSocket) -> str | None:
         if "secret" in websocket.query_params or "token" in websocket.query_params:
             await websocket.close(code=4401, reason="Query-string secrets forbidden")
-            return
+            return None
 
         if not config.app_secret:
             await websocket.close(code=4401, reason="Server secret not configured")
-            return
+            return None
 
         origin_present = bool(websocket.headers.get("origin", "").strip())
         cookie_token = websocket.cookies.get(SESSION_COOKIE_NAME)
@@ -1884,7 +2009,7 @@ def create_app(
             await websocket.close(
                 code=4403, reason="Origin required for cookie-authenticated WebSocket"
             )
-            return
+            return None
 
         if not is_allowed_ws_origin(
             websocket,
@@ -1892,7 +2017,7 @@ def create_app(
             allow_empty=not has_valid_cookie,
         ):
             await websocket.close(code=4403, reason="Cross-origin WebSocket forbidden")
-            return
+            return None
 
         ip = extract_client_ip(
             websocket, trust_cf_ip=(config.mode == SushiMode.HYBRID)
@@ -1902,54 +2027,139 @@ def create_app(
             await websocket.close(
                 code=4429, reason=f"Locked for {retry_after}s due to failed auth"
             )
-            return
+            return None
 
         await websocket.accept()
         authenticated = origin_present and has_valid_cookie
+        if not authenticated:
+            try:
+                first_raw = await asyncio.wait_for(
+                    websocket.receive_text(), timeout=WS_AUTH_TIMEOUT_SECONDS
+                )
+                first_msg = json.loads(first_raw)
+            except WebSocketDisconnect:
+                return None
+            except TimeoutError:
+                await websocket.close(code=4401, reason="Authentication timeout")
+                return None
+            except ValueError:
+                await websocket.close(code=4401, reason="Authentication required")
+                return None
+
+            if (
+                not isinstance(first_msg, dict)
+                or first_msg.get("type") != "auth"
+                or not verify_app_secret(
+                    str(first_msg.get("secret", "")), config.app_secret
+                )
+            ):
+                now_locked, retry_after = rate_limiter.record_failure(ip)
+                await websocket.send_json(
+                    {
+                        "type": "error",
+                        "code": "auth_locked" if now_locked else "auth_failed",
+                        "message": (
+                            f"Locked for {retry_after}s"
+                            if now_locked
+                            else "Invalid authentication secret"
+                        ),
+                        "details": {},
+                    }
+                )
+                await websocket.close(
+                    code=4429 if now_locked else 4401,
+                    reason="Authentication failed",
+                )
+                return None
+            rate_limiter.reset(ip)
+        return ip
+
+    @app.websocket("/ws/live-voice")
+    async def live_voice_websocket(websocket: WebSocket) -> None:
+        ip = await _authenticate_websocket(websocket)
+        if ip is None:
+            return
+        socket_locks[websocket] = asyncio.Lock()
+        active_sockets.add(websocket)
+        try:
+            await _send_ws_json(
+                websocket,
+                {
+                    "type": "live_voice_ready",
+                    "model": config.live_model,
+                    "duplex": config.live_duplex,
+                    "screen_share": bool(presence_flags["screen_share_active"]),
+                },
+            )
+            while True:
+                ws_msg = await websocket.receive()
+                if ws_msg.get("type") == "websocket.disconnect":
+                    break
+                raw_bytes = ws_msg.get("bytes")
+                if isinstance(raw_bytes, (bytes, bytearray)) and raw_bytes:
+                    if active_live_session is not None and active_live_session.is_running:
+                        await active_live_session.feed_audio_pcm(bytes(raw_bytes))
+                    continue
+                raw_text = ws_msg.get("text")
+                if not isinstance(raw_text, str):
+                    continue
+                try:
+                    msg = json.loads(raw_text)
+                except ValueError:
+                    await _send_ws_json(
+                        websocket,
+                        {
+                            "type": "error",
+                            "code": "invalid_json",
+                            "message": "Malformed JSON frame.",
+                            "details": {},
+                        },
+                    )
+                    continue
+                if not isinstance(msg, dict):
+                    continue
+                msg_type = msg.get("type")
+                if msg_type == "ping":
+                    await _send_ws_json(websocket, {"type": "pong"})
+                elif msg_type == "live_voice_control":
+                    try:
+                        await _handle_live_control(str(msg.get("action") or ""))
+                    except (ValueError, HTTPException, PrivacyBlockedError) as exc:
+                        await _send_ws_json(
+                            websocket,
+                            {
+                                "type": "error",
+                                "code": "live_voice_error",
+                                "message": redact_secrets(str(exc), config=config),
+                                "details": {},
+                            },
+                        )
+                elif msg_type == "text" and active_live_session is not None:
+                    try:
+                        await active_live_session.feed_text(str(msg.get("text") or ""))
+                    except PrivacyBlockedError as exc:
+                        await _send_ws_json(
+                            websocket,
+                            {
+                                "type": "privacy_blocked",
+                                "categories": list(exc.categories),
+                                "redacted_preview": exc.redacted_preview,
+                            },
+                        )
+        except (WebSocketDisconnect, RuntimeError):
+            logger.debug("ws_live_voice.disconnected ip=%s", ip)
+        finally:
+            active_sockets.discard(websocket)
+            socket_locks.pop(websocket, None)
+
+    @app.websocket("/ws")
+    async def websocket_endpoint(websocket: WebSocket) -> None:
+        ip = await _authenticate_websocket(websocket)
+        if ip is None:
+            return
 
         ws_tasks: set[asyncio.Task[None]] = set()
         try:
-            if not authenticated:
-                try:
-                    first_raw = await asyncio.wait_for(
-                        websocket.receive_text(), timeout=WS_AUTH_TIMEOUT_SECONDS
-                    )
-                    first_msg = json.loads(first_raw)
-                except WebSocketDisconnect:
-                    return
-                except TimeoutError:
-                    await websocket.close(code=4401, reason="Authentication timeout")
-                    return
-                except ValueError:
-                    await websocket.close(code=4401, reason="Authentication required")
-                    return
-
-                if (
-                    not isinstance(first_msg, dict)
-                    or first_msg.get("type") != "auth"
-                    or not verify_app_secret(
-                        str(first_msg.get("secret", "")), config.app_secret
-                    )
-                ):
-                    now_locked, retry_after = rate_limiter.record_failure(ip)
-                    await websocket.send_json(
-                        {
-                            "type": "error",
-                            "code": "auth_locked" if now_locked else "auth_failed",
-                            "message": (
-                                f"Locked for {retry_after}s"
-                                if now_locked
-                                else "Invalid authentication secret"
-                            ),
-                            "details": {},
-                        }
-                    )
-                    await websocket.close(
-                        code=4429 if now_locked else 4401,
-                        reason="Authentication failed",
-                    )
-                    return
-                rate_limiter.reset(ip)
 
             socket_locks[websocket] = asyncio.Lock()
             active_sockets.add(websocket)
@@ -2028,6 +2238,21 @@ def create_app(
 
                 if msg_type == "ping":
                     await _send_ws_json(websocket, {"type": "pong"})
+                    continue
+
+                if msg_type == "live_voice_control":
+                    try:
+                        await _handle_live_control(str(msg.get("action") or ""))
+                    except (ValueError, HTTPException, PrivacyBlockedError) as exc:
+                        await _send_ws_json(
+                            websocket,
+                            {
+                                "type": "error",
+                                "code": "live_voice_error",
+                                "message": redact_secrets(str(exc), config=config),
+                                "details": {},
+                            },
+                        )
                     continue
 
                 if msg_type == "approval_response":

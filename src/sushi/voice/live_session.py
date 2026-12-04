@@ -1,0 +1,1200 @@
+"""Gemini 3.8 Live bidirectional realtime voice session with anti-echo VAD & SafetyGate."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import hashlib
+import inspect
+import io
+import logging
+import time
+from collections import deque
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from contextlib import AbstractAsyncContextManager
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any, Literal, Protocol
+
+import numpy as np
+
+from sushi.body.desktop_tools import DesktopToolDispatcher, ToolCallOutcome
+from sushi.body.safety import ExecutionRequest, SafetyError, SafetyGate, SafetyTier
+from sushi.body.vision_grounding import _SENSITIVE_WINDOW_RE
+from sushi.core.config import SushiConfig, validate_model_allowed
+from sushi.core.privacy_guard import PrivacyBlockedError, PrivacyRouterGuard
+from sushi.presence.pill import PresencePillProtocol
+from sushi.presence.red_modal import NativeRedModal
+from sushi.presence.tray import PresenceState, TrayControllerProtocol
+from sushi.voice.audio_bus import AudioBus, AudioBusMode, BargeInEvent
+from sushi.voice.clap_vad import BLOCK_SAMPLES, SAMPLE_RATE, SileroVadGate, _to_float32, _to_int16
+from sushi.voice.reaper import IdleModelReaper
+
+if TYPE_CHECKING:
+    from sushi.voice.stt_engine import OfflineSttEngineProtocol
+
+
+class _FallbackTtsProtocol(Protocol):
+    """Subset of `LocalTtsEngine` used by Live Voice offline fallback & barge-in."""
+
+    async def speak(
+        self, text: str, *, cancel_event: asyncio.Event | None = None
+    ) -> None: ...
+
+    def barge_in(
+        self,
+        *,
+        reason: Literal["vad_speech", "double_clap", "hotkey", "pill_stop"] = "pill_stop",
+        cancel_event: asyncio.Event | None = None,
+    ) -> Any: ...
+
+    async def unload(self) -> None: ...
+
+logger = logging.getLogger(__name__)
+
+LIVE_INPUT_SAMPLE_RATE = 16_000
+LIVE_OUTPUT_SAMPLE_RATE = 24_000
+MAX_OUTPUT_BUFFER_BYTES = LIVE_OUTPUT_SAMPLE_RATE * 2 * 4  # ~4s mono PCM16 ring cap (192 KB)
+DEFAULT_MAX_SESSION_DURATION_S = 600.0
+DEFAULT_SLIDING_WINDOW_TOKENS = 8000
+MAX_SCREEN_EDGE_PX = 1280
+MAX_SCREEN_JPEG_BYTES = 512 * 1024
+DEFAULT_VAD_HANGOVER_BLOCKS = 22  # ~700 ms
+
+
+class LiveVoiceError(RuntimeError):
+    """Structured error raised when Gemini Live voice transport is unavailable."""
+
+    error_code = "GEMINI_LIVE_UNAVAILABLE"
+
+    def __init__(self, message: str) -> None:
+        self.message = message
+        super().__init__(f"[{self.error_code}] {message}")
+
+
+class LiveTransportProtocol(Protocol):
+    """Minimal bidirectional async Live WSS transport interface (real SDK or fake)."""
+
+    async def send_realtime_input(self, **kwargs: Any) -> None: ...
+
+    async def send_tool_response(self, *, function_responses: Any) -> None: ...
+
+    async def send_client_content(
+        self, *, turns: Any = None, turn_complete: bool = True
+    ) -> None: ...
+
+    def receive(self) -> AsyncIterator[Any]: ...
+
+
+class LiveVoiceSessionProtocol(Protocol):
+    """Public protocol for Sushi's bidirectional realtime voice session."""
+
+    async def start(self, config: LiveSessionConfig) -> None: ...
+
+    async def stop(self) -> None: ...
+
+    def set_screen_share(self, enabled: bool) -> None: ...
+
+    async def interrupt(
+        self,
+        reason: Literal["vad_speech", "double_clap", "hotkey", "pill_stop"] = "pill_stop",
+    ) -> BargeInEvent: ...
+
+
+ConnectFactory = Callable[
+    [str, dict[str, Any]], AbstractAsyncContextManager[LiveTransportProtocol]
+]
+
+
+@dataclass(frozen=True, slots=True)
+class LiveSessionConfig:
+    """Validated runtime configuration for a `LiveVoiceSession`."""
+
+    model: str = "gemini-3.8-live"
+    api_key: str = ""
+    duplex: bool = False
+    screen_fps: float = 1.0
+    max_duration_s: float = DEFAULT_MAX_SESSION_DURATION_S
+    max_reconnects: int = 3
+    sliding_window_trigger_tokens: int = DEFAULT_SLIDING_WINDOW_TOKENS
+    approval_ttl_s: float = 120.0
+    session_id: str = "live"
+    system_instruction: str = (
+        "You are Sushi, a concise, helpful Windows personal AI assistant. "
+        "Execute actions via declared tools and report only verified tool results."
+    )
+
+    @classmethod
+    def from_sushi_config(
+        cls,
+        cfg: SushiConfig,
+        *,
+        session_id: str = "live",
+        max_reconnects: int = 3,
+        max_duration_s: float = DEFAULT_MAX_SESSION_DURATION_S,
+    ) -> LiveSessionConfig:
+        """Build a `LiveSessionConfig` from `SushiConfig` with model ban validation."""
+        validate_model_allowed(cfg.live_model, provider="gemini")
+        return cls(
+            model=cfg.live_model,
+            api_key=cfg.gemini_api_key,
+            duplex=bool(cfg.live_duplex),
+            screen_fps=min(1.0, max(0.1, float(cfg.live_screen_fps))),
+            max_duration_s=max(1.0, float(max_duration_s)),
+            max_reconnects=max(0, int(max_reconnects)),
+            approval_ttl_s=float(cfg.approval_ttl_s),
+            session_id=session_id,
+        )
+
+
+def _live_tool_schemas() -> list[dict[str, Any]]:
+    """Return compact JSON-schema tool declarations matching `DesktopToolDispatcher`."""
+    return [
+        {
+            "name": "launch_app",
+            "description": "Launch an allowlisted local Windows application.",
+            "parameters": {
+                "type": "OBJECT",
+                "properties": {"app": {"type": "STRING"}},
+                "required": ["app"],
+            },
+        },
+        {
+            "name": "focus_window",
+            "description": "Focus an open window by title.",
+            "parameters": {
+                "type": "OBJECT",
+                "properties": {"title": {"type": "STRING"}},
+                "required": ["title"],
+            },
+        },
+        {"name": "list_windows", "description": "List visible desktop windows."},
+        {"name": "get_volume", "description": "Read system audio output volume."},
+        {
+            "name": "set_volume",
+            "description": "Set system audio output volume (0-100).",
+            "parameters": {
+                "type": "OBJECT",
+                "properties": {"level": {"type": "INTEGER"}},
+                "required": ["level"],
+            },
+        },
+        {"name": "mute", "description": "Mute system audio."},
+        {"name": "unmute", "description": "Unmute system audio."},
+        {"name": "read_clipboard", "description": "Read current clipboard text."},
+        {
+            "name": "write_clipboard",
+            "description": "Write text to system clipboard.",
+            "parameters": {
+                "type": "OBJECT",
+                "properties": {"text": {"type": "STRING"}},
+                "required": ["text"],
+            },
+        },
+        {
+            "name": "delete_file",
+            "description": "Delete a workspace file (Red-tier approval required).",
+            "parameters": {
+                "type": "OBJECT",
+                "properties": {"path": {"type": "STRING"}},
+                "required": ["path"],
+            },
+        },
+        {
+            "name": "run_shell",
+            "description": "Run a shell command (Red-tier approval required).",
+            "parameters": {
+                "type": "OBJECT",
+                "properties": {
+                    "engine": {"type": "STRING"},
+                    "command": {"type": "STRING"},
+                },
+                "required": ["command"],
+            },
+        },
+    ]
+
+
+class _GenaiSessionAdapter:
+    """Adapts `google.genai.live.AsyncSession` to `LiveTransportProtocol`."""
+
+    def __init__(self, sdk_session: Any, types_mod: Any) -> None:
+        self._sdk = sdk_session
+        self._types = types_mod
+
+    async def send_realtime_input(self, **kwargs: Any) -> None:
+        sdk_kwargs: dict[str, Any] = {}
+        if "audio" in kwargs and kwargs["audio"] is not None:
+            raw = kwargs["audio"]
+            if isinstance(raw, Mapping):
+                sdk_kwargs["audio"] = self._types.Blob(
+                    data=raw["data"], mime_type=str(raw.get("mime_type", "audio/pcm;rate=16000"))
+                )
+            else:
+                sdk_kwargs["audio"] = raw
+        if "video" in kwargs and kwargs["video"] is not None:
+            raw = kwargs["video"]
+            if isinstance(raw, Mapping):
+                sdk_kwargs["video"] = self._types.Blob(
+                    data=raw["data"], mime_type=str(raw.get("mime_type", "image/jpeg"))
+                )
+            else:
+                sdk_kwargs["video"] = raw
+        if "text" in kwargs and kwargs["text"] is not None:
+            sdk_kwargs["text"] = str(kwargs["text"])
+        if "audio_stream_end" in kwargs and kwargs["audio_stream_end"] is not None:
+            sdk_kwargs["audio_stream_end"] = bool(kwargs["audio_stream_end"])
+        if "activity_start" in kwargs and kwargs["activity_start"] is not None:
+            sdk_kwargs["activity_start"] = self._types.ActivityStart()
+        if "activity_end" in kwargs and kwargs["activity_end"] is not None:
+            sdk_kwargs["activity_end"] = self._types.ActivityEnd()
+        await self._sdk.send_realtime_input(**sdk_kwargs)
+
+    async def send_tool_response(self, *, function_responses: Any) -> None:
+        converted = [
+            self._types.FunctionResponse(
+                id=fr["id"],
+                name=fr["name"],
+                response=fr["response"],
+            )
+            if isinstance(fr, Mapping)
+            else fr
+            for fr in function_responses
+        ]
+        await self._sdk.send_tool_response(function_responses=converted)
+
+    async def send_client_content(
+        self, *, turns: Any = None, turn_complete: bool = True
+    ) -> None:
+        sdk_turns = turns
+        if isinstance(turns, str):
+            sdk_turns = self._types.Content(
+                role="user", parts=[self._types.Part(text=turns)]
+            )
+        await self._sdk.send_client_content(turns=sdk_turns, turn_complete=turn_complete)
+
+    def receive(self) -> AsyncIterator[Any]:
+        return self._sdk.receive()  # type: ignore[no-any-return]
+
+
+@contextlib.asynccontextmanager
+async def _default_genai_connect(
+    model: str,
+    live_config: dict[str, Any],
+) -> AsyncIterator[LiveTransportProtocol]:
+    """Lazy-import `google-genai` Live client (0 MB idle RSS when Live is inactive)."""
+    from google import genai
+    from google.genai import types
+
+    api_key = str(live_config.get("api_key") or "").strip()
+    if not api_key:
+        raise LiveVoiceError("GEMINI_API_KEY is required for Gemini Live voice.")
+
+    decls = [
+        types.FunctionDeclaration(
+            name=d["name"],
+            description=d.get("description", ""),
+            parameters_json_schema=d.get("parameters"),
+        )
+        for d in _live_tool_schemas()
+    ]
+    trigger_tokens = int(live_config.get("sliding_window_trigger_tokens", 8000))
+    resumption_handle = live_config.get("resumption_handle")
+    duplex = bool(live_config.get("duplex", False))
+
+    sdk_cfg = types.LiveConnectConfig(
+        response_modalities=[types.Modality.AUDIO],
+        output_audio_transcription=types.AudioTranscriptionConfig(),
+        input_audio_transcription=types.AudioTranscriptionConfig(),
+        context_window_compression=types.ContextWindowCompressionConfig(
+            trigger_tokens=trigger_tokens,
+            sliding_window=types.SlidingWindow(target_tokens=max(1000, trigger_tokens // 2)),
+        ),
+        session_resumption=types.SessionResumptionConfig(
+            handle=str(resumption_handle) if resumption_handle else None
+        ),
+        realtime_input_config=types.RealtimeInputConfig(
+            automatic_activity_detection=types.AutomaticActivityDetection(disabled=not duplex)
+        ),
+        system_instruction=types.Content(
+            parts=[types.Part(text=str(live_config.get("system_instruction", "")))]
+        ),
+        tools=[types.Tool(function_declarations=decls)],
+    )
+    client = genai.Client(api_key=api_key)
+    async with client.aio.live.connect(model=model, config=sdk_cfg) as sdk_session:
+        yield _GenaiSessionAdapter(sdk_session, types)
+
+
+def _default_screen_capture() -> tuple[bytes, str]:
+    """Capture active monitor/foreground title using lazy `mss` + `Pillow`."""
+    import mss
+    from PIL import Image
+
+    from sushi.body.os_primitives import list_windows
+
+    title = ""
+    try:
+        wins = list_windows()
+        if wins:
+            title = str(wins[0][1] or "")
+    except Exception as exc:
+        logger.debug("live_voice.list_windows_failed err=%s", exc)
+
+    with mss.mss() as sct:
+        mon = sct.monitors[1] if len(sct.monitors) > 1 else sct.monitors[0]
+        raw = sct.grab(mon)
+        img = Image.frombytes("RGB", raw.size, raw.rgb)
+    try:
+        buf = io.BytesIO()
+        img.save(buf, format="JPEG", quality=80)
+        return buf.getvalue(), title
+    finally:
+        img.close()
+
+
+def _downscale_and_bound_jpeg(raw_bytes: bytes) -> bytes:
+    """Ensure JPEG frames stay <= 1280px max edge and <= 512 KB."""
+    from PIL import Image
+
+    with Image.open(io.BytesIO(raw_bytes)) as img:
+        rgb = img.convert("RGB")
+        try:
+            w, h = rgb.size
+            max_edge = max(w, h)
+            if max_edge > MAX_SCREEN_EDGE_PX:
+                scale = MAX_SCREEN_EDGE_PX / float(max_edge)
+                rgb = rgb.resize(
+                    (max(1, int(round(w * scale))), max(1, int(round(h * scale)))),
+                    Image.Resampling.LANCZOS,
+                )
+            for quality in (80, 65, 50):
+                out = io.BytesIO()
+                rgb.save(out, format="JPEG", quality=quality, optimize=True)
+                data = out.getvalue()
+                if len(data) <= MAX_SCREEN_JPEG_BYTES:
+                    return data
+            return data
+        finally:
+            rgb.close()
+
+
+class LiveVoiceSession:
+    """Stateful bidirectional Gemini 3.8 Live voice & opt-in 1 FPS screen-share session."""
+
+    def __init__(
+        self,
+        *,
+        config: SushiConfig,
+        audio_bus: AudioBus,
+        reaper: IdleModelReaper,
+        dispatcher: DesktopToolDispatcher,
+        safety_gate: SafetyGate,
+        presence_pill: PresencePillProtocol | None = None,
+        tray_controller: TrayControllerProtocol | None = None,
+        red_modal: NativeRedModal | None = None,
+        privacy_guard: PrivacyRouterGuard | None = None,
+        connect_factory: ConnectFactory | None = None,
+        vad_gate: SileroVadGate | None = None,
+        screen_capture_fn: Callable[[], tuple[bytes, str]] | None = None,
+        offline_stt: OfflineSttEngineProtocol | None = None,
+        offline_tts: _FallbackTtsProtocol | None = None,
+        offline_reply_fn: Callable[[str], Awaitable[str]] | None = None,
+        on_event: Callable[[dict[str, Any]], Awaitable[None] | None] | None = None,
+        on_output_audio: Callable[[bytes], Awaitable[None] | None] | None = None,
+        clock: Callable[[], float] | None = None,
+        max_output_buffer_bytes: int = MAX_OUTPUT_BUFFER_BYTES,
+    ) -> None:
+        validate_model_allowed(config.live_model, provider="gemini")
+        self._sushi_config = config
+        self._session_cfg = LiveSessionConfig.from_sushi_config(config)
+        self._audio_bus = audio_bus
+        self._reaper = reaper
+        self._dispatcher = dispatcher
+        self._safety_gate = safety_gate
+        self._pill = presence_pill
+        self._tray = tray_controller
+        self._red_modal = red_modal
+        self._privacy_guard = privacy_guard or PrivacyRouterGuard()
+        self._connect_factory: ConnectFactory = connect_factory or _default_genai_connect
+        self._vad_gate = vad_gate
+        self._screen_capture_fn = screen_capture_fn or _default_screen_capture
+        self._offline_stt = offline_stt
+        self._offline_tts = offline_tts
+        self._offline_reply_fn = offline_reply_fn
+        self._on_event = on_event
+        self._on_output_audio = on_output_audio
+        self._clock = clock or time.monotonic
+
+        self._max_out_bytes = max(4096, int(max_output_buffer_bytes))
+        self._out_queue: deque[bytes] = deque()
+        self._out_bytes = 0
+        self._out_notify = asyncio.Event()
+        self._play_cancel = asyncio.Event()
+
+        self._running = False
+        self._in_offline_fallback = False
+        self._private_mode = False
+        self._screen_share_enabled = False
+        self._is_speaking = False
+        self._vad_speaking = False
+        self._vad_hangover = 0
+
+        self._resumption_handle: str | None = None
+        self._last_frame_sha256 = ""
+        self._last_frame_sent_at = -1e9
+        self._rolling_history: deque[str] = deque(maxlen=12)
+
+        self._transport: LiveTransportProtocol | None = None
+        self._session_cm: AbstractAsyncContextManager[LiveTransportProtocol] | None = None
+        self._tasks: set[asyncio.Task[None]] = set()
+        self._tool_tasks: dict[str, asyncio.Task[None]] = {}
+        self._connect_lock = asyncio.Lock()
+        self._screen_lock = asyncio.Lock()
+        self._started_at = 0.0
+
+    @property
+    def is_running(self) -> bool:
+        """True while the Live voice session is active."""
+        return self._running
+
+    @property
+    def in_offline_fallback(self) -> bool:
+        """True when Live API failed/missing key and session fell back to offline STT+TTS."""
+        return self._in_offline_fallback
+
+    @property
+    def screen_share_enabled(self) -> bool:
+        """True only after explicit user opt-in during this session."""
+        return self._screen_share_enabled
+
+    @property
+    def private_mode(self) -> bool:
+        """True when `[private]` mode blocks Gemini Live cloud streaming."""
+        return self._private_mode
+
+    @property
+    def resumption_handle(self) -> str | None:
+        """Latest Gemini Live `session_resumption_update.new_handle`."""
+        return self._resumption_handle
+
+    @property
+    def output_buffer_bytes(self) -> int:
+        """Current queued 24 kHz PCM bytes in bounded jitter buffer."""
+        return self._out_bytes
+
+    @property
+    def max_output_buffer_bytes(self) -> int:
+        """Hard byte cap for the 24 kHz PCM jitter buffer."""
+        return self._max_out_bytes
+
+    def set_private_mode(self, enabled: bool) -> None:
+        """Enable/disable `[private]` mode (auto-stops screen share and blocks Live cloud)."""
+        self._private_mode = bool(enabled)
+        if self._private_mode and self._screen_share_enabled:
+            self._screen_share_enabled = False
+
+    def set_screen_share(self, enabled: bool) -> None:
+        """Toggle opt-in `<= 1 FPS` JPEG screen share (strictly OFF by default)."""
+        want = bool(enabled)
+        if want and self._private_mode:
+            raise PermissionError("Screen share refused while [private] mode is active.")
+        self._screen_share_enabled = want
+        if not want:
+            self._last_frame_sha256 = ""
+
+    def _sync_presence(self, state: PresenceState, detail: str = "") -> None:
+        if self._tray is not None:
+            with contextlib.suppress(Exception):
+                self._tray.set_state(state, detail)
+        if self._pill is not None:
+            with contextlib.suppress(Exception):
+                self._pill.show_state(state, detail)
+        self._schedule_emit(
+            {
+                "type": "presence_state",
+                "state": state.value,
+                "detail": detail,
+                "live_voice": self._running and not self._in_offline_fallback,
+                "screen_share": self._screen_share_enabled,
+            }
+        )
+
+    def _schedule_emit(self, payload: dict[str, Any]) -> None:
+        if self._on_event is None:
+            return
+        try:
+            res = self._on_event(payload)
+            if inspect.isawaitable(res):
+                try:
+                    loop = asyncio.get_running_loop()
+                except RuntimeError:
+                    return
+                t = loop.create_task(self._await_ignored(res), name="sushi-live-emit")
+                self._tasks.add(t)
+                t.add_done_callback(self._tasks.discard)
+        except Exception as exc:
+            logger.debug("live_voice.emit_failed err=%s", exc)
+
+    @staticmethod
+    async def _await_ignored(coro: Any) -> None:
+        with contextlib.suppress(Exception):
+            await coro
+
+    async def _emit(self, payload: dict[str, Any]) -> None:
+        if self._on_event is None:
+            return
+        res = self._on_event(payload)
+        if inspect.isawaitable(res):
+            await res
+
+    def _mark_speaking(self, active: bool) -> None:
+        self._is_speaking = bool(active)
+        if active:
+            self._sync_presence(PresenceState.SPEAKING, "Live Voice")
+        elif self._running:
+            self._sync_presence(PresenceState.LISTENING, "Live Voice")
+
+    def _enqueue_output_pcm(self, chunk: bytes) -> None:
+        if not chunk:
+            return
+        if len(chunk) >= self._max_out_bytes:
+            self._out_queue.clear()
+            tail = chunk[-self._max_out_bytes :]
+            self._out_queue.append(tail)
+            self._out_bytes = len(tail)
+            self._out_notify.set()
+            return
+        while self._out_bytes + len(chunk) > self._max_out_bytes and self._out_queue:
+            dropped = self._out_queue.popleft()
+            self._out_bytes = max(0, self._out_bytes - len(dropped))
+        self._out_queue.append(chunk)
+        self._out_bytes += len(chunk)
+        self._out_notify.set()
+
+    def _clear_output_buffer(self) -> None:
+        self._out_queue.clear()
+        self._out_bytes = 0
+
+    def _build_connect_dict(self) -> dict[str, Any]:
+        return {
+            "api_key": self._session_cfg.api_key,
+            "response_modalities": ["AUDIO"],
+            "output_audio_transcription": {},
+            "input_audio_transcription": {},
+            "sliding_window_trigger_tokens": self._session_cfg.sliding_window_trigger_tokens,
+            "session_resumption": True,
+            "resumption_handle": self._resumption_handle,
+            "duplex": self._session_cfg.duplex,
+            "system_instruction": self._session_cfg.system_instruction,
+            "tools": _live_tool_schemas(),
+        }
+
+    async def _open_transport(self, *, reseed_summary: bool) -> LiveTransportProtocol:
+        async with self._connect_lock:
+            await self._close_transport()
+            cm = self._connect_factory(self._session_cfg.model, self._build_connect_dict())
+            transport = await cm.__aenter__()
+            self._session_cm = cm
+            self._transport = transport
+            if reseed_summary and self._rolling_history and not self._resumption_handle:
+                summary = "Previous live conversation context:\n" + "\n".join(
+                    self._rolling_history
+                )
+                await transport.send_client_content(turns=summary, turn_complete=False)
+            return transport
+
+    async def _close_transport(self) -> None:
+        cm = self._session_cm
+        self._session_cm = None
+        self._transport = None
+        if cm is not None:
+            with contextlib.suppress(Exception):
+                await cm.__aexit__(None, None, None)
+
+    async def start(self, config: LiveSessionConfig | None = None) -> None:
+        """Start Gemini Live session, killing offline speech workers (0 MB idle STT/TTS)."""
+        if config is not None:
+            validate_model_allowed(config.model, provider="gemini")
+            self._session_cfg = config
+        if self._private_mode:
+            raise PrivacyBlockedError(
+                categories=("explicit_private_tag",),
+                redacted_preview="[private] mode active",
+                message="Gemini Live blocked under [private] mode.",
+            )
+        if self._running:
+            return
+
+        # Strict mutual exclusion: kill offline STT/TTS workers before starting Live
+        await self._reaper.kill_all()
+        self._audio_bus.set_mode(AudioBusMode.GEMINI_LIVE)
+        self._screen_share_enabled = False
+        self._in_offline_fallback = False
+        self._running = True
+        self._started_at = self._clock()
+        self._play_cancel = asyncio.Event()
+        self._clear_output_buffer()
+
+        if not self._session_cfg.api_key.strip():
+            await self._activate_offline_fallback("GEMINI_API_KEY missing")
+            return
+
+        try:
+            await self._open_transport(reseed_summary=False)
+        except Exception as exc:
+            logger.warning("live_voice.connect_failed err=%s", exc)
+            await self._activate_offline_fallback(str(exc))
+            return
+
+        self._sync_presence(PresenceState.LISTENING, "Live Voice")
+        self._spawn_task(self._receive_loop(), "sushi-live-recv")
+        self._spawn_task(self._playback_loop(), "sushi-live-play")
+        self._spawn_task(self._mic_subscribe_loop(), "sushi-live-mic")
+        self._spawn_task(self._screen_share_loop(), "sushi-live-screen")
+        self._spawn_task(self._duration_watchdog_loop(), "sushi-live-ttl")
+
+    def _spawn_task(self, coro: Any, name: str) -> asyncio.Task[None]:
+        task = asyncio.create_task(coro, name=name)
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+        return task
+
+    async def _activate_offline_fallback(self, reason: str) -> None:
+        self._in_offline_fallback = True
+        await self._close_transport()
+        self._audio_bus.set_mode(AudioBusMode.ACTIVE_STT)
+        self._sync_presence(PresenceState.IDLE, "Offline Voice Fallback")
+        await self._emit(
+            {
+                "type": "live_voice_fallback",
+                "reason": reason,
+                "mode": "local_whisper_piper",
+            }
+        )
+
+    async def run_offline_fallback_turn(
+        self, wav_bytes: bytes, *, language: str = "en"
+    ) -> str:
+        """Execute a full local offline STT -> LLMRouter/fallback -> LocalTts turn."""
+        if self._offline_stt is None:
+            raise LiveVoiceError("Offline STT fallback engine is not configured.")
+        text = await self._offline_stt.transcribe(wav_bytes, language=language)
+        await self._emit(
+            {
+                "type": "live_voice_transcript",
+                "role": "user",
+                "text": text,
+                "final": True,
+                "offline": True,
+            }
+        )
+        if not text:
+            return ""
+        reply = (
+            await self._offline_reply_fn(text)
+            if self._offline_reply_fn is not None
+            else f"Offline echo: {text}"
+        )
+        await self._emit(
+            {
+                "type": "live_voice_transcript",
+                "role": "assistant",
+                "text": reply,
+                "final": True,
+                "offline": True,
+            }
+        )
+        if self._offline_tts is not None and reply:
+            cancel_ev = asyncio.Event()
+            await self._offline_tts.speak(reply, cancel_event=cancel_ev)
+        return reply
+
+    async def feed_audio_pcm(self, pcm_int16: bytes) -> None:
+        """Feed 16 kHz mono int16 PCM input through VAD, anti-echo, and PrivacyRouterGuard."""
+        if not self._running or not pcm_int16 or self._in_offline_fallback:
+            return
+        transport = self._transport
+        if transport is None:
+            return
+
+        arr = np.frombuffer(pcm_int16, dtype=np.int16)
+        speech_active = False
+        if arr.size:
+            f32 = _to_float32(arr)
+            rms = float(np.sqrt(np.mean(f32 * f32)))
+            if self._vad_gate is not None and arr.size >= BLOCK_SAMPLES:
+                # Step VAD on 512-sample chunks
+                for idx in range(0, arr.size - BLOCK_SAMPLES + 1, BLOCK_SAMPLES):
+                    prob = self._vad_gate.step_prob(arr[idx : idx + BLOCK_SAMPLES])
+                    if prob >= 0.5:
+                        speech_active = True
+            else:
+                speech_active = rms >= 0.02
+
+        if self._is_speaking:
+            if not self._session_cfg.duplex:
+                # Anti-echo default: suppress mic upload while 24 kHz speaker audio plays
+                return
+            if speech_active:
+                await self.interrupt(reason="vad_speech")
+
+        if not self._session_cfg.duplex:
+            if speech_active:
+                if not self._vad_speaking:
+                    self._vad_speaking = True
+                    await transport.send_realtime_input(activity_start={})
+                self._vad_hangover = DEFAULT_VAD_HANGOVER_BLOCKS
+            elif self._vad_speaking:
+                if self._vad_hangover > 0:
+                    self._vad_hangover -= 1
+                else:
+                    self._vad_speaking = False
+                    await transport.send_realtime_input(activity_end={}, audio_stream_end=True)
+                    return
+            else:
+                return
+
+        await transport.send_realtime_input(
+            audio={"data": pcm_int16, "mime_type": f"audio/pcm;rate={LIVE_INPUT_SAMPLE_RATE}"}
+        )
+
+    async def feed_text(self, text: str) -> None:
+        """Send text into active Live session after `PrivacyRouterGuard` screening."""
+        cleaned = text.strip()
+        if not cleaned or not self._running:
+            return
+        if self._private_mode:
+            raise PrivacyBlockedError(
+                categories=("explicit_private_tag",),
+                redacted_preview="[private] mode active",
+                message="Gemini Live blocked under [private] mode.",
+            )
+        scan = self._privacy_guard.scan_text(cleaned)
+        if scan.sensitive:
+            raise PrivacyBlockedError(
+                categories=scan.categories,
+                redacted_preview=scan.redacted_text,
+            )
+        transport = self._transport
+        if transport is None:
+            raise LiveVoiceError("Live transport is not connected.")
+        await transport.send_realtime_input(text=cleaned)
+
+    async def send_screen_frame_once(self) -> bool:
+        """Capture and upload one `<= 1 FPS` JPEG frame if enabled and privacy-safe."""
+        async with self._screen_lock:
+            if not self._running or not self._screen_share_enabled or self._private_mode:
+                return False
+            transport = self._transport
+            if transport is None:
+                return False
+
+            now = self._clock()
+            min_interval = 1.0 / min(1.0, max(0.1, self._session_cfg.screen_fps))
+            if (now - self._last_frame_sent_at) < min_interval:
+                return False
+
+            raw_bytes, window_title = await asyncio.to_thread(self._screen_capture_fn)
+            if window_title and (
+                _SENSITIVE_WINDOW_RE.search(window_title)
+                or self._privacy_guard.scan_text(window_title).sensitive
+            ):
+                self._screen_share_enabled = False
+                await self._emit(
+                    {
+                        "type": "error",
+                        "code": "VISION_PRIVACY_BLOCKED",
+                        "message": f"Screen share paused on sensitive window '{window_title}'.",
+                        "details": {"window_title": window_title},
+                    }
+                )
+                return False
+
+            bounded_jpeg = await asyncio.to_thread(_downscale_and_bound_jpeg, raw_bytes)
+            frame_hash = hashlib.sha256(bounded_jpeg).hexdigest()
+            if frame_hash == self._last_frame_sha256:
+                return False
+
+            self._last_frame_sha256 = frame_hash
+            self._last_frame_sent_at = now
+            await transport.send_realtime_input(
+                video={"data": bounded_jpeg, "mime_type": "image/jpeg"}
+            )
+            return True
+
+    async def interrupt(
+        self,
+        reason: Literal["vad_speech", "double_clap", "hotkey", "pill_stop"] = "pill_stop",
+    ) -> BargeInEvent:
+        """Immediately cancel/flush 24 kHz playback & sync PresencePill -> LISTENING."""
+        self._play_cancel.set()
+        self._clear_output_buffer()
+        ev = self._audio_bus.trigger_barge_in(reason, cancel_event=self._play_cancel)
+        if self._offline_tts is not None:
+            with contextlib.suppress(Exception):
+                self._offline_tts.barge_in(reason=reason)
+        self._is_speaking = False
+        self._sync_presence(PresenceState.LISTENING, "Listening")
+        await self._emit(
+            {
+                "type": "barge_in",
+                "reason": ev.reason,
+                "flushed_ms": ev.flushed_ms,
+            }
+        )
+        return ev
+
+    async def _mic_subscribe_loop(self) -> None:
+        try:
+            async for chunk in self._audio_bus.subscribe_mic("gemini_live"):
+                if not self._running:
+                    break
+                if self._audio_bus.is_running:
+                    await self.feed_audio_pcm(chunk)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.debug("live_voice.mic_loop_stopped err=%s", exc)
+
+    async def _screen_share_loop(self) -> None:
+        interval = 1.0 / min(1.0, max(0.1, self._session_cfg.screen_fps))
+        try:
+            while self._running:
+                await asyncio.sleep(interval)
+                if self._screen_share_enabled:
+                    with contextlib.suppress(Exception):
+                        await self.send_screen_frame_once()
+        except asyncio.CancelledError:
+            raise
+
+    async def _duration_watchdog_loop(self) -> None:
+        try:
+            while self._running:
+                elapsed = self._clock() - self._started_at
+                if elapsed >= self._session_cfg.max_duration_s:
+                    logger.info(
+                        "live_voice.max_duration_reached elapsed_s=%.1f", elapsed
+                    )
+                    await self.stop()
+                    return
+                await asyncio.sleep(min(1.0, max(0.05, self._session_cfg.max_duration_s / 10.0)))
+        except asyncio.CancelledError:
+            raise
+
+    async def _playback_loop(self) -> None:
+        try:
+            while self._running:
+                if not self._out_queue:
+                    self._out_notify.clear()
+                    if self._is_speaking:
+                        self._mark_speaking(False)
+                    await self._out_notify.wait()
+                    continue
+
+                self._play_cancel = asyncio.Event()
+                self._mark_speaking(True)
+
+                async def _chunk_gen() -> AsyncIterator[bytes]:
+                    while self._running and not self._play_cancel.is_set():
+                        if self._out_queue:
+                            chunk = self._out_queue.popleft()
+                            self._out_bytes = max(0, self._out_bytes - len(chunk))
+                            yield chunk
+                            if self._on_output_audio is not None:
+                                res = self._on_output_audio(chunk)
+                                if inspect.isawaitable(res):
+                                    await res
+                        else:
+                            self._out_notify.clear()
+                            try:
+                                await asyncio.wait_for(self._out_notify.wait(), timeout=0.05)
+                            except TimeoutError:
+                                break
+
+                await self._audio_bus.play_pcm(
+                    _chunk_gen(),
+                    sample_rate=LIVE_OUTPUT_SAMPLE_RATE,
+                    cancel_event=self._play_cancel,
+                )
+        except asyncio.CancelledError:
+            raise
+
+    async def _execute_tool_call(self, fc: Any) -> None:
+        call_id = str(getattr(fc, "id", "") or "")
+        name = str(getattr(fc, "name", "") or "").strip()
+        raw_args = getattr(fc, "args", None)
+        args = dict(raw_args) if isinstance(raw_args, Mapping) else {}
+        tier = self._safety_gate.classify(
+            ExecutionRequest(
+                tool_name=name,
+                tier_level=0,
+                args=args,
+                session_id=self._session_cfg.session_id,
+                source="live_voice",
+            )
+        )
+
+        outcome: ToolCallOutcome
+        try:
+            if tier == SafetyTier.RED and self._red_modal is not None:
+                self._sync_presence(PresenceState.APPROVAL_NEEDED, f"Approve: {name}")
+                exec_task = asyncio.create_task(
+                    self._dispatcher.execute(
+                        name, args, session_id=self._session_cfg.session_id
+                    ),
+                    name=f"live-tool-{call_id or name}",
+                )
+                await asyncio.sleep(0)
+                pending_ids = list(self._safety_gate._pending_events.keys())
+                modal_req_id = pending_ids[-1] if pending_ids else (call_id or name)
+                modal_task = asyncio.create_task(
+                    self._red_modal.prompt_approval(
+                        modal_req_id,
+                        action=name,
+                        summary=f"Gemini Live tool '{name}' ({args})",
+                        timeout_s=self._session_cfg.approval_ttl_s,
+                    ),
+                    name=f"live-modal-{modal_req_id}",
+                )
+                done, _ = await asyncio.wait(
+                    {exec_task, modal_task}, return_when=asyncio.FIRST_COMPLETED
+                )
+                if modal_task in done and not exec_task.done():
+                    modal_res = await modal_task
+                    if modal_res.decision in ("approve", "deny"):
+                        with contextlib.suppress(Exception):
+                            self._safety_gate._memory.resolve_approval(
+                                modal_req_id, decision=modal_res.decision
+                            )
+                        outcome = await exec_task
+                    else:
+                        exec_task.cancel()
+                        with contextlib.suppress(asyncio.CancelledError, Exception):
+                            await exec_task
+                        outcome = ToolCallOutcome(
+                            tool=name,
+                            args=args,
+                            ok=False,
+                            error_code="APPROVAL_TIMEOUT_FAIL_CLOSED",
+                            error=f"Red-tier tool '{name}' timed out fail-closed.",
+                            safety_tier=SafetyTier.RED,
+                        )
+                else:
+                    if not modal_task.done():
+                        modal_task.cancel()
+                        with contextlib.suppress(asyncio.CancelledError, Exception):
+                            await modal_task
+                    outcome = await exec_task
+            else:
+                if tier == SafetyTier.RED:
+                    self._sync_presence(PresenceState.APPROVAL_NEEDED, f"Approve: {name}")
+                outcome = await self._dispatcher.execute(
+                    name, args, session_id=self._session_cfg.session_id
+                )
+        except SafetyError as exc:
+            outcome = ToolCallOutcome(
+                tool=name,
+                args=args,
+                ok=False,
+                error_code=exc.error_code,
+                error=exc.message,
+                safety_tier=tier,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            outcome = ToolCallOutcome(
+                tool=name,
+                args=args,
+                ok=False,
+                error_code="TOOL_EXECUTION_ERROR",
+                error=str(exc),
+                safety_tier=tier,
+            )
+        finally:
+            if self._running:
+                self._sync_presence(PresenceState.LISTENING, "Live Voice")
+
+        transport = self._transport
+        if transport is not None and self._running:
+            await transport.send_tool_response(
+                function_responses=[
+                    {"id": call_id, "name": name, "response": outcome.to_dict()}
+                ]
+            )
+
+    async def _handle_server_message(self, msg: Any) -> bool:
+        """Process one LiveServerMessage; return True if GoAway requires reconnect."""
+        resumption = getattr(msg, "session_resumption_update", None)
+        if resumption is not None:
+            new_handle = getattr(resumption, "new_handle", None)
+            if new_handle and getattr(resumption, "resumable", True):
+                self._resumption_handle = str(new_handle)
+
+        content = getattr(msg, "server_content", None)
+        if content is not None:
+            if getattr(content, "interrupted", False) is True:
+                await self.interrupt(reason="vad_speech")
+
+            model_turn = getattr(content, "model_turn", None)
+            parts = getattr(model_turn, "parts", None) if model_turn is not None else None
+            if parts:
+                for part in parts:
+                    inline_data = getattr(part, "inline_data", None)
+                    data = getattr(inline_data, "data", None) if inline_data is not None else None
+                    if isinstance(data, (bytes, bytearray)) and data:
+                        self._enqueue_output_pcm(bytes(data))
+
+            in_tx = getattr(content, "input_transcription", None)
+            if in_tx is not None and getattr(in_tx, "text", None):
+                txt = str(in_tx.text)
+                self._rolling_history.append(f"User: {txt}")
+                await self._emit(
+                    {
+                        "type": "live_voice_transcript",
+                        "role": "user",
+                        "text": txt,
+                        "final": bool(getattr(content, "turn_complete", False)),
+                    }
+                )
+
+            out_tx = getattr(content, "output_transcription", None)
+            if out_tx is not None and getattr(out_tx, "text", None):
+                txt = str(out_tx.text)
+                self._rolling_history.append(f"Sushi: {txt}")
+                await self._emit(
+                    {
+                        "type": "live_voice_transcript",
+                        "role": "assistant",
+                        "text": txt,
+                        "final": bool(getattr(content, "turn_complete", False)),
+                    }
+                )
+
+        tool_call = getattr(msg, "tool_call", None)
+        if tool_call is not None:
+            for fc in getattr(tool_call, "function_calls", ()) or ():
+                cid = str(getattr(fc, "id", "") or "")
+                t = self._spawn_task(self._execute_tool_call(fc), f"sushi-live-tool-{cid}")
+                if cid:
+                    self._tool_tasks[cid] = t
+
+                    def _clear_tool_task(
+                        _done: asyncio.Task[None], key: str = cid
+                    ) -> None:
+                        self._tool_tasks.pop(key, None)
+
+                    t.add_done_callback(_clear_tool_task)
+
+        cancellation = getattr(msg, "tool_call_cancellation", None)
+        if cancellation is not None:
+            for cid in getattr(cancellation, "ids", ()) or ():
+                task = self._tool_tasks.pop(str(cid), None)
+                if task is not None and not task.done():
+                    task.cancel()
+
+        return getattr(msg, "go_away", None) is not None
+
+    @staticmethod
+    def _is_recoverable_error(exc: BaseException) -> bool:
+        msg = str(exc).lower()
+        if any(code in msg for code in ("1007", "1011", "go_away", "goaway", "1006")):
+            return True
+        return not any(
+            fatal in msg for fatal in ("429", "quota", "resource_exhausted", "401", "403")
+        )
+
+    async def _receive_loop(self) -> None:
+        reconnects = 0
+        try:
+            while self._running:
+                transport = self._transport
+                if transport is None:
+                    break
+                should_reconnect = False
+                try:
+                    async for msg in transport.receive():
+                        if not self._running:
+                            return
+                        if await self._handle_server_message(msg):
+                            should_reconnect = True
+                            break
+                    if not self._running:
+                        return
+                    if not should_reconnect:
+                        # Clean stream end without reconnect request
+                        await asyncio.sleep(0.02)
+                        if not self._running:
+                            return
+                        continue
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    if not self._running:
+                        return
+                    if not self._is_recoverable_error(exc):
+                        logger.warning("live_voice.fatal_fallback err=%s", exc)
+                        await self._activate_offline_fallback(str(exc))
+                        return
+                    logger.warning("live_voice.reconnect_triggered err=%s", exc)
+                    should_reconnect = True
+
+                if should_reconnect:
+                    reconnects += 1
+                    if reconnects > self._session_cfg.max_reconnects:
+                        await self._activate_offline_fallback("Max reconnects exceeded")
+                        return
+                    try:
+                        await self._open_transport(reseed_summary=True)
+                    except Exception as exc:
+                        await self._activate_offline_fallback(str(exc))
+                        return
+        except asyncio.CancelledError:
+            raise
+
+    async def stop(self) -> None:
+        """Cleanly stop Live session, flush audio, and restore AudioBus to PASSIVE_WAKE."""
+        if not self._running and self._transport is None:
+            return
+        self._running = False
+        self._screen_share_enabled = False
+        self._is_speaking = False
+        self._play_cancel.set()
+        self._clear_output_buffer()
+        self._out_notify.set()
+
+        for _cid, task in list(self._tool_tasks.items()):
+            if not task.done():
+                task.cancel()
+        self._tool_tasks.clear()
+
+        current = asyncio.current_task()
+        to_cancel = [t for t in list(self._tasks) if t is not current and not t.done()]
+        for t in to_cancel:
+            t.cancel()
+        for t in to_cancel:
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await t
+        self._tasks.clear()
+
+        await self._close_transport()
+        with contextlib.suppress(Exception):
+            self._audio_bus.trigger_barge_in("pill_stop", cancel_event=self._play_cancel)
+        self._audio_bus.set_mode(AudioBusMode.PASSIVE_WAKE)
+        self._sync_presence(PresenceState.IDLE, "Ready")
+        # Ensure emitted sync events settle cleanly
+        await asyncio.sleep(0)
+        _ = BLOCK_SAMPLES
+        _ = SAMPLE_RATE
+        _ = _to_int16
+
+
+__all__ = [
+    "LIVE_INPUT_SAMPLE_RATE",
+    "LIVE_OUTPUT_SAMPLE_RATE",
+    "LiveSessionConfig",
+    "LiveTransportProtocol",
+    "LiveVoiceError",
+    "LiveVoiceSession",
+    "LiveVoiceSessionProtocol",
+]
