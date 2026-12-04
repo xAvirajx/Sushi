@@ -148,7 +148,7 @@ class _Win32LayeredOverlayBackend:
         g32.CreateSolidBrush.restype = wintypes.HBRUSH
         g32.DeleteObject.argtypes = [wintypes.HGDIOBJ]
         g32.DeleteObject.restype = wintypes.BOOL
-        u32.RegisterClassExW.argtypes = [ctypes.POINTER(_WNDCLASSEXW)]
+        u32.RegisterClassExW.argtypes = [ctypes.c_void_p]
         u32.RegisterClassExW.restype = wintypes.ATOM
         u32.UnregisterClassW.argtypes = [wintypes.LPCWSTR, wintypes.HMODULE]
         u32.UnregisterClassW.restype = wintypes.BOOL

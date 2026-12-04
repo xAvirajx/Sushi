@@ -151,8 +151,8 @@ class _MiniaudioOutputBackend:
 
             gen = _generator()
             next(gen)
-            dev.start(gen)
             self._device = dev
+        dev.start(gen)
 
     def write(self, pcm_int16: bytes) -> None:
         if not pcm_int16:

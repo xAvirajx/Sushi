@@ -278,7 +278,7 @@ class _Win32PillBackend:
         k32.GetModuleHandleW.restype = wintypes.HMODULE
         k32.GetCurrentThreadId.argtypes = []
         k32.GetCurrentThreadId.restype = wintypes.DWORD
-        u32.RegisterClassExW.argtypes = [ctypes.POINTER(_WNDCLASSEXW)]
+        u32.RegisterClassExW.argtypes = [ctypes.c_void_p]
         u32.RegisterClassExW.restype = wintypes.ATOM
         u32.UnregisterClassW.argtypes = [wintypes.LPCWSTR, wintypes.HMODULE]
         u32.UnregisterClassW.restype = wintypes.BOOL

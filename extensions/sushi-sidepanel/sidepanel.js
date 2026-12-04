@@ -1,0 +1,569 @@
+/* Sushi Side-Panel Client — safe textContent DOM rendering, chrome.storage.local secret, Anti-ThisBash Red isolation */
+(() => {
+  "use strict";
+
+  const STORAGE_KEYS = ["sushiBackendUrl", "sushiAppSecret"];
+  let backendUrl = "http://127.0.0.1:8090";
+  let appSecret = "";
+  let ws = null;
+  let liveVoiceActive = false;
+  let activeTier = "green";
+  let activeTabState = { tabId: 0, origin: "", url: "" };
+  let activeAmber = null; // { actionId, timerId, origin, url }
+  const assistantBubbles = new Map();
+
+  const pairView = document.getElementById("pair-view");
+  const panelMain = document.getElementById("panel-main");
+  const pairForm = document.getElementById("pair-form");
+  const backendUrlInput = document.getElementById("backend-url");
+  const pairCodeInput = document.getElementById("pair-code");
+  const pairError = document.getElementById("pair-error");
+  const statusDot = document.getElementById("status-dot");
+  const connBadge = document.getElementById("conn-badge");
+  const lockBtn = document.getElementById("lock-btn");
+  const liveBtn = document.getElementById("live-btn");
+  const attachTabBtn = document.getElementById("attach-tab-btn");
+  const tabContextStatus = document.getElementById("tab-context-status");
+  const amberTray = document.getElementById("amber-countdown-tray");
+  const approvalsTray = document.getElementById("approvals-tray");
+  const chatFeed = document.getElementById("chat-feed");
+  const chatForm = document.getElementById("chat-form");
+  const chatInput = document.getElementById("chat-input");
+  const amberActions = document.getElementById("amber-actions");
+  const amberScrollBtn = document.getElementById("amber-scroll-btn");
+  const bargeInBtn = document.getElementById("barge-in-btn");
+  const tierButtons = Array.from(document.querySelectorAll(".sp-tier-pill"));
+
+  function setStatus(stateClass, badgeText) {
+    statusDot.className = "sp-dot " + stateClass;
+    connBadge.textContent = badgeText;
+  }
+
+  function showPairError(msg) {
+    pairError.textContent = msg;
+    pairError.classList.remove("hidden");
+  }
+
+  function clearPairError() {
+    pairError.textContent = "";
+    pairError.classList.add("hidden");
+  }
+
+  function isValidLoopbackOrTailscale(rawUrl) {
+    try {
+      const parsed = new URL(rawUrl);
+      if (
+        (parsed.protocol === "http:" || parsed.protocol === "https:") &&
+        (parsed.hostname === "127.0.0.1" || parsed.hostname === "localhost")
+      ) {
+        return true;
+      }
+      return parsed.protocol === "https:" && parsed.hostname.endsWith(".ts.net");
+    } catch {
+      return false;
+    }
+  }
+
+  function toWsUrl(httpUrl, path) {
+    const parsed = new URL(httpUrl);
+    parsed.protocol = parsed.protocol === "https:" ? "wss:" : "ws:";
+    parsed.pathname = path;
+    parsed.search = "";
+    return parsed.toString();
+  }
+
+  function appendMessage(role, text, idKey) {
+    if (idKey && assistantBubbles.has(idKey)) {
+      const existing = assistantBubbles.get(idKey);
+      existing.textContent = text;
+      chatFeed.scrollTop = chatFeed.scrollHeight;
+      return existing;
+    }
+    const card = document.createElement("div");
+    card.className = "sp-msg " + role;
+    const label = document.createElement("div");
+    label.className = "sp-msg-role";
+    label.textContent = role === "user" ? "You" : "Sushi";
+    const body = document.createElement("div");
+    body.textContent = text;
+    card.appendChild(label);
+    card.appendChild(body);
+    chatFeed.appendChild(card);
+    if (idKey) {
+      assistantBubbles.set(idKey, body);
+    }
+    chatFeed.scrollTop = chatFeed.scrollHeight;
+    return body;
+  }
+
+  function clearTray(trayEl) {
+    while (trayEl.firstChild) {
+      trayEl.removeChild(trayEl.firstChild);
+    }
+  }
+
+  function renderReadOnlyRedCard(ev) {
+    const cardId = "red-" + String(ev.request_id || "");
+    if (document.getElementById(cardId)) {
+      return;
+    }
+    const card = document.createElement("div");
+    card.id = cardId;
+    card.className = "sp-card red";
+
+    const title = document.createElement("div");
+    title.className = "sp-card-title";
+    title.textContent = "RED Approval Required: " + String(ev.action || "Action");
+
+    const meta = document.createElement("div");
+    meta.className = "sp-card-meta";
+    meta.textContent =
+      String(ev.summary || "") + " — Awaiting Native Windows Approval (Read-Only in browser).";
+
+    const actions = document.createElement("div");
+    actions.className = "sp-card-actions";
+
+    const denyBtn = document.createElement("button");
+    denyBtn.type = "button";
+    denyBtn.className = "sp-btn-danger";
+    denyBtn.textContent = "Deny";
+    denyBtn.addEventListener("click", (clickEv) => {
+      if (!clickEv.isTrusted || !ws || ws.readyState !== WebSocket.OPEN) {
+        return;
+      }
+      ws.send(
+        JSON.stringify({
+          type: "approval_response",
+          request_id: ev.request_id,
+          decision: "deny",
+        })
+      );
+      denyBtn.disabled = true;
+    });
+
+    actions.appendChild(denyBtn);
+    card.appendChild(title);
+    card.appendChild(meta);
+    card.appendChild(actions);
+    approvalsTray.appendChild(card);
+  }
+
+  function renderEscalationCard(ev) {
+    const cardId = "esc-" + String(ev.ticket_id || "");
+    if (document.getElementById(cardId)) {
+      return;
+    }
+    const card = document.createElement("div");
+    card.id = cardId;
+    card.className = "sp-card amber";
+
+    const title = document.createElement("div");
+    title.className = "sp-card-title";
+    title.textContent = "Verification Escalated (" + String(ev.reason || "Check failed") + ")";
+
+    const meta = document.createElement("div");
+    meta.className = "sp-card-meta";
+    const criteria = Array.isArray(ev.unmet_criteria) ? ev.unmet_criteria.join("; ") : "";
+    meta.textContent = criteria || "Choose how Sushi should proceed.";
+
+    const hintInput = document.createElement("input");
+    hintInput.type = "text";
+    hintInput.placeholder = "Optional retry hint...";
+    hintInput.setAttribute("aria-label", "Retry hint");
+
+    const actions = document.createElement("div");
+    actions.className = "sp-card-actions";
+
+    for (const [decision, label, cls] of [
+      ["retry_hint", "Retry with Hint", "sp-btn-amber"],
+      ["take_over", "Take Over", "sp-btn-secondary"],
+      ["abort", "Abort", "sp-btn-danger"],
+    ]) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = cls;
+      btn.textContent = label;
+      btn.addEventListener("click", (clickEv) => {
+        if (!clickEv.isTrusted || !ws || ws.readyState !== WebSocket.OPEN) {
+          return;
+        }
+        ws.send(
+          JSON.stringify({
+            type: "escalation_response",
+            ticket_id: ev.ticket_id,
+            decision: decision,
+            hint: hintInput.value || "",
+          })
+        );
+        card.remove();
+      });
+      actions.appendChild(btn);
+    }
+
+    card.appendChild(title);
+    card.appendChild(meta);
+    card.appendChild(hintInput);
+    card.appendChild(actions);
+    approvalsTray.appendChild(card);
+  }
+
+  function abortActiveAmber(reasonText) {
+    if (!activeAmber) {
+      return;
+    }
+    const current = activeAmber;
+    activeAmber = null;
+    if (current.timerId) {
+      clearInterval(current.timerId);
+    }
+    clearTray(amberTray);
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ type: "sidepanel_amber_cancel", action_id: current.actionId }));
+    }
+    if (reasonText) {
+      appendMessage("assistant", reasonText);
+    }
+  }
+
+  function showAmberCountdown(actionId, summary, countdownSec, tabOrigin, tabUrl) {
+    abortActiveAmber("");
+    clearTray(amberTray);
+    let remaining = Math.max(1, Math.round(countdownSec || 4));
+
+    const card = document.createElement("div");
+    card.className = "sp-card amber";
+
+    const title = document.createElement("div");
+    title.className = "sp-card-title";
+    title.textContent = "Amber Action (" + remaining + "s)";
+
+    const meta = document.createElement("div");
+    meta.className = "sp-card-meta";
+    meta.textContent = summary;
+
+    const actions = document.createElement("div");
+    actions.className = "sp-card-actions";
+    const cancelBtn = document.createElement("button");
+    cancelBtn.type = "button";
+    cancelBtn.className = "sp-btn-danger";
+    cancelBtn.textContent = "Abort";
+    cancelBtn.addEventListener("click", (clickEv) => {
+      if (!clickEv.isTrusted) {
+        return;
+      }
+      abortActiveAmber("Amber action aborted by user.");
+    });
+
+    actions.appendChild(cancelBtn);
+    card.appendChild(title);
+    card.appendChild(meta);
+    card.appendChild(actions);
+    amberTray.appendChild(card);
+
+    const timerId = setInterval(() => {
+      remaining -= 1;
+      if (remaining <= 0) {
+        clearInterval(timerId);
+        activeAmber = null;
+        clearTray(amberTray);
+        return;
+      }
+      title.textContent = "Amber Action (" + remaining + "s)";
+    }, 1000);
+
+    activeAmber = { actionId, timerId, origin: tabOrigin, url: tabUrl };
+  }
+
+  function connectWebSocket() {
+    if (!appSecret) {
+      return;
+    }
+    if (ws) {
+      try {
+        ws.close();
+      } catch {
+        // ignore close error
+      }
+    }
+    setStatus("offline", "Connecting");
+    ws = new WebSocket(toWsUrl(backendUrl, "/ws"));
+
+    ws.addEventListener("open", () => {
+      ws.send(JSON.stringify({ type: "auth", secret: appSecret }));
+      setStatus("online", "Connected");
+    });
+
+    ws.addEventListener("message", (event) => {
+      let msg = null;
+      try {
+        msg = JSON.parse(String(event.data || ""));
+      } catch {
+        return;
+      }
+      if (!msg || typeof msg !== "object") {
+        return;
+      }
+      if (msg.type === "assistant_chunk") {
+        const key = String(msg.message_id || "stream");
+        const prev = assistantBubbles.has(key) ? assistantBubbles.get(key).textContent : "";
+        appendMessage("assistant", prev + String(msg.delta || ""), key);
+      } else if (msg.type === "assistant_done") {
+        const key = String(msg.message_id || "stream");
+        appendMessage("assistant", String(msg.full_text || ""), key);
+      } else if (msg.type === "approval_request") {
+        renderReadOnlyRedCard(msg);
+      } else if (msg.type === "approval_resolved") {
+        const card = document.getElementById("red-" + String(msg.request_id || ""));
+        if (card) {
+          card.remove();
+        }
+      } else if (msg.type === "verification_escalated") {
+        renderEscalationCard(msg);
+      } else if (msg.type === "escalation_resolved") {
+        const card = document.getElementById("esc-" + String(msg.ticket_id || ""));
+        if (card) {
+          card.remove();
+        }
+      } else if (msg.type === "presence_state") {
+        liveVoiceActive = Boolean(msg.live_voice);
+        liveBtn.setAttribute("aria-pressed", liveVoiceActive ? "true" : "false");
+        const st = String(msg.state || "idle");
+        if (st === "listening") {
+          setStatus("listening", "Listening");
+        } else if (st === "speaking") {
+          setStatus("speaking", "Speaking");
+        } else {
+          setStatus("online", "Connected");
+        }
+      } else if (msg.type === "live_voice_transcript" && msg.text) {
+        appendMessage(msg.role === "user" ? "user" : "assistant", String(msg.text));
+      } else if (msg.type === "sidepanel_amber_countdown") {
+        showAmberCountdown(
+          String(msg.action_id || ""),
+          String(msg.summary || "Browser action"),
+          Number(msg.countdown_s || 4),
+          String(msg.origin || ""),
+          String(msg.url || "")
+        );
+      } else if (msg.type === "error") {
+        appendMessage("assistant", "Error [" + String(msg.code || "ERR") + "]: " + String(msg.message || ""));
+      }
+    });
+
+    ws.addEventListener("close", () => {
+      setStatus("offline", "Disconnected");
+    });
+  }
+
+  function showAuthenticatedUi() {
+    pairView.classList.add("hidden");
+    panelMain.classList.remove("hidden");
+    lockBtn.classList.remove("hidden");
+    connectWebSocket();
+  }
+
+  pairForm.addEventListener("submit", async (submitEv) => {
+    submitEv.preventDefault();
+    if (!submitEv.isTrusted) {
+      return;
+    }
+    clearPairError();
+    const candidateUrl = String(backendUrlInput.value || "").trim().replace(/\/+$/, "");
+    const rawCredential = String(pairCodeInput.value || "").trim();
+    if (!isValidLoopbackOrTailscale(candidateUrl)) {
+      showPairError("Endpoint must be http://127.0.0.1:8090, localhost, or https://*.ts.net.");
+      return;
+    }
+    if (!rawCredential) {
+      showPairError("Enter the 6-digit pairing code or app secret.");
+      return;
+    }
+
+    try {
+      let secretToStore = rawCredential;
+      if (/^\d{6}$/.test(rawCredential)) {
+        const resp = await fetch(candidateUrl + "/api/presence/pair/claim", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ code: rawCredential }),
+        });
+        const data = await resp.json();
+        if (!resp.ok || !data.secret) {
+          showPairError(String(data.detail || "Pairing code rejected."));
+          return;
+        }
+        secretToStore = String(data.secret);
+      } else {
+        const probe = await fetch(candidateUrl + "/api/presence/status", {
+          headers: { Authorization: "Bearer " + secretToStore },
+        });
+        if (!probe.ok) {
+          showPairError("App secret rejected (" + probe.status + ").");
+          return;
+        }
+      }
+      backendUrl = candidateUrl;
+      appSecret = secretToStore;
+      await chrome.storage.local.set({
+        sushiBackendUrl: backendUrl,
+        sushiAppSecret: appSecret,
+      });
+      pairCodeInput.value = "";
+      showAuthenticatedUi();
+    } catch (err) {
+      showPairError(err && err.message ? String(err.message) : "Failed to connect locally.");
+    }
+  });
+
+  lockBtn.addEventListener("click", async () => {
+    appSecret = "";
+    await chrome.storage.local.remove("sushiAppSecret");
+    if (ws) {
+      ws.close();
+      ws = null;
+    }
+    panelMain.classList.add("hidden");
+    lockBtn.classList.add("hidden");
+    pairView.classList.remove("hidden");
+    setStatus("offline", "Locked");
+  });
+
+  for (const pill of tierButtons) {
+    pill.addEventListener("click", () => {
+      activeTier = String(pill.dataset.tier || "green");
+      for (const btn of tierButtons) {
+        const isSelf = btn === pill;
+        btn.classList.toggle("active", isSelf);
+        btn.setAttribute("aria-pressed", isSelf ? "true" : "false");
+      }
+      amberActions.classList.toggle("hidden", activeTier !== "amber");
+    });
+  }
+
+  attachTabBtn.addEventListener("click", async (clickEv) => {
+    if (!clickEv.isTrusted || !appSecret) {
+      return;
+    }
+    tabContextStatus.textContent = "Reading active tab...";
+    chrome.runtime.sendMessage({ type: "READ_ACTIVE_TAB" }, async (res) => {
+      if (!res || !res.ok || !res.payload) {
+        tabContextStatus.textContent = res && res.error ? res.error : "Read failed";
+        return;
+      }
+      try {
+        const p = res.payload;
+        activeTabState = { tabId: p.tab_id || 0, origin: p.origin || "", url: p.url || "" };
+        const resp = await fetch(backendUrl + "/api/sidepanel/context", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: "Bearer " + appSecret,
+          },
+          body: JSON.stringify(p),
+        });
+        const data = await resp.json();
+        if (!resp.ok) {
+          tabContextStatus.textContent = String(data.detail || "Context blocked");
+          return;
+        }
+        tabContextStatus.textContent =
+          "Attached (" + String(data.bytes || 0) + " B, nonce=" + String(data.nonce || "") + ")";
+      } catch {
+        tabContextStatus.textContent = "Context upload failed";
+      }
+    });
+  });
+
+  liveBtn.addEventListener("click", (clickEv) => {
+    if (!clickEv.isTrusted || !ws || ws.readyState !== WebSocket.OPEN) {
+      return;
+    }
+    ws.send(
+      JSON.stringify({
+        type: "live_voice_control",
+        action: liveVoiceActive ? "stop" : "start",
+      })
+    );
+  });
+
+  bargeInBtn.addEventListener("click", (clickEv) => {
+    if (!clickEv.isTrusted || !ws || ws.readyState !== WebSocket.OPEN) {
+      return;
+    }
+    ws.send(JSON.stringify({ type: "live_voice_control", action: "barge_in" }));
+  });
+
+  amberScrollBtn.addEventListener("click", async (clickEv) => {
+    if (!clickEv.isTrusted || !appSecret) {
+      return;
+    }
+    chrome.runtime.sendMessage({ type: "READ_ACTIVE_TAB" }, async (res) => {
+      if (!res || !res.ok || !res.payload) {
+        appendMessage("assistant", "Cannot run Amber action: active tab unreadable.");
+        return;
+      }
+      const p = res.payload;
+      const resp = await fetch(backendUrl + "/api/sidepanel/amber", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: "Bearer " + appSecret,
+        },
+        body: JSON.stringify({
+          tab_id: p.tab_id || 0,
+          origin: p.origin || "",
+          url: p.url || "",
+          action: "scroll",
+          args: { direction: "down" },
+          user_trusted: true,
+          has_sensitive_form: Boolean(p.has_sensitive_form),
+        }),
+      });
+      const data = await resp.json();
+      if (!resp.ok) {
+        appendMessage("assistant", "Amber blocked: " + String(data.detail || resp.status));
+      }
+    });
+  });
+
+  chatForm.addEventListener("submit", (submitEv) => {
+    submitEv.preventDefault();
+    if (!submitEv.isTrusted) {
+      return;
+    }
+    const text = String(chatInput.value || "").trim();
+    if (!text || !ws || ws.readyState !== WebSocket.OPEN) {
+      return;
+    }
+    appendMessage("user", text);
+    ws.send(JSON.stringify({ type: "user_message", session_id: "default", text: text }));
+    chatInput.value = "";
+  });
+
+  chrome.runtime.onMessage.addListener((msg) => {
+    if (msg && msg.type === "TAB_CONTEXT_CHANGED") {
+      if (
+        activeAmber &&
+        (activeAmber.origin !== msg.origin || activeAmber.url !== msg.url)
+      ) {
+        abortActiveAmber("Amber action auto-aborted because the active tab navigated.");
+      }
+      activeTabState = {
+        tabId: msg.tabId || 0,
+        origin: msg.origin || "",
+        url: msg.url || "",
+      };
+    }
+  });
+
+  chrome.storage.local.get(STORAGE_KEYS, (stored) => {
+    if (stored && stored.sushiBackendUrl && isValidLoopbackOrTailscale(stored.sushiBackendUrl)) {
+      backendUrl = stored.sushiBackendUrl;
+      backendUrlInput.value = backendUrl;
+    }
+    if (stored && stored.sushiAppSecret) {
+      appSecret = String(stored.sushiAppSecret);
+      showAuthenticatedUi();
+    }
+  });
+})();

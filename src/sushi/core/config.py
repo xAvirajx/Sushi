@@ -264,6 +264,7 @@ class SushiConfig:
     tray_enabled: bool = False
     pill_hotkey: str = "ctrl+alt+s"
     extension_id: str = ""
+    extension_origins: str = ""
     wakeword_model: str = "data/models/hey_sushi.onnx"
     wakeword_threshold: float = 0.5
     wakeword_cooldown_s: float = 2.0
@@ -288,6 +289,28 @@ class SushiConfig:
     def watchdog_hard_mb(self) -> int:
         """Canonical Phase 2 alias for max_ram_mb."""
         return self.max_ram_mb
+
+    @property
+    def allowed_extension_origins(self) -> tuple[str, ...]:
+        """Return pinned Chrome/Edge extension origins (`chrome-extension://` / `extension://`)."""
+        origins: list[str] = []
+        ext_id = self.extension_id.strip().lower()
+        if ext_id:
+            for prefix in ("chrome-extension://", "extension://"):
+                val = f"{prefix}{ext_id}"
+                if val not in origins:
+                    origins.append(val)
+        for raw in self.extension_origins.split(","):
+            item = raw.strip().lower().rstrip("/")
+            if not item:
+                continue
+            if "://" not in item:
+                item = f"chrome-extension://{item}"
+            if (item.startswith("chrome-extension://") or item.startswith("extension://")) and (
+                item not in origins
+            ):
+                origins.append(item)
+        return tuple(origins)
 
     @property
     def resolved_mic_device(self) -> int | str | None:
@@ -721,6 +744,7 @@ def load_config(
         ),
         pill_hotkey=get("SUSHI_PILL_HOTKEY", "ctrl+alt+s"),
         extension_id=get("SUSHI_EXTENSION_ID", ""),
+        extension_origins=get("SUSHI_EXTENSION_ORIGINS", ""),
         wakeword_model=get("SUSHI_WAKEWORD_MODEL", "data/models/hey_sushi.onnx"),
         wakeword_threshold=_parse_float(
             get("SUSHI_WAKEWORD_THRESHOLD", "0.5"),

@@ -274,7 +274,7 @@ class _Win32TrayBackend:
         s32.Shell_NotifyIconW.restype = wintypes.BOOL
         u32.RegisterWindowMessageW.argtypes = [wintypes.LPCWSTR]
         u32.RegisterWindowMessageW.restype = wintypes.UINT
-        u32.RegisterClassExW.argtypes = [ctypes.POINTER(_WNDCLASSEXW)]
+        u32.RegisterClassExW.argtypes = [ctypes.c_void_p]
         u32.RegisterClassExW.restype = wintypes.ATOM
         u32.UnregisterClassW.argtypes = [wintypes.LPCWSTR, wintypes.HMODULE]
         u32.UnregisterClassW.restype = wintypes.BOOL

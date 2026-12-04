@@ -19,6 +19,10 @@ MAX_AUTH_FAILURES = 5
 LOCKOUT_SECONDS = 5 * 60  # 5 minutes
 MAX_RATE_LIMIT_RECORDS = 1024
 _LOOPBACK_PROXIES = frozenset({"127.0.0.1", "::1", "localhost", "testclient"})
+_LOOPBACK_HOST_NAMES = frozenset(
+    {"127.0.0.1", "localhost", "[::1]", "::1", "testserver", "testclient"}
+)
+_EXTENSION_SCHEMES = frozenset({"chrome-extension", "extension", "moz-extension"})
 
 
 @dataclass(slots=True)
@@ -234,12 +238,79 @@ def _allowed_origins(
     return allowed
 
 
+def is_browser_extension_origin(conn: HTTPConnection) -> bool:
+    """Return True if the request/socket carries a browser extension Origin or Referer."""
+    for hdr_name in ("origin", "referer"):
+        val = conn.headers.get(hdr_name, "").strip().lower()
+        if any(val.startswith(f"{scheme}://") for scheme in _EXTENSION_SCHEMES):
+            return True
+    return False
+
+
+def is_allowed_host_header(
+    conn: HTTPConnection,
+    *,
+    extra_allowed_hosts: Iterable[str] | None = None,
+) -> bool:
+    """Anti-DNS-rebinding check: allow loopback hosts and explicit trusted Funnel hosts only."""
+    host_hdr = conn.headers.get("host", "").strip().lower()
+    if not host_hdr:
+        return True
+    parsed = urlparse(f"http://{host_hdr}")
+    hostname = (parsed.hostname or "").lower()
+    if hostname in _LOOPBACK_HOST_NAMES:
+        return True
+    if extra_allowed_hosts:
+        allowed_netlocs: set[str] = set()
+        for extra in extra_allowed_hosts:
+            cleaned = extra.strip().lower()
+            if not cleaned:
+                continue
+            if "://" in cleaned:
+                p_extra = urlparse(cleaned)
+                if p_extra.hostname:
+                    allowed_netlocs.add(p_extra.hostname.lower())
+            else:
+                p_extra = urlparse(f"http://{cleaned}")
+                if p_extra.hostname:
+                    allowed_netlocs.add(p_extra.hostname.lower())
+        if hostname in allowed_netlocs:
+            return True
+    return False
+
+
+def _is_pinned_extension_origin(
+    raw_url: str,
+    *,
+    allowed_extension_origins: Iterable[str] | None = None,
+) -> bool:
+    if not allowed_extension_origins:
+        return False
+    parsed = urlparse(raw_url.strip())
+    scheme = parsed.scheme.lower()
+    netloc = parsed.netloc.lower()
+    if scheme not in {"chrome-extension", "extension"} or not netloc:
+        return False
+    origin_norm = f"{scheme}://{netloc}"
+    allowed_set = {
+        item.strip().lower().rstrip("/")
+        for item in allowed_extension_origins
+        if item.strip()
+    }
+    return origin_norm in allowed_set
+
+
 def _is_matching_origin_url(
     raw_url: str,
     *,
     conn: HTTPConnection,
     extra_allowed_hosts: Iterable[str] | None = None,
+    allowed_extension_origins: Iterable[str] | None = None,
 ) -> bool:
+    if _is_pinned_extension_origin(
+        raw_url, allowed_extension_origins=allowed_extension_origins
+    ):
+        return True
     parsed = urlparse(raw_url)
     origin_scheme = parsed.scheme.lower()
     if origin_scheme not in {"http", "https"} or not parsed.netloc:
@@ -258,9 +329,10 @@ def is_allowed_ws_origin(
     conn: HTTPConnection,
     *,
     extra_allowed_hosts: Iterable[str] | None = None,
+    allowed_extension_origins: Iterable[str] | None = None,
     allow_empty: bool = True,
 ) -> bool:
-    """Validate WebSocket `Origin` header against `Host`/`X-Forwarded-Host` (CSWSH guard)."""
+    """Validate WebSocket `Origin` header against `Host`/pinned extensions (CSWSH guard)."""
     origin = conn.headers.get("origin", "").strip()
     if not origin:
         return allow_empty
@@ -268,6 +340,7 @@ def is_allowed_ws_origin(
         origin,
         conn=conn,
         extra_allowed_hosts=extra_allowed_hosts,
+        allowed_extension_origins=allowed_extension_origins,
     )
 
 
@@ -275,14 +348,16 @@ def is_allowed_http_origin(
     conn: HTTPConnection,
     *,
     extra_allowed_hosts: Iterable[str] | None = None,
+    allowed_extension_origins: Iterable[str] | None = None,
 ) -> bool:
-    """Validate `Origin` and `Referer` headers when present on state-changing HTTP requests."""
+    """Validate `Origin` and `Referer` headers when present on HTTP requests."""
     if "origin" in conn.headers:
         origin = conn.headers["origin"].strip()
         if not origin or not _is_matching_origin_url(
             origin,
             conn=conn,
             extra_allowed_hosts=extra_allowed_hosts,
+            allowed_extension_origins=allowed_extension_origins,
         ):
             return False
     if "referer" in conn.headers:
@@ -291,6 +366,7 @@ def is_allowed_http_origin(
             referer,
             conn=conn,
             extra_allowed_hosts=extra_allowed_hosts,
+            allowed_extension_origins=allowed_extension_origins,
         ):
             return False
     return True

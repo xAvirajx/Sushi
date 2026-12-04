@@ -1,0 +1,28 @@
+{
+  "manifest_version": 3,
+  "name": "Sushi Side-Panel",
+  "version": "1.0.0",
+  "description": "Hardened local-first Sushi AI Side-Panel for Chrome & Edge (loopback-only, Anti-ThisBash Red isolation).",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAxX7OFhQ4v2HbjfYwWjIr2kWs0QAj/k5rLDT809SUR3fjOcsJteT37sWHHmH25MlO2keAMIQy4AmgceF+KXwdusR9flS/0YOLwWW9VUHGp/9rxJvOeYG5esntTjTQ8foLVPQTfggCQosvRkhkKQ8eEKeGtH5kbvXfsW3GnQzCHDAs3kI+99835gYfYNlaKM8E5bY6SzxHkbXJ7XLGlr4ShLQXc4ZnPSxApMuGGcHxB0RNxcp1tOR3IcspqT3lZE+yCRhoqeZeo2zGb5TZU2WTTw759o/MUHY0CJFQ6iUcHNcMoCogto6w0VV/at6RZ0JTIy91oEejs6+eZQoBmAKrdwIDAQAB",
+  "permissions": [
+    "sidePanel",
+    "activeTab",
+    "scripting",
+    "storage"
+  ],
+  "host_permissions": [
+    "http://127.0.0.1:8090/*"
+  ],
+  "action": {
+    "default_title": "Open Sushi Side-Panel"
+  },
+  "side_panel": {
+    "default_path": "sidepanel.html"
+  },
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_security_policy": {
+    "extension_pages": "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src http://127.0.0.1:8090 ws://127.0.0.1:8090 http://localhost:8090 ws://localhost:8090; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
+  }
+}
