@@ -53,12 +53,13 @@
     try {
       const parsed = new URL(rawUrl);
       if (
-        (parsed.protocol === "http:" || parsed.protocol === "https:") &&
-        (parsed.hostname === "127.0.0.1" || parsed.hostname === "localhost")
+        parsed.protocol === "http:" &&
+        (parsed.hostname === "127.0.0.1" || parsed.hostname === "localhost") &&
+        parsed.port === "8090"
       ) {
         return true;
       }
-      return parsed.protocol === "https:" && parsed.hostname.endsWith(".ts.net");
+      return false;
     } catch {
       return false;
     }
@@ -71,6 +72,8 @@
     parsed.search = "";
     return parsed.toString();
   }
+
+  const MAX_BUBBLES = 200;
 
   function appendMessage(role, text, idKey) {
     if (idKey && assistantBubbles.has(idKey)) {
@@ -91,6 +94,14 @@
     chatFeed.appendChild(card);
     if (idKey) {
       assistantBubbles.set(idKey, body);
+      while (assistantBubbles.size > MAX_BUBBLES) {
+        const oldestKey = assistantBubbles.keys().next().value;
+        const oldestCard = assistantBubbles.get(oldestKey)?.parentElement;
+        assistantBubbles.delete(oldestKey);
+        if (oldestCard && oldestCard.parentElement === chatFeed) {
+          oldestCard.remove();
+        }
+      }
     }
     chatFeed.scrollTop = chatFeed.scrollHeight;
     return body;
@@ -289,8 +300,9 @@
     ws = new WebSocket(toWsUrl(backendUrl, "/ws"));
 
     ws.addEventListener("open", () => {
+      setStatus("offline", "Authenticating");
       ws.send(JSON.stringify({ type: "auth", secret: appSecret }));
-      setStatus("online", "Connected");
+      ws.send(JSON.stringify({ type: "ping" }));
     });
 
     ws.addEventListener("message", (event) => {
@@ -303,7 +315,9 @@
       if (!msg || typeof msg !== "object") {
         return;
       }
-      if (msg.type === "assistant_chunk") {
+      if (msg.type === "auth_ok" || msg.type === "pong") {
+        setStatus("online", "Connected");
+      } else if (msg.type === "assistant_chunk") {
         const key = String(msg.message_id || "stream");
         const prev = assistantBubbles.has(key) ? assistantBubbles.get(key).textContent : "";
         appendMessage("assistant", prev + String(msg.delta || ""), key);
@@ -345,6 +359,19 @@
           String(msg.origin || ""),
           String(msg.url || "")
         );
+      } else if (msg.type === "sidepanel_amber_executed") {
+        if (activeAmber && activeAmber.actionId === String(msg.action_id || "")) {
+          clearInterval(activeAmber.timerId);
+          activeAmber = null;
+        }
+        clearTray(amberTray);
+        appendMessage("assistant", "Amber action completed: " + String(msg.action || "action"));
+      } else if (msg.type === "sidepanel_amber_aborted") {
+        if (activeAmber && activeAmber.actionId === String(msg.action_id || "")) {
+          clearInterval(activeAmber.timerId);
+          activeAmber = null;
+        }
+        clearTray(amberTray);
       } else if (msg.type === "error") {
         appendMessage("assistant", "Error [" + String(msg.code || "ERR") + "]: " + String(msg.message || ""));
       }
@@ -371,7 +398,7 @@
     const candidateUrl = String(backendUrlInput.value || "").trim().replace(/\/+$/, "");
     const rawCredential = String(pairCodeInput.value || "").trim();
     if (!isValidLoopbackOrTailscale(candidateUrl)) {
-      showPairError("Endpoint must be http://127.0.0.1:8090, localhost, or https://*.ts.net.");
+      showPairError("Endpoint must be http://127.0.0.1:8090 or http://localhost:8090.");
       return;
     }
     if (!rawCredential) {
@@ -422,6 +449,15 @@
       ws.close();
       ws = null;
     }
+    if (activeAmber) {
+      clearInterval(activeAmber.timerId);
+      activeAmber = null;
+    }
+    assistantBubbles.clear();
+    clearTray(chatFeed);
+    clearTray(approvalsTray);
+    clearTray(amberTray);
+    tabContextStatus.textContent = "No page attached";
     panelMain.classList.add("hidden");
     lockBtn.classList.add("hidden");
     pairView.classList.remove("hidden");

@@ -17,11 +17,39 @@
 
   let hasSensitiveForm = false;
   try {
-    const inputs = document.querySelectorAll("input, textarea");
+    const inputs = document.querySelectorAll("input, textarea, iframe");
     for (const el of inputs) {
+      const elTag = el.tagName ? el.tagName.toUpperCase() : "";
+      if (elTag === "IFRAME") {
+        const src = String(el.getAttribute("src") || "").trim();
+        if (src && !src.startsWith("about:")) {
+          try {
+            const frameOrigin = new URL(src, window.location.href).origin;
+            if (frameOrigin !== window.location.origin) {
+              hasSensitiveForm = true;
+              break;
+            }
+          } catch {
+            hasSensitiveForm = true;
+            break;
+          }
+        }
+        continue;
+      }
       const type = String(el.getAttribute("type") || "").toLowerCase();
       const ac = String(el.getAttribute("autocomplete") || "").toLowerCase();
-      if (type === "password" || SENSITIVE_AUTOCOMPLETE.has(ac)) {
+      const hint = (
+        String(el.getAttribute("name") || "") +
+        " " +
+        String(el.getAttribute("id") || "") +
+        " " +
+        String(el.getAttribute("placeholder") || "")
+      ).toLowerCase();
+      if (
+        type === "password" ||
+        SENSITIVE_AUTOCOMPLETE.has(ac) ||
+        /\b(?:password|passcode|cardnumber|cvv|cvc|iban|routing)\b/.test(hint)
+      ) {
         hasSensitiveForm = true;
         break;
       }
@@ -58,15 +86,24 @@
     }
     try {
       const style = window.getComputedStyle(el);
+      const fontSizePx = parseFloat(style.fontSize || "12");
+      const clipVal = String(style.clipPath || style.clip || "").toLowerCase();
       if (
         style.display === "none" ||
         style.visibility === "hidden" ||
-        parseFloat(style.opacity || "1") === 0
+        parseFloat(style.opacity || "1") === 0 ||
+        (!Number.isNaN(fontSizePx) && fontSizePx <= 1) ||
+        clipVal.includes("inset(100%") ||
+        clipVal.includes("inset(50%") ||
+        clipVal.includes("rect(0")
       ) {
         return true;
       }
       const rect = el.getBoundingClientRect();
       if (rect && (rect.width <= 1 || rect.height <= 1) && tag !== "BR") {
+        return true;
+      }
+      if (rect && (rect.right <= -2 || rect.bottom <= -2 || rect.left >= (window.innerWidth || 4096) + 2000)) {
         return true;
       }
     } catch {

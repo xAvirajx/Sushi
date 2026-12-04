@@ -56,13 +56,8 @@ function isAllowedBackendOrigin(rawUrl) {
     const parsed = new URL(rawUrl);
     if (
       (parsed.protocol === "http:" || parsed.protocol === "ws:") &&
-      (parsed.hostname === "127.0.0.1" || parsed.hostname === "localhost")
-    ) {
-      return true;
-    }
-    if (
-      (parsed.protocol === "https:" || parsed.protocol === "wss:") &&
-      parsed.hostname.endsWith(".ts.net")
+      (parsed.hostname === "127.0.0.1" || parsed.hostname === "localhost") &&
+      parsed.port === "8090"
     ) {
       return true;
     }
@@ -96,6 +91,13 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
           sendResponse({
             ok: false,
             error: "Cannot read restricted browser page (" + tabUrl.split(":")[0] + ").",
+          });
+          return;
+        }
+        if (isAllowedBackendOrigin(tabUrl)) {
+          sendResponse({
+            ok: false,
+            error: "Cannot script Sushi PWA control plane tab.",
           });
           return;
         }
