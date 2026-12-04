@@ -8,6 +8,7 @@ import ctypes
 import logging
 import sys
 import threading
+from collections import deque
 from collections.abc import Callable, Sequence
 from ctypes import wintypes
 from dataclasses import dataclass
@@ -35,6 +36,9 @@ WM_ENDSESSION = 0x0016
 WM_COMMAND = 0x0111
 WM_USER = 0x0400
 WM_TRAYICON = WM_USER + 101
+WM_APP_TRAY_UPDATE = 0x8001
+WM_APP_TRAY_BALLOON = 0x8002
+WM_APP_TRAY_READD = 0x8003
 WM_LBUTTONUP = 0x0202
 WM_RBUTTONUP = 0x0205
 WM_CONTEXTMENU = 0x007B
@@ -167,6 +171,12 @@ class _HeadlessTrayBackend:
         self.state = state
         self.tooltip = tooltip
 
+    def readd_tray_icon(self, handle: int, state: PresenceState, tooltip: str) -> None:
+        del handle
+        self.created = True
+        self.state = state
+        self.tooltip = tooltip
+
     def show_balloon(self, handle: int, title: str, message: str) -> None:
         del handle
         self.alerts.append((title, message))
@@ -257,6 +267,10 @@ class _Win32TrayBackend:
         self._bind_types()
         self._icon_cache: dict[PresenceState, int] = {}
         self._classes: dict[int, str] = {}
+        self._lock = threading.Lock()
+        self._ui_thread_ident = 0
+        self._pending_updates: dict[int, tuple[PresenceState, str]] = {}
+        self._pending_balloons: dict[int, deque[tuple[str, str]]] = {}
         self._wndproc_ref: Any = None
         self._taskbar_created_msg: int = int(
             self._u32.RegisterWindowMessageW("TaskbarCreated") or 0
@@ -420,17 +434,33 @@ class _Win32TrayBackend:
         self._on_command = on_command
         self._on_taskbar_created = on_taskbar_created
         self._on_click = on_click
-        cls_name = f"{self._CLASS_NAME}_{threading.get_ident()}"
+        self._ui_thread_ident = threading.get_ident()
+        cls_name = f"{self._CLASS_NAME}_{self._ui_thread_ident}"
         hinst = self._k32.GetModuleHandleW(None)
 
         def _wndproc(hwnd: int, msg: int, wparam: int, lparam: int) -> int:
             if self._taskbar_created_msg and msg == self._taskbar_created_msg:
-                nid = self._nid(
-                    hwnd, flags=NIF_MESSAGE | NIF_ICON | NIF_TIP, state=state, tooltip=tooltip
-                )
-                self._s32.Shell_NotifyIconW(NIM_ADD, ctypes.byref(nid))
                 if self._on_taskbar_created is not None:
                     self._on_taskbar_created()
+                return 0
+            if msg == WM_APP_TRAY_UPDATE:
+                with self._lock:
+                    upd = self._pending_updates.pop(hwnd, None)
+                if upd is not None:
+                    self._apply_update_icon(hwnd, upd[0], upd[1])
+                return 0
+            if msg == WM_APP_TRAY_BALLOON:
+                with self._lock:
+                    q = self._pending_balloons.get(hwnd)
+                    item = q.popleft() if q else None
+                if item is not None:
+                    self._apply_balloon(hwnd, item[0], item[1])
+                return 0
+            if msg == WM_APP_TRAY_READD:
+                with self._lock:
+                    readd = self._pending_updates.get(hwnd)
+                if readd is not None:
+                    self._apply_readd_icon(hwnd, readd[0], readd[1])
                 return 0
             if msg == WM_TRAYICON:
                 event = lparam & 0xFFFF
@@ -444,8 +474,11 @@ class _Win32TrayBackend:
                 if 0 <= cmd_id < len(self._menu_items) and self._on_command is not None:
                     self._on_command(self._menu_items[cmd_id].action)
                 return 0
-            if msg in (WM_CLOSE, WM_DESTROY, WM_ENDSESSION):
-                self.delete_tray_icon(hwnd)
+            if msg == WM_CLOSE:
+                self._u32.DestroyWindow(hwnd)
+                return 0
+            if msg in (WM_DESTROY, WM_ENDSESSION):
+                self._cleanup_handle(hwnd)
                 self._u32.PostQuitMessage(0)
                 return 0
             return int(self._u32.DefWindowProcW(hwnd, msg, wparam, lparam))
@@ -472,16 +505,47 @@ class _Win32TrayBackend:
         self._s32.Shell_NotifyIconW(NIM_ADD, ctypes.byref(nid))
         return hwnd
 
-    def update_tray_icon(self, handle: int, state: PresenceState, tooltip: str) -> None:
+    def _apply_update_icon(self, handle: int, state: PresenceState, tooltip: str) -> None:
         nid = self._nid(handle, flags=NIF_ICON | NIF_TIP, state=state, tooltip=tooltip)
         self._s32.Shell_NotifyIconW(NIM_MODIFY, ctypes.byref(nid))
 
-    def show_balloon(self, handle: int, title: str, message: str) -> None:
+    def _apply_readd_icon(self, handle: int, state: PresenceState, tooltip: str) -> None:
+        nid = self._nid(
+            handle, flags=NIF_MESSAGE | NIF_ICON | NIF_TIP, state=state, tooltip=tooltip
+        )
+        self._s32.Shell_NotifyIconW(NIM_ADD, ctypes.byref(nid))
+
+    def _apply_balloon(self, handle: int, title: str, message: str) -> None:
         nid = self._nid(handle, flags=NIF_INFO)
         nid.szInfoTitle = title[:63]
         nid.szInfo = message[:255]
         nid.dwInfoFlags = NIIF_INFO
         self._s32.Shell_NotifyIconW(NIM_MODIFY, ctypes.byref(nid))
+
+    def update_tray_icon(self, handle: int, state: PresenceState, tooltip: str) -> None:
+        if threading.get_ident() == self._ui_thread_ident:
+            self._apply_update_icon(handle, state, tooltip)
+            return
+        with self._lock:
+            self._pending_updates[handle] = (state, tooltip)
+        self._u32.PostMessageW(handle, WM_APP_TRAY_UPDATE, 0, 0)
+
+    def readd_tray_icon(self, handle: int, state: PresenceState, tooltip: str) -> None:
+        if threading.get_ident() == self._ui_thread_ident:
+            self._apply_readd_icon(handle, state, tooltip)
+            return
+        with self._lock:
+            self._pending_updates[handle] = (state, tooltip)
+        self._u32.PostMessageW(handle, WM_APP_TRAY_READD, 0, 0)
+
+    def show_balloon(self, handle: int, title: str, message: str) -> None:
+        if threading.get_ident() == self._ui_thread_ident:
+            self._apply_balloon(handle, title, message)
+            return
+        with self._lock:
+            q = self._pending_balloons.setdefault(handle, deque(maxlen=16))
+            q.append((title, message))
+        self._u32.PostMessageW(handle, WM_APP_TRAY_BALLOON, 0, 0)
 
     def pump_messages(self, handle: int, stop_event: threading.Event) -> None:
         del handle
@@ -493,20 +557,35 @@ class _Win32TrayBackend:
             self._u32.TranslateMessage(ctypes.byref(msg))
             self._u32.DispatchMessageW(ctypes.byref(msg))
 
-    def delete_tray_icon(self, handle: int) -> None:
-        if handle:
-            nid = self._nid(handle, flags=0)
-            self._s32.Shell_NotifyIconW(NIM_DELETE, ctypes.byref(nid))
-            with contextlib.suppress(Exception):
-                self._u32.PostMessageW(handle, WM_CLOSE, 0, 0)
-                self._u32.DestroyWindow(handle)
+    def _cleanup_handle(self, handle: int) -> None:
         cls_name = self._classes.pop(handle, None)
-        if cls_name:
-            self._u32.UnregisterClassW(cls_name, self._k32.GetModuleHandleW(None))
+        if handle and cls_name is not None:
+            nid = self._nid(handle, flags=0)
+            with contextlib.suppress(Exception):
+                self._s32.Shell_NotifyIconW(NIM_DELETE, ctypes.byref(nid))
+            with contextlib.suppress(Exception):
+                self._u32.UnregisterClassW(cls_name, self._k32.GetModuleHandleW(None))
         for hicon in list(self._icon_cache.values()):
             with contextlib.suppress(Exception):
                 self._u32.DestroyIcon(hicon)
         self._icon_cache.clear()
+        with self._lock:
+            self._pending_updates.pop(handle, None)
+            self._pending_balloons.pop(handle, None)
+
+    def delete_tray_icon(self, handle: int) -> None:
+        if threading.get_ident() != self._ui_thread_ident:
+            if handle:
+                with contextlib.suppress(Exception):
+                    self._u32.PostMessageW(handle, WM_CLOSE, 0, 0)
+            return
+        if handle and handle in self._classes:
+            nid = self._nid(handle, flags=0)
+            with contextlib.suppress(Exception):
+                self._s32.Shell_NotifyIconW(NIM_DELETE, ctypes.byref(nid))
+            with contextlib.suppress(Exception):
+                self._u32.DestroyWindow(handle)
+        self._cleanup_handle(handle)
 
 
 class TrayController:
@@ -528,7 +607,7 @@ class TrayController:
         self._on_action = on_action
         self._on_click = on_click
         self._menu_items = tuple(menu_items)
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
         self._handle: int | None = None
@@ -539,16 +618,21 @@ class TrayController:
     @property
     def state(self) -> PresenceState:
         """Current tray presence state."""
-        return self._state
+        with self._lock:
+            return self._state
 
     @property
     def is_running(self) -> bool:
         """True while the tray UI thread is alive."""
-        return self._thread is not None and self._thread.is_alive()
+        with self._lock:
+            return self._thread is not None and self._thread.is_alive()
 
     def _tooltip_text(self) -> str:
-        base = f"Sushi — {self._state.value.replace('_', ' ').title()}"
-        return f"{base}: {self._detail}"[:127] if self._detail else base
+        with self._lock:
+            state_val = self._state.value.replace("_", " ").title()
+            detail = self._detail
+        base = f"Sushi — {state_val}"
+        return f"{base}: {detail}"[:127] if detail else base
 
     def _handle_command(self, action: str) -> None:
         if self._on_action is not None:
@@ -560,9 +644,17 @@ class TrayController:
     def _handle_taskbar_created(self) -> None:
         logger.info("tray.taskbar_created_recovered")
         with self._lock:
+            cur_handle = self._handle
+            cur_state = self._state
+        tooltip = self._tooltip_text()
+        readd_fn = getattr(self._backend, "readd_tray_icon", None)
+        if callable(readd_fn) and cur_handle:
+            readd_fn(cur_handle, cur_state, tooltip)
+            return
+        with self._lock:
             self._handle = self._backend.create_tray_icon(
-                self._tooltip_text(),
-                self._state,
+                tooltip,
+                cur_state,
                 self._menu_items,
                 self._handle_command,
                 self._handle_taskbar_created,
@@ -579,7 +671,7 @@ class TrayController:
     def start(self) -> None:
         """Start the dedicated tray message-pump thread and register `atexit` cleanup."""
         with self._lock:
-            if self.is_running:
+            if self._thread is not None and self._thread.is_alive():
                 return
             self._stop_event.clear()
             ready_ev = threading.Event()

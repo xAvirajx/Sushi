@@ -12,6 +12,8 @@ from collections.abc import Callable
 from ctypes import wintypes
 from typing import Any, Protocol
 
+import numpy as np
+
 from sushi.presence.tray import PresenceState
 
 logger = logging.getLogger(__name__)
@@ -46,7 +48,19 @@ WM_HOTKEY = 0x0312
 WM_DPICHANGED = 0x02E0
 WM_LBUTTONUP = 0x0202
 WM_KEYDOWN = 0x0100
+WM_APP_PILL_RENDER = 0x8011
+WM_APP_PILL_NOACTIVATE = 0x8012
+WM_APP_PILL_CLEAR_EDIT = 0x8013
 MA_NOACTIVATE = 3
+
+
+def _premultiply_bgra(img: Any) -> bytes:
+    """Premultiply RGBA pixels by alpha and swizzle to BGRA for `UpdateLayeredWindow`."""
+    arr = np.asarray(img.convert("RGBA"), dtype=np.uint16)
+    alpha = arr[..., 3:4]
+    rgb = (arr[..., :3] * alpha + 127) // 255
+    bgra = np.concatenate((rgb[..., ::-1], alpha), axis=-1).astype(np.uint8)
+    return bgra.tobytes()
 VK_RETURN = 0x0D
 VK_ESCAPE = 0x1B
 MOD_ALT = 0x0001
@@ -72,9 +86,15 @@ class PresencePillProtocol(Protocol):
 
     def show_state(self, state: PresenceState, label: str = "") -> None: ...
 
+    def focus(self) -> None: ...
+
+    def await_text(self, timeout_s: float) -> str: ...
+
     def request_dictation_focus(self, timeout_s: float) -> str: ...
 
     def hide_input(self) -> None: ...
+
+    def destroy(self) -> None: ...
 
     def close(self) -> None: ...
 
@@ -263,6 +283,9 @@ class _Win32PillBackend:
         self._bind_types()
         self._edit_hwnds: dict[int, int] = {}
         self._classes: dict[int, str] = {}
+        self._lock = threading.Lock()
+        self._ui_thread_ident = 0
+        self._pending_render: dict[int, tuple[PresenceState, str, bool, float]] = {}
         self._noactivate = True
         self._width = 240
         self._height = 44
@@ -384,9 +407,10 @@ class _Win32PillBackend:
         self._on_escape = on_escape
         self._on_hotkey = on_hotkey
         self._noactivate = bool(ex_style & WS_EX_NOACTIVATE)
+        self._ui_thread_ident = threading.get_ident()
 
         hinst = self._k32.GetModuleHandleW(None)
-        cls_name = f"{self._CLASS_NAME}_{threading.get_ident()}"
+        cls_name = f"{self._CLASS_NAME}_{self._ui_thread_ident}"
 
         def _wndproc(hwnd: int, msg: int, wparam: int, lparam: int) -> int:
             if msg == WM_MOUSEACTIVATE and self._noactivate:
@@ -398,9 +422,25 @@ class _Win32PillBackend:
                 self._on_hotkey()
                 return 0
             if msg == WM_DPICHANGED:
-                self.render_pill(hwnd, PresenceState.IDLE, "DPI", False, 1.0)
+                self._render_pill_ui(hwnd, PresenceState.IDLE, "DPI", False, 1.0)
                 return 0
-            if msg in (WM_CLOSE, WM_DESTROY):
+            if msg == WM_APP_PILL_RENDER:
+                with self._lock:
+                    params = self._pending_render.pop(hwnd, None)
+                if params is not None:
+                    self._render_pill_ui(hwnd, *params)
+                return 0
+            if msg == WM_APP_PILL_NOACTIVATE:
+                self._set_noactivate_ui(hwnd, bool(lparam))
+                return 0
+            if msg == WM_APP_PILL_CLEAR_EDIT:
+                self._clear_edit_text_ui(hwnd)
+                return 0
+            if msg == WM_CLOSE:
+                self._u32.DestroyWindow(hwnd)
+                return 0
+            if msg == WM_DESTROY:
+                self._cleanup_pill_handle(hwnd)
                 self._u32.PostQuitMessage(0)
                 return 0
             return int(self._u32.DefWindowProcW(hwnd, msg, wparam, lparam))
@@ -452,6 +492,21 @@ class _Win32PillBackend:
         input_visible: bool,
         dpi_scale: float,
     ) -> None:
+        if threading.get_ident() != self._ui_thread_ident:
+            with self._lock:
+                self._pending_render[hwnd] = (state, label, input_visible, dpi_scale)
+            self._u32.PostMessageW(hwnd, WM_APP_PILL_RENDER, 0, 0)
+            return
+        self._render_pill_ui(hwnd, state, label, input_visible, dpi_scale)
+
+    def _render_pill_ui(
+        self,
+        hwnd: int,
+        state: PresenceState,
+        label: str,
+        input_visible: bool,
+        dpi_scale: float,
+    ) -> None:
         from PIL import Image, ImageDraw
 
         w = max(120, int(round(self._width * dpi_scale)))
@@ -471,9 +526,8 @@ class _Win32PillBackend:
             txt = (label or state.value.replace("_", " ").title())[:28]
             draw.text((34, max(6, h // 2 - 7)), txt, fill=(241, 245, 249, 255))
 
-        # Pre-multiply alpha for UpdateLayeredWindow BGRA
-        r, g, b, a = img.split()
-        premul = Image.merge("RGBA", (b, g, r, a)).tobytes()
+        # Pre-multiply RGB by alpha and swizzle to BGRA for UpdateLayeredWindow (AC_SRC_ALPHA)
+        premul = _premultiply_bgra(img)
 
         bmi = _BITMAPINFO()
         bmi.bmiHeader.biSize = ctypes.sizeof(_BITMAPINFOHEADER)
@@ -513,6 +567,12 @@ class _Win32PillBackend:
             self._u32.ShowWindow(edit_hwnd, SW_SHOW if input_visible else SW_HIDE)
 
     def set_noactivate(self, hwnd: int, noactivate: bool) -> None:
+        if threading.get_ident() != self._ui_thread_ident:
+            self._u32.PostMessageW(hwnd, WM_APP_PILL_NOACTIVATE, 0, 1 if noactivate else 0)
+            return
+        self._set_noactivate_ui(hwnd, noactivate)
+
+    def _set_noactivate_ui(self, hwnd: int, noactivate: bool) -> None:
         self._noactivate = noactivate
         cur_style = int(self._u32.GetWindowLongPtrW(hwnd, GWL_EXSTYLE))
         new_style = (
@@ -550,6 +610,12 @@ class _Win32PillBackend:
         return buf.value
 
     def clear_edit_text(self, hwnd: int) -> None:
+        if threading.get_ident() != self._ui_thread_ident:
+            self._u32.PostMessageW(hwnd, WM_APP_PILL_CLEAR_EDIT, 0, 0)
+            return
+        self._clear_edit_text_ui(hwnd)
+
+    def _clear_edit_text_ui(self, hwnd: int) -> None:
         edit_hwnd = self._edit_hwnds.get(hwnd)
         if edit_hwnd:
             self._u32.SetWindowTextW(edit_hwnd, "")
@@ -571,15 +637,29 @@ class _Win32PillBackend:
             self._u32.TranslateMessage(ctypes.byref(msg))
             self._u32.DispatchMessageW(ctypes.byref(msg))
 
-    def destroy_pill_window(self, hwnd: int) -> None:
-        with contextlib.suppress(Exception):
-            self._u32.UnregisterHotKey(hwnd, self._HOTKEY_ID)
-            self._u32.PostMessageW(hwnd, WM_CLOSE, 0, 0)
-            self._u32.DestroyWindow(hwnd)
+    def _cleanup_pill_handle(self, hwnd: int) -> None:
         self._edit_hwnds.pop(hwnd, None)
+        with self._lock:
+            self._pending_render.pop(hwnd, None)
         cls_name = self._classes.pop(hwnd, None)
         if cls_name:
-            self._u32.UnregisterClassW(cls_name, self._k32.GetModuleHandleW(None))
+            with contextlib.suppress(Exception):
+                self._u32.UnregisterHotKey(hwnd, self._HOTKEY_ID)
+            with contextlib.suppress(Exception):
+                self._u32.UnregisterClassW(cls_name, self._k32.GetModuleHandleW(None))
+
+    def destroy_pill_window(self, hwnd: int) -> None:
+        if threading.get_ident() != self._ui_thread_ident:
+            if hwnd:
+                with contextlib.suppress(Exception):
+                    self._u32.PostMessageW(hwnd, WM_CLOSE, 0, 0)
+            return
+        if hwnd and hwnd in self._classes:
+            with contextlib.suppress(Exception):
+                self._u32.UnregisterHotKey(hwnd, self._HOTKEY_ID)
+            with contextlib.suppress(Exception):
+                self._u32.DestroyWindow(hwnd)
+        self._cleanup_pill_handle(hwnd)
 
 
 class PresencePill:
@@ -606,7 +686,7 @@ class PresencePill:
         self._on_submit_cb = on_submit
         self._on_barge_in = on_barge_in
 
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
         self._hwnd: int | None = None
@@ -673,14 +753,29 @@ class PresencePill:
         if cleaned and self._on_submit_cb is not None:
             self._on_submit_cb(cleaned)
 
+    @property
+    def state(self) -> PresenceState:
+        """Current pill presence state."""
+        with self._lock:
+            return self._state
+
+    @property
+    def is_running(self) -> bool:
+        """True while pill UI thread is alive."""
+        with self._lock:
+            return self._thread is not None and self._thread.is_alive()
+
     def _handle_click(self) -> None:
-        if self._state == PresenceState.SPEAKING and self._on_barge_in is not None:
+        with self._lock:
+            st = self._state
+        if st == PresenceState.SPEAKING and self._on_barge_in is not None:
             self._on_barge_in()
             return
         self.focus()
 
     def _handle_escape(self) -> None:
-        self._submitted_text = ""
+        with self._lock:
+            self._submitted_text = ""
         self._submitted_event.set()
         self.hide_input()
 
@@ -693,9 +788,10 @@ class PresencePill:
         with self._lock:
             self._state = state
             self._label = label or state.value.replace("_", " ").title()
+            lbl = self._label
             input_vis = self._input_visible
         if hwnd:
-            self._backend.render_pill(hwnd, state, self._label, input_vis, 1.0)
+            self._backend.render_pill(hwnd, state, lbl, input_vis, 1.0)
 
     def focus(self) -> None:
         """Explicitly clear `WS_EX_NOACTIVATE` and focus the native `EDIT` bar."""
@@ -709,25 +805,30 @@ class PresencePill:
             self._backend.render_pill(hwnd, PresenceState.LISTENING, "Ask Sushi...", True, 1.0)
             self._backend.set_noactivate(hwnd, False)
 
-    def await_text(self, timeout_s: float) -> str:
-        """Wait for dictation/typed submission up to `timeout_s`, then restore `NOACTIVATE`."""
+    def await_text(self, timeout_s: float, *, auto_settle_s: float | None = None) -> str:
+        """Wait for `VK_RETURN` (or `auto_settle_s` dictation paste) up to `timeout_s`."""
         deadline = time.monotonic() + max(0.05, timeout_s)
         last_val = ""
         last_change: float | None = None
-        hwnd = self._hwnd or 0
+        with self._lock:
+            hwnd = self._hwnd or 0
         try:
             while not self._submitted_event.is_set() and time.monotonic() < deadline:
-                cur = self._backend.get_edit_text(hwnd).strip() if hwnd else ""
-                now = time.monotonic()
-                if cur and cur != last_val:
-                    last_val = cur
-                    last_change = now
-                elif cur and last_change is not None and (now - last_change) >= 0.6:
-                    self._submitted_text = cur
-                    break
+                if auto_settle_s is not None and hwnd:
+                    cur = self._backend.get_edit_text(hwnd).strip()
+                    now = time.monotonic()
+                    if cur and cur != last_val:
+                        last_val = cur
+                        last_change = now
+                    elif cur and last_change is not None and (now - last_change) >= auto_settle_s:
+                        with self._lock:
+                            self._submitted_text = cur
+                        break
                 self._submitted_event.wait(timeout=0.02)
             fallback_txt = self._backend.get_edit_text(hwnd).strip() if hwnd else ""
-            return (self._submitted_text or fallback_txt).strip()
+            with self._lock:
+                submitted = self._submitted_text
+            return (submitted or fallback_txt).strip()
         finally:
             self.hide_input()
 
