@@ -1119,6 +1119,12 @@ def create_app(
             active_local_triggers.start()
         if active_whatsapp_service is not None:
             active_whatsapp_service.start()
+        if config.mode == SushiMode.SPLIT:
+            with contextlib.suppress(Exception):
+                await asyncio.to_thread(
+                    memory_store.prune_old_records,
+                    retention_days=config.split_sqlite_retention_days,
+                )
         try:
             yield
         finally:
@@ -2177,6 +2183,7 @@ def create_app(
             body_dict.get("body-plain") or body_dict.get("stripped-text") or ""
         )
 
+        owns_svc = active_inbox_service is None
         svc = active_inbox_service or InboxService(
             config=config,
             memory=memory_store,
@@ -2184,14 +2191,18 @@ def create_app(
             router=llm_router,
             on_event=_broadcast,
         )
-        triage = await svc.triage_message(
-            InboundEmail(
-                message_id=msg_id,
-                sender=sender,
-                subject=subject,
-                body_text=body_plain,
+        try:
+            triage = await svc.triage_message(
+                InboundEmail(
+                    message_id=msg_id,
+                    sender=sender,
+                    subject=subject,
+                    body_text=body_plain,
+                )
             )
-        )
+        finally:
+            if owns_svc:
+                await svc.aclose()
         return JSONResponse(
             {
                 "accepted": True,
@@ -2229,6 +2240,7 @@ def create_app(
 
         from sushi.addons.split_rpc import (
             SplitRpcDispatcher,
+            SplitRpcError,
             SplitRpcMethod,
             SplitRpcRequest,
             verify_split_rpc_auth,
@@ -2268,12 +2280,23 @@ def create_app(
         except ValidationError as exc:
             raise HTTPException(status_code=400, detail="Invalid SplitRpcRequest schema.") from exc
 
+        if not memory_store.claim_trigger_dedup(
+            f"split_rpc:{rpc_req.idempotency_key}", source="split_rpc"
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail="SPLIT_REPLAY_DETECTED: Duplicate split RPC idempotency_key.",
+            )
+
         dispatcher = getattr(request.app.state, "split_dispatcher", None) or SplitRpcDispatcher(
             memory=memory_store,
             safety_gate=active_safety_gate,
             fast_path=fast_path_router,
         )
-        rpc_resp = await dispatcher.dispatch(rpc_req)
+        try:
+            rpc_resp = await dispatcher.dispatch(rpc_req)
+        except SplitRpcError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
         return JSONResponse(rpc_resp.model_dump(mode="json"))
 
     @app.get("/api/webhooks/whatsapp")
@@ -2955,6 +2978,7 @@ def create_app(
             websocket,
             extra_allowed_hosts=extra_ws_hosts,
             allowed_ports=(config.port,),
+            allow_tailscale_hosts=(config.mode == SushiMode.SPLIT),
         ):
             await websocket.close(
                 code=4403, reason="Host header forbidden (anti-DNS-rebinding)"

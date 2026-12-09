@@ -149,7 +149,10 @@ def verify_split_rpc_auth(
         return False, f"Peer IP '{peer_ip}' is outside Tailscale/loopback range."
     xff = _lookup_header(headers, "x-forwarded-for")
     if xff:
-        last_hop = [h.strip() for h in xff.split(",") if h.strip()][-1]
+        hops = [h.strip() for h in xff.split(",") if h.strip()]
+        if not hops:
+            return False, "Malformed X-Forwarded-For header."
+        last_hop = hops[-1]
         if not is_tailscale_or_loopback_ip(last_hop):
             return False, f"Forwarded peer '{last_hop}' is outside Tailscale/loopback range."
     if not split_secret:
@@ -181,6 +184,15 @@ def verify_split_rpc_auth(
 SplitMethodHandler = Callable[[SplitRpcRequest], Awaitable[Any]]
 
 
+_VISION_ALLOWED_ACTIONS = frozenset(
+    {"vision_inspect", "vision_read", "analyze_screenshot", "screenshot"}
+)
+_SHELL_SPOOF_ACTIONS = frozenset(
+    {"run_shell", "powershell", "cmd", "bash", "sh", "exec", "spawn"}
+)
+_TIER_RANK = {SafetyTier.GREEN: 0, SafetyTier.YELLOW: 1, SafetyTier.RED: 2}
+
+
 class SplitRpcDispatcher:
     """Executes allowlisted `SplitRpcRequest` actions locally behind Windows `SafetyGate`."""
 
@@ -197,25 +209,68 @@ class SplitRpcDispatcher:
         self._fast_path = fast_path
         self._handlers = dict(handlers or {})
 
-    def _classify_request(self, req: SplitRpcRequest) -> tuple[str, SafetyTier]:
+    def _build_execution_spec(
+        self, req: SplitRpcRequest
+    ) -> tuple[str, ExecutionRequest | None, SafetyTier | None]:
         if req.method in {SplitRpcMethod.HEALTH, SplitRpcMethod.APPROVAL_POLL}:
-            return req.method.value, SafetyTier.GREEN
+            return req.method.value, None, SafetyTier.GREEN
         if req.method == SplitRpcMethod.FAST_PATH:
-            return "fast_path", SafetyTier.GREEN
-        action = str(req.params.get("action") or req.method.value)
-        tier_lvl = (
-            0
-            if req.method == SplitRpcMethod.OS_EXEC
-            else (1 if req.method == SplitRpcMethod.BROWSER_ACTION else 2)
-        )
+            return "fast_path", None, SafetyTier.GREEN
+
+        if req.method in {SplitRpcMethod.ORCHESTRA_RUN, SplitRpcMethod.ROSTER_RUN}:
+            action = req.method.value
+            tier_lvl = 0
+            min_tier: SafetyTier | None = SafetyTier.RED
+        elif req.method == SplitRpcMethod.VISION_INSPECT:
+            action = str(req.params.get("action") or "vision_inspect").strip()
+            if action.lower() not in _VISION_ALLOWED_ACTIONS:
+                raise SplitRpcError(
+                    "SPLIT_ACTION_FORBIDDEN",
+                    f"Action '{action}' is forbidden for method 'vision_inspect'.",
+                )
+            tier_lvl = 3
+            min_tier = None
+        elif req.method == SplitRpcMethod.BROWSER_ACTION:
+            action = str(req.params.get("action") or "browser_action").strip()
+            if action.lower() in _SHELL_SPOOF_ACTIONS:
+                raise SplitRpcError(
+                    "SPLIT_ACTION_FORBIDDEN",
+                    f"Action '{action}' is forbidden for method 'browser_action'.",
+                )
+            tier_lvl = 1
+            min_tier = None
+        elif req.method == SplitRpcMethod.CUA_ACTION:
+            action = str(req.params.get("action") or "cua_action").strip()
+            if action.lower() in _SHELL_SPOOF_ACTIONS:
+                raise SplitRpcError(
+                    "SPLIT_ACTION_FORBIDDEN",
+                    f"Action '{action}' is forbidden for method 'cua_action'.",
+                )
+            tier_lvl = 2
+            min_tier = None
+        else:
+            action = str(req.params.get("action") or req.method.value).strip()
+            tier_lvl = 0
+            min_tier = None
+
         exec_req = ExecutionRequest(
             tool_name=action,
             tier_level=tier_lvl,
             args=dict(req.params),
             session_id=req.session_id,
             source="split_rpc",
+            summary=f"Split RPC {req.method.value}: {action}",
         )
-        return action, self._safety_gate.classify(exec_req)
+        return action, exec_req, min_tier
+
+    def _classify_request(self, req: SplitRpcRequest) -> tuple[str, SafetyTier]:
+        action, exec_req, min_tier = self._build_execution_spec(req)
+        if exec_req is None:
+            return action, min_tier or SafetyTier.GREEN
+        tier = self._safety_gate.classify(exec_req)
+        if min_tier is not None and _TIER_RANK[min_tier] > _TIER_RANK[tier]:
+            tier = min_tier
+        return action, tier
 
     async def dispatch(self, req: SplitRpcRequest) -> SplitRpcResponse:
         """Gate and run an allowlisted RPC method."""
@@ -270,7 +325,11 @@ class SplitRpcDispatcher:
                 safety_tier=fp_res.tier,
             )
 
-        action, tier = self._classify_request(req)
+        action, exec_req, min_tier = self._build_execution_spec(req)
+        assert exec_req is not None
+        tier = self._safety_gate.classify(exec_req)
+        if min_tier is not None and _TIER_RANK[min_tier] > _TIER_RANK[tier]:
+            tier = min_tier
         handler = self._handlers.get(req.method)
 
         async def _execute_guarded() -> Any:
@@ -278,22 +337,11 @@ class SplitRpcDispatcher:
                 return await handler(req)
             return {"accepted": True, "method": req.method.value, "action": action}
 
-        tier_lvl = (
-            0
-            if req.method == SplitRpcMethod.OS_EXEC
-            else (1 if req.method == SplitRpcMethod.BROWSER_ACTION else 2)
-        )
         try:
             exec_res = await self._safety_gate.gate_and_execute(
-                ExecutionRequest(
-                    tool_name=action,
-                    tier_level=tier_lvl,
-                    args=dict(req.params),
-                    session_id=req.session_id,
-                    source="split_rpc",
-                    summary=f"Split RPC {req.method.value}: {action}",
-                ),
+                exec_req,
                 _execute_guarded,
+                min_tier=min_tier,
             )
         except SafetyError as exc:
             logger.warning(
@@ -405,6 +453,7 @@ class SplitBodyClient:
                 method=req.method.value,
                 params=req.params,
                 safety_tier=safety_tier.value,
+                session_id=req.session_id,
                 max_pending=_MAX_SPLIT_OUTBOX_ITEMS,
             )
         except MemoryErrorBase as exc:
@@ -430,6 +479,7 @@ class SplitBodyClient:
                 request_id=item.item_id,
                 method=SplitRpcMethod(item.method),
                 params=item.params,
+                session_id=item.session_id,
                 idempotency_key=item.idempotency_key,
             )
             try:

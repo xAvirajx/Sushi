@@ -149,10 +149,13 @@ class WebcamGestureController:
 
         self._proc: asyncio.subprocess.Process | None = None
         self._reader_task: asyncio.Task[None] | None = None
+        self._stderr_task: asyncio.Task[None] | None = None
         self._timer_task: asyncio.Task[None] | None = None
+        self._stop_bg_task: asyncio.Task[None] | None = None
         self._active = False
         self._last_scroll_ts = -1e9
         self._last_activity_ts = 0.0
+        self._lifecycle_lock = asyncio.Lock()
         self._stop_lock = asyncio.Lock()
 
     @property
@@ -248,8 +251,32 @@ class WebcamGestureController:
         except Exception as exc:
             logger.warning("gestures.reader_error err=%s", redact_secrets(str(exc)))
         finally:
-            if self._active:
-                asyncio.create_task(self.stop())
+            if self._active and (self._stop_bg_task is None or self._stop_bg_task.done()):
+                self._stop_bg_task = asyncio.create_task(self.stop())
+
+    async def _drain_stderr_loop(self, proc: asyncio.subprocess.Process) -> None:
+        stderr = getattr(proc, "stderr", None)
+        if stderr is None:
+            return
+        total = 0
+        tail = ""
+        try:
+            while self._active and total < 65_536:
+                raw_line = await stderr.readline()
+                if not raw_line:
+                    break
+                total += len(raw_line)
+                line = raw_line.decode("utf-8", errors="ignore").strip()
+                if line:
+                    tail = line[:300]
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            return
+        if tail:
+            logger.debug(
+                "gestures.worker_stderr tail=%s", redact_secrets(tail, config=self._config)
+            )
 
     async def _auto_shutoff_loop(self, timeout_s: float) -> None:
         try:
@@ -265,7 +292,7 @@ class WebcamGestureController:
         timeout_s: float = MAX_GESTURE_IDLE_S,
         *,
         trigger_source: str = "command",
-    ) -> None:
+    ) -> bool:
         """Spawn ephemeral `gesture_worker.py` strictly on explicit voice/command trigger."""
         if not self._config.gestures_enabled:
             raise GestureError(
@@ -281,66 +308,84 @@ class WebcamGestureController:
             raise GestureDependencyMissingError(
                 "Optional [gestures] dependency (opencv-python-headless) is not installed."
             )
-        if self._active:
-            return
+        async with self._lifecycle_lock:
+            if self._active:
+                return False
 
-        effective_timeout = min(
-            MAX_GESTURE_IDLE_S,
-            float(self._config.gestures_max_duration_s),
-            max(0.05, float(timeout_s)),
-        )
-        fps = self._clamped_fps()
-        cmd = [
-            sys.executable,
-            "-m",
-            "sushi.addons.gesture_worker",
-            "--camera-index",
-            str(self._config.gestures_camera_index),
-            "--fps",
-            f"{fps:.1f}",
-            "--max-duration-s",
-            f"{effective_timeout:.2f}",
-        ]
-        env = scrub_child_env(os.environ)
-        spawned = self._spawn_worker_fn(cmd, env)
-        proc = await spawned if hasattr(spawned, "__await__") else spawned
+            effective_timeout = min(
+                MAX_GESTURE_IDLE_S,
+                float(self._config.gestures_max_duration_s),
+                max(0.05, float(timeout_s)),
+            )
+            fps = self._clamped_fps()
+            cmd = [
+                sys.executable,
+                "-m",
+                "sushi.addons.gesture_worker",
+                "--camera-index",
+                str(self._config.gestures_camera_index),
+                "--fps",
+                f"{fps:.1f}",
+                "--max-duration-s",
+                f"{effective_timeout:.2f}",
+            ]
+            env = scrub_child_env(os.environ)
+            spawned = self._spawn_worker_fn(cmd, env)
+            proc = await spawned if hasattr(spawned, "__await__") else spawned
 
-        self._proc = proc
-        self._active = True
-        self._last_activity_ts = self._clock()
-        self._reader_task = asyncio.create_task(self._read_stdout_loop(proc))
-        self._timer_task = asyncio.create_task(self._auto_shutoff_loop(effective_timeout))
+            self._proc = proc
+            self._active = True
+            self._last_activity_ts = self._clock()
+            self._reader_task = asyncio.create_task(self._read_stdout_loop(proc))
+            self._stderr_task = asyncio.create_task(self._drain_stderr_loop(proc))
+            self._timer_task = asyncio.create_task(self._auto_shutoff_loop(effective_timeout))
+            return True
 
     async def stop(self) -> None:
         """Deterministically terminate worker subprocess and clear state (0 MB idle)."""
+        curr = asyncio.current_task()
+
+        async def _cancel_and_await(attr: str) -> None:
+            task = getattr(self, attr)
+            setattr(self, attr, None)
+            if task is not None and task is not curr:
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    if curr is not None and curr.cancelling() > 0:
+                        raise
+                except Exception as exc:
+                    logger.debug(
+                        "gestures.task_cleanup_ignored attr=%s err=%s",
+                        attr,
+                        redact_secrets(str(exc), config=self._config),
+                    )
+
         async with self._stop_lock:
             self._active = False
-            timer = self._timer_task
-            self._timer_task = None
-            if timer is not None and timer is not asyncio.current_task():
-                timer.cancel()
-                with contextlib.suppress(asyncio.CancelledError, Exception):
-                    await timer
-
-            reader = self._reader_task
-            self._reader_task = None
-            if reader is not None and reader is not asyncio.current_task():
-                reader.cancel()
-                with contextlib.suppress(asyncio.CancelledError, Exception):
-                    await reader
-
-            proc = self._proc
-            self._proc = None
-            if proc is not None:
-                pid = getattr(proc, "pid", None)
-                if isinstance(pid, int) and pid > 0:
-                    with contextlib.suppress(Exception):
-                        self._kill_tree_fn(pid)
-                if getattr(proc, "returncode", None) is None:
-                    with contextlib.suppress(ProcessLookupError, OSError):
-                        proc.terminate()
-                    with contextlib.suppress(Exception):
-                        await asyncio.wait_for(proc.wait(), timeout=2.0)
+            try:
+                await _cancel_and_await("_timer_task")
+                await _cancel_and_await("_reader_task")
+                await _cancel_and_await("_stderr_task")
+                if self._stop_bg_task is not None and self._stop_bg_task is not curr:
+                    if self._stop_bg_task.done():
+                        with contextlib.suppress(Exception):
+                            self._stop_bg_task.result()
+                    self._stop_bg_task = None
+            finally:
+                proc = self._proc
+                self._proc = None
+                if proc is not None:
+                    pid = getattr(proc, "pid", None)
+                    if isinstance(pid, int) and pid > 0:
+                        with contextlib.suppress(Exception):
+                            await asyncio.to_thread(self._kill_tree_fn, pid)
                     if getattr(proc, "returncode", None) is None:
                         with contextlib.suppress(ProcessLookupError, OSError):
-                            proc.kill()
+                            proc.terminate()
+                        with contextlib.suppress(Exception):
+                            await asyncio.wait_for(proc.wait(), timeout=2.0)
+                        if getattr(proc, "returncode", None) is None:
+                            with contextlib.suppress(ProcessLookupError, OSError):
+                                proc.kill()

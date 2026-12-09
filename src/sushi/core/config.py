@@ -576,6 +576,18 @@ class SushiConfig:
                 )
         if self.split_sqlite_retention_days < 1:
             raise ConfigError("SUSHI_SPLIT_SQLITE_RETENTION_DAYS must be >= 1.")
+        if self.whatsapp_agent_platform_url:
+            parsed_wa = urlparse(self.whatsapp_agent_platform_url)
+            wa_host = (parsed_wa.hostname or "").lower()
+            is_wa_loopback = wa_host in {"127.0.0.1", "localhost", "::1"}
+            if not parsed_wa.netloc or (
+                parsed_wa.scheme != "https"
+                and not (parsed_wa.scheme == "http" and is_wa_loopback)
+            ):
+                raise ConfigError(
+                    "SUSHI_WHATSAPP_AGENT_PLATFORM_URL must use https:// "
+                    "(or loopback http:// for tests)."
+                )
         if self.whatsapp_route.strip().lower() not in {"cloud_api", "agent_platform", "auto"}:
             raise ConfigError(
                 f"Invalid SUSHI_WHATSAPP_ROUTE='{self.whatsapp_route}'. "

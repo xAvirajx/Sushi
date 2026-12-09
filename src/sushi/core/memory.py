@@ -375,6 +375,7 @@ class SplitOutboxItem:
     status: str
     created_at: str
     expires_at: str
+    session_id: str = "default"
 
 
 def _utc_now() -> datetime:
@@ -819,6 +820,7 @@ class MemoryStore:
             method TEXT NOT NULL,
             params_json TEXT NOT NULL,
             safety_tier TEXT NOT NULL,
+            session_id TEXT NOT NULL DEFAULT 'default',
             status TEXT NOT NULL,
             created_at TEXT NOT NULL,
             expires_at TEXT NOT NULL
@@ -836,6 +838,15 @@ class MemoryStore:
             if "timezone" not in cron_cols:
                 self._conn.execute(
                     "ALTER TABLE cron_jobs ADD COLUMN timezone TEXT NOT NULL DEFAULT 'Asia/Kolkata'"
+                )
+            outbox_cols = {
+                str(r["name"])
+                for r in self._conn.execute("PRAGMA table_info(split_outbox)").fetchall()
+            }
+            if "session_id" not in outbox_cols:
+                self._conn.execute(
+                    "ALTER TABLE split_outbox ADD COLUMN "
+                    "session_id TEXT NOT NULL DEFAULT 'default'"
                 )
             self._conn.commit()
 
@@ -2896,6 +2907,7 @@ class MemoryStore:
                 params = {}
         except ValueError:
             params = {}
+        keys = set(row.keys()) if hasattr(row, "keys") else set()
         return SplitOutboxItem(
             item_id=str(row["item_id"]),
             idempotency_key=str(row["idempotency_key"]),
@@ -2905,6 +2917,7 @@ class MemoryStore:
             status=str(row["status"]),
             created_at=str(row["created_at"]),
             expires_at=str(row["expires_at"]),
+            session_id=str(row["session_id"] or "default") if "session_id" in keys else "default",
         )
 
     def enqueue_split_outbox(
@@ -2914,6 +2927,7 @@ class MemoryStore:
         method: str,
         params: Mapping[str, Any],
         safety_tier: str,
+        session_id: str = "default",
         ttl_hours: int = 24,
         max_pending: int = 50,
     ) -> SplitOutboxItem:
@@ -2945,15 +2959,25 @@ class MemoryStore:
                     f"SPLIT_OUTBOX_FULL: split_outbox reached max {cap} pending items."
                 )
             item_id = str(uuid.uuid4())
+            clean_session = session_id.strip() or "default"
             self._conn.execute(
                 """
                 INSERT INTO split_outbox(
                     item_id, idempotency_key, method, params_json,
-                    safety_tier, status, created_at, expires_at
+                    safety_tier, session_id, status, created_at, expires_at
                 )
-                VALUES (?, ?, ?, ?, ?, 'pending', ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?)
                 """,
-                (item_id, idempotency_key, method, params_json, safety_tier, now_iso, expires_iso),
+                (
+                    item_id,
+                    idempotency_key,
+                    method,
+                    params_json,
+                    safety_tier,
+                    clean_session,
+                    now_iso,
+                    expires_iso,
+                ),
             )
             self._commit_unlocked()
             row = self._conn.execute(

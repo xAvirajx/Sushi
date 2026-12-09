@@ -1250,3 +1250,304 @@ async def test_addons_edge_branches_split_whatsapp_gestures_and_inbox(
     gate.close()
     mem.close()
 
+
+@pytest.mark.asyncio
+async def test_split_rpc_replay_action_spoofing_session_id_and_whatsapp_url_validation(
+    tmp_path: Path,
+) -> None:
+    """Gate 5B RED: Block Split RPC replays/spoofed actions, keep session_id, check WA URL."""
+    from sushi.addons.split_rpc import (
+        SplitBodyClient,
+        SplitRpcDispatcher,
+        SplitRpcError,
+        SplitRpcMethod,
+        SplitRpcRequest,
+        verify_split_rpc_auth,
+    )
+
+    with pytest.raises(ConfigError):
+        SushiConfig(
+            data_dir=tmp_path / "d_bad",
+            config_dir=tmp_path / "c_bad",
+            whatsapp_agent_platform_url="http://evil.example.com/hook",
+        ).validate()
+
+    mem = _make_memory(tmp_path)
+    gate = SafetyGate(mem, default_ttl_seconds=0.05)
+    cfg = SushiConfig(
+        data_dir=tmp_path / "data",
+        config_dir=tmp_path / "cfg",
+        mode=SushiMode.SPLIT,
+        split_secret="split-secret-abc",
+    )
+
+    # Malformed X-Forwarded-For must fail closed without IndexError
+    ok_xff, _ = verify_split_rpc_auth(
+        headers={"x-forwarded-for": " , ", "authorization": "Bearer split-secret-abc"},
+        peer_ip="100.64.0.1",
+        split_secret="split-secret-abc",
+        method="POST",
+        path_and_query="/api/split/rpc",
+        body=b"{}",
+    )
+    assert ok_xff is False
+
+    # Orchestra/Roster/Vision action spoofing must fail closed or keep RED
+    dispatcher = SplitRpcDispatcher(memory=mem, safety_gate=gate)
+    spoof_orch = SplitRpcRequest(
+        request_id="r-spoof-1",
+        method=SplitRpcMethod.ORCHESTRA_RUN,
+        params={"action": "screenshot"},
+        idempotency_key="idem-spoof-1",
+    )
+    res_orch = await dispatcher.dispatch(spoof_orch)
+    assert res_orch.safety_tier == SafetyTier.RED
+
+    spoof_vis = SplitRpcRequest(
+        request_id="r-spoof-2",
+        method=SplitRpcMethod.VISION_INSPECT,
+        params={"action": "run_shell"},
+        idempotency_key="idem-spoof-2",
+    )
+    with pytest.raises(SplitRpcError):
+        await dispatcher.dispatch(spoof_vis)
+
+    for spoof_m in (SplitRpcMethod.BROWSER_ACTION, SplitRpcMethod.CUA_ACTION):
+        spoof_cmd = SplitRpcRequest(
+            request_id=f"r-spoof-{spoof_m.value}",
+            method=spoof_m,
+            params={"action": "powershell"},
+            idempotency_key=f"idem-spoof-{spoof_m.value}",
+        )
+        with pytest.raises(SplitRpcError):
+            await dispatcher.dispatch(spoof_cmd)
+    _, orch_tier = dispatcher._classify_request(spoof_orch)
+    assert orch_tier == SafetyTier.RED
+
+    # Outbox preserves non-default session_id across offline queue -> drain_outbox
+    seen_sessions: list[str] = []
+    online = False
+
+    async def _outbox_handler(r: httpx.Request) -> httpx.Response:
+        if r.url.path == "/api/health":
+            return httpx.Response(200 if online else 503, json={"status": "ok"})
+        body_obj = json.loads(r.content.decode("utf-8"))
+        seen_sessions.append(str(body_obj.get("session_id")))
+        return httpx.Response(
+            200,
+            json={"ok": True, "request_id": body_obj["request_id"], "safety_tier": "green"},
+        )
+
+    mock_client = httpx.AsyncClient(transport=httpx.MockTransport(_outbox_handler))
+    rpc_client = SplitBodyClient(
+        body_url="http://127.0.0.1:9999",
+        split_secret="split-secret-abc",
+        memory=mem,
+        http_client=mock_client,
+    )
+    req_sess = SplitRpcRequest(
+        request_id="r-sess",
+        method=SplitRpcMethod.FAST_PATH,
+        params={},
+        session_id="custom-session-42",
+        idempotency_key="idem-sess-42",
+    )
+    queued_resp = await rpc_client.call_or_queue(req_sess, safety_tier=SafetyTier.GREEN)
+    assert queued_resp.result["queued"] is True
+    online = True
+    assert await rpc_client.drain_outbox() == 1
+    await rpc_client.aclose()
+    await mock_client.aclose()
+    assert seen_sessions == ["custom-session-42"]
+
+    # Live HTTP endpoint blocks identical replay request
+    app = create_app(cfg)
+    async with app.router.lifespan_context(app):
+        transport = httpx.ASGITransport(app=app, client=("100.64.0.9", 54321))
+        async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1") as client:
+            payload = {
+                "request_id": "req-replay-1",
+                "method": "health",
+                "params": {},
+                "idempotency_key": "idem-replay-1",
+            }
+            raw_body = json.dumps(payload).encode("utf-8")
+            signed_headers = sign_origin_headers(
+                relay_secret="split-secret-abc",
+                method="POST",
+                path_and_query="/api/split/rpc",
+                body=raw_body,
+            )
+            signed_headers["Authorization"] = "Bearer split-secret-abc"
+            signed_headers["Content-Type"] = "application/json"
+            first = await client.post("/api/split/rpc", content=raw_body, headers=signed_headers)
+            assert first.status_code == 200
+            second = await client.post("/api/split/rpc", content=raw_body, headers=signed_headers)
+            assert second.status_code == 409
+
+    gate.close()
+    mem.close()
+
+
+@pytest.mark.asyncio
+async def test_webcam_gestures_single_flight_start_and_cancellation(
+    tmp_path: Path,
+) -> None:
+    """Gate 5B RED: Concurrent start() is single-flight and stop() propagates CancelledError."""
+    from sushi.addons.webcam_gestures import WebcamGestureController
+
+    mem = _make_memory(tmp_path)
+    gate = SafetyGate(mem, default_ttl_seconds=0.05)
+    cfg = SushiConfig(
+        data_dir=tmp_path / "data", config_dir=tmp_path / "cfg", gestures_enabled=True
+    )
+
+    spawn_count = 0
+
+    class _DummyStream:
+        def __init__(self, lines: list[bytes] | None = None) -> None:
+            self._lines = list(lines or [])
+
+        async def readline(self) -> bytes:
+            if self._lines:
+                return self._lines.pop(0)
+            await asyncio.sleep(5)
+            return b""
+
+    class _DummyProc:
+        def __init__(self, pid: int) -> None:
+            self.pid = pid
+            self.returncode: int | None = None
+            self.stdout = _DummyStream()
+            self.stderr = _DummyStream([b"worker init stderr line\n"])
+
+        def terminate(self) -> None:
+            self.returncode = 0
+
+        async def wait(self) -> int:
+            return 0
+
+    async def _slow_spawn(_cmd: list[str], _env: dict[str, str]) -> Any:
+        nonlocal spawn_count
+        spawn_count += 1
+        await asyncio.sleep(0.05)
+        return _DummyProc(1000 + spawn_count)
+
+    ctrl = WebcamGestureController(
+        config=cfg,
+        safety_gate=gate,
+        has_cv2_fn=lambda: True,
+        spawn_worker_fn=_slow_spawn,
+        kill_tree_fn=lambda _pid: None,
+    )
+    r1, r2 = await asyncio.gather(ctrl.start(), ctrl.start())
+    assert spawn_count == 1
+    assert (r1 and not r2) or (r2 and not r1)
+
+    stop_task = asyncio.create_task(ctrl.stop())
+    await asyncio.sleep(0)
+    stop_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await stop_task
+    await ctrl.stop()
+    gate.close()
+    mem.close()
+
+
+def test_eval_3way_race_security_hardening(tmp_path: Path) -> None:
+    """Gate 5B RED: Reject path/flag/uv bypasses and redact secrets before [-400:] slicing."""
+    import importlib.util
+
+    script_path = Path(__file__).resolve().parents[1] / "scripts" / "eval_3way_race.py"
+    spec = importlib.util.spec_from_file_location("eval_3way_race_mod", script_path)
+    assert spec is not None and spec.loader is not None
+    eval_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(eval_mod)
+
+    # 1. Arbitrary `uv run python -c ...` verify command rejected
+    with pytest.raises(eval_mod.EvalRaceError):
+        eval_mod._validate_verify_cmd(["uv", "run", "python", "-c", "import os"])
+
+    # 2. Traversal task_id & flag-like base_ref rejected
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "t@e.com"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.name", "Tester"], cwd=repo, check=True)
+    (repo / "a.txt").write_text("hi\n", encoding="utf-8")
+    subprocess.run(["git", "add", "a.txt"], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
+
+    cfg = SushiConfig(data_dir=tmp_path / "d", config_dir=tmp_path / "c")
+    bad_task_manifest = tmp_path / "bad_task.json"
+    bad_task_manifest.write_text(
+        json.dumps(
+            {
+                "race_id": "r-bad-task",
+                "base_ref": "HEAD",
+                "tasks": [
+                    {
+                        "task_id": "../../outside",
+                        "prompt": "x",
+                        "verify_cmd": ["uv", "run", "pytest"],
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(eval_mod.EvalRaceError):
+        eval_mod.run_3way_race(repo_root=repo, manifest_path=bad_task_manifest, config=cfg)
+
+    bad_ref_manifest = tmp_path / "bad_ref.json"
+    bad_ref_manifest.write_text(
+        json.dumps(
+            {
+                "race_id": "r-bad-ref",
+                "base_ref": "--upload-pack=evil",
+                "tasks": [
+                    {
+                        "task_id": "t1",
+                        "prompt": "x",
+                        "verify_cmd": ["uv", "run", "pytest"],
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(eval_mod.EvalRaceError):
+        eval_mod.run_3way_race(repo_root=repo, manifest_path=bad_ref_manifest, config=cfg)
+
+    # 3. Redaction runs BEFORE [-400:] tail slicing so tokens straddling boundary cannot leak
+    tok = "AIza" + "SyBoundarySecretToken1234567890"
+    boundary_manifest = tmp_path / "redact_boundary.json"
+    boundary_manifest.write_text(
+        json.dumps(
+            {
+                "race_id": "r-redact",
+                "base_ref": "HEAD",
+                "tasks": [
+                    {
+                        "task_id": "t1",
+                        "prompt": "x",
+                        "verify_cmd": ["uv", "run", "pytest"],
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    out_with_boundary_tok = ("A" * 100) + tok + ("Z" * 380)
+    report = eval_mod.run_3way_race(
+        repo_root=repo,
+        manifest_path=boundary_manifest,
+        config=cfg,
+        dry_run=True,
+        competitor_runner=lambda _c, _wt, _p: (0, out_with_boundary_tok, ""),
+        verify_runner=lambda _cmd, _wt: (0, "ok", ""),
+    )
+    for row in report["results"]:
+        assert "BoundarySecretToken" not in row["stdout_tail"]
+
+

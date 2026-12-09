@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import email.utils
 import hashlib
 import json
 import logging
@@ -21,7 +22,8 @@ from sushi.verification.evidence import wrap_untrusted_block
 
 logger = logging.getLogger(__name__)
 
-_EMAIL_ADDR_RE = re.compile(r"<([^>]+)>")
+_QUOTED_STR_RE = re.compile(r'"(?:\\.|[^"\\])*"')
+_ANGLE_ADDR_RE = re.compile(r"<([^<>]+)>")
 
 
 @dataclass(frozen=True, slots=True)
@@ -35,8 +37,14 @@ class WebhookDispatchResult:
 
 
 def _extract_email(sender: str) -> str:
-    m = _EMAIL_ADDR_RE.search(sender)
-    return (m.group(1) if m else sender).strip().lower()
+    unquoted = _QUOTED_STR_RE.sub(" ", sender)
+    angles = [str(a).strip().lower() for a in _ANGLE_ADDR_RE.findall(unquoted) if str(a).strip()]
+    if angles:
+        return angles[-1]
+    parsed = [
+        addr.strip().lower() for _, addr in email.utils.getaddresses([sender]) if addr.strip()
+    ]
+    return parsed[-1] if parsed else sender.strip().lower()
 
 
 class LocalTriggerEngine:

@@ -431,3 +431,280 @@ async def test_inbox_transports_privacy_isolation_red_send_and_webhook(
         assert app_off.state.inbox_service is None
 
     store.close()
+
+
+@pytest.mark.asyncio
+async def test_roster_default_lock_cross_instance_overlap_ops_data_and_reviewer_model(
+    tmp_path: Path,
+) -> None:
+    """Gate 5B RED: Default lock blocks parent/child overlap, ops drops data, reviewer isolates."""
+    import asyncio
+
+    from sushi.roster import (
+        ROSTER_PROFILES,
+        DirectoryWriteLockManager,
+        RosterIsolationViolationError,
+        RosterRunner,
+        RosterTask,
+        RosterWriteLockTimeoutError,
+    )
+
+    assert "data" not in ROSTER_PROFILES["ops"].write_paths
+
+    ws = tmp_path / "ws"
+    (ws / "src" / "sub").mkdir(parents=True)
+    cfg = SushiConfig(data_dir=tmp_path / "data", config_dir=tmp_path / "cfg")
+    store = MemoryStore(data_dir=cfg.data_dir, config_dir=cfg.config_dir)
+    gate = SafetyGate(store)
+
+    # Cross-instance parent/child lock contention must raise timeout
+    mgr_a = DirectoryWriteLockManager(workspace_root=ws)
+    mgr_b = DirectoryWriteLockManager(workspace_root=ws)
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def _hold_parent() -> None:
+        async with mgr_a.acquire((Path("src"),), timeout_s=1.0):
+            entered.set()
+            await release.wait()
+
+    task_a = asyncio.create_task(_hold_parent())
+    await entered.wait()
+    try:
+        with pytest.raises(RosterWriteLockTimeoutError):
+            async with mgr_b.acquire((Path("src/sub/mod.py"),), timeout_s=0.05):
+                pass
+    finally:
+        release.set()
+        await task_a
+
+    # Corrupted & expired lockfiles are reaped cleanly rather than deadlocking forever
+    lock_dir = ws / ".sushi" / "locks"
+    lock_dir.mkdir(parents=True, exist_ok=True)
+    (lock_dir / "corrupt.lock").write_text("{bad-json", encoding="utf-8")
+    (lock_dir / "expired.lock").write_text(
+        '{"path": "src/sub/mod.py", "pid": 999999, "created_at": 1.0}',
+        encoding="utf-8",
+    )
+    async with mgr_b.acquire((Path("src/sub/mod.py"),), timeout_s=0.5) as held_reaped:
+        assert held_reaped == ("src/sub/mod.py",)
+
+    # Same-model response returned to reviewer violates isolation
+    class _EchoSameModelRouter:
+        async def complete(self, *_args: Any, **_kwargs: Any) -> RouterResponse:
+            return RouterResponse(
+                text="LGTM",
+                provider="gemini",
+                model="gemini-2.5-pro",
+                latency_ms=1.0,
+            )
+
+    runner = RosterRunner(
+        config=cfg,
+        memory=store,
+        safety_gate=gate,
+        router=_EchoSameModelRouter(),  # type: ignore[arg-type]
+    )
+    with pytest.raises(RosterIsolationViolationError):
+        await runner.run_task(
+            RosterTask(
+                profile_name="reviewer",
+                goal="Review diff",
+                workspace_root=ws,
+                evidence_text="diff --git a/x b/x",
+                generator_provider="gemini",
+                generator_model="gemini-2.5-pro",
+            )
+        )
+    store.close()
+
+
+@pytest.mark.asyncio
+async def test_inbox_spoof_crlf_json_fence_imap_oversize_uid_and_mailgun_close(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Gate 5B RED: Multi-angle spoof, CRLF injection, JSON fence, and IMAP/Mailgun hardening."""
+    import imaplib
+
+    from sushi.inbox import InboundEmail, InboxService
+    from sushi.inbox.transports import ImapSmtpInboxBackend
+    from sushi.scheduler.local_triggers import _extract_email
+
+    cfg = SushiConfig(
+        data_dir=tmp_path / "data",
+        config_dir=tmp_path / "cfg",
+        inbox_enabled=True,
+        inbox_email="me@example.com",
+        inbox_allowed_senders="boss@trusted.com",
+    )
+    store = MemoryStore(data_dir=cfg.data_dir, config_dir=cfg.config_dir)
+    gate = SafetyGate(store, default_ttl_seconds=0.05)
+
+    spoofed_sender = '"boss@trusted.com" <boss@trusted.com> <attacker@evil.com>'
+    assert _extract_email(spoofed_sender) == "attacker@evil.com"
+
+    # Markdown JSON fence + multi-angle spoof + CRLF in subject
+    class _FenceRouter:
+        async def complete(self, *_args: Any, **_kwargs: Any) -> RouterResponse:
+            return RouterResponse(
+                text='```json\n{"classification": "needs_reply", "draft_reply": "ok"}\n```',
+                provider="local",
+                model="mock",
+                latency_ms=1.0,
+            )
+
+    created_subjects: list[str] = []
+
+    class _FakeTransport:
+        @property
+        def is_configured(self) -> bool:
+            return True
+
+        async def fetch_unread(self, *, limit: int = 10) -> list[InboundEmail]:
+            return [
+                InboundEmail(
+                    message_id="<m-spoof>",
+                    sender=spoofed_sender,
+                    subject="Hello\r\nBcc: spy@evil.com",
+                    body_text="Please draft reply",
+                ),
+                InboundEmail(
+                    message_id="<m-real>",
+                    sender="Boss <boss@trusted.com>",
+                    subject="Legit\r\nX-Injected: bad",
+                    body_text="Need status update",
+                ),
+            ]
+
+        async def create_draft(
+            self, to: str, subject: str, body: str, *, thread_id: str | None = None
+        ) -> Any:
+            created_subjects.append(subject)
+            return type("D", (), {"draft_id": "d1"})()
+
+        async def mark_triaged(
+            self, message_id: str, *, label: str, mark_seen: bool
+        ) -> None:
+            return None
+
+        async def send_email(self, *_args: Any, **_kwargs: Any) -> Any:
+            return None
+
+    svc = InboxService(
+        config=cfg,
+        memory=store,
+        safety_gate=gate,
+        transport=_FakeTransport(),  # type: ignore[arg-type]
+        router=_FenceRouter(),  # type: ignore[arg-type]
+    )
+    results = await svc.poll_once()
+    assert len(results) == 2
+    spoof_res, legit_res = results
+    assert spoof_res.sender == "attacker@evil.com"
+    assert spoof_res.trusted_sender is False
+    assert spoof_res.draft_id is None
+    assert legit_res.classification == "needs_reply"
+    assert legit_res.draft_id == "d1"
+    assert all("\r" not in s and "\n" not in s for s in created_subjects)
+
+    # Oversized IMAP email skipped before full body fetch + UID collision cannot hijack
+    raw_big = (
+        b"Message-ID: <shared-id>\r\n"
+        b"From: sender1@example.com\r\n"
+        b"Subject: First\r\n\r\nFirst body"
+    )
+    raw_hijack = (
+        b"Message-ID: <shared-id>\r\n"
+        b"From: sender2@example.com\r\n"
+        b"Subject: Second\r\n\r\nSecond body"
+    )
+
+    class _Token:
+        def get_token(self, *_args: Any) -> str:
+            return "pw"
+
+    seen_flags: list[tuple[str, str]] = []
+
+    class _SizeImap:
+        def __init__(self, _h: str, _p: int, timeout: float = 0.0) -> None:
+            self.timeout = timeout
+
+        def login(self, _u: str, _pw: str) -> tuple[str, list[bytes]]:
+            return ("OK", [b"ok"])
+
+        def select(self, _m: str) -> tuple[str, list[bytes]]:
+            return ("OK", [b"1"])
+
+        def uid(self, cmd: str, *args: Any) -> tuple[str, list[Any]]:
+            if cmd == "search":
+                return ("OK", [b"1 2 3"])
+            if cmd == "fetch" and args[1] == "(RFC822.SIZE)":
+                uid = str(args[0])
+                size = b"5000000" if uid == "2" else b"128"
+                return ("OK", [(b"1 (RFC822.SIZE " + size + b")", b"")])
+            if cmd == "fetch":
+                uid = str(args[0])
+                payload = raw_big if uid == "1" else raw_hijack
+                return ("OK", [(b"1 (BODY.PEEK[])", payload)])
+            if cmd == "store":
+                seen_flags.append((str(args[0]), str(args[2])))
+                return ("OK", [b"ok"])
+            raise imaplib.IMAP4.error("unexpected")
+
+        def logout(self) -> tuple[str, list[bytes]]:
+            return ("BYE", [b"bye"])
+
+    imap_backend = ImapSmtpInboxBackend(
+        config=cfg,
+        token_store=_Token(),  # type: ignore[arg-type]
+        imap_factory=_SizeImap,  # type: ignore[arg-type]
+    )
+    fetched = await imap_backend.fetch_unread(limit=10)
+    assert len(fetched) == 2  # UID 2 (5MB) skipped!
+    await imap_backend.mark_triaged("<shared-id>", label="triaged", mark_seen=True)
+    # First email (UID 1) or both mapped safely, not hijacked silently to UID 3 only
+    assert ("1", r"(\Seen)") in seen_flags
+
+    # Mailgun fallback webhook creates & closes InboxService cleanly
+    closed_flag = False
+    orig_aclose = InboxService.aclose
+
+    async def _spy_aclose(self_svc: InboxService) -> None:
+        nonlocal closed_flag
+        closed_flag = True
+        await orig_aclose(self_svc)
+
+    monkeypatch.setattr(InboxService, "aclose", _spy_aclose)
+    ts_str = str(int(time.time()))
+    tok = "tok-close"
+    mg_key = "mg-secret-key"
+    good_sig = hmac.new(
+        mg_key.encode("utf-8"), f"{ts_str}{tok}".encode(), hashlib.sha256
+    ).hexdigest()
+    cfg_mg = SushiConfig(
+        data_dir=tmp_path / "data_mg",
+        config_dir=tmp_path / "cfg_mg",
+        inbox_enabled=False,
+        mailgun_webhook_signing_key=mg_key,
+    )
+    app_mg = create_app(cfg_mg)
+    async with app_mg.router.lifespan_context(app_mg):
+        transport = httpx.ASGITransport(app=app_mg)
+        async with httpx.AsyncClient(
+            transport=transport, base_url="http://127.0.0.1:8090"
+        ) as client:
+            resp = await client.post(
+                "/api/webhooks/mailgun",
+                headers={"X-Forwarded-For": "203.0.113.5"},
+                json={
+                    "signature": {"timestamp": ts_str, "token": tok, "signature": good_sig},
+                    "sender": "boss@trusted.com",
+                    "subject": "Close check",
+                    "body-plain": "hi",
+                    "Message-Id": "mg-close-1",
+                },
+            )
+            assert resp.status_code == 200
+    assert closed_flag is True
+    store.close()
+

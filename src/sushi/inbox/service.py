@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import email.utils
 import json
 import logging
 import re
@@ -25,18 +26,38 @@ from sushi.inbox.transports import (
     MailgunInboxBackend,
     SendRef,
 )
+from sushi.verification.critic import _strip_optional_json_fence
 from sushi.verification.evidence import sanitize_untrusted_text
 
 logger = logging.getLogger(__name__)
 
-_EMAIL_ADDR_RE = re.compile(r"<([^>]+)>")
+_QUOTED_STR_RE = re.compile(r'"(?:\\.|[^"\\])*"')
+_ANGLE_ADDR_RE = re.compile(r"<([^<>]+)>")
+_CRLF_CTRL_RE = re.compile(r"[\r\n\x00]+")
 _UNTRUSTED_EMAIL_TAG_RE = re.compile(r"<\s*(/?)\s*untrusted_email\b", re.IGNORECASE)
 _MAX_EMAIL_BODY_CHARS = 8000
 
 
+def _sanitize_header_text(raw: str) -> str:
+    return _CRLF_CTRL_RE.sub(" ", raw).strip()
+
+
+def _extract_sender_info(raw_sender: str) -> tuple[str, bool]:
+    """Return `(canonical_email, is_multi_address)` safely ignoring quoted display names."""
+    unquoted = _QUOTED_STR_RE.sub(" ", raw_sender)
+    angles = [a.strip().lower() for a in _ANGLE_ADDR_RE.findall(unquoted) if a.strip()]
+    parsed_all = [
+        addr.strip().lower() for _, addr in email.utils.getaddresses([raw_sender]) if addr.strip()
+    ]
+    if angles:
+        return angles[-1], (len(angles) > 1 or len(parsed_all) > 1)
+    if parsed_all:
+        return parsed_all[-1], len(parsed_all) > 1
+    return raw_sender.strip().lower(), False
+
+
 def _extract_sender_email(raw_sender: str) -> str:
-    match = _EMAIL_ADDR_RE.search(raw_sender)
-    return (match.group(1) if match else raw_sender).strip().lower()
+    return _extract_sender_info(raw_sender)[0]
 
 
 def wrap_untrusted_email(email_msg: InboundEmail, *, nonce: str | None = None) -> str:
@@ -136,9 +157,11 @@ class InboxService:
         if not self._memory.claim_trigger_dedup(f"inbox:{msg_id}", source="agent_inbox"):
             return None
 
-        sender_email = _extract_sender_email(email_msg.sender)
-        trusted = self._is_trusted_sender(sender_email)
-        redacted_subject = redact_secrets(email_msg.subject[:300], config=self._config)
+        sender_email, multi_sender = _extract_sender_info(email_msg.sender)
+        trusted = (not multi_sender) and self._is_trusted_sender(sender_email)
+        redacted_subject = redact_secrets(
+            _sanitize_header_text(email_msg.subject)[:300], config=self._config
+        )
 
         # Pre-LLM PrivacyRouterGuard scan over raw headers + body
         scan_text = f"{email_msg.sender}\n{email_msg.subject}\n{email_msg.body_text}"
@@ -192,7 +215,7 @@ class InboxService:
                     profile=TaskProfile.FAST,
                     temperature=0.0,
                 )
-                parsed = json.loads(resp.text)
+                parsed = json.loads(_strip_optional_json_fence(resp.text))
                 if isinstance(parsed, dict):
                     classification = str(parsed.get("classification") or "info").strip().lower()
                     draft_reply_text = str(parsed.get("draft_reply") or "").strip()
@@ -206,6 +229,9 @@ class InboxService:
 
         draft_id: str | None = None
         if trusted and classification == "needs_reply" and draft_reply_text and sender_email:
+            safe_subject = _sanitize_header_text(email_msg.subject)
+            draft_subject = f"Re: {safe_subject}" if safe_subject else "Re:"
+            safe_thread = _sanitize_header_text(email_msg.thread_id) if email_msg.thread_id else ""
             req = ExecutionRequest(
                 tool_name="gmail_draft",
                 tier_level=0,
@@ -218,9 +244,9 @@ class InboxService:
                 req,
                 lambda: self._transport.create_draft(
                     sender_email,
-                    f"Re: {email_msg.subject}" if email_msg.subject else "Re:",
+                    draft_subject,
                     draft_reply_text,
-                    thread_id=email_msg.thread_id or None,
+                    thread_id=safe_thread or None,
                 ),
             )
             if gate_res.output is not None and hasattr(gate_res.output, "draft_id"):

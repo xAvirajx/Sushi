@@ -519,12 +519,20 @@ class WhatsAppService:
 
         processed = 0
         deduplicated = 0
+        first_forbidden: WhatsAppSenderForbiddenError | None = None
         for ev in extract_meta_webhook_events(payload):
-            res = await self.handle_inbound_event(ev)
+            try:
+                res = await self.handle_inbound_event(ev)
+            except WhatsAppSenderForbiddenError as exc:
+                if first_forbidden is None:
+                    first_forbidden = exc
+                continue
             if res["status"] == "deduplicated":
                 deduplicated += 1
             else:
                 processed += 1
+        if first_forbidden is not None:
+            raise first_forbidden
         return {"processed": processed, "deduplicated": deduplicated}
 
     async def _poll_loop(self) -> None:
@@ -550,7 +558,10 @@ class WhatsAppService:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                logger.warning("whatsapp.poll_error err=%s", redact_secrets(str(exc)))
+                logger.warning(
+                    "whatsapp.poll_error err=%s",
+                    redact_secrets(str(exc), config=self._config),
+                )
                 try:
                     await asyncio.wait_for(self._stop_event.wait(), timeout=5.0)
                 except TimeoutError:

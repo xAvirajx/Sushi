@@ -3,18 +3,22 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import email
 import hashlib
 import hmac
 import imaplib
+import inspect
 import logging
+import re
 import smtplib
 import time
+from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass
 from email.header import decode_header
 from email.message import EmailMessage
-from typing import Protocol
+from typing import Any, Protocol
 
 import httpx
 
@@ -25,6 +29,16 @@ from sushi.core.config import SushiConfig
 from sushi.core.redaction import redact_secrets
 
 logger = logging.getLogger(__name__)
+
+_CRLF_CTRL_RE = re.compile(r"[\r\n\x00]+")
+_RFC822_SIZE_RE = re.compile(rb"RFC822\.SIZE\s+(\d+)", re.IGNORECASE)
+_MAX_IMAP_EMAIL_BYTES = 1024 * 1024
+_MAX_UID_MAP_ENTRIES = 512
+_IMAP_SOCKET_TIMEOUT_S = 20.0
+
+
+def _sanitize_header_val(raw: str) -> str:
+    return _CRLF_CTRL_RE.sub(" ", raw).strip()
 
 KEYRING_SERVICE_INBOX_IMAP = "sushi.inbox.imap"
 GMAIL_IMAP_HOST = "imap.gmail.com"
@@ -299,7 +313,30 @@ class ImapSmtpInboxBackend(InboxTransportProtocol):
         self._imap_port = imap_port
         self._smtp_host = smtp_host
         self._smtp_port = smtp_port
-        self._uid_map: dict[str, str] = {}
+        self._uid_map: OrderedDict[str, list[str]] = OrderedDict()
+
+    def _open_client(self, factory: Callable[..., Any], host: str, port: int) -> Any:
+        try:
+            sig = inspect.signature(factory)
+            accepts_timeout = "timeout" in sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            )
+        except (TypeError, ValueError):
+            accepts_timeout = factory in (imaplib.IMAP4_SSL, smtplib.SMTP_SSL)
+        if accepts_timeout:
+            return factory(host, port, timeout=_IMAP_SOCKET_TIMEOUT_S)
+        return factory(host, port)
+
+    def _record_uid_mapping(self, msg_id: str, uid_str: str) -> None:
+        uids = self._uid_map.get(msg_id)
+        if uids is None:
+            self._uid_map[msg_id] = [uid_str]
+        else:
+            if uid_str not in uids:
+                uids.append(uid_str)
+            self._uid_map.move_to_end(msg_id)
+        while len(self._uid_map) > _MAX_UID_MAP_ENTRIES:
+            self._uid_map.popitem(last=False)
 
     def _get_app_password(self) -> str:
         if not self._email:
@@ -324,20 +361,35 @@ class ImapSmtpInboxBackend(InboxTransportProtocol):
 
     def _fetch_unread_sync(self, limit: int) -> list[InboundEmail]:
         password = self._get_app_password()
-        conn = self._imap_factory(self._imap_host, self._imap_port)
+        conn = self._open_client(self._imap_factory, self._imap_host, self._imap_port)
         try:
             conn.login(self._email, password)
             conn.select("INBOX")
-            status, data = conn.uid("search", None, "UNSEEN")  # type: ignore[arg-type]
+            status, data = conn.uid("search", None, "UNSEEN")
             if status != "OK" or not data or not data[0]:
                 return []
             uids = data[0].split()[-max(1, limit) :]
             results: list[InboundEmail] = []
             for raw_uid in uids:
                 uid_str = raw_uid.decode("ascii", errors="ignore")
-                f_status, msg_data = conn.uid(
-                    "fetch", uid_str, "(BODY.PEEK[])"
-                )
+                sz_status, sz_data = conn.uid("fetch", uid_str, "(RFC822.SIZE)")
+                if sz_status == "OK" and sz_data:
+                    oversized = False
+                    for item in sz_data:
+                        head = item[0] if isinstance(item, tuple) else item
+                        if isinstance(head, (bytes, bytearray)):
+                            m_sz = _RFC822_SIZE_RE.search(bytes(head))
+                            if m_sz and int(m_sz.group(1)) > _MAX_IMAP_EMAIL_BYTES:
+                                oversized = True
+                                break
+                    if oversized:
+                        logger.warning(
+                            "inbox.imap_oversized_skipped uid=%s limit=%d",
+                            uid_str,
+                            _MAX_IMAP_EMAIL_BYTES,
+                        )
+                        continue
+                f_status, msg_data = conn.uid("fetch", uid_str, "(BODY.PEEK[])")
                 if f_status != "OK" or not msg_data:
                     continue
                 raw_bytes = b""
@@ -345,11 +397,11 @@ class ImapSmtpInboxBackend(InboxTransportProtocol):
                     if isinstance(part, tuple) and len(part) >= 2 and isinstance(part[1], bytes):
                         raw_bytes = part[1]
                         break
-                if not raw_bytes:
+                if not raw_bytes or len(raw_bytes) > _MAX_IMAP_EMAIL_BYTES:
                     continue
                 parsed = email.message_from_bytes(raw_bytes)
                 msg_id = _decode_mime_header(parsed.get("Message-ID")) or f"imap-uid-{uid_str}"
-                self._uid_map[msg_id] = uid_str
+                self._record_uid_mapping(msg_id, uid_str)
                 results.append(
                     InboundEmail(
                         message_id=msg_id,
@@ -367,10 +419,8 @@ class ImapSmtpInboxBackend(InboxTransportProtocol):
                 redact_secrets(f"IMAP fetch failed: {exc}", config=self._config)
             ) from exc
         finally:
-            try:
+            with contextlib.suppress(Exception):
                 conn.logout()
-            except Exception as exc:
-                logger.debug("inbox.imap_logout_ignored err=%s", exc)
 
     async def fetch_unread(self, *, limit: int = 20) -> list[InboundEmail]:
         return await asyncio.to_thread(self._fetch_unread_sync, limit)
@@ -378,25 +428,24 @@ class ImapSmtpInboxBackend(InboxTransportProtocol):
     def _mark_triaged_sync(self, message_id: str, label: str, mark_seen: bool) -> None:
         if not mark_seen and not label:
             return
-        uid_str = self._uid_map.get(message_id)
-        if not uid_str:
+        uid_list = self._uid_map.pop(message_id, None)
+        if not uid_list:
             return
         password = self._get_app_password()
-        conn = self._imap_factory(self._imap_host, self._imap_port)
+        conn = self._open_client(self._imap_factory, self._imap_host, self._imap_port)
         try:
             conn.login(self._email, password)
             conn.select("INBOX")
             if mark_seen:
-                conn.uid("store", uid_str, "+FLAGS.SILENT", r"(\Seen)")
+                for uid_str in uid_list:
+                    conn.uid("store", uid_str, "+FLAGS.SILENT", r"(\Seen)")
         except imaplib.IMAP4.error as exc:
             raise InboxAuthFailedError(
                 redact_secrets(f"IMAP mark_triaged failed: {exc}", config=self._config)
             ) from exc
         finally:
-            try:
+            with contextlib.suppress(Exception):
                 conn.logout()
-            except Exception as exc:
-                logger.debug("inbox.imap_logout_ignored err=%s", exc)
 
     async def mark_triaged(
         self, message_id: str, *, label: str, mark_seen: bool
@@ -408,13 +457,15 @@ class ImapSmtpInboxBackend(InboxTransportProtocol):
     ) -> DraftRef:
         password = self._get_app_password()
         msg = EmailMessage()
-        msg["From"] = self._email
-        msg["To"] = to
-        msg["Subject"] = subject
+        msg["From"] = _sanitize_header_val(self._email)
+        msg["To"] = _sanitize_header_val(to)
+        msg["Subject"] = _sanitize_header_val(subject)
         if thread_id:
-            msg["In-Reply-To"] = thread_id
+            clean_tid = _sanitize_header_val(thread_id)
+            if clean_tid:
+                msg["In-Reply-To"] = clean_tid
         msg.set_content(body)
-        conn = self._imap_factory(self._imap_host, self._imap_port)
+        conn = self._open_client(self._imap_factory, self._imap_host, self._imap_port)
         try:
             conn.login(self._email, password)
             conn.append(
@@ -429,10 +480,8 @@ class ImapSmtpInboxBackend(InboxTransportProtocol):
                 redact_secrets(f"IMAP draft append failed: {exc}", config=self._config)
             ) from exc
         finally:
-            try:
+            with contextlib.suppress(Exception):
                 conn.logout()
-            except Exception as exc:
-                logger.debug("inbox.imap_logout_ignored err=%s", exc)
 
     async def create_draft(
         self, to: str, subject: str, body: str, *, thread_id: str | None = None
@@ -444,13 +493,15 @@ class ImapSmtpInboxBackend(InboxTransportProtocol):
     ) -> SendRef:
         password = self._get_app_password()
         msg = EmailMessage()
-        msg["From"] = self._email
-        msg["To"] = to
-        msg["Subject"] = subject
+        msg["From"] = _sanitize_header_val(self._email)
+        msg["To"] = _sanitize_header_val(to)
+        msg["Subject"] = _sanitize_header_val(subject)
         if thread_id:
-            msg["In-Reply-To"] = thread_id
+            clean_tid = _sanitize_header_val(thread_id)
+            if clean_tid:
+                msg["In-Reply-To"] = clean_tid
         msg.set_content(body)
-        with self._smtp_factory(self._smtp_host, self._smtp_port) as smtp:
+        with self._open_client(self._smtp_factory, self._smtp_host, self._smtp_port) as smtp:
             smtp.login(self._email, password)
             smtp.send_message(msg)
         return SendRef(message_id=f"smtp-{int(time.time())}", provider="smtp")

@@ -1,7 +1,9 @@
 # Caddyfile template for Cloud Brain (`SUSHI_MODE=split`) behind Tailscale Serve / HTTPS
-# Replace `<your-tailnet-host>.ts.net` with your Tailscale MagicDNS hostname.
+# Replace `<your-tailnet-host>.ts.net` with your Tailscale MagicDNS hostname
+# and uncomment `bind` with your Tailscale CGNAT IP (`tailscale ip -4`).
 
 <your-tailnet-host>.ts.net {
+	# bind <your-tailscale-ipv4>
 	encode gzip
 
 	header {
