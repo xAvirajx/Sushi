@@ -37,6 +37,9 @@ MUTATING_TOOLS = frozenset(
     }
 )
 PROTECTED_ROOT_WRITE_PREFIXES = frozenset({"skills", "config", "data"})
+PROTECTED_IMMUTABLE_FILES = frozenset(
+    {"memory.md", "agents.md", "claude.md", "soul.md", "user.md", "user.md.template"}
+)
 
 ALLOWED_DOTENV_NAMES = frozenset({".env.example"})
 
@@ -194,6 +197,8 @@ def _find_secret_violation(text: str, *, tool_name: str = "") -> str | None:
         parts = _normalize_repo_rel_parts(text)
         if parts and parts[0] in PROTECTED_ROOT_WRITE_PREFIXES:
             return f"protected prefix '{parts[0]}/'"
+        if parts and parts[-1] in PROTECTED_IMMUTABLE_FILES and parts[0] != "tests":
+            return f"protected immutable file '{parts[-1]}'"
     elif (
         tool_low == "run_command"
         and _ARCHIVE_RE.search(text)

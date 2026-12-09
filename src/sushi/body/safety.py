@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import inspect
 import logging
 import re
@@ -32,6 +33,7 @@ DEFAULT_DESKTOP_APPROVAL_TTL_S = 120.0
 
 _TIER0_GREEN = frozenset(
     {
+        "wait",
         "time",
         "date",
         "battery",
@@ -113,7 +115,7 @@ _SENSITIVE_PATH_RE = re.compile(
     r"(?:^|[\\/])\.\.(?:[\\/]|$)"
     r"|^(?:[a-z]:[\\/]|\\\\|/|~[\\/])"
     r"|\.env\b|\.envrc\b|\.ssh\b|id_rsa|id_ed25519|sushi\.db"
-    r"|soul\.md|user\.md|lessons\.md|appdata|system32|program\s*files"
+    r"|soul\.md|user\.md|lessons\.md|memory\.md|agents\.md|claude\.md|appdata|system32|program\s*files"
     r"|credentials?|secrets?|registry|task\s*scheduler",
     re.IGNORECASE,
 )
@@ -383,12 +385,14 @@ class SafetyGate:
         on_approval_resolved: Callable[[ApprovalRecord], Awaitable[None] | None] | None = None,
         on_toast: Callable[[str, SafetyTier], Awaitable[None] | None] | None = None,
         default_ttl_seconds: float = DEFAULT_DESKTOP_APPROVAL_TTL_S,
+        red_modal: Any | None = None,
     ) -> None:
         self._memory = memory
         self._on_approval_request = on_approval_request
         self._on_approval_resolved = on_approval_resolved
         self._on_toast = on_toast
         self._default_ttl_seconds = float(default_ttl_seconds)
+        self._red_modal = red_modal
         self._pending_events: dict[str, tuple[asyncio.AbstractEventLoop, asyncio.Event]] = {}
         self._pending_tasks: dict[str, asyncio.Task[Any]] = {}
         self._resolved_records: dict[str, ApprovalRecord] = {}
@@ -688,10 +692,7 @@ class SafetyGate:
             safety_tier = min_tier
         summary = request.summary.strip() or f"Tier {request.tier_level}: {request.tool_name}"
 
-        if (
-            request.tier_level == 0
-            and request.tool_name.strip().lower() in _TIER0_FILE_MUTATION_TOOLS
-        ):
+        if request.tool_name.strip().lower() in _TIER0_FILE_MUTATION_TOOLS:
             for candidate_path in _all_arg_strings(request.args):
                 if targets_protected_prefix_or_file(candidate_path):
                     raise SafetyError(
@@ -821,7 +822,54 @@ class SafetyGate:
                 raise
 
             try:
-                await asyncio.wait_for(wait_event.wait(), timeout=effective_ttl)
+                if self._red_modal is None:
+                    await asyncio.wait_for(wait_event.wait(), timeout=effective_ttl)
+                else:
+                    wait_task = asyncio.create_task(
+                        wait_event.wait(),
+                        name=f"safety-wait-{record.request_id}",
+                    )
+                    modal_task = asyncio.create_task(
+                        self._red_modal.prompt_approval(
+                            record.request_id,
+                            action=request.tool_name,
+                            summary=summary,
+                            timeout_s=effective_ttl,
+                        ),
+                        name=f"safety-modal-{record.request_id}",
+                    )
+                    try:
+                        done, _ = await asyncio.wait(
+                            {wait_task, modal_task},
+                            timeout=effective_ttl,
+                            return_when=asyncio.FIRST_COMPLETED,
+                        )
+                        if not done:
+                            raise TimeoutError
+                        if wait_task in done:
+                            if not modal_task.done():
+                                modal_task.cancel()
+                                with contextlib.suppress(asyncio.CancelledError, Exception):
+                                    await modal_task
+                            await wait_task
+                        else:
+                            modal_res = await modal_task
+                            decision = str(getattr(modal_res, "decision", "deny")).lower()
+                            if decision in ("approve", "deny"):
+                                with contextlib.suppress(Exception):
+                                    resolved_rec = self.resolve_approval(
+                                        record.request_id, decision=decision
+                                    )
+                                    await self._emit(self._on_approval_resolved, resolved_rec)
+                                await asyncio.wait_for(wait_task, timeout=1.0)
+                            else:
+                                raise TimeoutError
+                    finally:
+                        for pending_t in (wait_task, modal_task):
+                            if not pending_t.done():
+                                pending_t.cancel()
+                            with contextlib.suppress(asyncio.CancelledError, Exception):
+                                await pending_t
             except asyncio.CancelledError:
                 self._memory.expire_approval(record.request_id)
                 raise

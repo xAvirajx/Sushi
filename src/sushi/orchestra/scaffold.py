@@ -136,7 +136,13 @@ class WorkspaceScaffolder:
             else:
                 missing_rel.append(rel_norm)
 
-        gate_targets = [p for p in all_rel if p.strip().lower() != "lessons.md"]
+        # Exempt built-in target-workspace scaffold docs from Sushi core immutable-file block
+        # (arbitrary extra_relative_paths still fail closed above via is_protected_relative_path).
+        gate_targets = [
+            p
+            for p in all_rel
+            if p.strip().lower() not in {"lessons.md", "agents.md", "claude.md"}
+        ]
 
         def _write_atomically_verified() -> list[str]:
             try:

@@ -1164,3 +1164,63 @@ def test_send_win32_hotkey_and_text_emit_expected_events_and_release_modifiers()
     assert uni_events == [(ord("h"), False), (ord("h"), True), (ord("i"), False), (ord("i"), True)]
 
 
+async def test_immutable_governance_files_blocked_across_path_jail_and_safety_gate(
+    tmp_path: Path,
+) -> None:
+    """MEMORY.md, AGENTS.md, CLAUDE.md (including 8.3 aliases & antigravity tools) fail closed."""
+    from sushi.body.path_jail import (
+        PROTECTED_FILENAMES_NORM,
+        is_protected_relative_path,
+        targets_protected_prefix_or_file,
+    )
+    from sushi.body.safety import ExecutionRequest, SafetyError, SafetyGate, SafetyTier
+
+    for name in ("MEMORY.md", "AGENTS.md", "CLAUDE.md"):
+        assert name.lower() in PROTECTED_FILENAMES_NORM
+        assert is_protected_relative_path(name) is True
+        assert is_protected_relative_path(f"notes/{name}") is True
+        assert targets_protected_prefix_or_file(f"notes/../{name}") is True
+
+    assert is_protected_relative_path("AGENTS~1.MD") is True
+    assert is_protected_relative_path("CLAUDE~1.MD") is True
+    assert is_protected_relative_path("MEMORY~1.MD") is True
+
+    mem = _make_memory(tmp_path)
+    gate = SafetyGate(mem)
+    try:
+        for name in ("MEMORY.md", "AGENTS.md", "CLAUDE.md"):
+            with pytest.raises(SafetyError) as exc_info:
+                await gate.gate_and_execute(
+                    ExecutionRequest("delete_file", 0, {"path": name}),
+                    lambda: "should-never-run",
+                    ttl_seconds=0.5,
+                )
+            assert exc_info.value.error_code == "PROTECTED_PATH_BLOCKED"
+
+            # Tier 0 antigravity plan / accept_edits touching immutable files escalates to RED
+            assert (
+                gate.classify(
+                    ExecutionRequest(
+                        "antigravity_plan",
+                        0,
+                        {"target_paths": [name]},
+                    )
+                )
+                == SafetyTier.RED
+            )
+            assert (
+                gate.classify(
+                    ExecutionRequest(
+                        "antigravity_accept_edits",
+                        0,
+                        {"target_paths": [f"docs/../{name}"]},
+                    )
+                )
+                == SafetyTier.RED
+            )
+    finally:
+        gate.close()
+        mem.close()
+
+
+

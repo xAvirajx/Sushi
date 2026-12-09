@@ -361,3 +361,19 @@ def test_block_secrets_allows_safe_redirection_outside_archive() -> None:
     assert res.returncode == 0, res.stderr
 
 
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"tool_name": "write_file", "tool_input": {"Path": "MEMORY.md"}},
+        {"tool_name": "edit_file", "tool_input": {"TargetFile": "AGENTS.md"}},
+        {"tool_name": "write_file", "tool_input": {"path": "CLAUDE.md"}},
+        {"tool_name": "edit_file", "tool_input": {"TargetFile": "docs/../MEMORY.md"}},
+        {"tool_name": "write_file", "tool_input": {"Path": "nested/AGENTS.md"}},
+    ],
+)
+def test_block_secrets_blocks_immutable_governance_files(payload: dict[str, object]) -> None:
+    res = _run_hook(BLOCK_SECRETS, stdin_text=json.dumps(payload))
+    assert res.returncode == 2, f"Expected exit 2 for {payload}, got {res.returncode}"
+
+
+
