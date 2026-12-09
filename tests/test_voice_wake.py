@@ -677,7 +677,7 @@ async def test_real_mic_dsp_thresholds_sample_rate_resample_wake_worker_and_mic_
     tail = (rng.normal(0.0, 0.004, size=int(SAMPLE_RATE * 0.2)) * 32767.0).astype(np.int16)
     quiet_pcm = np.concatenate([noise_bg, reverb_clap, gap, reverb_clap, tail])
 
-    detector = clap_mod.DoubleClapDetector()
+    detector = clap_mod.DoubleClapDetector(peak_min=0.08, rms_ratio=5.0)
     events = detector.process_wav_bytes(_pcm_to_wav_bytes(quiet_pcm))
     assert len(events) == 1
     assert 150.0 <= events[0].gap_ms <= 750.0
@@ -800,7 +800,19 @@ async def test_real_mic_dsp_thresholds_sample_rate_resample_wake_worker_and_mic_
             "default_samplerate": 44100.0,
         },
     )
-    rc = sushi.main(["mic-test", "--duration", "0.9"])
+    rc = sushi.main(
+        [
+            "mic-test",
+            "--duration",
+            "0.9",
+            "--peak-min",
+            "0.08",
+            "--rms-ratio",
+            "5.0",
+            "--env-file",
+            str(tmp_path / "missing.env"),
+        ]
+    )
     out = capsys.readouterr().out
     assert rc == 0
     assert "HP EliteBook Mic" in out
@@ -918,8 +930,8 @@ def test_config_clap_calibration_and_mic_device_validation(tmp_path: Path) -> No
     cfg_def = load_config(env_file=missing, environ={})
     assert cfg_def.mic_device == ""
     assert cfg_def.resolved_mic_device is None
-    assert cfg_def.clap_peak_min == 0.08
-    assert cfg_def.clap_rms_ratio == 5.0
+    assert cfg_def.clap_peak_min == 0.12
+    assert cfg_def.clap_rms_ratio == 14.0
     assert cfg_def.clap_max_duration_ms == 140.0
     assert cfg_def.clap_min_gap_ms == 150.0
     assert cfg_def.clap_max_gap_ms == 750.0
@@ -1076,7 +1088,7 @@ async def test_voice_wake_worker_graceful_no_mic_reprobe_and_config_wiring(
 
 
 def test_run_mic_diagnostic_prints_env_recommendations_and_handles_no_mic(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """sushi mic-test emits .env threshold recommendations and exits 1 cleanly without mic."""
     import sushi
@@ -1118,7 +1130,15 @@ def test_run_mic_diagnostic_prints_env_recommendations_and_handles_no_mic(
     )
     monkeypatch.setattr(clap_mod.sd, "check_input_settings", lambda **_kw: None)
 
-    rc = sushi.main(["mic-test", "--duration", "0.9"])
+    rc = sushi.main(
+        [
+            "mic-test",
+            "--duration",
+            "0.9",
+            "--env-file",
+            str(tmp_path / "missing.env"),
+        ]
+    )
     out = capsys.readouterr().out
     assert rc == 0
     assert "SUSHI_CLAP_PEAK_MIN=" in out
@@ -1387,7 +1407,8 @@ def test_double_clap_realtek_reverb_tail_and_mic_diagnostic_calibration(
         tail = (carrier * env * 32767.0).astype(np.int16)
         return np.concatenate([burst, tail])
 
-    # 1. Two real-world Realtek claps (peak=0.0996 & peak=0.1683, reverb tail >140ms) MUST wake!
+    # 1. Two real-world Realtek claps (peak=0.0996 & peak=0.1683, reverb tail >140ms) MUST wake
+    #    when calibrated to 0.08 (explicit custom calibration below safe 0.12 default)
     pcm_reverb = np.concatenate(
         [
             _silence(200),
@@ -1397,7 +1418,7 @@ def test_double_clap_realtek_reverb_tail_and_mic_diagnostic_calibration(
             _silence(200),
         ]
     )
-    det = DoubleClapDetector()
+    det = DoubleClapDetector(peak_min=0.08, rms_ratio=5.0)
     events = det.process_wav_bytes(_pcm_to_wav_bytes(pcm_reverb))
     assert len(events) == 1, f"Expected 1 double-clap wake on Realtek reverb claps, got {events}"
 
@@ -1413,7 +1434,7 @@ def test_double_clap_realtek_reverb_tail_and_mic_diagnostic_calibration(
     )
     assert det.process_wav_bytes(_pcm_to_wav_bytes(pcm_speech)) == []
 
-    # 3. run_mic_diagnostic with duration-vetoed 0.10 peaks keeps peak_min<=0.08 & ratio<=8
+    # 3. run_mic_diagnostic with duration-vetoed speech keeps rec_peak in [0.10, 0.12] & ratio<=8
     veto_pcm = np.concatenate(
         [
             _silence(200),
@@ -1453,7 +1474,7 @@ def test_double_clap_realtek_reverb_tail_and_mic_diagnostic_calibration(
     )
     monkeypatch.setattr(clap_mod.sd, "check_input_settings", lambda **_kw: None)
 
-    rc = run_mic_diagnostic(duration_s=0.9, peak_min=0.08, rms_ratio=6.0)
+    rc = run_mic_diagnostic(duration_s=0.9, peak_min=0.12, rms_ratio=6.0)
     out = capsys.readouterr().out
     assert rc == 0
     assert "clap_candidates=0" in out
@@ -1461,10 +1482,719 @@ def test_double_clap_realtek_reverb_tail_and_mic_diagnostic_calibration(
     ratio_line = [ln for ln in out.splitlines() if "SUSHI_CLAP_RMS_RATIO=" in ln][0]
     rec_peak = float(peak_line.split("=", 1)[1].strip())
     rec_ratio = float(ratio_line.split("=", 1)[1].strip())
-    assert rec_peak <= 0.08, (
-        f"Duration veto inflated recommended SUSHI_CLAP_PEAK_MIN to {rec_peak}"
+    assert 0.10 <= rec_peak <= 0.12, (
+        f"Duration veto produced out-of-range SUSHI_CLAP_PEAK_MIN={rec_peak}"
     )
     assert rec_ratio <= 8.0, (
         f"Duration veto inflated recommended SUSHI_CLAP_RMS_RATIO to {rec_ratio}"
     )
+
+
+def test_quiet_room_speech_plosive_rejection() -> None:
+    """Test A: Quiet room (floor=0.0001) speech plosives must yield 0 candidates and 0 wakes."""
+    from sushi.voice.clap_vad import BLOCK_SAMPLES, DoubleClapDetector
+
+    rng = np.random.default_rng(101)
+    ambient = (rng.normal(0.0, 0.0001, size=int(SAMPLE_RATE * 0.2)) * 32767.0).astype(np.int16)
+    gap = (rng.normal(0.0, 0.0001, size=int(SAMPLE_RATE * 0.286)) * 32767.0).astype(np.int16)
+
+    # 1. Two sharp speech-level bursts (peak=0.014 and 0.022, snr > 120x on 0.0001 floor)
+    burst_1 = _make_clap_impulse(duration_ms=24.0, peak=0.014)
+    burst_2 = _make_clap_impulse(duration_ms=24.0, peak=0.022)
+    pcm_low = np.concatenate([ambient, burst_1, gap, burst_2, ambient])
+
+    det = DoubleClapDetector()
+    candidates = 0
+    wakes = 0
+    for off in range(0, pcm_low.size, BLOCK_SAMPLES):
+        tel = det.process_block_with_telemetry(pcm_low[off : off + BLOCK_SAMPLES])
+        if tel.candidate:
+            candidates += 1
+        if tel.wake_event is not None:
+            wakes += 1
+    assert candidates == 0
+    assert wakes == 0
+
+    # 2. Borderline speech-level plosives (peak=0.095, snr ~ 950x) must also be rejected
+    #    under the strict default floor (0.12), and any accepted candidate telemetry must
+    #    report the impulse's actual peak rather than a trailing 0.014 block peak.
+    plosive_1 = _make_clap_impulse(duration_ms=24.0, peak=0.095)
+    plosive_2 = _make_clap_impulse(duration_ms=24.0, peak=0.095)
+    pcm_borderline = np.concatenate([ambient, plosive_1, gap, plosive_2, ambient])
+
+    det_default = DoubleClapDetector()
+    border_candidates = 0
+    border_wakes = 0
+    for off in range(0, pcm_borderline.size, BLOCK_SAMPLES):
+        tel = det_default.process_block_with_telemetry(pcm_borderline[off : off + BLOCK_SAMPLES])
+        if tel.candidate:
+            border_candidates += 1
+        if tel.wake_event is not None:
+            border_wakes += 1
+    assert border_candidates == 0
+    assert border_wakes == 0
+
+    # 3. Explicitly lowered peak_min=0.08 candidate telemetry must never log trailing decay peak
+    det_low = DoubleClapDetector(peak_min=0.08, rms_ratio=14.0)
+    cand_peaks: list[float] = []
+    for off in range(0, pcm_borderline.size, BLOCK_SAMPLES):
+        tel = det_low.process_block_with_telemetry(pcm_borderline[off : off + BLOCK_SAMPLES])
+        if tel.candidate:
+            cand_peaks.append(tel.peak)
+    assert cand_peaks and all(p >= 0.08 for p in cand_peaks)
+
+
+def test_high_pitched_tonal_whistle_rejection(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Test B: Narrowband high-pitched tonal/whistle bursts (peak=0.18) must be rejected."""
+    import sushi.voice.clap_vad as clap_mod
+    from sushi.voice.clap_vad import DoubleClapDetector, run_mic_diagnostic
+
+    def _whistle_burst(freq_hz: float, duration_ms: float = 35.0, peak: float = 0.18) -> np.ndarray:
+        n = int(SAMPLE_RATE * duration_ms / 1000.0)
+        t = np.arange(n, dtype=np.float32) / SAMPLE_RATE
+        sig = peak * np.sin(2.0 * np.pi * freq_hz * t) * np.hanning(n)
+        return (sig * 32767.0).astype(np.int16)
+
+    rng = np.random.default_rng(202)
+    ambient = (rng.normal(0.0, 0.0001, size=int(SAMPLE_RATE * 0.2)) * 32767.0).astype(np.int16)
+    gap = (rng.normal(0.0, 0.0001, size=int(SAMPLE_RATE * 0.28)) * 32767.0).astype(np.int16)
+
+    for freq in (3800.0, 5200.0):
+        pcm = np.concatenate(
+            [
+                ambient,
+                _whistle_burst(freq, duration_ms=35.0, peak=0.18),
+                gap,
+                _whistle_burst(freq, duration_ms=35.0, peak=0.18),
+                ambient,
+            ]
+        )
+        det = DoubleClapDetector()
+        assert det.process_wav_bytes(_pcm_to_wav_bytes(pcm)) == []
+
+    # Diagnostic run on narrowband whistle surfaces narrowband rejection hint without lowering floor
+    whistle_pcm = np.concatenate(
+        [
+            ambient,
+            _whistle_burst(4200.0, duration_ms=35.0, peak=0.18),
+            gap,
+            _whistle_burst(4200.0, duration_ms=35.0, peak=0.18),
+            ambient,
+        ]
+    )
+    blk_sz = clap_mod.BLOCK_SAMPLES
+    chunks = iter([whistle_pcm[i : i + blk_sz] for i in range(0, whistle_pcm.size, blk_sz)])
+
+    class _WhistleStream:
+        def __init__(self, **_kw: Any) -> None:
+            pass
+
+        def __enter__(self) -> _WhistleStream:
+            return self
+
+        def __exit__(self, *_a: Any) -> None:
+            return None
+
+        def read(self, n: int) -> tuple[np.ndarray, bool]:
+            blk = next(chunks, np.zeros(n, dtype=np.int16))
+            if blk.size < n:
+                blk = np.pad(blk, (0, n - blk.size))
+            return blk.reshape(-1, 1), False
+
+    monkeypatch.setattr(clap_mod.sd, "InputStream", _WhistleStream)
+    monkeypatch.setattr(
+        clap_mod.sd,
+        "query_devices",
+        lambda *_a, **_kw: {
+            "name": "Realtek Mic",
+            "index": 1,
+            "max_input_channels": 2,
+            "default_samplerate": 16000.0,
+        },
+    )
+    monkeypatch.setattr(clap_mod.sd, "check_input_settings", lambda **_kw: None)
+    assert run_mic_diagnostic(duration_s=0.9) == 0
+    out = capsys.readouterr().out
+    assert "clap_candidates=0" in out
+    assert "narrowband/tonal" in out
+
+
+def test_real_broadband_double_clap_acceptance() -> None:
+    """Test C: Real broadband impulsive claps (peak=0.24-0.33, 286ms gap) trigger 1 wake."""
+    from sushi.voice.clap_vad import DoubleClapDetector
+
+    def _broadband_clap(peak: float, seed: int) -> np.ndarray:
+        rng_c = np.random.default_rng(seed)
+        n = int(SAMPLE_RATE * 0.045)
+        t = np.arange(n, dtype=np.float32) / SAMPLE_RATE
+        sig = rng_c.normal(0.0, 1.0, size=n).astype(np.float32) * np.exp(-t / 0.008)
+        sig = sig / (float(np.max(np.abs(sig))) or 1.0) * peak
+        return (sig * 32767.0).astype(np.int16)
+
+    rng = np.random.default_rng(303)
+    ambient = (rng.normal(0.0, 0.0001, size=int(SAMPLE_RATE * 0.2)) * 32767.0).astype(np.int16)
+    gap = (rng.normal(0.0, 0.0001, size=int(SAMPLE_RATE * 0.286)) * 32767.0).astype(np.int16)
+    pcm = np.concatenate(
+        [
+            ambient,
+            _broadband_clap(0.2401, seed=11),
+            gap,
+            _broadband_clap(0.3313, seed=22),
+            ambient,
+        ]
+    )
+
+    det = DoubleClapDetector()
+    events = det.process_wav_bytes(_pcm_to_wav_bytes(pcm))
+    assert len(events) == 1
+    assert 200.0 <= events[0].gap_ms <= 380.0
+    assert events[0].first_peak >= 0.20
+    assert events[0].second_peak >= 0.25
+
+
+def test_safe_diagnostic_floor_recommendation_on_quiet_mic(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Test D: run_mic_diagnostic never recommends SUSHI_CLAP_PEAK_MIN < 0.10 on 0.0001 floor."""
+    import sushi.voice.clap_vad as clap_mod
+    from sushi.voice.clap_vad import run_mic_diagnostic
+
+    rng = np.random.default_rng(404)
+    quiet_pcm = (rng.normal(0.0, 0.0001, size=int(SAMPLE_RATE * 0.9)) * 32767.0).astype(np.int16)
+    # Inject a subtle speech-level burst (0.02) and ensure floor stays >= 0.10
+    burst = _make_clap_impulse(duration_ms=25.0, peak=0.02)
+    quiet_pcm[int(SAMPLE_RATE * 0.3) : int(SAMPLE_RATE * 0.3) + burst.size] = burst
+
+    blk_sz = clap_mod.BLOCK_SAMPLES
+    chunks = iter([quiet_pcm[i : i + blk_sz] for i in range(0, quiet_pcm.size, blk_sz)])
+
+    class _QuietRealtekStream:
+        def __init__(self, **_kw: Any) -> None:
+            pass
+
+        def __enter__(self) -> _QuietRealtekStream:
+            return self
+
+        def __exit__(self, *_a: Any) -> None:
+            return None
+
+        def read(self, n: int) -> tuple[np.ndarray, bool]:
+            blk = next(chunks, np.zeros(n, dtype=np.int16))
+            if blk.size < n:
+                blk = np.pad(blk, (0, n - blk.size))
+            return blk.reshape(-1, 1), False
+
+    monkeypatch.setattr(clap_mod.sd, "InputStream", _QuietRealtekStream)
+    monkeypatch.setattr(
+        clap_mod.sd,
+        "query_devices",
+        lambda *_a, **_kw: {
+            "name": "Realtek High Definition Audio",
+            "index": 1,
+            "max_input_channels": 2,
+            "default_samplerate": 48000.0,
+        },
+    )
+    monkeypatch.setattr(clap_mod.sd, "check_input_settings", lambda **_kw: None)
+
+    rc = run_mic_diagnostic(duration_s=0.9)
+    out = capsys.readouterr().out
+    assert rc == 0
+    peak_line = [ln for ln in out.splitlines() if "SUSHI_CLAP_PEAK_MIN=" in ln][0]
+    rec_peak = float(peak_line.split("=", 1)[1].strip())
+    assert rec_peak >= 0.10, f"Recommended SUSHI_CLAP_PEAK_MIN={rec_peak} dropped below 0.10"
+
+
+def test_env_clap_settings_wired_to_create_app_and_voice_wake_worker(tmp_path: Path) -> None:
+    """create_app passes all SUSHI_CLAP_* settings from .env to AudioBus and VoiceWakeWorker."""
+    from sushi.core.config import load_config
+    from sushi.server.app import create_app
+
+    cfg_dir = tmp_path / "config"
+    data_dir = tmp_path / "data"
+    cfg_dir.mkdir(exist_ok=True)
+    (cfg_dir / "SOUL.md").write_text("You are Sushi.", encoding="utf-8")
+    (cfg_dir / "USER.md.template").write_text("Name: Tester", encoding="utf-8")
+
+    env_path = tmp_path / "custom.env"
+    env_path.write_text(
+        "\n".join(
+            [
+                f"SUSHI_DATA_DIR={data_dir}",
+                f"SUSHI_CONFIG_DIR={cfg_dir}",
+                "SUSHI_APP_SECRET=env-clap-wiring-secret",
+                "SUSHI_WAKE_ENABLED=true",
+                "SUSHI_CLAP_PEAK_MIN=0.15",
+                "SUSHI_CLAP_RMS_RATIO=16.5",
+                "SUSHI_CLAP_MAX_DURATION_MS=125.0",
+                "SUSHI_CLAP_MIN_GAP_MS=175.0",
+                "SUSHI_CLAP_MAX_GAP_MS=680.0",
+                "SUSHI_CLAP_COOLDOWN_S=2.5",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    cfg = load_config(env_file=env_path, environ={})
+    mem = MemoryStore(data_dir=data_dir, config_dir=cfg_dir, root_dir=tmp_path)
+    try:
+        app = create_app(cfg, memory=mem)
+        wk = app.state.wake_worker
+        assert wk is not None
+        wk_det = wk._detector_factory()
+        bus_det = wk._audio_bus._detector
+        for det in (wk_det, bus_det):
+            assert det._peak_min == 0.15
+            assert det._rms_ratio == 16.5
+            assert det._max_duration_ms == 125.0
+            assert det._min_gap_ms == 175.0
+            assert det._max_gap_ms == 680.0
+            assert det._cooldown_s == 2.5
+
+        sub_threshold = np.concatenate(
+            [
+                _silence(160),
+                _make_clap_impulse(25, 0.13),
+                _silence(260),
+                _make_clap_impulse(25, 0.13),
+            ]
+        )
+        assert wk_det.process_wav_bytes(_pcm_to_wav_bytes(sub_threshold)) == []
+        above_threshold = np.concatenate(
+            [
+                _silence(160),
+                _make_clap_impulse(25, 0.24),
+                _silence(260),
+                _make_clap_impulse(25, 0.24),
+            ]
+        )
+        assert len(wk_det.process_wav_bytes(_pcm_to_wav_bytes(above_threshold))) == 1
+    finally:
+        mem.close()
+
+
+def test_tts_worker_piper_fallback_kokoro_and_request_lines(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Covers tts_worker explicit path, legacy Piper synthesize, Kokoro lines, and empty stdin."""
+    import json
+    import types
+    from types import SimpleNamespace
+
+    import sushi.voice.tts_worker as tts_worker
+
+    models_dir = tmp_path / "models"
+    models_dir.mkdir()
+    explicit_onnx = tmp_path / "custom_voice.onnx"
+    explicit_onnx.write_bytes(b"onnx-data")
+    assert tts_worker._resolve_piper_model(str(explicit_onnx), models_dir) == explicit_onnx
+
+    class _LegacyPiperVoice:
+        config = SimpleNamespace(sample_rate=22_050)
+
+        @classmethod
+        def load(cls, _path: str) -> _LegacyPiperVoice:
+            return cls()
+
+        def synthesize(self, _text: str) -> list[Any]:
+            return [
+                SimpleNamespace(audio_int16_bytes=b""),
+                SimpleNamespace(audio_int16_bytes=b"\x01\x00\x02\x00"),
+            ]
+
+    class _FakeKokoro:
+        def __init__(self, *_a: Any) -> None:
+            pass
+
+        def create(self, *_a: Any, **_kw: Any) -> tuple[np.ndarray, int]:
+            return np.array([0.2, -0.2], dtype=np.float32), 24_000
+
+    tts_worker._PIPER_CACHE.clear()
+    tts_worker._KOKORO_CACHE.clear()
+    fake_piper_pkg = types.ModuleType("piper")
+    fake_piper_voice = types.ModuleType("piper.voice")
+    fake_piper_voice.PiperVoice = _LegacyPiperVoice  # type: ignore[attr-defined]
+    fake_kokoro = types.ModuleType("kokoro_onnx")
+    fake_kokoro.Kokoro = _FakeKokoro  # type: ignore[attr-defined]
+
+    with monkeypatch.context() as mp:
+        mp.setitem(sys.modules, "piper", fake_piper_pkg)
+        mp.setitem(sys.modules, "piper.voice", fake_piper_voice)
+        mp.setitem(sys.modules, "kokoro_onnx", fake_kokoro)
+
+        chunks, sr = tts_worker._synth_piper("hello", str(explicit_onnx), models_dir)
+        assert chunks == [b"\x01\x00\x02\x00"]
+        assert sr == 22_050
+
+        piper_lines = tts_worker._synthesize_request_lines(
+            {
+                "text": "hello piper",
+                "backend": "piper",
+                "voice": str(explicit_onnx),
+                "models_dir": str(models_dir),
+            }
+        )
+        assert len(piper_lines) == 1
+        assert piper_lines[0]["ok"] is True
+        assert piper_lines[0]["sample_rate"] == 22_050
+
+        kokoro_lines = tts_worker._synthesize_request_lines(
+            {
+                "text": "hello kokoro",
+                "backend": "kokoro",
+                "voice": "af_heart",
+                "models_dir": str(models_dir),
+            }
+        )
+        assert len(kokoro_lines) == 1
+        assert kokoro_lines[0]["ok"] is True
+        assert kokoro_lines[0]["sample_rate"] == 24_000
+
+        mp.setattr(
+            tts_worker.sys,
+            "stdin",
+            io.StringIO("\n   \n" + json.dumps({"text": "   "}) + "\n"),
+        )
+        out_buf = io.StringIO()
+        mp.setattr(tts_worker.sys, "stdout", out_buf)
+        assert tts_worker.main() == 0
+        parsed = [json.loads(ln) for ln in out_buf.getvalue().strip().splitlines()]
+        assert parsed == [{"ok": True, "done": True}]
+
+
+async def test_wispr_bridge_fallback_errors_pill_lifecycle_and_local_whisper(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Covers WisprBridge fallback chains, error paths, pill lifecycle, and local_whisper mode."""
+    from types import SimpleNamespace
+
+    import psutil
+
+    import sushi.voice.stt_engine as stt_mod
+    import sushi.voice.wispr_bridge as wispr_mod
+    from sushi.voice.stt_engine import SpeechWorkerError
+    from sushi.voice.wispr_bridge import (
+        EmptyDictationError,
+        VoiceBackendError,
+        WisprBridge,
+        send_hotkey,
+        transcribe_groq_wav,
+    )
+
+    # 1. send_hotkey swallows modifier-release errors; _default_is_wispr_running skips dead procs
+    def _fail_mod_up(vk: int, key_up: bool) -> None:
+        if vk == 0x11 and key_up:
+            raise RuntimeError("modifier up boom")
+
+    send_hotkey("ctrl+a", key_event_fn=_fail_mod_up)
+
+    class _AccessDeniedProc:
+        @property
+        def info(self) -> dict[str, Any]:
+            raise psutil.AccessDenied(pid=1)
+
+    monkeypatch.setattr(wispr_mod.psutil, "process_iter", lambda **_kw: [_AccessDeniedProc()])
+    assert wispr_mod._default_is_wispr_running() is False
+
+    # 2. _EphemeralTkCapturePill missing tkinter + auto-settle + destroy error + default factories
+    orig_import = __import__
+
+    def _no_tk_import(name: str, *args: Any, **kwargs: Any) -> Any:
+        if name == "tkinter":
+            raise ImportError("no tk")
+        return orig_import(name, *args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr("builtins.__import__", _no_tk_import)
+        with pytest.raises(VoiceBackendError, match="Tkinter unavailable"):
+            wispr_mod._EphemeralTkCapturePill()
+
+    class _SettleWidget:
+        def title(self, *_a: Any) -> None:
+            return None
+
+        def attributes(self, *_a: Any) -> None:
+            return None
+
+        def geometry(self, *_a: Any) -> None:
+            return None
+
+        def update_idletasks(self) -> None:
+            return None
+
+        def update(self) -> None:
+            return None
+
+        def pack(self, **_kw: Any) -> None:
+            return None
+
+        def bind(self, *_a: Any) -> None:
+            return None
+
+        def destroy(self) -> None:
+            raise RuntimeError("already destroyed")
+
+    class _SettleVar:
+        def get(self) -> str:
+            return "settled text"
+
+    monkeypatch.setitem(
+        sys.modules,
+        "tkinter",
+        SimpleNamespace(
+            Tk=lambda: _SettleWidget(),
+            Entry=lambda *_a, **_kw: _SettleWidget(),
+            StringVar=lambda: _SettleVar(),
+        ),
+    )
+    tk_pill = wispr_mod._EphemeralTkCapturePill()
+    assert tk_pill.await_text(0.8) == "settled text"
+    tk_pill.destroy()
+
+    cfg_default = SushiConfig(data_dir=tmp_path / "data", config_dir=tmp_path / "config")
+    default_pill = wispr_mod._default_presence_pill_factory(cfg_default)
+    default_pill.destroy()
+    async with wispr_mod._default_http_client_factory() as default_client:
+        assert default_client.timeout.connect == 30.0
+
+    # 3. transcribe_groq_wav direct http_client and httpx.HTTPError wrapping
+    cfg_groq = SushiConfig(
+        data_dir=tmp_path / "data",
+        config_dir=tmp_path / "config",
+        voice_backend="groq",
+        groq_api_key="gsk-test-key",
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _r: httpx.Response(200, json={"text": "ok direct"}))
+    ) as direct_client:
+        assert await transcribe_groq_wav(b"wav", cfg_groq, http_client=direct_client) == "ok direct"
+
+    def _raise_http_err(_r: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("network down", request=_r)
+
+    with pytest.raises(VoiceBackendError, match="Groq Whisper request failed"):
+        await transcribe_groq_wav(
+            b"wav",
+            cfg_groq,
+            http_client_factory=lambda: httpx.AsyncClient(
+                transport=httpx.MockTransport(_raise_http_err)
+            ),
+        )
+
+    # 4. WisprBridge fallback chains, close(), local_whisper, handy OSError, and invalid backend
+    mem = _make_memory(tmp_path)
+    try:
+        fp = FastPathRouter(safety_gate=SafetyGate(mem))
+
+        class _ClosablePill:
+            def __init__(self) -> None:
+                self.closed = False
+
+            def focus(self) -> None:
+                return None
+
+            def await_text(self, _t: float) -> str:
+                return ""
+
+            def close(self) -> None:
+                self.closed = True
+
+            def destroy(self) -> None:
+                return None
+
+        closable = _ClosablePill()
+        bridge_wispr_empty = WisprBridge(
+            config=SushiConfig(
+                data_dir=tmp_path / "data",
+                config_dir=tmp_path / "config",
+                voice_backend="wispr",
+                groq_api_key="gsk-test-key",
+            ),
+            fast_path=fp,
+            is_wispr_running_fn=lambda: True,
+            pill_factory=lambda: closable,
+            hotkey_fn=lambda _hk: None,
+            http_client_factory=lambda: httpx.AsyncClient(
+                transport=httpx.MockTransport(lambda _r: httpx.Response(200, json={"text": "   "}))
+            ),
+            focus_settle_s=0.0,
+        )
+        res_empty_wav = await bridge_wispr_empty.capture_and_route(
+            wav_supplier=lambda: b"wav-data"
+        )
+        assert res_empty_wav.silent_noop is True
+        assert closable.closed is True
+
+        # PresencePill _reset_pill_idle invokes hide_input and show_state(IDLE)
+        pill_states: list[Any] = []
+
+        class _ResettablePill:
+            def focus(self) -> None:
+                return None
+
+            def await_text(self, _t: float) -> str:
+                return ""
+
+            def hide_input(self) -> None:
+                pill_states.append("hidden")
+
+            def show_state(self, state: Any, status_text: str = "") -> None:
+                pill_states.append((state.value, status_text))
+
+            def destroy(self) -> None:
+                return None
+
+        bridge_reset = WisprBridge(
+            config=cfg_default,
+            fast_path=fp,
+            presence_pill=_ResettablePill(),  # type: ignore[arg-type]
+            is_wispr_running_fn=lambda: True,
+            hotkey_fn=lambda _hk: None,
+            focus_settle_s=0.0,
+        )
+        assert (await bridge_reset.capture_and_route()).silent_noop is True
+        assert pill_states == ["hidden", ("idle", "Ready")]
+
+        # PresencePill with focus_settle_s > 0 & _await_pill_dictation signature fallback
+        class _BadSigPill:
+            def focus(self) -> None:
+                return None
+
+            @property
+            def await_text(self) -> Any:
+                return lambda _t: "time now"
+
+            def destroy(self) -> None:
+                return None
+
+        bridge_pres = WisprBridge(
+            config=cfg_default,
+            fast_path=fp,
+            presence_pill=_BadSigPill(),  # type: ignore[arg-type]
+            is_wispr_running_fn=lambda: True,
+            hotkey_fn=lambda _hk: None,
+            focus_settle_s=0.005,
+        )
+        res_pres = await bridge_pres.capture_and_route()
+        assert res_pres.text == "time now"
+
+        # Wispr absent: wav_supplier returning None -> silent_noop; no audio -> VoiceBackendError
+        bridge_absent = WisprBridge(
+            config=SushiConfig(
+                data_dir=tmp_path / "data",
+                config_dir=tmp_path / "config",
+                voice_backend="wispr",
+                groq_api_key="gsk-test-key",
+            ),
+            fast_path=fp,
+            is_wispr_running_fn=lambda: False,
+            http_client_factory=lambda: httpx.AsyncClient(
+                transport=httpx.MockTransport(lambda _r: httpx.Response(200, json={"text": "   "}))
+            ),
+        )
+        empty_sup = await bridge_absent.capture_and_route(wav_supplier=lambda: None)
+        assert empty_sup.silent_noop is True
+        with pytest.raises(VoiceBackendError, match="no VAD WAV audio provided"):
+            await bridge_absent.capture_and_route()
+        assert (await bridge_absent.capture_and_route(wav_bytes=b"wav-data")).silent_noop is True
+
+        # Groq fails (500) + local_stt raises EmptyDictationError vs SpeechWorkerError
+        class _EmptyOfflineStt:
+            async def transcribe(self, _wav: bytes, *, language: str = "en") -> str:
+                del language
+                return "   "
+
+            async def unload(self) -> None:
+                return None
+
+        bridge_both_empty = WisprBridge(
+            config=cfg_groq,
+            fast_path=fp,
+            offline_stt_engine=_EmptyOfflineStt(),
+            http_client_factory=lambda: httpx.AsyncClient(
+                transport=httpx.MockTransport(lambda _r: httpx.Response(500, text="err"))
+            ),
+        )
+        with pytest.raises(EmptyDictationError):
+            await bridge_both_empty.capture_and_route(wav_bytes=b"wav-data")
+
+        class _ErrOfflineStt:
+            async def transcribe(self, _wav: bytes, *, language: str = "en") -> str:
+                del language
+                raise SpeechWorkerError("worker crashed")
+
+            async def unload(self) -> None:
+                return None
+
+        bridge_both_err = WisprBridge(
+            config=cfg_groq,
+            fast_path=fp,
+            offline_stt_engine=_ErrOfflineStt(),
+            http_client_factory=lambda: httpx.AsyncClient(
+                transport=httpx.MockTransport(lambda _r: httpx.Response(500, text="err"))
+            ),
+        )
+        with pytest.raises(VoiceBackendError, match="offline fallback failed"):
+            await bridge_both_err.capture_and_route(wav_bytes=b"wav-data")
+
+        # VOICE_BACKEND=groq missing wav_bytes; VOICE_BACKEND=local_whisper missing & lazy init
+        with pytest.raises(VoiceBackendError, match="requires captured WAV bytes"):
+            await bridge_both_empty.capture_and_route()
+
+        class _StubLazyOfflineStt:
+            def __init__(self, **_kw: Any) -> None:
+                pass
+
+            async def transcribe(self, _wav: bytes, *, language: str = "en") -> str:
+                del language
+                return "what is the current time"
+
+        monkeypatch.setattr(stt_mod, "OfflineSttEngine", _StubLazyOfflineStt)
+        bridge_local = WisprBridge(
+            config=SushiConfig(
+                data_dir=tmp_path / "data",
+                config_dir=tmp_path / "config",
+                voice_backend="local_whisper",
+            ),
+            fast_path=fp,
+        )
+        with pytest.raises(VoiceBackendError, match="local_whisper requires captured WAV bytes"):
+            await bridge_local.capture_and_route()
+        res_local = await bridge_local.capture_and_route(wav_bytes=b"wav-data")
+        assert res_local.backend == "local_whisper"
+
+        # Handy OSError and unsupported backend
+        monkeypatch.setattr(
+            wispr_mod.subprocess,
+            "run",
+            lambda *_a, **_kw: (_ for _ in ()).throw(OSError("spawn denied")),
+        )
+        bridge_handy_oserr = WisprBridge(
+            config=SushiConfig(
+                data_dir=tmp_path / "data",
+                config_dir=tmp_path / "config",
+                voice_backend="handy",
+                handy_path="handy.exe",
+            ),
+            fast_path=fp,
+        )
+        with pytest.raises(VoiceBackendError, match="Failed to execute Handy"):
+            await bridge_handy_oserr.capture_and_route()
+
+        bridge_bad_mode = WisprBridge(
+            config=SushiConfig(
+                data_dir=tmp_path / "data",
+                config_dir=tmp_path / "config",
+                voice_backend="unknown_mode",
+            ),
+            fast_path=fp,
+        )
+        with pytest.raises(VoiceBackendError, match="Unsupported VOICE_BACKEND"):
+            await bridge_bad_mode.capture_and_route()
+    finally:
+        mem.close()
 

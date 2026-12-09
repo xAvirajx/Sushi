@@ -126,13 +126,13 @@ def _build_parser() -> argparse.ArgumentParser:
         "--peak-min",
         type=float,
         default=None,
-        help="Override double-clap peak threshold (default: 0.08).",
+        help="Override double-clap peak threshold (default: 0.12).",
     )
     mic_parser.add_argument(
         "--rms-ratio",
         type=float,
         default=None,
-        help="Override double-clap peak/noise-floor SNR ratio (default: 5.0).",
+        help="Override double-clap peak/noise-floor SNR ratio (default: 14.0).",
     )
     mic_parser.add_argument(
         "--env-file",

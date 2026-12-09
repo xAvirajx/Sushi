@@ -209,8 +209,8 @@ class SushiConfig:
     wispr_hotkey: str = "ctrl+win+space"
     handy_path: str = ""
     mic_device: str = ""
-    clap_peak_min: float = 0.08
-    clap_rms_ratio: float = 5.0
+    clap_peak_min: float = 0.12
+    clap_rms_ratio: float = 14.0
     clap_max_duration_ms: float = 140.0
     clap_min_gap_ms: float = 150.0
     clap_max_gap_ms: float = 750.0
@@ -726,11 +726,11 @@ def load_config(
         handy_path=get("SUSHI_HANDY_PATH", ""),
         mic_device=get("SUSHI_MIC_DEVICE", ""),
         clap_peak_min=_parse_float(
-            get("SUSHI_CLAP_PEAK_MIN", "0.08"),
+            get("SUSHI_CLAP_PEAK_MIN", "0.12"),
             field_name="SUSHI_CLAP_PEAK_MIN",
         ),
         clap_rms_ratio=_parse_float(
-            get("SUSHI_CLAP_RMS_RATIO", "5.0"),
+            get("SUSHI_CLAP_RMS_RATIO", "14.0"),
             field_name="SUSHI_CLAP_RMS_RATIO",
         ),
         clap_max_duration_ms=_parse_float(

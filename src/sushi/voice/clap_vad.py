@@ -49,8 +49,9 @@ SAMPLE_RATE = 16_000
 BLOCK_SAMPLES = 512
 CONTEXT_SAMPLES = 64
 
-CLAP_PEAK_MIN = 0.08
-CLAP_RMS_RATIO = 5.0
+CLAP_PEAK_MIN = 0.12
+CLAP_RMS_RATIO = 14.0
+CLAP_DIAGNOSTIC_PEAK_FLOOR = 0.10
 CLAP_MAX_DURATION_MS = 140.0
 CLAP_MIN_GAP_MS = 150.0
 CLAP_MAX_GAP_MS = 750.0
@@ -156,6 +157,7 @@ class DoubleClapDetector:
         self._imp_start_sample = 0
         self._imp_last_sample = 0
         self._imp_peak = 0.0
+        self._imp_rms = 0.0
         self._imp_noise_floor = 1e-4
         self._imp_chunks: list[np.ndarray] = []
         self._imp_too_long = False
@@ -166,6 +168,48 @@ class DoubleClapDetector:
         self._last_candidate_accepted = False
         self._last_rejection_reason: str | None = None
 
+    def _is_broadband_impulse(self, imp_wave: np.ndarray, core_idx: np.ndarray) -> bool:
+        """Return True when the impulse peak core is broadband rather than tonal/vowel speech."""
+        if imp_wave.size == 0:
+            return False
+        if core_idx.size > 0:
+            lo = int(core_idx[0])
+            hi = int(core_idx[-1]) + 1
+        else:
+            pk = int(np.argmax(np.abs(imp_wave)))
+            lo, hi = pk, pk + 1
+        min_win = min(256, int(imp_wave.size))
+        if (hi - lo) < min_win:
+            mid = (lo + hi) // 2
+            lo = max(0, mid - min_win // 2)
+            hi = min(int(imp_wave.size), lo + min_win)
+            lo = max(0, hi - min_win)
+        core_wave = imp_wave[lo:hi]
+        n_fft = max(256, int(core_wave.size))
+        if core_wave.size >= 8:
+            centered = core_wave.astype(np.float64) - float(np.mean(core_wave))
+            windowed = centered * np.hanning(core_wave.size)
+        else:
+            windowed = core_wave.astype(np.float64)
+        if windowed.size < n_fft:
+            windowed = np.pad(windowed, (0, n_fft - windowed.size))
+        spec = np.abs(np.fft.rfft(windowed)) ** 2
+        freqs = np.fft.rfftfreq(n_fft, d=1.0 / self._sample_rate)
+        hi_hz = min(7500.0, 0.46 * self._sample_rate)
+        lo_hz = min(200.0, 0.1 * hi_hz)
+        band = spec[(freqs >= lo_hz) & (freqs <= hi_hz)]
+        if band.size < 4:
+            return True
+        total = float(np.sum(band))
+        if total <= 1e-18:
+            return False
+        band_pos = band + 1e-18
+        sfm = float(np.exp(np.mean(np.log(band_pos))) / np.mean(band_pos))
+        probs = band_pos / float(np.sum(band_pos))
+        spectral_entropy = float(-np.sum(probs * np.log(probs)) / np.log(band_pos.size))
+        top3_share = float(np.sum(np.sort(band)[-3:]) / total)
+        return sfm >= 0.02 and spectral_entropy >= 0.55 and top3_share <= 0.42
+
     def _finalize_impulse(self) -> WakeEvent | None:
         self._last_candidate_accepted = False
         self._last_rejection_reason = None
@@ -174,17 +218,29 @@ class DoubleClapDetector:
         self._in_impulse = False
         chunks = self._imp_chunks
         self._imp_chunks = []
+
+        imp_snr = self._imp_peak / max(self._imp_noise_floor, 1e-4)
+        if self._imp_peak < self._peak_min or imp_snr < self._rms_ratio:
+            self._last_rejection_reason = "low_peak"
+            return None
+
         duration_ms = (self._imp_last_sample - self._imp_start_sample) / self._sample_rate * 1000.0
+        imp_wave: np.ndarray | None = None
+        core_idx = np.empty(0, dtype=np.intp)
         if not self._imp_too_long and chunks:
             # Measure peak core width (>= 50% peak) so room-reverb / Windows AGC decay tails
             # do not falsely veto claps while sustained speech still exceeds max_duration_ms.
-            imp_abs = np.concatenate(chunks) if len(chunks) > 1 else chunks[0]
+            imp_wave = np.concatenate(chunks) if len(chunks) > 1 else chunks[0]
+            imp_abs = np.abs(imp_wave)
             core_thresh = max(0.02, 0.50 * self._imp_peak, 3.0 * self._imp_noise_floor)
             core_idx = np.flatnonzero(imp_abs >= core_thresh)
             if core_idx.size > 0:
                 duration_ms = (int(core_idx[-1]) - int(core_idx[0])) / self._sample_rate * 1000.0
         if self._imp_too_long or duration_ms > self._max_duration_ms:
             self._last_rejection_reason = "too_long"
+            return None
+        if imp_wave is not None and not self._is_broadband_impulse(imp_wave, core_idx):
+            self._last_rejection_reason = "non_broadband"
             return None
 
         clap_s = self._imp_start_sample / self._sample_rate
@@ -261,6 +317,7 @@ class DoubleClapDetector:
                 self._imp_start_sample = block_start + first_idx
                 self._imp_last_sample = block_start + last_idx
                 self._imp_peak = block_peak
+                self._imp_rms = block_rms
                 self._imp_noise_floor = noise_floor
                 span_ms = (
                     (self._imp_last_sample - self._imp_start_sample)
@@ -268,7 +325,7 @@ class DoubleClapDetector:
                     * 1000.0
                 )
                 self._imp_too_long = span_ms > tail_cap_ms
-                self._imp_chunks = [] if self._imp_too_long else [abs_samples.copy()]
+                self._imp_chunks = [] if self._imp_too_long else [samples.copy()]
             else:
                 self._noise_rms.append(block_rms)
             return BlockTelemetry(
@@ -284,14 +341,16 @@ class DoubleClapDetector:
         active_indices = np.flatnonzero(abs_samples >= tail_thresh)
         if active_indices.size > 0 and block_peak >= tail_thresh:
             self._imp_last_sample = block_start + int(active_indices[-1])
-            self._imp_peak = max(self._imp_peak, block_peak)
+            if block_peak >= self._imp_peak:
+                self._imp_peak = block_peak
+                self._imp_rms = block_rms
             self._imp_noise_floor = max(self._imp_noise_floor, noise_floor)
             span_ms = (self._imp_last_sample - self._imp_start_sample) / self._sample_rate * 1000.0
             if span_ms > tail_cap_ms:
                 self._imp_too_long = True
                 self._imp_chunks.clear()
             elif not self._imp_too_long:
-                self._imp_chunks.append(abs_samples.copy())
+                self._imp_chunks.append(samples.copy())
             return BlockTelemetry(
                 rms=block_rms,
                 peak=block_peak,
@@ -301,13 +360,26 @@ class DoubleClapDetector:
                 wake_event=None,
             )
 
+        imp_peak = self._imp_peak
+        imp_rms = self._imp_rms
+        imp_noise_floor = max(self._imp_noise_floor, 1e-4)
         self._noise_rms.append(block_rms)
         wake_ev = self._finalize_impulse()
+        if self._last_candidate_accepted:
+            tel_peak = imp_peak
+            tel_rms = imp_rms
+            tel_noise = imp_noise_floor
+            tel_snr = imp_peak / imp_noise_floor
+        else:
+            tel_peak = block_peak
+            tel_rms = block_rms
+            tel_noise = noise_floor
+            tel_snr = snr_ratio
         return BlockTelemetry(
-            rms=block_rms,
-            peak=block_peak,
-            noise_floor=noise_floor,
-            snr_ratio=snr_ratio,
+            rms=tel_rms,
+            peak=tel_peak,
+            noise_floor=tel_noise,
+            snr_ratio=tel_snr,
             candidate=self._last_candidate_accepted,
             wake_event=wake_ev,
             rejection_reason=self._last_rejection_reason,
@@ -687,6 +759,7 @@ def run_mic_diagnostic(
     candidates = 0
     wakes = 0
     rejected_too_long = 0
+    rejected_non_broadband = 0
     max_peak_seen = 0.0
     max_snr_seen = 0.0
     blocks_per_report = max(1, round(0.5 * SAMPLE_RATE / BLOCK_SAMPLES))
@@ -708,6 +781,8 @@ def run_mic_diagnostic(
             noise_floors.append(tel.noise_floor)
             if tel.rejection_reason == "too_long":
                 rejected_too_long += 1
+            elif tel.rejection_reason == "non_broadband":
+                rejected_non_broadband += 1
 
             if tel.candidate:
                 candidates += 1
@@ -738,22 +813,31 @@ def run_mic_diagnostic(
 
     ambient_floor = max(float(np.median(noise_floors)) if noise_floors else 1e-4, 1e-4)
     if candidate_peaks:
-        rec_peak_min = max(0.04, min(0.5, round(0.55 * min(candidate_peaks), 3)))
-        rec_rms_ratio = max(
-            3.5,
-            min(12.0, round((rec_peak_min / ambient_floor) * 0.7, 1)),
+        rec_peak_min = max(
+            CLAP_DIAGNOSTIC_PEAK_FLOOR,
+            min(0.5, round(0.55 * min(candidate_peaks), 3)),
         )
-    elif rejected_too_long > 0 and max_peak_seen >= detector._peak_min:
-        rec_peak_min = max(0.04, min(detector._peak_min, round(0.55 * max_peak_seen, 3)))
+        rec_rms_ratio = max(
+            5.0,
+            min(14.0, round((rec_peak_min / ambient_floor) * 0.7, 1)),
+        )
+    elif (
+        rejected_too_long > 0 or rejected_non_broadband > 0
+    ) and max_peak_seen >= detector._peak_min:
+        peak_cap = max(CLAP_DIAGNOSTIC_PEAK_FLOOR, detector._peak_min)
+        rec_peak_min = max(
+            CLAP_DIAGNOSTIC_PEAK_FLOOR,
+            min(peak_cap, round(0.55 * max_peak_seen, 3)),
+        )
         rec_rms_ratio = max(3.5, min(detector._rms_ratio, 8.0))
     else:
         rec_peak_min = max(
-            0.05,
-            min(0.5, round(max(ambient_floor * 6.0, max_peak_seen * 0.6, 0.06), 3)),
+            CLAP_DIAGNOSTIC_PEAK_FLOOR,
+            min(0.5, round(max(ambient_floor * 6.0, max_peak_seen * 0.6, CLAP_PEAK_MIN), 3)),
         )
         rec_rms_ratio = max(
-            3.5,
-            min(12.0, round((rec_peak_min / ambient_floor) * 0.7, 1)),
+            5.0,
+            min(14.0, round((rec_peak_min / ambient_floor) * 0.7, 1)),
         )
     print(
         f"[sushi mic-test] Done: ambient_noise_floor={ambient_floor:.4f}, "
@@ -764,6 +848,11 @@ def run_mic_diagnostic(
         print(
             f"[sushi mic-test] Hint: {rejected_too_long} impulse(s) cleared peak/SNR "
             f"but exceeded max_duration_ms={detector._max_duration_ms:.0f}ms."
+        )
+    if rejected_non_broadband > 0 and candidates == 0:
+        print(
+            f"[sushi mic-test] Hint: {rejected_non_broadband} impulse(s) cleared peak/SNR "
+            "but were rejected as narrowband/tonal."
         )
     print("[sushi mic-test] Recommended .env values:")
     print(f"  SUSHI_CLAP_PEAK_MIN={rec_peak_min:.3f}")
