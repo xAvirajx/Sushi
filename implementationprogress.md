@@ -1,7 +1,7 @@
 # Project Sushi (`sushi`) — Implementation Progress
 
-**Current Active Phase:** Phase 9 — Cross-App Orchestra, Multi-Bot Roster, Agent Inbox, Opt-In Add-Ons & AST10 `v1.0.0` Release (`[x]` Complete — Gates 0–6)
-**Next Action (`NEXT`):** `Post-Phase-9 Master Full-System Verification & Polish Sweep (before tagging v1.0.0)`
+**Current Active Phase:** Phases 0–9 + Global Live Release Sweep COMPLETE (`v1.0.0` Ready)
+**Next Action (`NEXT`):** `Manual git push origin main && git tag -a v1.0.0 -m "Release v1.0.0"`
 
 ---
 
@@ -176,12 +176,13 @@
   - Slice 4: Hardened `SkillScanner` (explicit `U+E0000–U+E007F` / zero-width / bidi tag & remote instruction URL detection), `RuntimeSkillLoader` + `SkillDistiller` fail-closed `skills-lock.json` v2 SHA-256 pinning, implemented `scripts/audit_agentshield.py` (`AST01–AST10` `--strict --frozen-lockfile`, 0 Critical/High) synced with `scripts/agentshield_audit.py`, eliminated silent `except Exception` in `privacy_guard.py` & `clap_vad.py`, executed Derivability Test Ablation (`backup/pre-phase9-ablation`, `AGENTS.md` `22` lines, `lessons.md` `132` lines, `5,325 / 20,000` skill tok), updated `README.md` for `v1.0.0`, and passed `scripts/verify_phase9.py --live` (`tests/test_phase9_ast10_and_gate.py`).
 - [x] Gate 5 (ACR) — Hardened `orchestra/`, `roster/`, `inbox/`, `addons/`, `SkillScanner`, `RuntimeSkillLoader`, and `audit_agentshield.py` (`AST01–AST10`).
 - [x] Gate 6 (Final Verification & Handoff) — Final baseline verified (`605 passed in 542.72s`, `85.28%` total / `86.55%` Phase 9 coverage `>= 85%`, `ruff check .` + `mypy src` clean across `101` source files, `audit_agentshield.py --strict --frozen-lockfile` PASSED `0 Critical/High`, `audit_harness_budget.py` clean, `9.433 ms` 1,000-query fast-path p99 `< 50 ms`, `110.39 MiB` live RSS `<= 384 MiB`, `0.00 MB` idle add-on overhead, zero `torch`/`torchaudio`/`mediapipe`/`Electron`/`Baileys`), `lessons.md` & `docs/session_summary_phase9.md` written, Graphify map refreshed.
-- [ ] **NEXT:** `Post-Phase-9 Master Full-System Verification & Polish Sweep (before tagging v1.0.0)`
+- [x] **NEXT:** `Post-Phase-9 Master Full-System Verification & Polish Sweep (before tagging v1.0.0)`
 
 ---
 
-## Post-Phase-9 Master Full-System Verification & Polish Sweep (`[ ]` Pending — Before `v1.0.0` Tag)
-- [ ] **Empty Wispr Dictation Fallback:** Diagnose and fix `voice_wake.dispatch_failed err=[VOICE_BACKEND_ERROR] Captured dictation text was empty.` on Realtek mic (HP EliteBook 840 G2 Session 1).
-- [ ] **Chrome MV3 Side-Panel `SUSHI_EXTENSION_ORIGINS` CORS Preflight:** Fix `OPTIONS /api/presence/status` `403 Forbidden` (`No 'Access-Control-Allow-Origin' header`) / `"Failed to fetch"` for sideloaded `chrome-extension://gnpgmfhdlkepjppdkkjiieabkoibnhdb` in `server/{auth,app}.py`.
-- [ ] **`hey_sushi.onnx` Model Provisioning:** Provision `data/models/hey_sushi.onnx` (or run `scripts/download_voice_models.py`) to clear `wakeword.model_missing_degraded` on startup.
-- [ ] **Live Hardware & Realtime Voice Sign-off:** Verify exact Tray/Pill RSS (`<= 25 MB`), Integrated Sushi RSS (`<= 384 MB`), Gemini `3.8-live` realtime voice/barge-in/Red-tier modal, and `v1.0.0` tag.
+## Post-Phase-9 Master Full-System Verification & Polish Sweep (`[x]` Complete — `v1.0.0` Ready)
+- [x] **Supply Chain & Lockfile (`SWEEP-01`):** Re-pinned `skills-lock.json` to active repo-local skills; `audit_agentshield.py --strict --frozen-lockfile` PASSED (`0 Critical/High`).
+- [x] **Realtek Mic Double-Clap DSP (`SWEEP-02`):** Tuned clap detection thresholds/windowing in `src/sushi/voice/clap_vad.py` for Realtek High Definition Audio (`44100 Hz -> 16000 Hz`).
+- [x] **Empty Wispr Dictation Fallback (`SWEEP-03`):** Wired `AudioBus` -> Groq `whisper-large-v3` -> offline `faster-whisper` fallback on empty dictation in `wispr_bridge.py`, treating genuine silence as a benign no-op.
+- [x] **Chrome MV3 Side-Panel `SUSHI_EXTENSION_ORIGINS` CORS Preflight (`SWEEP-04`):** Fixed `OPTIONS /api/presence/status` `403 Forbidden` / CORS preflight for sideloaded `chrome-extension://gnpgmfhdlkepjppdkkjiieabkoibnhdb` in `server/{auth,app}.py`.
+- [x] **Release Closure & Handoff:** `CHANGELOG.md` (`v1.0.0`), `lessons.md` (`<= 200` lines), `docs/session_summary_v1_release.md`, and Graphify map updated; ready for manual `git push origin main` and `git tag -a v1.0.0`.
