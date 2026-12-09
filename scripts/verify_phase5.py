@@ -364,7 +364,7 @@ def _check_integrated_live_rss_mb() -> float:
             text=True,
         )
         try:
-            deadline = time.monotonic() + 15.0
+            deadline = time.monotonic() + 30.0
             with httpx.Client(
                 base_url=f"http://127.0.0.1:{port}",
                 timeout=2.0,

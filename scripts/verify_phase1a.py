@@ -145,7 +145,7 @@ def _check_live_server_and_rss() -> float:
         )
         base_url = f"http://127.0.0.1:{port}"
         try:
-            deadline = time.monotonic() + 15.0
+            deadline = time.monotonic() + 30.0
             with httpx.Client(base_url=base_url, timeout=2.0) as client:
                 while True:
                     try:

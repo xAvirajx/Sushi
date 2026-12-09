@@ -528,3 +528,46 @@ def test_local_trigger_webhook_rejects_stale_replay_timestamp(tmp_path: Path) ->
         mem.close()
 
 
+async def test_local_trigger_background_poller_is_non_blocking_and_fault_tolerant(
+    tmp_path: Path,
+) -> None:
+    """LocalTriggerEngine.start() returns immediately even if poll_once is slow or raises."""
+    import time
+
+    from sushi.scheduler.local_triggers import LocalTriggerEngine
+
+    mem = _make_memory(tmp_path)
+    polled_ev = asyncio.Event()
+
+    class _ConfiguredSlowInbox:
+        is_configured = True
+
+        async def poll_once(self) -> list[Any]:
+            polled_ev.set()
+            await asyncio.sleep(0.15)
+            raise RuntimeError("transient imap hiccup")
+
+    try:
+        cfg = SushiConfig(
+            data_dir=tmp_path / "data",
+            config_dir=tmp_path / "config",
+            trigger_poll_interval_s=60,
+        )
+        engine = LocalTriggerEngine(
+            config=cfg,
+            memory=mem,
+            inbox_service=_ConfiguredSlowInbox(),  # type: ignore[arg-type]
+        )
+        t0 = time.perf_counter()
+        engine.start()
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        assert elapsed_ms < 50.0
+        assert engine.is_running is True
+        await asyncio.wait_for(polled_ev.wait(), timeout=1.0)
+        await engine.stop()
+        assert engine.is_running is False
+    finally:
+        mem.close()
+
+
+

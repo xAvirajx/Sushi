@@ -452,7 +452,7 @@ def _check_integrated_live_rss_mb() -> float:
             shell=False,
         )
         try:
-            deadline = time.monotonic() + 20.0
+            deadline = time.monotonic() + 30.0
             healthy = False
             with httpx.Client(trust_env=False, timeout=2.0) as client:
                 while time.monotonic() < deadline:

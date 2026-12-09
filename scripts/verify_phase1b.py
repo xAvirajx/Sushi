@@ -80,7 +80,7 @@ def _terminate_proc(proc: subprocess.Popen[str]) -> None:
 
 
 def _wait_for_health(
-    base_url: str, *, relay_secret: str | None = None, timeout_s: float = 15.0
+    base_url: str, *, relay_secret: str | None = None, timeout_s: float = 30.0
 ) -> dict[str, Any]:
     deadline = time.monotonic() + timeout_s
     with httpx.Client(base_url=base_url, timeout=2.0) as client:

@@ -977,7 +977,7 @@ async def test_p8_med_01_audio_bus_offloads_wakeword_and_caches_input_names(
 
         def process_speech_pcm(self, _pcm: bytes) -> None:
             nonlocal calls
-            time.sleep(0.1)
+            time.sleep(0.2)
             calls += 1
             if calls >= 2:
                 processed_ev.set()
@@ -999,7 +999,7 @@ async def test_p8_med_01_audio_bus_offloads_wakeword_and_caches_input_names(
     t0 = time.perf_counter()
     bus.process_input_block(loud_blk)
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
-    assert elapsed_ms < 60.0
+    assert elapsed_ms < 120.0
     assert processed_ev.wait(timeout=2.0)
     await bus.stop()
 

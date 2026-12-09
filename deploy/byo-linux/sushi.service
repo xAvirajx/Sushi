@@ -27,7 +27,7 @@ NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectSystem=strict
 ProtectHome=yes
-ReadWritePaths=/opt/sushi/data
+ReadWritePaths=/opt/sushi/data /opt/sushi/skills/learned /opt/sushi/skills-lock.json
 RestrictSUIDSGID=yes
 LockPersonality=yes
 
