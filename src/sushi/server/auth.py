@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import ipaddress
 import time
 from collections import OrderedDict
 from collections.abc import Callable, Iterable
@@ -259,6 +260,7 @@ def is_allowed_host_header(
     *,
     extra_allowed_hosts: Iterable[str] | None = None,
     allowed_ports: Iterable[int] | None = None,
+    allow_tailscale_hosts: bool = False,
 ) -> bool:
     """Anti-DNS-rebinding check: reject missing/mismatched-port/non-loopback Host headers."""
     host_hdr = conn.headers.get("host", "").strip().lower()
@@ -307,6 +309,28 @@ def is_allowed_host_header(
                 continue
         if (hostname, req_port) in allowed_hosts or (hostname, None) in allowed_hosts:
             return True
+    if allow_tailscale_hosts:
+        try:
+            addr = ipaddress.ip_address(hostname.strip("[]"))
+        except ValueError:
+            addr = None
+        if addr is not None:
+            if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+                addr = addr.ipv4_mapped
+            is_ts = (
+                isinstance(addr, ipaddress.IPv4Address)
+                and addr in ipaddress.IPv4Network("100.64.0.0/10")
+            ) or (
+                isinstance(addr, ipaddress.IPv6Address)
+                and addr in ipaddress.IPv6Network("fd7a:115c:a1e0::/48")
+            )
+            if is_ts:
+                port_mismatch = (
+                    req_port is not None
+                    and valid_ports is not None
+                    and req_port not in valid_ports
+                )
+                return not port_mismatch
     return False
 
 

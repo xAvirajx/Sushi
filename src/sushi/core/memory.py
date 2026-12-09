@@ -363,6 +363,20 @@ class InboxTriageRecord:
     created_at: str
 
 
+@dataclass(frozen=True, slots=True)
+class SplitOutboxItem:
+    """Persisted SUSHI_MODE=split offline Body RPC outbox entry (max 50, 24h TTL)."""
+
+    item_id: str
+    idempotency_key: str
+    method: str
+    params: dict[str, Any]
+    safety_tier: str
+    status: str
+    created_at: str
+    expires_at: str
+
+
 def _utc_now() -> datetime:
     return datetime.now(UTC)
 
@@ -798,6 +812,20 @@ class MemoryStore:
 
         CREATE INDEX IF NOT EXISTS idx_inbox_triage_created
             ON inbox_triage(created_at);
+
+        CREATE TABLE IF NOT EXISTS split_outbox (
+            item_id TEXT PRIMARY KEY,
+            idempotency_key TEXT UNIQUE NOT NULL,
+            method TEXT NOT NULL,
+            params_json TEXT NOT NULL,
+            safety_tier TEXT NOT NULL,
+            status TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            expires_at TEXT NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_split_outbox_status_expires
+            ON split_outbox(status, expires_at);
         """
         with self._lock:
             self._conn.executescript(schema)
@@ -2860,3 +2888,151 @@ class MemoryStore:
             )
             for r in rows
         ]
+
+    def _row_to_split_outbox(self, row: sqlite3.Row) -> SplitOutboxItem:
+        try:
+            params = json.loads(str(row["params_json"]))
+            if not isinstance(params, dict):
+                params = {}
+        except ValueError:
+            params = {}
+        return SplitOutboxItem(
+            item_id=str(row["item_id"]),
+            idempotency_key=str(row["idempotency_key"]),
+            method=str(row["method"]),
+            params=params,
+            safety_tier=str(row["safety_tier"]),
+            status=str(row["status"]),
+            created_at=str(row["created_at"]),
+            expires_at=str(row["expires_at"]),
+        )
+
+    def enqueue_split_outbox(
+        self,
+        *,
+        idempotency_key: str,
+        method: str,
+        params: Mapping[str, Any],
+        safety_tier: str,
+        ttl_hours: int = 24,
+        max_pending: int = 50,
+    ) -> SplitOutboxItem:
+        """Queue a non-Red split RPC item (idempotent, max 50 pending, 24h TTL)."""
+        now_dt = self._now()
+        now_iso = _format_iso(now_dt)
+        expires_iso = _format_iso(now_dt + timedelta(hours=max(1, int(ttl_hours))))
+        safe_params = redact_value(dict(params), extra_secrets=self._secrets)
+        params_json = json.dumps(safe_params, ensure_ascii=False)
+        cap = max(1, min(50, int(max_pending)))
+        with self._lock:
+            self._conn.execute(
+                "DELETE FROM split_outbox WHERE status = 'pending' AND expires_at <= ?",
+                (now_iso,),
+            )
+            existing = self._conn.execute(
+                "SELECT * FROM split_outbox WHERE idempotency_key = ?",
+                (idempotency_key,),
+            ).fetchone()
+            if existing is not None:
+                self._commit_unlocked()
+                return self._row_to_split_outbox(existing)
+            count_row = self._conn.execute(
+                "SELECT COUNT(*) AS cnt FROM split_outbox WHERE status = 'pending'",
+            ).fetchone()
+            pending_cnt = int(count_row["cnt"]) if count_row is not None else 0
+            if pending_cnt >= cap:
+                raise MemoryErrorBase(
+                    f"SPLIT_OUTBOX_FULL: split_outbox reached max {cap} pending items."
+                )
+            item_id = str(uuid.uuid4())
+            self._conn.execute(
+                """
+                INSERT INTO split_outbox(
+                    item_id, idempotency_key, method, params_json,
+                    safety_tier, status, created_at, expires_at
+                )
+                VALUES (?, ?, ?, ?, ?, 'pending', ?, ?)
+                """,
+                (item_id, idempotency_key, method, params_json, safety_tier, now_iso, expires_iso),
+            )
+            self._commit_unlocked()
+            row = self._conn.execute(
+                "SELECT * FROM split_outbox WHERE item_id = ?", (item_id,)
+            ).fetchone()
+            assert row is not None
+            return self._row_to_split_outbox(row)
+
+    def list_pending_split_outbox(self, *, limit: int = 50) -> list[SplitOutboxItem]:
+        """List non-expired pending split_outbox items in FIFO order."""
+        if limit <= 0:
+            return []
+        now_iso = _format_iso(self._now())
+        with self._lock:
+            self._conn.execute(
+                "DELETE FROM split_outbox WHERE status = 'pending' AND expires_at <= ?",
+                (now_iso,),
+            )
+            self._commit_unlocked()
+            rows = self._conn.execute(
+                """
+                SELECT * FROM split_outbox
+                WHERE status = 'pending'
+                ORDER BY rowid ASC
+                LIMIT ?
+                """,
+                (min(50, int(limit)),),
+            ).fetchall()
+        return [self._row_to_split_outbox(r) for r in rows]
+
+    def mark_split_outbox_sent(self, item_id: str) -> bool:
+        """Mark a split_outbox item as sent/acknowledged after Body RPC execution."""
+        with self._lock:
+            cur = self._conn.execute(
+                "UPDATE split_outbox SET status = 'sent' WHERE item_id = ? AND status = 'pending'",
+                (item_id,),
+            )
+            self._commit_unlocked()
+            return cur.rowcount > 0
+
+    def prune_old_records(self, *, retention_days: int = 30) -> int:
+        """Prune aged episodic SQLite rows beyond `retention_days` and truncate WAL."""
+        days = max(1, int(retention_days))
+        now_dt = self._now()
+        now_iso = _format_iso(now_dt)
+        cutoff_iso = _format_iso(now_dt - timedelta(days=days))
+        deleted = 0
+        with self._lock:
+            for sql, params in (
+                ("DELETE FROM messages WHERE created_at < ?", (cutoff_iso,)),
+                ("DELETE FROM audit_log WHERE created_at < ?", (cutoff_iso,)),
+                ("DELETE FROM inbox_triage WHERE created_at < ?", (cutoff_iso,)),
+                ("DELETE FROM verification_runs WHERE created_at < ?", (cutoff_iso,)),
+                ("DELETE FROM urgent_call_log WHERE created_at < ?", (cutoff_iso,)),
+                ("DELETE FROM trigger_dedup WHERE processed_at < ?", (cutoff_iso,)),
+                (
+                    "DELETE FROM split_outbox WHERE expires_at <= ? OR "
+                    "(status != 'pending' AND created_at < ?)",
+                    (now_iso, cutoff_iso),
+                ),
+                (
+                    "DELETE FROM orchestra_steps WHERE run_id IN ("
+                    "SELECT run_id FROM orchestra_runs "
+                    "WHERE status IN ('completed', 'failed', 'circuit_open') "
+                    "AND updated_at < ?)",
+                    (cutoff_iso,),
+                ),
+                (
+                    "DELETE FROM orchestra_runs "
+                    "WHERE status IN ('completed', 'failed', 'circuit_open') "
+                    "AND updated_at < ?",
+                    (cutoff_iso,),
+                ),
+            ):
+                cur = self._conn.execute(sql, params)
+                deleted += max(0, int(cur.rowcount))
+            self._commit_unlocked()
+            try:
+                self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            except sqlite3.Error as exc:
+                logger.warning("memory.prune_checkpoint_failed err=%s", exc)
+        return deleted

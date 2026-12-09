@@ -1,0 +1,11 @@
+{
+  "race_id": "example-race-001",
+  "base_ref": "HEAD",
+  "tasks": [
+    {
+      "task_id": "task-0-smoke",
+      "prompt": "Verify app.py exports valid syntax without altering behavior.",
+      "verify_cmd": ["uv", "run", "ruff", "check", "app.py"]
+    }
+  ]
+}

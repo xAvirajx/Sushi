@@ -1,0 +1,36 @@
+[Unit]
+Description=Project Sushi Split Cloud Brain (SUSHI_MODE=split)
+After=network-online.target tailscaled.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=sushi
+Group=sushi
+WorkingDirectory=/opt/sushi
+EnvironmentFile=/opt/sushi/.env
+Environment=SUSHI_MODE=split
+Environment=SUSHI_HOST=127.0.0.1
+Environment=SUSHI_PORT=8090
+Environment=SUSHI_SPLIT_SQLITE_RETENTION_DAYS=30
+Environment=NO_PROXY=127.0.0.1,localhost
+ExecStart=/opt/sushi/.venv/bin/sushi start --host 127.0.0.1 --port 8090 --env-file /opt/sushi/.env
+Restart=on-failure
+RestartSec=5s
+
+# Constitutional RAM caps (<= 384 MB steady target, 500 MB hard ceiling)
+MemoryHigh=384M
+MemoryMax=500M
+OOMPolicy=kill
+
+# Systemd sandboxing
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/opt/sushi/data
+RestrictSUIDSGID=yes
+LockPersonality=yes
+
+[Install]
+WantedBy=multi-user.target

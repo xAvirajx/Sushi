@@ -45,7 +45,9 @@ class _FallbackTtsProtocol(Protocol):
     def barge_in(
         self,
         *,
-        reason: Literal["vad_speech", "double_clap", "hotkey", "pill_stop"] = "pill_stop",
+        reason: Literal[
+            "vad_speech", "double_clap", "hotkey", "pill_stop", "gesture_stop"
+        ] = "pill_stop",
         cancel_event: asyncio.Event | None = None,
     ) -> Any: ...
 
@@ -98,7 +100,9 @@ class LiveVoiceSessionProtocol(Protocol):
 
     async def interrupt(
         self,
-        reason: Literal["vad_speech", "double_clap", "hotkey", "pill_stop"] = "pill_stop",
+        reason: Literal[
+            "vad_speech", "double_clap", "hotkey", "pill_stop", "gesture_stop"
+        ] = "pill_stop",
     ) -> BargeInEvent: ...
 
 
@@ -914,7 +918,9 @@ class LiveVoiceSession:
 
     async def interrupt(
         self,
-        reason: Literal["vad_speech", "double_clap", "hotkey", "pill_stop"] = "pill_stop",
+        reason: Literal[
+            "vad_speech", "double_clap", "hotkey", "pill_stop", "gesture_stop"
+        ] = "pill_stop",
     ) -> BargeInEvent:
         """Immediately cancel/flush 24 kHz playback & sync PresencePill -> LISTENING."""
         self._playback_gen += 1

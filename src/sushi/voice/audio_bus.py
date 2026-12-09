@@ -47,7 +47,7 @@ class AudioBusMode(StrEnum):
 class BargeInEvent:
     """Instant audio interruption event with ring-buffer flush telemetry."""
 
-    reason: Literal["vad_speech", "double_clap", "hotkey", "pill_stop"]
+    reason: Literal["vad_speech", "double_clap", "hotkey", "pill_stop", "gesture_stop"]
     timestamp: float
     flushed_ms: float
 
@@ -80,7 +80,7 @@ class AudioBusProtocol(Protocol):
     ) -> None: ...
 
     def trigger_barge_in(
-        self, reason: Literal["vad_speech", "double_clap", "hotkey", "pill_stop"]
+        self, reason: Literal["vad_speech", "double_clap", "hotkey", "pill_stop", "gesture_stop"]
     ) -> BargeInEvent: ...
 
 
@@ -462,7 +462,7 @@ class AudioBus:
 
     def trigger_barge_in(
         self,
-        reason: Literal["vad_speech", "double_clap", "hotkey", "pill_stop"],
+        reason: Literal["vad_speech", "double_clap", "hotkey", "pill_stop", "gesture_stop"],
         *,
         cancel_event: asyncio.Event | None = None,
     ) -> BargeInEvent:

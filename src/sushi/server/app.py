@@ -23,6 +23,9 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qs, quote, urlparse
 
 if TYPE_CHECKING:
+    from sushi.addons.split_rpc import SplitRpcDispatcher
+    from sushi.addons.webcam_gestures import WebcamGestureController
+    from sushi.addons.whatsapp import WhatsAppService
     from sushi.inbox.service import InboxService
 
 import httpx
@@ -181,10 +184,12 @@ class SecurityHeadersAndCsrfMiddleware:
         allowed_extension_id: str = "",
         allowed_extension_origins: tuple[str, ...] = (),
         allowed_ports: tuple[int, ...] = (),
+        allow_tailscale_hosts: bool = False,
     ) -> None:
         self.app = app
         self.extra_allowed_hosts = extra_allowed_hosts
         self.allowed_ports = allowed_ports
+        self.allow_tailscale_hosts = allow_tailscale_hosts
         ext_origins: list[str] = [
             o.strip().lower().rstrip("/") for o in allowed_extension_origins if o.strip()
         ]
@@ -233,6 +238,7 @@ class SecurityHeadersAndCsrfMiddleware:
             req,
             extra_allowed_hosts=self.extra_allowed_hosts,
             allowed_ports=self.allowed_ports or None,
+            allow_tailscale_hosts=self.allow_tailscale_hosts,
         ):
             body = json.dumps({"detail": "Host header forbidden (anti-DNS-rebinding)."}).encode(
                 "utf-8"
@@ -493,6 +499,9 @@ def create_app(
     antigravity_bridge: AntigravityBridge | None = None,
     orchestra_engine: OrchestraEngine | None = None,
     inbox_service: InboxService | None = None,
+    whatsapp_service: WhatsAppService | None = None,
+    gesture_controller: WebcamGestureController | None = None,
+    split_dispatcher: SplitRpcDispatcher | None = None,
     wake_worker: Any | None = None,
     tray_controller: TrayControllerProtocol | None = None,
     presence_pill: PresencePillProtocol | None = None,
@@ -1049,6 +1058,44 @@ def create_app(
         fastapi_app.state.wake_engine = active_wake_engine
         fastapi_app.state.orchestra_engine = active_orchestra_engine
         fastapi_app.state.inbox_service = active_inbox_service
+        active_whatsapp_service: WhatsAppService | None = whatsapp_service
+        if active_whatsapp_service is None and config.whatsapp_enabled:
+            from sushi.addons.whatsapp import WhatsAppService
+
+            async def _wa_resolve_approval(req_id: str, decision: str) -> dict[str, Any]:
+                rec = await _resolve_approval_and_skill_draft(req_id, decision=decision)
+                ev = _resolved_to_event(rec, decision)
+                await _broadcast(ev)
+                return ev
+
+            active_whatsapp_service = WhatsAppService(
+                config=config,
+                memory=memory_store,
+                approval_resolver=_wa_resolve_approval,
+            )
+        active_gesture_controller: WebcamGestureController | None = gesture_controller
+        if active_gesture_controller is None and config.gestures_enabled:
+            from sushi.addons.webcam_gestures import WebcamGestureController
+
+            active_gesture_controller = WebcamGestureController(
+                config=config,
+                safety_gate=active_safety_gate,
+                on_barge_in=lambda ev: _broadcast(
+                    {"type": "barge_in", "reason": ev.reason, "flushed_ms": ev.flushed_ms}
+                ),
+            )
+        active_split_dispatcher: SplitRpcDispatcher | None = split_dispatcher
+        if active_split_dispatcher is None and config.mode == SushiMode.SPLIT:
+            from sushi.addons.split_rpc import SplitRpcDispatcher
+
+            active_split_dispatcher = SplitRpcDispatcher(
+                memory=memory_store,
+                safety_gate=active_safety_gate,
+                fast_path=fast_path_router,
+            )
+        fastapi_app.state.whatsapp_service = active_whatsapp_service
+        fastapi_app.state.gesture_controller = active_gesture_controller
+        fastapi_app.state.split_dispatcher = active_split_dispatcher
         if config.tray_enabled:
             try:
                 init_dpi_and_ort_dll_guard()
@@ -1070,6 +1117,8 @@ def create_app(
             active_inbox_service is not None and active_inbox_service.is_configured
         ):
             active_local_triggers.start()
+        if active_whatsapp_service is not None:
+            active_whatsapp_service.start()
         try:
             yield
         finally:
@@ -1094,6 +1143,12 @@ def create_app(
             active_sockets.clear()
             socket_locks.clear()
             await _run_cleanup_step("local_triggers.stop", active_local_triggers.stop)
+            if active_whatsapp_service is not None:
+                await _run_cleanup_step("whatsapp_service.stop", active_whatsapp_service.stop)
+            if active_gesture_controller is not None:
+                await _run_cleanup_step(
+                    "gesture_controller.stop", active_gesture_controller.stop
+                )
             if active_inbox_service is not None:
                 await _run_cleanup_step("inbox_service.aclose", active_inbox_service.aclose)
             await _run_cleanup_step("personal_cron.stop", active_personal_cron.stop)
@@ -1167,13 +1222,23 @@ def create_app(
     app.state.wake_engine = active_wake_engine
     app.state.presence_flags = presence_flags
     app.state.sidepanel_contexts = sidepanel_contexts
-    extra_ws_hosts: tuple[str, ...] = ()
+    extra_hosts_list: list[str] = []
     if config.mode == SushiMode.HYBRID and config.relay_url:
         parsed_relay = urlparse(config.relay_url)
         if parsed_relay.scheme and parsed_relay.netloc:
-            extra_ws_hosts = (f"{parsed_relay.scheme.lower()}://{parsed_relay.netloc.lower()}",)
+            extra_hosts_list.append(f"{parsed_relay.scheme.lower()}://{parsed_relay.netloc.lower()}")
         elif parsed_relay.netloc:
-            extra_ws_hosts = (parsed_relay.netloc.lower(),)
+            extra_hosts_list.append(parsed_relay.netloc.lower())
+    if config.mode == SushiMode.SPLIT:
+        for raw_split_host in (config.tailscale_hostname, config.split_body_url):
+            if not raw_split_host:
+                continue
+            parsed_sp = urlparse(
+                raw_split_host if "://" in raw_split_host else f"https://{raw_split_host}"
+            )
+            if parsed_sp.netloc:
+                extra_hosts_list.append(parsed_sp.netloc.lower())
+    extra_ws_hosts: tuple[str, ...] = tuple(dict.fromkeys(extra_hosts_list))
     app.state.active_sockets = active_sockets
     app.state.socket_locks = socket_locks
     app.state.ws_tasks = all_ws_tasks
@@ -1183,6 +1248,8 @@ def create_app(
             signed_webhook_paths.extend(("/api/twilio/twiml", "/api/twilio/gather"))
         if config.mailgun_webhook_signing_key.strip():
             signed_webhook_paths.append("/api/webhooks/mailgun")
+        if config.whatsapp_enabled or config.whatsapp_app_secret.strip():
+            signed_webhook_paths.append("/api/webhooks/whatsapp")
         app.add_middleware(
             OriginAuthMiddleware,
             relay_secret=config.relay_secret,
@@ -1195,6 +1262,7 @@ def create_app(
         allowed_extension_id=config.extension_id,
         allowed_extension_origins=config.allowed_extension_origins,
         allowed_ports=(config.port,),
+        allow_tailscale_hosts=(config.mode == SushiMode.SPLIT),
     )
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
@@ -2133,6 +2201,150 @@ def create_app(
                 "privacy_blocked": triage.privacy_blocked if triage else False,
             }
         )
+
+    @app.post("/api/split/rpc")
+    async def split_rpc_endpoint(request: Request) -> JSONResponse:
+        if config.mode != SushiMode.SPLIT:
+            raise HTTPException(
+                status_code=403,
+                detail="SPLIT_MODE_DISABLED: SUSHI_MODE=split is required for /api/split/rpc.",
+            )
+        raw_cl = request.headers.get("content-length")
+        if raw_cl is not None:
+            try:
+                parsed_cl = int(raw_cl)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail="Invalid Content-Length.") from exc
+            if parsed_cl < 0 or parsed_cl > MAX_JSON_BODY_BYTES:
+                raise HTTPException(status_code=413, detail="Split RPC payload exceeds limit.")
+        chunks: list[bytes] = []
+        total = 0
+        async for chunk in request.stream():
+            total += len(chunk)
+            if total > MAX_JSON_BODY_BYTES:
+                raise HTTPException(status_code=413, detail="Split RPC payload exceeds limit.")
+            if chunk:
+                chunks.append(chunk)
+        raw_bytes = b"".join(chunks)
+
+        from sushi.addons.split_rpc import (
+            SplitRpcDispatcher,
+            SplitRpcMethod,
+            SplitRpcRequest,
+            verify_split_rpc_auth,
+        )
+
+        raw_peer = request.client.host if request.client else ""
+        peer_ip = "127.0.0.1" if raw_peer == "testclient" else raw_peer
+        raw_qs = bytes(request.scope.get("query_string", b"")).decode("latin-1")
+        path_and_query = f"{request.url.path}?{raw_qs}" if raw_qs else request.url.path
+        now_ts = clock() if clock is not None else time.time()
+        ok_auth, auth_reason = verify_split_rpc_auth(
+            peer_ip=peer_ip,
+            split_secret=config.split_secret,
+            method="POST",
+            path_and_query=path_and_query,
+            body=raw_bytes,
+            headers=request.headers,
+            now=now_ts,
+        )
+        if not ok_auth:
+            raise HTTPException(status_code=403, detail=f"SPLIT_AUTH_FAILED: {auth_reason}")
+
+        try:
+            raw_obj = json.loads(raw_bytes.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail="Invalid JSON RPC payload.") from exc
+        if not isinstance(raw_obj, dict):
+            raise HTTPException(status_code=400, detail="Split RPC payload must be an object.")
+        raw_method = str(raw_obj.get("method") or "")
+        if raw_method not in {m.value for m in SplitRpcMethod}:
+            raise HTTPException(
+                status_code=403,
+                detail=f"SPLIT_METHOD_FORBIDDEN: RPC method '{raw_method}' is not allowlisted.",
+            )
+        try:
+            rpc_req = SplitRpcRequest.model_validate(raw_obj)
+        except ValidationError as exc:
+            raise HTTPException(status_code=400, detail="Invalid SplitRpcRequest schema.") from exc
+
+        dispatcher = getattr(request.app.state, "split_dispatcher", None) or SplitRpcDispatcher(
+            memory=memory_store,
+            safety_gate=active_safety_gate,
+            fast_path=fast_path_router,
+        )
+        rpc_resp = await dispatcher.dispatch(rpc_req)
+        return JSONResponse(rpc_resp.model_dump(mode="json"))
+
+    @app.get("/api/webhooks/whatsapp")
+    async def whatsapp_webhook_verify(request: Request) -> Response:
+        from sushi.addons.whatsapp import verify_webhook_challenge
+
+        challenge = verify_webhook_challenge(
+            mode=request.query_params.get("hub.mode"),
+            verify_token=request.query_params.get("hub.verify_token"),
+            challenge=request.query_params.get("hub.challenge"),
+            expected_token=config.whatsapp_verify_token,
+        )
+        if challenge is None:
+            raise HTTPException(status_code=403, detail="WhatsApp webhook verification failed.")
+        return Response(content=challenge, media_type="text/plain")
+
+    @app.post("/api/webhooks/whatsapp")
+    async def whatsapp_webhook_receive(request: Request) -> JSONResponse:
+        if not config.whatsapp_app_secret.strip():
+            raise HTTPException(
+                status_code=403,
+                detail="WHATSAPP_SIGNATURE_INVALID: WHATSAPP_APP_SECRET is not configured.",
+            )
+        raw_cl = request.headers.get("content-length")
+        if raw_cl is not None:
+            try:
+                parsed_cl = int(raw_cl)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail="Invalid Content-Length.") from exc
+            if parsed_cl < 0 or parsed_cl > MAX_JSON_BODY_BYTES:
+                raise HTTPException(status_code=413, detail="Webhook payload exceeds limit.")
+        chunks: list[bytes] = []
+        total = 0
+        async for chunk in request.stream():
+            total += len(chunk)
+            if total > MAX_JSON_BODY_BYTES:
+                raise HTTPException(status_code=413, detail="Webhook payload exceeds limit.")
+            if chunk:
+                chunks.append(chunk)
+        raw_bytes = b"".join(chunks)
+
+        from sushi.addons.whatsapp import (
+            WhatsAppError,
+            WhatsAppSenderForbiddenError,
+            WhatsAppService,
+            WhatsAppSignatureError,
+        )
+
+        async def _resolve_wa_approval(req_id: str, decision: str) -> dict[str, Any]:
+            rec = await _resolve_approval_and_skill_draft(req_id, decision=decision)
+            ev = _resolved_to_event(rec, decision)
+            await _broadcast(ev)
+            return ev
+
+        wa_svc = getattr(request.app.state, "whatsapp_service", None) or WhatsAppService(
+            config=config,
+            memory=memory_store,
+            approval_resolver=_resolve_wa_approval,
+        )
+        try:
+            result = await wa_svc.process_meta_webhook(
+                raw_body=raw_bytes,
+                signature_header=request.headers.get("x-hub-signature-256"),
+            )
+        except WhatsAppSignatureError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except WhatsAppSenderForbiddenError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except WhatsAppError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return JSONResponse(result)
 
     @app.post("/api/alerts/{alert_id}/ack")
     async def acknowledge_urgent_alert(alert_id: str, request: Request) -> JSONResponse:

@@ -883,7 +883,7 @@ def load_config(
         mailgun_domain=get("MAILGUN_DOMAIN", ""),
         mailgun_webhook_signing_key=get("MAILGUN_WEBHOOK_SIGNING_KEY", ""),
         split_body_url=get("SUSHI_SPLIT_BODY_URL", "").rstrip("/"),
-        split_secret=get("SUSHI_SPLIT_SECRET", ""),
+        split_secret=get_alias("SUSHI_SPLIT_SECRET", "SUSHI_SPLIT_SHARED_SECRET", ""),
         split_sqlite_retention_days=_parse_int(
             get("SUSHI_SPLIT_SQLITE_RETENTION_DAYS", "30"),
             field_name="SUSHI_SPLIT_SQLITE_RETENTION_DAYS",

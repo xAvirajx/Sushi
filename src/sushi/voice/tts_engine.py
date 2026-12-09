@@ -194,7 +194,9 @@ class LocalTtsEngine:
     def barge_in(
         self,
         *,
-        reason: Literal["vad_speech", "double_clap", "hotkey", "pill_stop"] = "pill_stop",
+        reason: Literal[
+            "vad_speech", "double_clap", "hotkey", "pill_stop", "gesture_stop"
+        ] = "pill_stop",
         cancel_event: asyncio.Event | None = None,
     ) -> BargeInEvent:
         """Abort queued/active synthesis and flush playback ring buffer immediately."""

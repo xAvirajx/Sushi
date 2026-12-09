@@ -47,6 +47,9 @@ agy-sdk = [
 kokoro = [
     "kokoro-onnx>=0.6.1",
 ]
+gestures = [
+    "opencv-python-headless>=5.0",
+]
 
 [project.scripts]
 sushi = "sushi:main"
@@ -95,5 +98,7 @@ module = [
     "kokoro_onnx",
     "google",
     "google.*",
+    "cv2",
+    "cv2.*",
 ]
 ignore_missing_imports = true
