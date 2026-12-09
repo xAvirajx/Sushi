@@ -114,6 +114,7 @@ class InboxService:
         self._memory = memory
         self._safety_gate = safety_gate
         self._router = router or LLMRouter(config)
+        self._owns_router = router is None
         self._privacy_guard = privacy_guard or PrivacyRouterGuard()
         self._on_event = on_event
         self._transport: InboxTransportProtocol = transport or self._select_transport()
@@ -322,5 +323,9 @@ class InboxService:
         return gate_res.output
 
     async def aclose(self) -> None:
-        """Release underlying transport clients cleanly."""
-        await self._transport.aclose()
+        """Release underlying transport and owned router clients cleanly."""
+        try:
+            await self._transport.aclose()
+        finally:
+            if self._owns_router:
+                await self._router.aclose()

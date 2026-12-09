@@ -506,6 +506,7 @@ def create_app(
     tray_controller: TrayControllerProtocol | None = None,
     presence_pill: PresencePillProtocol | None = None,
     red_modal: NativeRedModal | None = None,
+    on_quit: Callable[[], None] | None = None,
     clock: Callable[[], float] | None = None,
 ) -> FastAPI:
     """Build and configure the FastAPI application for the Sushi PWA."""
@@ -757,6 +758,7 @@ def create_app(
         else None
     )
     app_loop: asyncio.AbstractEventLoop | None = None
+    app_holder: list[FastAPI] = []
     active_pill: PresencePillProtocol
     active_tray: TrayControllerProtocol
 
@@ -810,8 +812,28 @@ def create_app(
             active_pill.close()
             active_tray.stop()
             active_speech_reaper.kill_all_sync()
+            if app_holder:
+                srv = getattr(app_holder[0].state, "uvicorn_server", None)
+                if srv is not None:
+                    srv.should_exit = True
+                    if app_loop is not None and not app_loop.is_closed():
+                        with contextlib.suppress(RuntimeError):
+                            app_loop.call_soon_threadsafe(lambda: None)
+            if callable(on_quit):
+                with contextlib.suppress(Exception):
+                    on_quit()
 
     active_red_modal = red_modal or NativeRedModal(headless=presence_headless)
+    gate_red_modal = (
+        active_red_modal
+        if (red_modal is not None or not presence_headless)
+        else None
+    )
+    if (
+        gate_red_modal is not None
+        and getattr(active_safety_gate, "_red_modal", None) is None
+    ):
+        active_safety_gate._red_modal = gate_red_modal
     active_pill = presence_pill or PresencePill(
         headless=presence_headless,
         hotkey=config.pill_hotkey,
@@ -1157,6 +1179,10 @@ def create_app(
                 )
             if active_inbox_service is not None:
                 await _run_cleanup_step("inbox_service.aclose", active_inbox_service.aclose)
+            fallback_mailgun = getattr(fastapi_app.state, "_fallback_mailgun_inbox", None)
+            if fallback_mailgun is not None:
+                await _run_cleanup_step("mailgun_inbox.aclose", fallback_mailgun.aclose)
+                fastapi_app.state._fallback_mailgun_inbox = None
             await _run_cleanup_step("personal_cron.stop", active_personal_cron.stop)
             await _run_cleanup_step("urgent_cascade.aclose", active_urgent_cascade.aclose)
             await _run_cleanup_step("gmail.aclose", active_gmail_connector.aclose)
@@ -1196,12 +1222,15 @@ def create_app(
 
     app = FastAPI(
         title="Sushi PWA",
-        version="0.1.0",
+        version="1.0.0",
         lifespan=lifespan,
         docs_url=None,
         redoc_url=None,
         openapi_url=None,
     )
+    app.state.uvicorn_server = None
+    app.state._fallback_mailgun_inbox = None
+    app_holder.append(app)
     app.state.wake_drain_worker = wake_drain_worker
     app.state.wake_worker = active_wake_worker
     app.state.safety_gate = active_safety_gate
@@ -2183,26 +2212,26 @@ def create_app(
             body_dict.get("body-plain") or body_dict.get("stripped-text") or ""
         )
 
-        owns_svc = active_inbox_service is None
-        svc = active_inbox_service or InboxService(
-            config=config,
-            memory=memory_store,
-            safety_gate=active_safety_gate,
-            router=llm_router,
-            on_event=_broadcast,
+        svc = active_inbox_service or getattr(
+            request.app.state, "_fallback_mailgun_inbox", None
         )
-        try:
-            triage = await svc.triage_message(
-                InboundEmail(
-                    message_id=msg_id,
-                    sender=sender,
-                    subject=subject,
-                    body_text=body_plain,
-                )
+        if svc is None:
+            svc = InboxService(
+                config=config,
+                memory=memory_store,
+                safety_gate=active_safety_gate,
+                router=llm_router,
+                on_event=_broadcast,
             )
-        finally:
-            if owns_svc:
-                await svc.aclose()
+            request.app.state._fallback_mailgun_inbox = svc
+        triage = await svc.triage_message(
+            InboundEmail(
+                message_id=msg_id,
+                sender=sender,
+                subject=subject,
+                body_text=body_plain,
+            )
+        )
         return JSONResponse(
             {
                 "accepted": True,
@@ -2288,11 +2317,14 @@ def create_app(
                 detail="SPLIT_REPLAY_DETECTED: Duplicate split RPC idempotency_key.",
             )
 
-        dispatcher = getattr(request.app.state, "split_dispatcher", None) or SplitRpcDispatcher(
-            memory=memory_store,
-            safety_gate=active_safety_gate,
-            fast_path=fast_path_router,
-        )
+        dispatcher = getattr(request.app.state, "split_dispatcher", None)
+        if dispatcher is None:
+            dispatcher = SplitRpcDispatcher(
+                memory=memory_store,
+                safety_gate=active_safety_gate,
+                fast_path=fast_path_router,
+            )
+            request.app.state.split_dispatcher = dispatcher
         try:
             rpc_resp = await dispatcher.dispatch(rpc_req)
         except SplitRpcError as exc:

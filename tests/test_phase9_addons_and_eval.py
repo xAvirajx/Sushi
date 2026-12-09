@@ -345,6 +345,17 @@ async def test_split_rpc_endpoint_auth_safety_and_offline_outbox(tmp_path: Path)
         "deploy/split/README.md",
     ):
         assert Path(rel).is_file(), f"Missing {rel}"
+    for unit_path in (
+        Path("deploy/byo-linux/sushi.service"),
+        Path("deploy/split/sushi-brain.service"),
+    ):
+        unit_txt = unit_path.read_text(encoding="utf-8")
+        assert "ProtectSystem=strict" in unit_txt
+        rw_lines = [ln for ln in unit_txt.splitlines() if ln.startswith("ReadWritePaths=")]
+        assert len(rw_lines) == 1
+        assert "/opt/sushi/data" in rw_lines[0]
+        assert "/opt/sushi/skills/learned" in rw_lines[0]
+        assert "/opt/sushi/skills-lock.json" in rw_lines[0]
     service_txt = Path("deploy/split/sushi-brain.service").read_text(encoding="utf-8")
     assert "MemoryMax=500M" in service_txt
     assert "SUSHI_MODE=split" in service_txt
@@ -1549,5 +1560,76 @@ def test_eval_3way_race_security_hardening(tmp_path: Path) -> None:
     )
     for row in report["results"]:
         assert "BoundarySecretToken" not in row["stdout_tail"]
+
+
+async def test_inbox_service_aclose_closes_owned_router_and_app_shutdown_cleanup(
+    tmp_path: Path,
+) -> None:
+    """InboxService.aclose closes owned LLMRouter; tray quit sets server exit & version==1.0.0."""
+    from types import SimpleNamespace
+
+    from fastapi.testclient import TestClient
+
+    from sushi.body.safety import SafetyGate
+    from sushi.core.router import LLMRouter
+    from sushi.inbox.service import InboxService
+    from sushi.server.app import create_app
+
+    mem = _make_memory(tmp_path)
+    gate = SafetyGate(mem)
+    try:
+        cfg = SushiConfig(
+            data_dir=tmp_path / "data",
+            config_dir=tmp_path / "config",
+            app_secret="shutdown-secret-123",
+            tray_enabled=False,
+            wake_enabled=False,
+            cron_enabled=False,
+        )
+
+        # 1. Owned router is closed by InboxService.aclose(); borrowed router is left open
+        owned_router_closed = False
+        svc_owned = InboxService(config=cfg, memory=mem, safety_gate=gate)
+        orig_aclose = svc_owned._router.aclose
+
+        async def _spy_owned_aclose() -> None:
+            nonlocal owned_router_closed
+            owned_router_closed = True
+            await orig_aclose()
+
+        svc_owned._router.aclose = _spy_owned_aclose  # type: ignore[method-assign]
+        await svc_owned.aclose()
+        assert owned_router_closed is True
+
+        shared_router = LLMRouter(cfg)
+        shared_closed = False
+
+        async def _spy_shared_aclose() -> None:
+            nonlocal shared_closed
+            shared_closed = True
+
+        shared_router.aclose = _spy_shared_aclose  # type: ignore[method-assign]
+        svc_borrowed = InboxService(
+            config=cfg, memory=mem, safety_gate=gate, router=shared_router
+        )
+        await svc_borrowed.aclose()
+        assert shared_closed is False
+        await LLMRouter.aclose(shared_router)
+
+        # 2. app.version matches pyproject 1.0.0 & tray quit triggers clean server shutdown
+        quit_calls: list[str] = []
+        app = create_app(cfg, memory=mem, on_quit=lambda: quit_calls.append("quit"))
+        assert app.version == "1.0.0"
+
+        fake_srv = SimpleNamespace(should_exit=False)
+        app.state.uvicorn_server = fake_srv
+        with TestClient(app):
+            app.state.tray_controller._on_action("quit")
+            assert fake_srv.should_exit is True
+            assert quit_calls == ["quit"]
+    finally:
+        gate.close()
+        mem.close()
+
 
 

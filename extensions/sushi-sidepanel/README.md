@@ -4,7 +4,7 @@ Zero-build Manifest V3 companion side-panel for Project Sushi (`http://127.0.0.1
 
 ## Security Model
 - **Minimal Permissions:** Requests only `sidePanel`, `activeTab`, `scripting`, and `storage`. Zero `<all_urls>`, zero `cookies`, zero `history`, zero silent background `content_scripts`.
-- **Loopback-Only & Pinned Origin:** Connects exclusively to `http://127.0.0.1:8090` / `ws://127.0.0.1:8090` (or explicit `https://*.ts.net` Tailscale Serve URL).
+- **Loopback-Only & Pinned Origin:** `manifest.json` CSP locks `connect-src` exclusively to local loopback `http://127.0.0.1:8090` / `ws://127.0.0.1:8090` (`http://localhost:8090` / `ws://localhost:8090`). The side-panel talks directly to the local Sushi server, NOT the remote Cloudflare Worker Relay (`SUSHI_RELAY_URL`). Out of the box, the manifest-pinned ID (`gnpgmfhdlkepjppdkkjiieabkoibnhdb`) is pre-allowed for Chrome and Edge even when `SUSHI_EXTENSION_ID` is unset.
 - **Zero-Cookie Local Storage Auth:** Stores `SUSHI_APP_SECRET` in `chrome.storage.local` via a one-time 6-digit Windows Tray pairing code (`POST /api/presence/pair/claim`), never in cookies or visited-tab DOM.
 - **Anti-ThisBash Red Isolation:** SafetyTier `RED` `[Approve]` is strictly disabled in the browser extension (`403 RED_APPROVAL_BROWSER_FORBIDDEN`); only `[Deny]` is available in the side-panel, while approvals require hardware confirmation on the native Windows 11 modal or authenticated PWA.
 

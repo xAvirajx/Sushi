@@ -21,7 +21,11 @@ def _run_server(cfg: SushiConfig, *, host: str, port: int) -> int:
 
     server_mod = importlib.import_module("sushi.server.app")
     app = server_mod.create_app(cfg)
-    uvicorn.run(app, host=host, port=port, log_level=cfg.log_level.lower())
+    server = uvicorn.Server(
+        uvicorn.Config(app, host=host, port=port, log_level=cfg.log_level.lower())
+    )
+    app.state.uvicorn_server = server
+    server.run()
     return 0
 
 

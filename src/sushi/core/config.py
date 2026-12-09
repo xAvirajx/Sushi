@@ -39,6 +39,7 @@ DEFAULT_TARGET_RAM_MB = 384
 DEFAULT_MAX_RAM_MB = 500
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8090
+PINNED_SIDEPANEL_EXTENSION_ID = "gnpgmfhdlkepjppdkkjiieabkoibnhdb"
 
 ERGO_DEFAULT_MODEL = "global.amazon.ergo-1.0"
 ERGO_DEFAULT_REGION = "us-west-2"
@@ -323,12 +324,11 @@ class SushiConfig:
     def allowed_extension_origins(self) -> tuple[str, ...]:
         """Return pinned Chrome/Edge extension origins (`chrome-extension://` / `extension://`)."""
         origins: list[str] = []
-        ext_id = self.extension_id.strip().lower()
-        if ext_id:
-            for prefix in ("chrome-extension://", "extension://"):
-                val = f"{prefix}{ext_id}"
-                if val not in origins:
-                    origins.append(val)
+        ext_id = self.extension_id.strip().lower() or PINNED_SIDEPANEL_EXTENSION_ID
+        for prefix in ("chrome-extension://", "extension://"):
+            val = f"{prefix}{ext_id}"
+            if val not in origins:
+                origins.append(val)
         for raw in self.extension_origins.split(","):
             item = raw.strip().lower().rstrip("/")
             if not item:
