@@ -1,9 +1,9 @@
-# Phase 8 Implementation Plan — Native Desktop Presence, Realtime Voice & Chrome/Edge MV3 Side-Panel
+# Phase 9 Implementation Plan — Cross-App Orchestra, Roster, Agent Inbox, Opt-In Add-Ons & AST10 `v1.0.0` Release
 
-**Spec & Contract Sources:** [ADR 012](docs/adr/012-native-desktop-presence-realtime-voice-and-sidepanel.md) *(numbered `012` because `011` is occupied by Phase 7)* · [spec.md](spec.md) · [design.md](design.md) · [GLOSSARY.md](GLOSSARY.md) · [constitution.md](.specify/memory/constitution.md)
-**Baseline:** Phase 7 Complete (`519 passed` + `3` pre-existing `lessons.md` budget failures resolved in Gate 3, `ruff` + `mypy --strict` clean, `92.52 MiB` live RSS `<= 384 MB`, `6.25 ms` fast-path p99 `< 50 ms`, HEAD `e9a296d`)
-**Execution Split:** **Part A (Gate 4A / Chat 2: Slices 1–2 — Native Windows Presence & Offline Voice Stack)** and **Part B (Gate 4B / Chat 3: Slices 3–4 — Gemini `3.8-live` Realtime Voice, Chrome/Edge MV3 Side-Panel & `verify_phase8.py`)**, strict Red-first TDD.
-**Slice 1 & Slice 2 File-Surface Disjointness:** **YES — 100% strictly disjoint (`0` shared files).** Slice 1 owns `src/sushi/presence/`, `src/sushi/core/config.py`, `src/sushi/__init__.py`, `src/sushi/server/app.py` (presence pairing/status/lifespan hooks), `pyproject.toml`, and `.env.example`. Slice 2 owns `src/sushi/voice/` (excluding `live_session.py`), `src/sushi/body/watchdog.py`, `scripts/download_voice_models.py`, `docs/hey_sushi_wakeword_training.md`, and `tests/fixtures/`.
+**Spec & Contract Sources:** [ADR 012 (Phase 9)](docs/adr/012-cross-app-orchestra-roster-addons-and-v1-release.md) · [spec.md](spec.md) · [design.md](design.md) · [GLOSSARY.md](GLOSSARY.md) · [constitution.md](.specify/memory/constitution.md) *(v1.1.0)*
+**Baseline:** Phase 8 Gates 0–6 Complete (`576 passed`, `85.45%` coverage, `ruff` + `mypy --strict` clean, `119.55 MiB` live RSS `<= 384 MB`, `5.437 ms` fast-path p99 `< 50 ms`, HEAD `8b8b3e0`)
+**Execution Split:** **Part A (Gate 4A / Chat 2: Slices 1–2 — Core Orchestration & Channels)** and **Part B (Gate 4B / Chat 3: Slices 3–4 — ₹0 Opt-In Add-Ons, AST10 / `AgentShield` & `v1.0.0` Gate)**, strict Red-first TDD.
+**Explicit Out-of-Scope:** Phase 8 Gate 6 hardware follow-ups (`hey_sushi.onnx` provisioning, Realtek mic empty dictation diagnosis, MV3 `OPTIONS /api/presence/status` `403`/CORS) remain deferred to the post-Phase-9 global sweep.
 
 ---
 
@@ -11,17 +11,16 @@
 
 ```mermaid
 flowchart TD
-    Core["Existing Core: config.py + router.py + memory.py + privacy_guard.py + safety.py + desktop_tools.py + vision_grounding.py + watchdog.py + server/app.py"]
-    S1["Slice 1 (Gate 4A): presence/{dpi_and_dll,tray,pill,red_modal}.py + config.py + __init__.py + server/app.py (pairing/presence) + pyproject.toml + .env.example"]
-    S2["Slice 2 (Gate 4A): voice/{audio_bus,wakeword,reaper,stt_engine,stt_worker,tts_engine,tts_worker,clap_vad,wispr_bridge}.py + body/watchdog.py + download_voice_models.py + docs/hey_sushi_wakeword_training.md"]
-    S3["Slice 3 (Gate 4B): voice/live_session.py + server/app.py (live_voice_control / transcripts / barge_in)"]
-    S4["Slice 4 (Gate 4B): extensions/sushi-sidepanel/* + server/auth.py + server/app.py (sidepanel + Anti-ThisBash 403) + scripts/verify_phase8.py + Graphify"]
+    Core["Existing Core: config.py + router.py + memory.py + redaction.py + privacy_guard.py + safety.py + path_jail.py + antigravity.py + browser_harness.py + server/app.py"]
+    S1["Slice 1 (Gate 4A): orchestra/{models,research,visual_qa,scaffold,engine}.py + config.py (frozen Phase 9 keys) + memory.py + server/app.py + __init__.py"]
+    S2["Slice 2 (Gate 4A): roster/{profiles,locks,runner}.py + inbox/{transports,service}.py + memory.py + relay/middleware.py + local_triggers.py + server/app.py"]
+    S3["Slice 3 (Gate 4B): addons/{split_rpc,whatsapp,webcam_gestures,gesture_worker}.py + deploy/split/* + eval_3way_race.py + pyproject.toml ([gestures]) + memory.py + server/app.py"]
+    S4["Slice 4 (Gate 4B): audit_agentshield.py + agentshield_audit.py + skills-lock.json + learning/{skill_scanner,skill_loader,skill_distiller}.py + Derivability Ablation + verify_phase9.py + README.md + Graphify"]
 
     Core --> S1
-    Core --> S2
     S1 --> S2
-    S2 --> S3
-    S1 --> S4
+    S1 --> S3
+    S2 --> S4
     S3 --> S4
 ```
 
@@ -29,20 +28,20 @@ flowchart TD
 
 ## `speckit-analyze` & `gstack-plan-eng-review` Audit Findings (Baked Into Slices)
 
-1. **Zero Spec-vs-Plan-vs-Tasks Drift (`ADR-012` Numbering):**
-   - `docs/adr/011-mcp-hub-personal-cron-urgent-calls-self-learning-and-privacy.md` already exists from Phase 7, so Phase 8 is consistently anchored to [ADR 012](docs/adr/012-native-desktop-presence-realtime-voice-and-sidepanel.md) across `spec.md`, `design.md`, `plan.md`, `tasks.md`, and `implementationprogress.md`.
-2. **Win11 25H2 `onnxruntime.dll` Shadowing & Zero-`torch` Packaging Guard (`Slices 1, 2`):**
-   - `pyproject.toml` bumps `pillow>=13.0.0` (Oct 2026 CVEs) and adds `google-genai>=3.7.0`, `websockets>=17.4`, `miniaudio>=1.73`, `faster-whisper>=1.2.1`, `ctranslate2>=4.9.1`, and `piper-tts>=1.8.0` (zero `torch`/`torchaudio` verified via `uv lock`/tree); `kokoro-onnx>=0.6.1` stays isolated in optional `[project.optional-dependencies] kokoro`.
-   - `openwakeword` is **never** added to `pyproject.toml` (avoids `tflite-runtime` broken Windows py3.12 wheels and `~33 MB` `scikit-learn` bloat); `src/sushi/voice/wakeword.py` implements the 3-stage ONNX pipeline (`melspectrogram.onnx` → `embedding_model.onnx` → `hey_sushi.onnx`) directly on `onnxruntime>=1.32.0`.
-   - `dpi_and_dll.py` registers `<venv>\Scripts` and `onnxruntime\capi` via `os.add_dll_directory()` before `import onnxruntime` and fails loud (`OrtShadowingError` + Tray alert) if `C:\Windows\System32\onnxruntime.dll` shadows PyPI ORT.
-3. **Hard `<= 384 MB` RAM Mutual Exclusion & `<= 25 MB` Tray/Pill Ceiling (`Slices 1, 2, 3`):**
-   - `PresencePill` + `TrayController` run in-process on a single `GetMessageW` Win32 `ctypes` UI thread (`~5–12 MB` RSS `<= 25 MB` cap), keeping `WS_EX_NOACTIVATE` active except when `wispr` or `Type/Ask` (`SUSHI_PILL_HOTKEY`) explicitly requests `AttachThreadInput` `EDIT` focus, and freeing `NIM_DELETE` across `WM_CLOSE`/`WM_DESTROY`/`WM_ENDSESSION`/`atexit`/`lifespan`.
-   - `IdleModelReaper` runs `stt_worker.py` (`~250 MB`) and `tts_worker.py` (`~140–240 MB`) strictly as **mutually exclusive ephemeral subprocesses** (`kill(opposite)` before spawn, `SUSHI_SPEECH_IDLE_TTL_S=75.0`, `kill_all()` on Gemini Live start, and hook inside `WatchdogSupervisor._run_soft_reap()`), ensuring `0 MB` idle speech RAM and `<= 384 MB` peak.
-4. **Anti-Echo Gemini `3.8-live` & Tool/Privacy Safety (`Slice 3`):**
-   - `LiveVoiceSession` targets `SUSHI_LIVE_MODEL=gemini-3.8-live`, defaults to `SUSHI_LIVE_DUPLEX=false` (local `SileroVadGate` manual `activity_start`/`activity_end` + mic upload suppression during playback), enables `SlidingWindow(8000)` + `session_resumption` + rolling summary re-seed on `GoAway`/`1011`/`1007`, routes all `function_call`s strictly through `DesktopToolDispatcher` + `SafetyGate`, keeps `<= 1 FPS` JPEG screen share **OFF by default** per session (`_SENSITIVE_WINDOW_RE` auto-pause), and blocks Live streaming under `[private]` / `PrivacyRouterGuard`.
-5. **Anti-ThisBash MV3 Isolation (`Slice 4`):**
-   - `extensions/sushi-sidepanel/` requests strictly `["sidePanel","activeTab","scripting","storage"]`, pins `"key"` + `SUSHI_EXTENSION_ID`, sets global `default_path` (Edge #142 safe), stores `SUSHI_APP_SECRET` in `chrome.storage.local` via 6-digit Tray pairing (`POST /api/presence/pair/claim`, zero cookies), scrubs `ISOLATED`-world DOM (`<= 16 KB`) into `<untrusted_dom nonce="...">`, and renders exclusively via `textContent`.
-   - `server/auth.py` + `app.py` enforce `Host: 127.0.0.1:8090`, pinned `chrome-extension://<ID>` Origin, and `403 RED_APPROVAL_BROWSER_FORBIDDEN` if `chrome-extension://` attempts `SafetyTier.RED` `"approve"` (requiring native Windows 11 Session 1 `NativeRedModal` hardware click).
+1. **Zero Spec-vs-Plan-vs-Tasks Drift & Frozen Config Contract (`Slice 1`):**
+   - `Slice 1` freezes all Phase 9 `SushiConfig` fields, `.validate()` bounds, and `redaction.py` secret registrations (`SUSHI_SPLIT_SECRET`, `WHATSAPP_AGENT_PLATFORM_TOKEN`, `MAILGUN_API_KEY`, `MAILGUN_WEBHOOK_SIGNING_KEY`) up front matching `.env.example`, eliminating `config.py` merge conflicts in `Slices 2–3`.
+   - `AGENTS.md` stays strictly `< 60` lines (`22` lines with `CLAUDE.md` parity); all Phase 9 contracts live in `ADR-012`, `spec.md`, and `design.md`.
+2. **Webhook Auth Interop in `SUSHI_MODE=hybrid` / `split` (`Slices 2, 3`):**
+   - `src/sushi/relay/middleware.py` (`OriginAuthMiddleware.allow_signed_webhook_paths`) currently checks only `x-twilio-signature`. `Slices 2–3` extend it cleanly to accept raw-byte `X-Hub-Signature-256` (`/api/webhooks/whatsapp`) and Mailgun HMAC signatures (`/api/webhooks/mailgun`), while `POST /api/split/rpc` validates Tailscale peer IP (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`, or loopback behind `tailscale serve`) + `SUSHI_SPLIT_SECRET` HMAC-SHA256 (`±60s`).
+3. **Zero-`torch`, `0.00 MB` Idle RSS & Ephemeral Webcam Isolation (`Slice 3`):**
+   - `opencv-python-headless>=5.0` is strictly isolated in `[project.optional-dependencies] gestures` in `pyproject.toml` (with `cv2`/`cv2.*` in `mypy` `ignore_missing_imports` so CI without `[gestures]` stays `mypy --strict` clean) and never imported in `sushi start`.
+   - `webcam_gestures.py` spawns an ephemeral `gesture_worker.py` (`CAP_DSHOW`, `320x240`, `8–10 FPS`) with hard `180s` auto-shutoff, `cap.release()`, RAM zeroing, and `kill_proc_tree()`, guaranteeing `0 MB` / `0` camera handles on exit and zero disk/network/LLM frame persistence.
+4. **Cross-Model Independence, Clean-Context Reviewer & Dirty-Tree Guard (`Slices 1, 2`):**
+   - `Orchestra` routes Visual QA (`before.png` vs `after.png`) strictly across model families (`generator_provider != critic_provider`), stores PNGs on disk under `<workspace>/.sushi/orchestra/<run_id>/` (zero PNG BLOBs in `sushi.db`), and passes tracked 7-file `scaffold_paths` cleanly into `AgyCliBackend` (`plan` → `accept-edits`) under `SUSHI_AGY_MIN_FREE_MB=150` and single-flight lock.
+   - `RosterRunner` caps runs at `max_steps <= 10` flat non-recursive dispatch, enforces sorted canonical `DirectoryWriteLockManager` locks (`coder`/`ops` only), and isolates `reviewer` with zero prior chat history and read-only collectors.
+5. **OWASP AST10 Pinning, Invisible Unicode Tag Detection & Budget Guard (`Slice 4`):**
+   - `SkillScanner` is hardened to explicitly flag invisible Unicode Tags (`U+E0000–U+E007F`), zero-width chars, and bidi overrides as `critical` findings instead of stripping silently; `skills-lock.json` (`version: 2`) pins `.agents/skills/*`, `skills/runtime/*`, and approved `skills/learned/*` with `filesSha256` + `ast10Tier`, verified fail-closed in `RuntimeSkillLoader`, `SkillDistiller`, and `scripts/audit_agentshield.py` (synced with `scripts/agentshield_audit.py`).
+   - `eval_3way_race.py` removes worktrees unconditionally in `try/finally` and enforces `lessons.md <= 200` lines / `<= 25 KB`; Derivability Ablation runs on `backup/pre-phase9-ablation` with `audit_harness_budget.py` parity.
 
 ---
 
@@ -50,7 +49,19 @@ flowchart TD
 
 | Chat | Slice | Exact Files Touched (Create / Modify) | `.env.example` & `pyproject.toml` Updates | Red-Capable Verification Oracle | Commit Boundary |
 | --- | --- | --- | --- | --- | --- |
-| **Gate 4A (Chat 2)** | **1** | **Create:** `src/sushi/presence/{__init__,dpi_and_dll,tray,pill,red_modal}.py`, `tests/test_phase8_presence.py`<br>**Modify:** `src/sushi/core/config.py`, `src/sushi/__init__.py`, `src/sushi/server/app.py`, `pyproject.toml`, `.env.example` | **Deps:** bump `pillow>=13.0.0`; add `google-genai>=3.7.0`, `websockets>=17.4`, `miniaudio>=1.73`, `faster-whisper>=1.2.1`, `ctranslate2>=4.9.1`, `piper-tts>=1.8.0`; optional `kokoro = ["kokoro-onnx>=0.6.1"]` (verify 0 `torch`/`torchaudio`)<br>**Env:** `SUSHI_TRAY_ENABLED`, `SUSHI_PILL_HOTKEY`, `SUSHI_EXTENSION_ID`, `SUSHI_WAKEWORD_MODEL`, `SUSHI_SPEECH_IDLE_TTL_S`, `SUSHI_TTS_BACKEND`, `SUSHI_PIPER_VOICE`, `SUSHI_LIVE_MODEL`, `SUSHI_LIVE_DUPLEX`, `SUSHI_LIVE_SCREEN_FPS` | `NO_PROXY=127.0.0.1,localhost uv run pytest tests/test_phase8_presence.py tests/test_config.py` | `feat(presence): add pure-ctypes Tray, PresencePill, NativeRedModal, and Phase 8 config/deps` |
-| **Gate 4A (Chat 2)** | **2** | **Create:** `src/sushi/voice/{audio_bus,wakeword,reaper,stt_engine,stt_worker,tts_engine,tts_worker}.py`, `scripts/download_voice_models.py`, `docs/hey_sushi_wakeword_training.md`, `tests/fixtures/hey_sushi_sample.wav`, `tests/test_phase8_offline_voice.py`<br>**Modify:** `src/sushi/voice/clap_vad.py`, `src/sushi/voice/wispr_bridge.py`, `src/sushi/body/watchdog.py` | *(Already added in Slice 1 — zero shared file conflict)* | `NO_PROXY=127.0.0.1,localhost uv run pytest tests/test_phase8_offline_voice.py tests/test_voice_wake.py tests/test_watchdog.py` | `feat(voice): add AudioBus, ONNX WakeWordEngine, ephemeral STT/TTS workers, and miniaudio barge-in` |
-| **Gate 4B (Chat 3)** | **3** | **Create:** `src/sushi/voice/live_session.py`, `tests/test_phase8_live_voice.py`<br>**Modify:** `src/sushi/server/app.py` | *(None)* | `NO_PROXY=127.0.0.1,localhost uv run pytest tests/test_phase8_live_voice.py` | `feat(live-voice): add Gemini 3.8 Live WSS session, anti-echo VAD, SafetyGate tools, and 1 FPS privacy share` |
-| **Gate 4B (Chat 3)** | **4** | **Create:** `extensions/sushi-sidepanel/{manifest.json,service-worker.js,sidepanel.html,sidepanel.css,sidepanel.js}`, `scripts/verify_phase8.py`, `tests/test_phase8_sidepanel_and_gate.py`<br>**Modify:** `src/sushi/server/auth.py`, `src/sushi/server/app.py`, `implementationprogress.md`, `lessons.md`, `docs/codebase-map/{GRAPH_REPORT.md,graph.json}` | *(None)* | `NO_PROXY=127.0.0.1,localhost uv run pytest tests/test_phase8_sidepanel_and_gate.py` | `feat(sidepanel,phase8): add MV3 Side-Panel, Anti-ThisBash guards, and verify_phase8 gate` |
+| **Gate 4A (Chat 2)** | **1** | **Create:** `src/sushi/orchestra/{__init__,models,research,visual_qa,scaffold,engine}.py`, `tests/test_phase9_orchestra.py`<br>**Modify:** `src/sushi/core/{config,memory,redaction}.py`, `src/sushi/server/app.py`, `src/sushi/__init__.py` | **Env:** Phase 9 keys already locked in `.env.example`; `config.py` + `redaction.py` freeze all Phase 9 settings/secrets | `NO_PROXY=127.0.0.1,localhost uv run pytest tests/test_phase9_orchestra.py tests/test_config.py` | `feat(orchestra): add resumable Cross-App Orchestra, Deep Research/CDP fallback, 7-file scaffold, and Visual QA` |
+| **Gate 4A (Chat 2)** | **2** | **Create:** `src/sushi/roster/{__init__,profiles,locks,runner}.py`, `src/sushi/inbox/{__init__,transports,service}.py`, `tests/test_phase9_roster_and_inbox.py`<br>**Modify:** `src/sushi/core/memory.py`, `src/sushi/relay/middleware.py`, `src/sushi/scheduler/local_triggers.py`, `src/sushi/server/app.py` | *(Config frozen in Slice 1)* | `NO_PROXY=127.0.0.1,localhost uv run pytest tests/test_phase9_roster_and_inbox.py` | `feat(roster,inbox): add single-harness 5-profile Roster with write locks and isolated Agent Inbox` |
+| **Gate 4B (Chat 3)** | **3** | **Create:** `src/sushi/addons/{__init__,split_rpc,whatsapp,webcam_gestures,gesture_worker}.py`, `deploy/split/{sushi-brain.service,README.md}`, `scripts/eval_3way_race.py`, `prompts/eval/example_race_manifest.json`, `tests/test_phase9_addons_and_eval.py`<br>**Modify:** `pyproject.toml`, `src/sushi/core/memory.py`, `src/sushi/relay/middleware.py`, `src/sushi/server/app.py` | **Deps:** optional `[project.optional-dependencies] gestures = ["opencv-python-headless>=5.0"]` + `mypy` `cv2` override (0 base deps, 0 `torch`/`mediapipe`) | `NO_PROXY=127.0.0.1,localhost uv run pytest tests/test_phase9_addons_and_eval.py tests/test_hybrid_config_and_auth.py` | `feat(addons,eval): add split Tailscale RPC, WhatsApp Routes 1-2, 180s webcam gestures, and 3-way race eval` |
+| **Gate 4B (Chat 3)** | **4** | **Create:** `scripts/audit_agentshield.py`, `scripts/verify_phase9.py`, `tests/test_phase9_ast10_and_gate.py`<br>**Modify:** `scripts/agentshield_audit.py`, `skills-lock.json`, `src/sushi/learning/{skill_scanner,skill_loader,skill_distiller}.py`, `README.md`, `implementationprogress.md`, `lessons.md`, `docs/codebase-map/{GRAPH_REPORT.md,graph.json}` | *(None)* | `NO_PROXY=127.0.0.1,localhost uv run pytest tests/test_phase9_ast10_and_gate.py tests/test_skill_distiller_and_scanner.py` | `feat(security,phase9): add OWASP AST10 AgentShield, skills-lock pinning, ablation audit, and v1.0.0 verify_phase9` |
+
+---
+
+## GSTACK REVIEW REPORT
+
+| Review | Trigger | Why | Runs | Status | Findings |
+| --- | --- | --- | --- | --- | --- |
+| Scope & Consistency (`speckit-analyze`) | Pre-Gate 4 lock-in | Verify `ADR-012`, `constitution.md` v1.1.0, `spec.md`, `design.md`, `plan.md`, `tasks.md` parity | 1 | PASS | Froze Phase 9 `SushiConfig` in Slice 1; mapped all FRs/NFRs to 4 slices; preserved Phase 8 follow-ups out-of-scope |
+| Eng Architecture (`gstack-plan-eng-review`) | Pre-Gate 4 lock-in | Validate DAG, RAM/latency ceilings, webhook/RPC auth, and AST10 edge cases | 1 | PASS | Caught `OriginAuthMiddleware` webhook header gap, `[gestures]` optional extra + `mypy` override, and `SkillScanner` `U+E0000–U+E007F` explicit flagging |
+
+VERDICT: APPROVED — Ready for Gate 4A (Chat 2: Slices 1–2) and Gate 4B (Chat 3: Slices 3–4).
+NO UNRESOLVED DECISIONS
