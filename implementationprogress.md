@@ -1,7 +1,7 @@
 # Project Sushi (`sushi`) — Implementation Progress
 
-**Current Active Phase:** Phase 8 — Native Desktop Presence, Realtime Voice & Chrome/Edge MV3 Side-Panel (`[x]` Complete — Gates 0–6)
-**Next Action (`NEXT`):** `Phase 9 (ADR-012): Cross-App Orchestra, Multi-Bot Roster, Optional Split-Brain/WhatsApp & v1.0.0 Release (plus targeted post-Gate-6 voice/sidepanel fix pass)`
+**Current Active Phase:** Phase 9 — Cross-App Orchestra, Multi-Bot Roster, Agent Inbox, Opt-In Add-Ons & AST10 `v1.0.0` Release (Gate 4A Complete — Slices 1–2)
+**Next Action (`NEXT`):** `Phase 9 (ADR-012) Gate 4B (Chat 3: Slices 3–4): Config-Gated ₹0 Opt-In Add-Ons, OWASP AST10 AgentShield, Derivability Ablation & v1.0.0 Release Gate`
 
 ---
 
@@ -163,3 +163,12 @@
   - `OPTIONS /api/presence/status` returned `403 Forbidden` / CORS (`No 'Access-Control-Allow-Origin' header`) + `"Failed to fetch"` on MV3 side-panel connect
   - Exact Tray/Pill RSS (`<= 25 MB`), Integrated Sushi RSS (`<= 384 MB`), and Gemini 3.8 Live API realtime voice/barge-in/Red-tier live test pending follow-up hardware check.
 - [ ] **NEXT:** `Phase 9 (ADR-012): Cross-App Orchestra, Multi-Bot Roster, Optional Split-Brain/WhatsApp & v1.0.0 Release (plus targeted post-Gate-6 voice/sidepanel fix pass)`
+
+---
+
+## Phase 9 — Cross-App Orchestra, Multi-Bot Roster, Agent Inbox, Opt-In Add-Ons & AST10 `v1.0.0` Release (`[~]` In Progress — Gate 4A Complete)
+- [x] Gate 0–3 (`1ff7c57`) — Context Boot, Design Grill, locked [ADR 012](docs/adr/012-cross-app-orchestra-roster-addons-and-v1-release.md), `spec.md`, `design.md`, `GLOSSARY.md`, `.env.example`, vertical-slice `plan.md` & `tasks.md` (`speckit-analyze` + `gstack-plan-eng-review` passed).
+- [x] Gate 4A (Chat 2: Slices 1–2) — Core Orchestration & Channels complete (`583 passed in 460.13s`, `ruff check .` + `mypy src` `--strict` clean across `96` source files, `audit_harness_budget.py` + `agentshield_audit.py` clean):
+  - Slice 1 (`ac0937f`): Froze Phase 9 `SushiConfig` bounds & `redaction.py` secrets (`config.py`, `redaction.py`), added `orchestra_runs` + `orchestra_steps` SQLite tables (zero PNG BLOBs, `memory.py`), implemented `src/sushi/orchestra/{__init__,models,research,visual_qa,scaffold,engine}.py` (`CompositeResearchBackend` CLI -> `google-genai`/router -> opt-in CDP, `WorkspaceScaffolder` `YELLOW` create / `RED` overwrite, `CrossModelVisualQa` strict non-generator VLM critic, resumable `OrchestraEngine` with single-flight lock, `SUSHI_AGY_MIN_FREE_MB` guard, 3-attempt breaker), and wired `/api/orchestra/runs*` + `sushi orchestra` CLI (`tests/test_phase9_orchestra.py`).
+  - Slice 2 (`5df9c08`, `62e8a34`): Implemented single-harness 5-profile `src/sushi/roster/{__init__,profiles,locks,runner}.py` (`researcher`, `architect`, `coder`, `reviewer`, `ops` with `max_steps <= 10`, `DirectoryWriteLockManager`, and clean-context cross-provider `reviewer`), implemented `src/sushi/inbox/{__init__,transports,service}.py` (`GmailApiInboxBackend` `agent_inbox`, `ImapSmtpInboxBackend` DPAPI keyring + post-commit `\Seen`, opt-in `MailgunInboxBackend` HMAC-SHA256, `<untrusted_email nonce="...">` fencing, pre-LLM `PrivacyRouterGuard`, `SUSHI_INBOX_ALLOWED_SENDERS`, `SafetyTier.RED` send gate), wired SQLite `inbox_triage` (`200`-row cap), `OriginAuthMiddleware` signed webhooks, `LocalTriggerEngine`, `POST /api/webhooks/mailgun`, and `sushi roster`/`inbox` CLI (`0 MB` idle when `SUSHI_INBOX_ENABLED=false`) (`tests/test_phase9_roster_and_inbox.py`).
+- [ ] **NEXT:** `Phase 9 Gate 4B (Chat 3: Slices 3–4): SUSHI_MODE=split Tailscale RPC, Separate-Identity WhatsApp, 180s Webcam Gestures, 3-Way Race Eval, OWASP AST10 AgentShield, Derivability Ablation & v1.0.0 Gate`

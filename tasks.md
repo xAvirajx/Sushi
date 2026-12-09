@@ -13,17 +13,17 @@
 - Modify: `src/sushi/core/{config,memory,redaction}.py`, `src/sushi/server/app.py`, `src/sushi/__init__.py`
 **Simplicity Check:** Reuses `AntigravityBridge` / `AgyCliBackend`, `BrowserHarness`, `VisualVlmCritic` / `CrossModelCritic`, `SafetyGate`, `path_jail.py`, and `MemoryStore` (`orchestra_runs` / `orchestra_steps` storing disk PNG paths only, zero BLOBs in SQLite).
 
-- [ ] **T1.1 (Red-First Orchestra, Config & SQLite Tests):** Create `tests/test_phase9_orchestra.py` and confirm Red-first failure covering:
+- [x] **T1.1 (Red-First Orchestra, Config & SQLite Tests):** Create `tests/test_phase9_orchestra.py` and confirm Red-first failure covering:
   - `SushiConfig` parses and validates all Phase 9 keys (`orchestra_*`, `inbox_*`, `mailgun_*`, `split_*`, `whatsapp_*`, `gestures_*`) with `.env.example` parity, and `redact_secrets()` scrubs new Phase 9 secrets (`SUSHI_SPLIT_SECRET`, `WHATSAPP_AGENT_PLATFORM_TOKEN`, `MAILGUN_API_KEY`, `MAILGUN_WEBHOOK_SIGNING_KEY`).
   - `ResearchBackendProtocol` tries `gemini-api` CLI (`shell=False`, `scrub_child_env()`) when present, falls back to `google-genai` Interactions API (`deep-research-preview-04-2026`), and falls back to opt-in attach-only `BrowserHarness` CDP on quota/unavailability.
   - `Scaffold` enforces `path_jail.py` confinement to `workspace_root`, creates missing 7-file workspace docs under `SafetyTier.YELLOW`, escalates overwrites of existing docs to `SafetyTier.RED` (`120s` fail-closed), and tracks scaffolded paths cleanly into `AgyCliBackend` (`--mode plan` → `--mode accept-edits`).
   - `OrchestraEngine` persists `orchestra_runs` + `orchestra_steps` in `MemoryStore` (zero PNG BLOBs in SQLite), pauses cleanly at `AWAITING_GRILL` and resumes via `POST /api/orchestra/runs/{run_id}/resume`, enforces single-flight `ORCHESTRA_BUSY`, `SUSHI_AGY_MIN_FREE_MB=150` headroom guard, cross-provider `VisualQaProtocol` (`generator_provider != critic_provider`), and the 3-attempt circuit breaker (`CIRCUIT_OPEN`, `1` attempt for `RED`).
-- [ ] **T1.2 (Freeze Phase 9 `SushiConfig`, Secret Redaction & Orchestra SQLite Tables):**
+- [x] **T1.2 (Freeze Phase 9 `SushiConfig`, Secret Redaction & Orchestra SQLite Tables):**
   - Add all Phase 9 config fields & `.validate()` bounds to `src/sushi/core/config.py`, register Phase 9 secret fields in `src/sushi/core/redaction.py`, and add `orchestra_runs` + `orchestra_steps` tables + CRUD methods to `src/sushi/core/memory.py`.
-- [ ] **T1.3 (Implement `src/sushi/orchestra/`, API Routes & `sushi orchestra` CLI):**
+- [x] **T1.3 (Implement `src/sushi/orchestra/`, API Routes & `sushi orchestra` CLI):**
   - Implement `models.py`, `research.py`, `visual_qa.py`, `scaffold.py`, `engine.py`, and `__init__.py`.
   - Wire `POST /api/orchestra/runs`, `GET /api/orchestra/runs/{run_id}`, `POST /api/orchestra/runs/{run_id}/resume`, and `orchestra_*` WS events in `src/sushi/server/app.py`, plus `sushi orchestra` subcommands in `src/sushi/__init__.py`.
-- [ ] **T1.4 (Slice 1 Gate & Atomic Commit):** Pass `NO_PROXY=127.0.0.1,localhost uv run pytest tests/test_phase9_orchestra.py tests/test_config.py`, `uv run ruff check .`, `uv run mypy src`, and commit atomically (`feat(orchestra): add resumable Cross-App Orchestra, Deep Research/CDP fallback, 7-file scaffold, and Visual QA`).
+- [x] **T1.4 (Slice 1 Gate & Atomic Commit):** Pass `NO_PROXY=127.0.0.1,localhost uv run pytest tests/test_phase9_orchestra.py tests/test_config.py`, `uv run ruff check .`, `uv run mypy src`, and commit atomically (`feat(orchestra): add resumable Cross-App Orchestra, Deep Research/CDP fallback, 7-file scaffold, and Visual QA`).
 
 ---
 
@@ -34,14 +34,14 @@
 - Modify: `src/sushi/core/memory.py`, `src/sushi/relay/middleware.py`, `src/sushi/scheduler/local_triggers.py`, `src/sushi/server/app.py`
 **Simplicity Check:** Single in-process `RosterRunner` (`0 MB` extra daemons, `max_steps <= 10`) over `LLMRouter`/`SafetyGate`/`AgyCliBackend`; `InboxService` reuses `GoogleOAuthClient`/`GmailConnector` + stdlib `imaplib`/`smtplib` DPAPI App Password + shared `trigger_dedup` (`0 MB` idle when `SUSHI_INBOX_ENABLED=false`).
 
-- [ ] **T2.1 (Red-First Roster & Dedicated Inbox Tests):** Create `tests/test_phase9_roster_and_inbox.py` and confirm Red-first failure covering:
+- [x] **T2.1 (Red-First Roster & Dedicated Inbox Tests):** Create `tests/test_phase9_roster_and_inbox.py` and confirm Red-first failure covering:
   - `RosterProfile` enforces immutable `name`, `allowed_tools`, `model_tier`, `write_paths`, `read_only`, `max_tokens`, and `clean_context`; `RosterRunner` raises `ROSTER_TOOL_FORBIDDEN` / `ROSTER_WRITE_FORBIDDEN` on policy violations, enforces `ROSTER_STEP_LIMIT_EXCEEDED` (`max_steps <= 10`), serializes concurrent directory writes via `DirectoryWriteLockManager` (`ROSTER_WRITE_LOCK_TIMEOUT`), and isolates `reviewer` with zero `coder`/`architect` history and non-generator `TaskProfile.CRITIC`.
   - `InboxTransportProtocol` works across `GmailApiInboxBackend` (`account="agent_inbox"`), `ImapSmtpInboxBackend` (`imaplib.IMAP4_SSL` + DPAPI App Password, marking `\Seen` strictly post-commit and never on `PrivacyBlockedError`), and opt-in `MailgunInboxBackend` (`POST /api/webhooks/mailgun` HMAC-SHA256 verification).
   - `InboxService` wraps inbound emails in `<untrusted_email nonce="...">`, runs `PrivacyRouterGuard.scan()` pre-LLM (blocking/redacting secrets/PII before free-tier `LLMRouter`), restricts auto-drafts to `SUSHI_INBOX_ALLOWED_SENDERS` (unknown senders = read-only triage only), gates send/delete behind `SafetyTier.RED` (`120s` fail-closed), caps `inbox_triage` at `200` rows, and incurs `0.00 MB` idle overhead when `SUSHI_INBOX_ENABLED=false`.
-- [ ] **T2.2 (Implement `src/sushi/roster/`, `src/sushi/inbox/` & Wiring):**
+- [x] **T2.2 (Implement `src/sushi/roster/`, `src/sushi/inbox/` & Wiring):**
   - Implement `src/sushi/roster/{__init__,profiles,locks,runner}.py` and `src/sushi/inbox/{__init__,transports,service}.py`.
   - Add `inbox_triage` (`200`-row cap) to `src/sushi/core/memory.py`, extend signed webhook handling in `src/sushi/relay/middleware.py`, connect optional `InboxService` feed to `src/sushi/scheduler/local_triggers.py`, and add `POST /api/webhooks/mailgun` + opt-in lifespan hook in `src/sushi/server/app.py`.
-- [ ] **T2.3 (Slice 2 Gate & Atomic Commit):** Pass `NO_PROXY=127.0.0.1,localhost uv run pytest tests/test_phase9_roster_and_inbox.py`, `uv run ruff check .`, `uv run mypy src`, and commit atomically (`feat(roster,inbox): add single-harness 5-profile Roster with write locks and isolated Agent Inbox`).
+- [x] **T2.3 (Slice 2 Gate & Atomic Commit):** Pass `NO_PROXY=127.0.0.1,localhost uv run pytest tests/test_phase9_roster_and_inbox.py`, `uv run ruff check .`, `uv run mypy src`, and commit atomically (`feat(roster,inbox): add single-harness 5-profile Roster with write locks and isolated Agent Inbox`).
 
 ---
 
