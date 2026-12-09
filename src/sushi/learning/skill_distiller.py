@@ -16,6 +16,7 @@ from sushi.body.safety import SafetyGate
 from sushi.core.config import SecurityPolicyError, SushiConfig
 from sushi.core.memory import ApprovalError, MemoryStore, SkillDraftRecord
 from sushi.core.redaction import redact_secrets, scrub_child_env
+from sushi.learning.skill_loader import DEFAULT_LOCKFILE_PATH, upsert_skill_lockfile_entry
 from sushi.learning.skill_scanner import MAX_DESCRIPTION_CHARS, SkillScanner
 
 logger = logging.getLogger(__name__)
@@ -84,6 +85,7 @@ class SkillDistiller:
         safety_gate: SafetyGate | None = None,
         skills_dir: Path | None = None,
         scanner: SkillScanner | None = None,
+        lockfile_path: Path | None = None,
         git_commit_fn: Callable[[Path, str], None] | None = None,
         on_draft_proposed: Callable[[dict[str, Any]], Awaitable[None] | None] | None = None,
     ) -> None:
@@ -92,6 +94,12 @@ class SkillDistiller:
         self._safety_gate = safety_gate
         self._skills_dir = skills_dir or Path("skills") / "learned"
         self._scanner = scanner or SkillScanner()
+        self._lockfile_path: Path | None = (
+            lockfile_path
+            if lockfile_path is not None
+            else (DEFAULT_LOCKFILE_PATH if skills_dir is None else None)
+        )
+        self._explicit_lockfile = lockfile_path is not None
         self._git_commit_fn = git_commit_fn or _default_git_commit
         self._on_draft_proposed = on_draft_proposed
 
@@ -330,6 +338,24 @@ class SkillDistiller:
 
         target_path.parent.mkdir(parents=True, exist_ok=True)
         target_path.write_text(draft.content_md, encoding="utf-8")
+        if self._lockfile_path is not None and (
+            self._explicit_lockfile
+            or (
+                self._lockfile_path.is_file()
+                and target_path.resolve().is_relative_to(
+                    self._lockfile_path.parent.resolve()
+                )
+            )
+        ):
+            upsert_skill_lockfile_entry(
+                self._lockfile_path,
+                skill_dir=target_path.parent,
+                repo_root=self._lockfile_path.parent,
+                source="local",
+                source_type="learned",
+                commit="local",
+                ast10_tier="red",
+            )
         try:
             self._git_commit_fn(
                 target_path, f"chore(skills): approve learned skill {draft.skill_name}"

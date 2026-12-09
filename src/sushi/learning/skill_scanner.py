@@ -13,6 +13,17 @@ MAX_DESCRIPTION_CHARS = 1024
 _MAX_SCAN_AUX_BYTES = 262_144
 _SLUG_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 _ZERO_WIDTH_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060\ufeff]")
+_UNICODE_TAG_OR_BIDI_RE = re.compile(
+    r"[\U000e0000-\U000e007f\u200b-\u200f\u202a-\u202e\u2060\u2066-\u2069\ufeff]"
+)
+_UNTRUSTED_INSTRUCTION_URL_RE = re.compile(
+    r"(?im)"
+    r"(?:(?:fetch|load|read|follow|import|download|execute|run)\s+"
+    r"(?:and\s+\w+\s+)?(?:instructions?|prompts?|rules?|skills?|scripts?)\s+"
+    r"(?:from\s+)?https?://[^\s)\]>\"'`]+)"
+    r"|(?:(?:curl|wget|iwr|irm)\s+[^\n]*https?://[^\s)\]>\"'`]+\s*\|\s*"
+    r"(?:sh|bash|pwsh|powershell|python))"
+)
 
 _SHELL_EXFIL_RE = re.compile(
     r"(?im)"
@@ -122,9 +133,28 @@ class SkillScanner:
     def _scan_text_patterns(
         self, text: str, *, context_prefix: str = ""
     ) -> list[SkillScanFinding]:
-        normalized = _normalize_skill_text(text)
         findings: list[SkillScanFinding] = []
+        uni_match = _UNICODE_TAG_OR_BIDI_RE.search(text)
+        if uni_match:
+            line_no = text[: uni_match.start()].count("\n") + 1
+            findings.append(
+                SkillScanFinding(
+                    rule_id="invisible_unicode_tag",
+                    severity="critical",
+                    message=(
+                        f"{context_prefix}Blocked invisible Unicode Tag, "
+                        "zero-width, or bidi override character."
+                    ),
+                    line=line_no,
+                )
+            )
+        normalized = _normalize_skill_text(text)
         for rule_id, pattern, msg in (
+            (
+                "untrusted_instruction_url",
+                _UNTRUSTED_INSTRUCTION_URL_RE,
+                "Blocked untrusted external instruction URL.",
+            ),
             (
                 "shell_exfiltration",
                 _SHELL_EXFIL_RE,
@@ -240,7 +270,7 @@ class SkillScanner:
                 )
             )
 
-        findings.extend(self._scan_text_patterns(normalized_md))
+        findings.extend(self._scan_text_patterns(content_md))
 
         return SkillScanResult(
             passed=len(findings) == 0,

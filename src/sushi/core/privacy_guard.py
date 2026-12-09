@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import binascii
 import json
 import math
 import re
@@ -141,7 +142,7 @@ def _try_decode_base64_utf8(token: str) -> str | None:
     for fn in (base64.b64decode, base64.urlsafe_b64decode):
         try:
             decoded_bytes = fn(raw)
-        except Exception:
+        except (binascii.Error, ValueError):
             continue
         if len(decoded_bytes) < 6:
             continue

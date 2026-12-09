@@ -235,6 +235,20 @@ def run_audit(repo_root: Path = REPO_ROOT) -> list[str]:
     issues.extend(_check_hooks_and_permissions(root))
     issues.extend(_check_harness_budget(root))
     issues.extend(_check_release_metadata(root))
+    try:
+        from scripts.audit_agentshield import run_ast10_audit
+
+        ast10 = run_ast10_audit(root, frozen_lockfile=False)
+        for f in ast10["findings"]:
+            if f["control_id"] in {"AST04", "AST05", "AST09"} and f["severity"] in {
+                "critical",
+                "high",
+            }:
+                msg = f"[{f['control_id']}] {f['message']}"
+                if msg not in issues:
+                    issues.append(msg)
+    except ImportError:
+        pass
     return issues
 
 

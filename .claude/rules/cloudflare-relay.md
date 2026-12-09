@@ -14,4 +14,4 @@ paths:
   - Pass LLM/STT API keys via request headers (never URL query strings); sanitize upstream error payloads returned to clients.
   - Enforce catch-all auth on non-public routes and guard login lockouts against concurrent brute-force races and D1 chunking limits.
   - Vitest D1 mocks must implement both `@cloudflare/workers-types` v5 `D1PreparedStatement.raw()` overloads (`columnNames?: boolean`).
-- **Official Messaging Channels:** Use official Meta WhatsApp Business Cloud API (`hermes whatsapp-cloud`) with `X-Hub-Signature-256` verification and `WHATSAPP_ALLOWED_NUMBERS` — never Baileys self-chat or WhatsApp Agent Platform beta.
+- **Official Messaging Channels:** Use official Meta WhatsApp Business Cloud API (`X-Hub-Signature-256` + `WHATSAPP_ALLOWED_NUMBERS`) or strictly opt-in `whatsapp-agent-platform` Route 1 (per ADR-012, disabled by default) — never Baileys self-chat.

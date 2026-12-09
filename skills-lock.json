@@ -1,19 +1,593 @@
 {
+  "version": 2,
   "skills": {
+    "accidental-data-loss-prevention": {
+      "source": "local",
+      "sourceType": "local",
+      "commit": "local",
+      "skillPath": ".agents/skills/accidental-data-loss-prevention/SKILL.md",
+      "computedHash": "82769e3c99fbbae081420ea62d6e3318eaf80b9c97da12a62c1cf97049826878",
+      "filesSha256": {
+        "SKILL.md": "82769e3c99fbbae081420ea62d6e3318eaf80b9c97da12a62c1cf97049826878"
+      },
+      "ast10Tier": "yellow",
+      "pinnedAt": "2026-12-09T05:49:25.088771+00:00"
+    },
+    "api-design-principles": {
+      "source": "local",
+      "sourceType": "local",
+      "commit": "local",
+      "skillPath": ".agents/skills/api-design-principles/SKILL.md",
+      "computedHash": "8253459b6eb4c405ed605c8c9d52717ecee1a26898873f05499d2293f4ffb151",
+      "filesSha256": {
+        "assets/api-design-checklist.md": "c185a5bbe65b7ab93b61e5f271418110dab7fdf0cbbe9ee074a24fef3d69fac0",
+        "assets/rest-api-template.py": "94ac1352c68c8f90a409bc7ae78aeb7f64ad2577815dd92866de4265d4bdc9e1",
+        "references/graphql-schema-design.md": "b98d2bb30da09a402cd8083ce79e9cc4e47520dd18869b295e65ff1a807f3618",
+        "references/rest-best-practices.md": "aa0b5c3a61ed1f9d5bd7981b7b75a7b14bcbb972284837fdc9b870171e0805df",
+        "resources/implementation-playbook.md": "9f52a27e1514c509cce517a126b41a47e2a093e67d55717dfa771755ed963dfd",
+        "SKILL.md": "8253459b6eb4c405ed605c8c9d52717ecee1a26898873f05499d2293f4ffb151"
+      },
+      "ast10Tier": "yellow",
+      "pinnedAt": "2026-12-09T05:49:25.088771+00:00"
+    },
+    "async-python-patterns": {
+      "source": "local",
+      "sourceType": "local",
+      "commit": "local",
+      "skillPath": ".agents/skills/async-python-patterns/SKILL.md",
+      "computedHash": "1fd385e126725d5729a4081e3d636324ab16f0e1a67108ded4bd9ac6c58645db",
+      "filesSha256": {
+        "resources/implementation-playbook.md": "c66588fd0ea7aff8f5385df384da62ea182ec089726b0ba0c59e661deda377f8",
+        "SKILL.md": "1fd385e126725d5729a4081e3d636324ab16f0e1a67108ded4bd9ac6c58645db"
+      },
+      "ast10Tier": "yellow",
+      "pinnedAt": "2026-12-09T05:49:25.088771+00:00"
+    },
+    "browser-use": {
+      "source": "local",
+      "sourceType": "local",
+      "commit": "local",
+      "skillPath": ".agents/skills/browser-use/SKILL.md",
+      "computedHash": "2f7d130a6f2586ef5bee81840da7f1cfed659e2ea9c0b557975faf4bbacb75b2",
+      "filesSha256": {
+        "SKILL.md": "2f7d130a6f2586ef5bee81840da7f1cfed659e2ea9c0b557975faf4bbacb75b2"
+      },
+      "ast10Tier": "yellow",
+      "pinnedAt": "2026-12-09T05:49:25.088771+00:00"
+    },
+    "caveman-commit": {
+      "source": "local",
+      "sourceType": "local",
+      "commit": "local",
+      "skillPath": ".agents/skills/caveman-commit/SKILL.md",
+      "computedHash": "c788a282fc75b981b421dfdad5d84ea7f83f946c126daa39cfc7d3f97845e193",
+      "filesSha256": {
+        "README.md": "a2e82924b487fc1845114c247b47c2d3c2d1bd60f90bbfa60e9831319eb964fa",
+        "SKILL.md": "c788a282fc75b981b421dfdad5d84ea7f83f946c126daa39cfc7d3f97845e193"
+      },
+      "ast10Tier": "yellow",
+      "pinnedAt": "2026-12-09T05:49:25.088771+00:00"
+    },
+    "caveman-review": {
+      "source": "local",
+      "sourceType": "local",
+      "commit": "local",
+      "skillPath": ".agents/skills/caveman-review/SKILL.md",
+      "computedHash": "599330563f19b5c59c3efddffcd7e8d9098b74c29817ab422ccd3253b103fcb8",
+      "filesSha256": {
+        "README.md": "a06403b2722a069a9a2b0011772ae73296e68b4e46ace2f4b42b4ea546052b64",
+        "SKILL.md": "599330563f19b5c59c3efddffcd7e8d9098b74c29817ab422ccd3253b103fcb8"
+      },
+      "ast10Tier": "yellow",
+      "pinnedAt": "2026-12-09T05:49:25.088771+00:00"
+    },
+    "fabric-analyze-claims": {
+      "source": "local",
+      "sourceType": "local",
+      "commit": "local",
+      "skillPath": "skills/runtime/fabric-analyze-claims/SKILL.md",
+      "computedHash": "5fa2498fb17376ada35fce28d30739eda1afdc258d9e88e23214a69ddff4c109",
+      "filesSha256": {
+        "SKILL.md": "5fa2498fb17376ada35fce28d30739eda1afdc258d9e88e23214a69ddff4c109"
+      },
+      "ast10Tier": "green",
+      "pinnedAt": "2026-12-09T05:49:25.088771+00:00"
+    },
+    "fabric-extract-wisdom": {
+      "source": "local",
+      "sourceType": "local",
+      "commit": "local",
+      "skillPath": "skills/runtime/fabric-extract-wisdom/SKILL.md",
+      "computedHash": "749ddb88311b558e8bca22b55689afea081948f616526f24e701abc29a4d80af",
+      "filesSha256": {
+        "SKILL.md": "749ddb88311b558e8bca22b55689afea081948f616526f24e701abc29a4d80af"
+      },
+      "ast10Tier": "green",
+      "pinnedAt": "2026-12-09T05:49:25.088771+00:00"
+    },
+    "fabric-rate-content": {
+      "source": "local",
+      "sourceType": "local",
+      "commit": "local",
+      "skillPath": "skills/runtime/fabric-rate-content/SKILL.md",
+      "computedHash": "03510cf6a0817dd8764c1f0eff996dcfcf90184ce8cca0b6281aabd34873e9f8",
+      "filesSha256": {
+        "SKILL.md": "03510cf6a0817dd8764c1f0eff996dcfcf90184ce8cca0b6281aabd34873e9f8"
+      },
+      "ast10Tier": "green",
+      "pinnedAt": "2026-12-09T05:49:25.088771+00:00"
+    },
+    "fabric-secure-by-design": {
+      "source": "local",
+      "sourceType": "local",
+      "commit": "local",
+      "skillPath": "skills/runtime/fabric-secure-by-design/SKILL.md",
+      "computedHash": "621227715087a9e7c4bc02b22d561e3e05d22316dacb24f19e7c34ae8584e7f3",
+      "filesSha256": {
+        "SKILL.md": "621227715087a9e7c4bc02b22d561e3e05d22316dacb24f19e7c34ae8584e7f3"
+      },
+      "ast10Tier": "green",
+      "pinnedAt": "2026-12-09T05:49:25.088771+00:00"
+    },
+    "fabric-youtube-transcript": {
+      "source": "local",
+      "sourceType": "local",
+      "commit": "local",
+      "skillPath": "skills/runtime/fabric-youtube-transcript/SKILL.md",
+      "computedHash": "d23a1a6bee3a293f8fe9036d087ab112bd2e9ab5228a50615377b9cf1df10762",
+      "filesSha256": {
+        "SKILL.md": "d23a1a6bee3a293f8fe9036d087ab112bd2e9ab5228a50615377b9cf1df10762"
+      },
+      "ast10Tier": "green",
+      "pinnedAt": "2026-12-09T05:49:25.088771+00:00"
+    },
+    "find-docs": {
+      "source": "local",
+      "sourceType": "local",
+      "commit": "local",
+      "skillPath": ".agents/skills/find-docs/SKILL.md",
+      "computedHash": "30815e4e20f9e45a48f23e62828f7c0eca0aa3ee50d574a24ddff0944b25e2c8",
+      "filesSha256": {
+        "SKILL.md": "30815e4e20f9e45a48f23e62828f7c0eca0aa3ee50d574a24ddff0944b25e2c8"
+      },
+      "ast10Tier": "yellow",
+      "pinnedAt": "2026-12-09T05:49:25.088771+00:00"
+    },
+    "graphify": {
+      "source": "local",
+      "sourceType": "local",
+      "commit": "local",
+      "skillPath": ".agents/skills/graphify/SKILL.md",
+      "computedHash": "b40ba44614b5deb58f5ebcce5fcdb4812da48608d808d032a1b0e7fd18c74375",
+      "filesSha256": {
+        ".graphify_version": "35aa71348f12e3bf1fa3cea822d322b292483aa9aa8aa88221ab5f5d9294c209",
+        "references/add-watch.md": "1e77351815547334c7e030f018dba513b303d397bf73d11fac47df03ace3b3f4",
+        "references/exports.md": "13ecd58be3826dc0172222579cf66ae64c5c1b780c468d40f4f7ca3e2b0f35b4",
+        "references/extraction-spec.md": "c21c9fbffec8a65f3fc8ad93c34ec698633846c3ba3a0e3543c71b1a32a6cad5",
+        "references/github-and-merge.md": "e5ebd90c7686f50363ff7a535556bc2f596d4c47ec1e6c8b95e11e36a0dfea2b",
+        "references/hooks.md": "c3141e7124be8d1f0e96ff3895220a1b6318a644c4c6a60120e4aa6b1cd92d4a",
+        "references/query.md": "314e98daa21478e697643ec5b7cef5a35d04c4eb410037b37e22ac457610a147",
+        "references/transcribe.md": "676a1e39aa6d43cdfcc416ec56616e36f7bad74066a82bd33a9485515b9a865c",
+        "references/update.md": "66a13120e96344c0c5c39c54d899b94244c1f50dad6b093af3d633f0a44a3654",
+        "SKILL.md": "b40ba44614b5deb58f5ebcce5fcdb4812da48608d808d032a1b0e7fd18c74375"
+      },
+      "ast10Tier": "yellow",
+      "pinnedAt": "2026-12-09T05:49:25.088771+00:00"
+    },
+    "gravitas-highstakes": {
+      "source": "local",
+      "sourceType": "local",
+      "commit": "local",
+      "skillPath": ".agents/skills/gravitas-highstakes/SKILL.md",
+      "computedHash": "47e0600e5b9dfa51ee9ae861f5689f4eff0a38674cfe0c0a8aa1241412d1baa0",
+      "filesSha256": {
+        "SKILL.md": "47e0600e5b9dfa51ee9ae861f5689f4eff0a38674cfe0c0a8aa1241412d1baa0"
+      },
+      "ast10Tier": "yellow",
+      "pinnedAt": "2026-12-09T05:49:25.088771+00:00"
+    },
+    "grill-me": {
+      "source": "local",
+      "sourceType": "local",
+      "commit": "local",
+      "skillPath": ".agents/skills/grill-me/SKILL.md",
+      "computedHash": "19e660207b447acf6ee0d600471c02e549c7aca8fb3ab38fdc2c7056aa442fc8",
+      "filesSha256": {
+        "agents/openai.yaml": "c03a1eee1161bb70ca360b3d17705638b93bc8eec41319732725dc05a53196a5",
+        "SKILL.md": "19e660207b447acf6ee0d600471c02e549c7aca8fb3ab38fdc2c7056aa442fc8"
+      },
+      "ast10Tier": "yellow",
+      "pinnedAt": "2026-12-09T05:49:25.088771+00:00"
+    },
+    "grill-with-docs": {
+      "source": "local",
+      "sourceType": "local",
+      "commit": "local",
+      "skillPath": ".agents/skills/grill-with-docs/SKILL.md",
+      "computedHash": "abc0fa7948db18b5fb0e1cc1c522ac5ff47d874e2da1e5df60619d79be11f38b",
+      "filesSha256": {
+        "agents/openai.yaml": "81e6af95559517a292767439da8f46a468b4d88a6773a3316d511a428eb16ff3",
+        "SKILL.md": "abc0fa7948db18b5fb0e1cc1c522ac5ff47d874e2da1e5df60619d79be11f38b"
+      },
+      "ast10Tier": "yellow",
+      "pinnedAt": "2026-12-09T05:49:25.088771+00:00"
+    },
+    "gsd-extract-learnings": {
+      "source": "local",
+      "sourceType": "local",
+      "commit": "local",
+      "skillPath": ".agents/skills/gsd-extract-learnings/SKILL.md",
+      "computedHash": "fc5d874a517c5677797712e2bf846205b110b7171013b2e185cc9da6059afb30",
+      "filesSha256": {
+        "SKILL.md": "fc5d874a517c5677797712e2bf846205b110b7171013b2e185cc9da6059afb30"
+      },
+      "ast10Tier": "yellow",
+      "pinnedAt": "2026-12-09T05:49:25.088771+00:00"
+    },
+    "gsd-resume-work": {
+      "source": "local",
+      "sourceType": "local",
+      "commit": "local",
+      "skillPath": ".agents/skills/gsd-resume-work/SKILL.md",
+      "computedHash": "44b5f7feab80312f9e105751c183f5eb64a8e03554d739c3b24224666e58072a",
+      "filesSha256": {
+        "SKILL.md": "44b5f7feab80312f9e105751c183f5eb64a8e03554d739c3b24224666e58072a"
+      },
+      "ast10Tier": "yellow",
+      "pinnedAt": "2026-12-09T05:49:25.088771+00:00"
+    },
+    "gstack-plan-eng-review": {
+      "source": "local",
+      "sourceType": "local",
+      "commit": "local",
+      "skillPath": ".agents/skills/gstack-plan-eng-review/SKILL.md",
+      "computedHash": "12dbb788dcbf26f69ba014a91295654fcaa5dc3d736c060ad8e7a9b1c19e62f7",
+      "filesSha256": {
+        ".gstack-managed": "c0ed8535d8a4a3309c3ccac5df8f1f8bc6809ed2b2964166703a598f2cb8aaa7",
+        "sections/checklist.md": "4e32916e0b7bbadebc33402ebc2c2538dac69abbe812cad8f95d31e90f406222",
+        "sections/manifest.json": "78e3e0a122f5ccdbcdfb9bbc729494a3f83441b23fc0698a59bb32fd01af6d4a",
+        "sections/preamble.md": "444e3133adf99be6a8661c1800f9f4833bd86f67ca9a60e100b959573ab8880a",
+        "sections/review-sections.md": "bfcece46a2a2f50fd112a98776f2a441ed576bdd89b647d1d6e84060b96a1816",
+        "SKILL.md": "12dbb788dcbf26f69ba014a91295654fcaa5dc3d736c060ad8e7a9b1c19e62f7"
+      },
+      "ast10Tier": "yellow",
+      "pinnedAt": "2026-12-09T05:49:25.088771+00:00"
+    },
+    "handoff": {
+      "source": "local",
+      "sourceType": "local",
+      "commit": "local",
+      "skillPath": ".agents/skills/handoff/SKILL.md",
+      "computedHash": "544b146f2260dbb5f01a4f8635bf2db94625c4cb81c96cfb4b6a294bd36043d9",
+      "filesSha256": {
+        "SKILL.md": "544b146f2260dbb5f01a4f8635bf2db94625c4cb81c96cfb4b6a294bd36043d9"
+      },
+      "ast10Tier": "yellow",
+      "pinnedAt": "2026-12-09T05:49:25.088771+00:00"
+    },
+    "harness-ablation-audit": {
+      "source": "local",
+      "sourceType": "local",
+      "commit": "local",
+      "skillPath": ".agents/skills/harness-ablation-audit/SKILL.md",
+      "computedHash": "bd5ea0318db289267123870dd7a96806492730ad5bfa3fd3ad76b6fa881cfc63",
+      "filesSha256": {
+        "SKILL.md": "bd5ea0318db289267123870dd7a96806492730ad5bfa3fd3ad76b6fa881cfc63"
+      },
+      "ast10Tier": "yellow",
+      "pinnedAt": "2026-12-09T05:49:25.088771+00:00"
+    },
+    "headless-batch-loop": {
+      "source": "local",
+      "sourceType": "local",
+      "commit": "local",
+      "skillPath": ".agents/skills/headless-batch-loop/SKILL.md",
+      "computedHash": "d5681d410c8fb85fa4a8015bc8aaf9e970ffdc086d83e65c988af340b6e0c395",
+      "filesSha256": {
+        "SKILL.md": "d5681d410c8fb85fa4a8015bc8aaf9e970ffdc086d83e65c988af340b6e0c395"
+      },
+      "ast10Tier": "yellow",
+      "pinnedAt": "2026-12-09T05:49:25.088771+00:00"
+    },
+    "outskill-acr": {
+      "source": "local",
+      "sourceType": "local",
+      "commit": "local",
+      "skillPath": "skills/runtime/outskill-acr/SKILL.md",
+      "computedHash": "a40e857d312a6d7b0dabb466560712bceacbc6d0a3a039ea86edc5a75d3cb5c6",
+      "filesSha256": {
+        "SKILL.md": "a40e857d312a6d7b0dabb466560712bceacbc6d0a3a039ea86edc5a75d3cb5c6"
+      },
+      "ast10Tier": "green",
+      "pinnedAt": "2026-12-09T05:49:25.088771+00:00"
+    },
+    "outskill-analyst": {
+      "source": "local",
+      "sourceType": "local",
+      "commit": "local",
+      "skillPath": "skills/runtime/outskill-analyst/SKILL.md",
+      "computedHash": "bb04c630e7b9ded9fc70a9202bef689bed69a32d5ae457eba1b89d4926d8efc8",
+      "filesSha256": {
+        "SKILL.md": "bb04c630e7b9ded9fc70a9202bef689bed69a32d5ae457eba1b89d4926d8efc8"
+      },
+      "ast10Tier": "green",
+      "pinnedAt": "2026-12-09T05:49:25.088771+00:00"
+    },
     "pdf": {
-      "commit": "6e83444ffacecd38b93d1be8381967de84a427f6",
-      "computedHash": "c9c58ce1e1c334d4beb50dfe97aee27aee1d074aed17b3aa1df03b8982028200",
-      "skillPath": "skills/pdf/SKILL.md",
       "source": "anthropics/skills",
-      "sourceType": "github"
+      "sourceType": "github",
+      "commit": "6e83444ffacecd38b93d1be8381967de84a427f6",
+      "skillPath": ".agents/skills/pdf/SKILL.md",
+      "computedHash": "10f158ac9e24070fe88d7c31fbc3d2b515f2fb0b85baadc2838e2e2935ed9c9d",
+      "filesSha256": {
+        "FORMS.md": "30b4fe7e98445e3c704f3c7ec8bbeea35f2e1df61765abe26e12465f81725607",
+        "LICENSE.txt": "49bbe9114e49214df2ccc324cb3ac8d1d1aa1c3a0947f94c286765e86647b32e",
+        "REFERENCE.md": "b12b821b0a862460d9ab9e9600de1db32d489396b0d3af6e941d5f0458570d6c",
+        "scripts/check_bounding_boxes.py": "da8ef6c5dac036b39636b1e9b89600f87791190873d21adbf518023deea49a0a",
+        "scripts/check_fillable_fields.py": "6575c07d6c687483013f5bcf429264d63639d4690279fb235cb01859c257a6aa",
+        "scripts/convert_pdf_to_images.py": "489abb23e89417d58b344c19a4cd6f846b6a79a1d453aa9349cc295339846838",
+        "scripts/create_validation_image.py": "7086c2951718080c74034ebbec31f2be136645a968674f0053e484138e7d94c8",
+        "scripts/extract_form_field_info.py": "1fd07e40d6ce7417df142e397da2036449b50a0d22e86ccb555cda3f145afb9a",
+        "scripts/extract_form_structure.py": "e81c6f43e3c253c8f5edaf277bbcdec70e1b5e133b675c6dbd35471438a5f550",
+        "scripts/fill_fillable_fields.py": "6691ee0fd6944a333e81c588bb53f07aa8a838ca6e1116ce7861677f348f2b52",
+        "scripts/fill_pdf_form_with_annotations.py": "a91969ba615747a32222aa3627cf0d4af70ad021bed440baac3707daab34a08f",
+        "SKILL.md": "10f158ac9e24070fe88d7c31fbc3d2b515f2fb0b85baadc2838e2e2935ed9c9d"
+      },
+      "ast10Tier": "yellow",
+      "pinnedAt": "2026-12-09T05:49:25.088771+00:00"
+    },
+    "python-performance-optimization": {
+      "source": "local",
+      "sourceType": "local",
+      "commit": "local",
+      "skillPath": ".agents/skills/python-performance-optimization/SKILL.md",
+      "computedHash": "682c6552baf754c8b72e7ac93a3ddb23a7fe89e4d7360c040d785f13e500b0bd",
+      "filesSha256": {
+        "resources/implementation-playbook.md": "be77fbab172d0946b53a118601495917a0701e1c4cb47aeef257f0b7a0cc7c1b",
+        "SKILL.md": "682c6552baf754c8b72e7ac93a3ddb23a7fe89e4d7360c040d785f13e500b0bd"
+      },
+      "ast10Tier": "yellow",
+      "pinnedAt": "2026-12-09T05:49:25.088771+00:00"
+    },
+    "python-pro": {
+      "source": "local",
+      "sourceType": "local",
+      "commit": "local",
+      "skillPath": ".agents/skills/python-pro/SKILL.md",
+      "computedHash": "3c02561aa168c5d959fac9bafea89bc85dc98718f147cf4713e9915ada7e438d",
+      "filesSha256": {
+        "SKILL.md": "3c02561aa168c5d959fac9bafea89bc85dc98718f147cf4713e9915ada7e438d"
+      },
+      "ast10Tier": "yellow",
+      "pinnedAt": "2026-12-09T05:49:25.088771+00:00"
+    },
+    "security-auditor": {
+      "source": "local",
+      "sourceType": "local",
+      "commit": "local",
+      "skillPath": ".agents/skills/security-auditor/SKILL.md",
+      "computedHash": "06255ee7b5bd0ab226bbc762d6544e6d2206fe72a39c0dfe0061b626d5360082",
+      "filesSha256": {
+        "SKILL.md": "06255ee7b5bd0ab226bbc762d6544e6d2206fe72a39c0dfe0061b626d5360082"
+      },
+      "ast10Tier": "yellow",
+      "pinnedAt": "2026-12-09T05:49:25.088771+00:00"
+    },
+    "skill-specter-scanner": {
+      "source": "local",
+      "sourceType": "local",
+      "commit": "local",
+      "skillPath": ".agents/skills/skill-specter-scanner/SKILL.md",
+      "computedHash": "671daf0d6947dd0c657c85109779d0fbf73bdcfb2d5c7c0b370007b161f31e64",
+      "filesSha256": {
+        "SKILL.md": "671daf0d6947dd0c657c85109779d0fbf73bdcfb2d5c7c0b370007b161f31e64"
+      },
+      "ast10Tier": "yellow",
+      "pinnedAt": "2026-12-09T05:49:25.088771+00:00"
+    },
+    "speckit-analyze": {
+      "source": "local",
+      "sourceType": "local",
+      "commit": "local",
+      "skillPath": ".agents/skills/speckit-analyze/SKILL.md",
+      "computedHash": "d0d9bcf3a533c3c62f70eb18b89fa0f254e3de3235583946755581dd3addbde5",
+      "filesSha256": {
+        "SKILL.md": "d0d9bcf3a533c3c62f70eb18b89fa0f254e3de3235583946755581dd3addbde5"
+      },
+      "ast10Tier": "yellow",
+      "pinnedAt": "2026-12-09T05:49:25.088771+00:00"
+    },
+    "speckit-plan": {
+      "source": "local",
+      "sourceType": "local",
+      "commit": "local",
+      "skillPath": ".agents/skills/speckit-plan/SKILL.md",
+      "computedHash": "795dcd75712d99e2a7af4455d71fbe998482e1b330c6f1762288875dd3bddb58",
+      "filesSha256": {
+        "SKILL.md": "795dcd75712d99e2a7af4455d71fbe998482e1b330c6f1762288875dd3bddb58"
+      },
+      "ast10Tier": "yellow",
+      "pinnedAt": "2026-12-09T05:49:25.088771+00:00"
+    },
+    "speckit-specify": {
+      "source": "local",
+      "sourceType": "local",
+      "commit": "local",
+      "skillPath": ".agents/skills/speckit-specify/SKILL.md",
+      "computedHash": "fac3b26db0cbd8304d362f0fab7caae0d2198c975fcde178fdba74e44f75bab5",
+      "filesSha256": {
+        "SKILL.md": "fac3b26db0cbd8304d362f0fab7caae0d2198c975fcde178fdba74e44f75bab5"
+      },
+      "ast10Tier": "yellow",
+      "pinnedAt": "2026-12-09T05:49:25.088771+00:00"
+    },
+    "speckit-tasks": {
+      "source": "local",
+      "sourceType": "local",
+      "commit": "local",
+      "skillPath": ".agents/skills/speckit-tasks/SKILL.md",
+      "computedHash": "bbfc2633b324edbe201834ad25887d740aff8575c28fe0dd61b99a8570f28474",
+      "filesSha256": {
+        "SKILL.md": "bbfc2633b324edbe201834ad25887d740aff8575c28fe0dd61b99a8570f28474"
+      },
+      "ast10Tier": "yellow",
+      "pinnedAt": "2026-12-09T05:49:25.088771+00:00"
+    },
+    "surgical-patch": {
+      "source": "local",
+      "sourceType": "local",
+      "commit": "local",
+      "skillPath": ".agents/skills/surgical-patch/SKILL.md",
+      "computedHash": "81ea9f7b51409970099e04b98875dd65806cd35472f9a774b847030328187387",
+      "filesSha256": {
+        "agents/openai.yaml": "269d7ea7ce5a40499236f7b70d711727f5650a94686283b657076e3cbd56d92f",
+        "SKILL.md": "81ea9f7b51409970099e04b98875dd65806cd35472f9a774b847030328187387"
+      },
+      "ast10Tier": "yellow",
+      "pinnedAt": "2026-12-09T05:49:25.088771+00:00"
+    },
+    "systematic-debugging": {
+      "source": "local",
+      "sourceType": "local",
+      "commit": "local",
+      "skillPath": ".agents/skills/systematic-debugging/SKILL.md",
+      "computedHash": "51c6435d98c83c42c96ba7c35725a0b2c376cd487fb1a4e6bd0ddbe7e33ef202",
+      "filesSha256": {
+        "condition-based-waiting-example.ts": "40ae5ebe497fdf310200e43fe986552546d0a22837c0d39e855db1cfd33eb88e",
+        "condition-based-waiting.md": "e89fec8400d6cd50f43407cec9fab50976ba4d55d0ec2eb51c0bd68036b54c26",
+        "defense-in-depth.md": "1e175fb86fc357e58c6aebf5441e481e1b7868b4380c0456b63a17eefbd18ba7",
+        "find-polluter.sh": "dd7b8f13c4cc2a24b33ff87b18da9248f3e1c80a085c3316224f69ff0fa5c43c",
+        "root-cause-tracing.md": "75b933b6a8c40bdb2031b10f21654395b56ec6ab6bc7b018c18d3fe57aeb7fb8",
+        "SKILL.md": "51c6435d98c83c42c96ba7c35725a0b2c376cd487fb1a4e6bd0ddbe7e33ef202"
+      },
+      "ast10Tier": "yellow",
+      "pinnedAt": "2026-12-09T05:49:25.088771+00:00"
+    },
+    "test-driven-development": {
+      "source": "local",
+      "sourceType": "local",
+      "commit": "local",
+      "skillPath": ".agents/skills/test-driven-development/SKILL.md",
+      "computedHash": "64b03fce4aee5a97a93160cea8111f3ba13a17b7c001db4bd5836d67fd10705d",
+      "filesSha256": {
+        "SKILL.md": "64b03fce4aee5a97a93160cea8111f3ba13a17b7c001db4bd5836d67fd10705d",
+        "writing-good-tests.md": "51471c853306ff92ca8bb41dcaea05f31c0e46b03651f8f3c99754b7172f4ae1"
+      },
+      "ast10Tier": "yellow",
+      "pinnedAt": "2026-12-09T05:49:25.088771+00:00"
+    },
+    "verification-before-completion": {
+      "source": "local",
+      "sourceType": "local",
+      "commit": "local",
+      "skillPath": ".agents/skills/verification-before-completion/SKILL.md",
+      "computedHash": "2befe7fc55bcadaa3d97dd9e8efeb633d2561c0ebe74c5a8b17c4d9e7e4520b3",
+      "filesSha256": {
+        "SKILL.md": "2befe7fc55bcadaa3d97dd9e8efeb633d2561c0ebe74c5a8b17c4d9e7e4520b3"
+      },
+      "ast10Tier": "yellow",
+      "pinnedAt": "2026-12-09T05:49:25.088771+00:00"
+    },
+    "vertical-slice-build": {
+      "source": "local",
+      "sourceType": "local",
+      "commit": "local",
+      "skillPath": ".agents/skills/vertical-slice-build/SKILL.md",
+      "computedHash": "65ee424432c747e3cdc19514c6698c0ea988d6747f113c090c2a260a2ecfcff2",
+      "filesSha256": {
+        "SKILL.md": "65ee424432c747e3cdc19514c6698c0ea988d6747f113c090c2a260a2ecfcff2"
+      },
+      "ast10Tier": "yellow",
+      "pinnedAt": "2026-12-09T05:49:25.088771+00:00"
+    },
+    "wshobson-python-anti-patterns": {
+      "source": "local",
+      "sourceType": "local",
+      "commit": "local",
+      "skillPath": ".agents/skills/wshobson-python-anti-patterns/SKILL.md",
+      "computedHash": "72f9e0548f384cefca3857d783cc2268f2a63206a6a573996eecbfaa5e42003e",
+      "filesSha256": {
+        "SKILL.md": "72f9e0548f384cefca3857d783cc2268f2a63206a6a573996eecbfaa5e42003e"
+      },
+      "ast10Tier": "yellow",
+      "pinnedAt": "2026-12-09T05:49:25.088771+00:00"
+    },
+    "wshobson-python-resilience": {
+      "source": "local",
+      "sourceType": "local",
+      "commit": "local",
+      "skillPath": ".agents/skills/wshobson-python-resilience/SKILL.md",
+      "computedHash": "0278da9f254dc8f46d2420b25fe6c36345dce6c0f862e8d73435e3493f459166",
+      "filesSha256": {
+        "references/details.md": "e14c1bb83c37adbf9c83d158f08d36e8f4ed3045b36a7d8ee27052e2627660ea",
+        "SKILL.md": "0278da9f254dc8f46d2420b25fe6c36345dce6c0f862e8d73435e3493f459166"
+      },
+      "ast10Tier": "yellow",
+      "pinnedAt": "2026-12-09T05:49:25.088771+00:00"
     },
     "xlsx": {
-      "commit": "6e83444ffacecd38b93d1be8381967de84a427f6",
-      "computedHash": "5100b54957a73ce2cb55933b224a483793f5f71555a181f287f43f94a9c1e149",
-      "skillPath": "skills/xlsx/SKILL.md",
       "source": "anthropics/skills",
-      "sourceType": "github"
+      "sourceType": "github",
+      "commit": "6e83444ffacecd38b93d1be8381967de84a427f6",
+      "skillPath": ".agents/skills/xlsx/SKILL.md",
+      "computedHash": "cffd0a82f6765cd931e8ef30c382548e36de1da846edf2aedb3862a414d3dddd",
+      "filesSha256": {
+        "LICENSE.txt": "49bbe9114e49214df2ccc324cb3ac8d1d1aa1c3a0947f94c286765e86647b32e",
+        "scripts/office/helpers/__init__.py": "76f39741394ce04105ee578a1cbf784e61987c4077da1fe45d85c03cf0bfba52",
+        "scripts/office/helpers/pptx_chart.py": "4e50694720d6efcf6d308b1b8e6fdb8f797981afddb49b33ea6d2c4a755246aa",
+        "scripts/office/helpers/pptx_slide.py": "e2b8176fa850674d653044642fe741b346221d14fd4f1d93250021e1d99d34b5",
+        "scripts/office/helpers/pptx_theme.py": "903ad967f6bd11bde628f74d39a9f8c1f5ade40c7cc85f96143781e29463bbcd",
+        "scripts/office/schemas/ecma/fouth-edition/opc-contentTypes.xsd": "49ec1c03440a9b5590e69acdf92b200fe133697de0b05f43a129fb94d1885026",
+        "scripts/office/schemas/ecma/fouth-edition/opc-coreProperties.xsd": "69688ea15f82a870053b9a60c79359063dbcfeec9cdabafabad51a53934bc35b",
+        "scripts/office/schemas/ecma/fouth-edition/opc-digSig.xsd": "ee7e7e1b9a1340536e25e87c8650a2b90a43b0e67d02d6746cd430048b3c1439",
+        "scripts/office/schemas/ecma/fouth-edition/opc-relationships.xsd": "607ffb6879cf5d5d765bfdfb2548f3f427ea964ddee6d08a15f0dc781749866d",
+        "scripts/office/schemas/ISO-IEC29500-4_2016/dml-chart.xsd": "4de4390a26e7e44e682ed98b39872cce2620f807f5b0de421567a43f74526388",
+        "scripts/office/schemas/ISO-IEC29500-4_2016/dml-chartDrawing.xsd": "71a6e04d3dbb21e4b705da8bb9a3c71e4295a389c15c09bd255f216de238097b",
+        "scripts/office/schemas/ISO-IEC29500-4_2016/dml-diagram.xsd": "809f77f658f71e10f5cfbf99e25c895a23a4e62c81210b59a2fe8c7fb24849d2",
+        "scripts/office/schemas/ISO-IEC29500-4_2016/dml-lockedCanvas.xsd": "06555ced1e626ebcd9bb4a495b78d9596555f945b09161dea6c4cd4d8874a0ba",
+        "scripts/office/schemas/ISO-IEC29500-4_2016/dml-main.xsd": "6978ba7e889070b0c3cb5b546b23e5a6c3516134afc53b87a21f482ca33f3858",
+        "scripts/office/schemas/ISO-IEC29500-4_2016/dml-picture.xsd": "17581a2683f0ecbfd4c64656f1dff7236a4563127b5d056da750a9fd61e26f67",
+        "scripts/office/schemas/ISO-IEC29500-4_2016/dml-spreadsheetDrawing.xsd": "aabcbb126609a518a78b007c1e6ab76e1016f136964f3afb3a5eda51584e983d",
+        "scripts/office/schemas/ISO-IEC29500-4_2016/dml-wordprocessingDrawing.xsd": "2dbfd4719505bf39b568005994a433997cbeac59cebc9d4867d564c94e9ba03a",
+        "scripts/office/schemas/ISO-IEC29500-4_2016/pml.xsd": "39c6396b7b1f096885c3ceba5dab30e3ee14291c45a1d6fa6038ec4db69d88d0",
+        "scripts/office/schemas/ISO-IEC29500-4_2016/shared-additionalCharacteristics.xsd": "57567431dcaf5dae08c5f7ae1eeb2c9a4d2d762a912cd09758f620469d226947",
+        "scripts/office/schemas/ISO-IEC29500-4_2016/shared-bibliography.xsd": "6ec3425c89d6bf6eec5dd0d82c0ed0fb606064b6d4692a696323ee86814de0e4",
+        "scripts/office/schemas/ISO-IEC29500-4_2016/shared-commonSimpleTypes.xsd": "d90722af8f1439ae6b82d57858ee0b0720e320eb309cf30371666338aa66d106",
+        "scripts/office/schemas/ISO-IEC29500-4_2016/shared-customXmlDataProperties.xsd": "1624b1ee04781508421fd5d8a7a8fd054196be5e1e122736c7ed350161bf4b89",
+        "scripts/office/schemas/ISO-IEC29500-4_2016/shared-customXmlSchemaProperties.xsd": "4048c35b8949bab9f8ac58c2fcd0b534c5626fbe1d2bc88522a3724a0514d091",
+        "scripts/office/schemas/ISO-IEC29500-4_2016/shared-documentPropertiesCustom.xsd": "7f112630ff0a2bf450fb80ccc7d891fb2bfd70866c4913590d3a91f43744d4ec",
+        "scripts/office/schemas/ISO-IEC29500-4_2016/shared-documentPropertiesExtended.xsd": "2dd1b7ce7cf5be453fd2db72b6d6072259ede8193db7518c72439fa26fd7ad72",
+        "scripts/office/schemas/ISO-IEC29500-4_2016/shared-documentPropertiesVariantTypes.xsd": "ec24c8039acb44422b65c2d99af82d4f21007d17bc33c87d36549904a29702d8",
+        "scripts/office/schemas/ISO-IEC29500-4_2016/shared-math.xsd": "f812dffca0bb66db6e2ec2e01dd19258636b2a5a3a0bb949a2e7295665e0ce61",
+        "scripts/office/schemas/ISO-IEC29500-4_2016/shared-relationshipReference.xsd": "2a6b823a7c6da33bedb8ea9be74199db8a907530ecf9d3b31f31f92c4539a4c2",
+        "scripts/office/schemas/ISO-IEC29500-4_2016/sml.xsd": "495debc8fa967b77ed37799747b049832f2c95b2ecdb9f19ddcd68f8c9f96ab9",
+        "scripts/office/schemas/ISO-IEC29500-4_2016/vml-main.xsd": "335e9ecd40bb594ec4b916ac8c7b9eead4e16fe1b79f9d4105fdb1c43b66bb1c",
+        "scripts/office/schemas/ISO-IEC29500-4_2016/vml-officeDrawing.xsd": "86c9ac8549d84af107daac8f6b3b0b9ed1113eae22be8fef4c5f2b606f23ae36",
+        "scripts/office/schemas/ISO-IEC29500-4_2016/vml-presentationDrawing.xsd": "db28df195a3a1da2c749162c4e5736c94fc4e3d5e20d767d5ff68a37fdd46fd5",
+        "scripts/office/schemas/ISO-IEC29500-4_2016/vml-spreadsheetDrawing.xsd": "2f7c6b2a8a9d7a7e0dfa32ff3f13856275d83d0bbe968c7fc9954d0f665e7588",
+        "scripts/office/schemas/ISO-IEC29500-4_2016/vml-wordprocessingDrawing.xsd": "f5e69bc0280a2aae659766f782d2af47738c6c97ffabb0b10a871489f60280bc",
+        "scripts/office/schemas/ISO-IEC29500-4_2016/wml.xsd": "a5db454991de6c9d52db8d2dda43d2f27f4cfa2e62c012d6bf202deef90659ce",
+        "scripts/office/schemas/ISO-IEC29500-4_2016/xml.xsd": "70a3c67959f9ad2333016328716101bf8b476e682f29830cc9ee8da63dca7cc2",
+        "scripts/office/schemas/mce/mc.xsd": "fc3d4398375c68a8aa0d608dad9003a3e5cc566f3d16a443f92fca3799ed2df3",
+        "scripts/office/schemas/microsoft/wml-2010.xsd": "60580c222b22548a4c306438a631ae2355db889ff59847cfcfd47943445a7132",
+        "scripts/office/schemas/microsoft/wml-2012.xsd": "85e17de88d4c1af45a571732eb862024cd7897e380efa5825bcfdbe57db21a64",
+        "scripts/office/schemas/microsoft/wml-2018.xsd": "b8bf0d8670a8ba8ea2dd441e7f22a81be7dfca520ca93306e99e4403c234a3b2",
+        "scripts/office/schemas/microsoft/wml-cex-2018.xsd": "6731624fcb1b0df9ab0533bc8fa2d8caa09d419b2280285bdda6c9e94d874f7d",
+        "scripts/office/schemas/microsoft/wml-cid-2016.xsd": "73dde8f5752d4047975fe2948d2ea99d26c1dab981a9739e77624a666090272a",
+        "scripts/office/schemas/microsoft/wml-sdtdatahash-2020.xsd": "441556f2bfff0b49a3a4bae82cac5188aaee5419ddfa288dc0a58ce271f2237d",
+        "scripts/office/schemas/microsoft/wml-symex-2015.xsd": "1973a7ede01d55d351c50422ff451a1ad1f8f52cc792178f14b62f75c123e01f",
+        "scripts/office/soffice.py": "4c7552b67f201639be3a4460a9dc6e3e1962f3b94a373232e0c7b89b6a97127d",
+        "scripts/office/validate.py": "a665e391b6d85dfd982d697b108b9707bde90fb87bf89e7a6eec259179001de0",
+        "scripts/office/validators/__init__.py": "09a53b0969b042794ce29e5ee2487db365d57f7e95d691b145f5c60cb98144df",
+        "scripts/office/validators/base.py": "906056aeb02255c4cc0d7f7ad4db28712e238e18995b68bdaf3d445c1b39a3e6",
+        "scripts/office/validators/docx.py": "760e1ba11f707e804adc865eeb82a14ee41810e199ef54765caacdafc20cd962",
+        "scripts/office/validators/pptx.py": "670a057b2348def8a579903599fdcab9dad1c00bb89a009e8ef9a5545a354e20",
+        "scripts/office/validators/redlining.py": "04092727b041df9613d0dbd7cddd3af695acac22872c790376adcd24165d5e9e",
+        "scripts/recalc.py": "e25c2d7b09401bba8d123c7932972d338d7d41de4a725f8380a160b933a90f53",
+        "SKILL.md": "cffd0a82f6765cd931e8ef30c382548e36de1da846edf2aedb3862a414d3dddd"
+      },
+      "ast10Tier": "yellow",
+      "pinnedAt": "2026-12-09T05:49:25.088771+00:00"
     }
-  },
-  "version": 2
+  }
 }

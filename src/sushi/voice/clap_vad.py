@@ -514,7 +514,13 @@ def select_input_stream_params_ex(
                     else:
                         check_fn(samplerate=sr, channels=ch, dtype="int16")
                     return sr, resolved_device, dev_name, default_sr, ch
-                except Exception:
+                except Exception as exc:
+                    logger.debug(
+                        "clap_vad.sample_rate_probe_failed sr=%s ch=%s err=%s",
+                        sr,
+                        ch,
+                        exc,
+                    )
                     continue
 
     return candidates[0] if candidates else target_rate, resolved_device, dev_name, default_sr, 1
