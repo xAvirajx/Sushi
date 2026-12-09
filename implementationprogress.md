@@ -1,7 +1,7 @@
 # Project Sushi (`sushi`) — Implementation Progress
 
-**Current Active Phase:** Phase 9 — Cross-App Orchestra, Multi-Bot Roster, Agent Inbox, Opt-In Add-Ons & AST10 `v1.0.0` Release (Gate 4A Complete — Slices 1–2)
-**Next Action (`NEXT`):** `Phase 9 (ADR-012) Gate 4B (Chat 3: Slices 3–4): Config-Gated ₹0 Opt-In Add-Ons, OWASP AST10 AgentShield, Derivability Ablation & v1.0.0 Release Gate`
+**Current Active Phase:** Phase 9 — Cross-App Orchestra, Multi-Bot Roster, Agent Inbox, Opt-In Add-Ons & AST10 `v1.0.0` Release (`[x]` Complete — Gates 0–6)
+**Next Action (`NEXT`):** `Post-Phase-9 Master Full-System Verification & Polish Sweep (before tagging v1.0.0)`
 
 ---
 
@@ -166,7 +166,7 @@
 
 ---
 
-## Phase 9 — Cross-App Orchestra, Multi-Bot Roster, Agent Inbox, Opt-In Add-Ons & AST10 `v1.0.0` Release (`[x]` Complete — Gates 0–4B)
+## Phase 9 — Cross-App Orchestra, Multi-Bot Roster, Agent Inbox, Opt-In Add-Ons & AST10 `v1.0.0` Release (`[x]` Complete — Gates 0–6)
 - [x] Gate 0–3 (`1ff7c57`) — Context Boot, Design Grill, locked [ADR 012](docs/adr/012-cross-app-orchestra-roster-addons-and-v1-release.md), `spec.md`, `design.md`, `GLOSSARY.md`, `.env.example`, vertical-slice `plan.md` & `tasks.md` (`speckit-analyze` + `gstack-plan-eng-review` passed).
 - [x] Gate 4A (Chat 2: Slices 1–2) — Core Orchestration & Channels complete (`583 passed in 460.13s`, `ruff check .` + `mypy src` `--strict` clean across `96` source files, `audit_harness_budget.py` + `agentshield_audit.py` clean):
   - Slice 1 (`ac0937f`): Froze Phase 9 `SushiConfig` bounds & `redaction.py` secrets (`config.py`, `redaction.py`), added `orchestra_runs` + `orchestra_steps` SQLite tables (zero PNG BLOBs, `memory.py`), implemented `src/sushi/orchestra/{__init__,models,research,visual_qa,scaffold,engine}.py` (`CompositeResearchBackend` CLI -> `google-genai`/router -> opt-in CDP, `WorkspaceScaffolder` `YELLOW` create / `RED` overwrite, `CrossModelVisualQa` strict non-generator VLM critic, resumable `OrchestraEngine` with single-flight lock, `SUSHI_AGY_MIN_FREE_MB` guard, 3-attempt breaker), and wired `/api/orchestra/runs*` + `sushi orchestra` CLI (`tests/test_phase9_orchestra.py`).
@@ -174,4 +174,14 @@
 - [x] Gate 4B (Chat 3: Slices 3–4) — Opt-In Add-Ons, AST10 `AgentShield`, Derivability Ablation & `v1.0.0` Gate complete (`596 passed`, `85.14%` total / `85.55%` Phase 9 coverage, `ruff check .` + `mypy src` clean across `101` source files, `1.388 ms` 1,000-query fast-path p99, `110.41 MiB` live RSS, zero `torch`/`mediapipe`/Electron/Baileys):
   - Slice 3 (`f243d57` + surgical fixes): Added `[gestures]` optional extra + `cv2` mypy override (`pyproject.toml`, `uv.lock`), `split_outbox` + `prune_old_records()` (`memory.py`), `src/sushi/addons/{__init__,split_rpc,whatsapp,webcam_gestures,gesture_worker}.py` (`SUSHI_MODE=split` Tailscale RPC + offline outbox + `BROWSER_ACTION` tier alignment, WhatsApp Route 1 backoff poll + Route 2 `X-Hub-Signature-256` + fail-closed `SafetyGate` buttons, `180s` auto-shutoff webcam gestures + `gesture_stop` barge-in), `deploy/split/` VM templates, and `scripts/eval_3way_race.py` (`--dry-run` default + opt-in Bedrock Ergo guard) (`tests/test_phase9_addons_and_eval.py`).
   - Slice 4: Hardened `SkillScanner` (explicit `U+E0000–U+E007F` / zero-width / bidi tag & remote instruction URL detection), `RuntimeSkillLoader` + `SkillDistiller` fail-closed `skills-lock.json` v2 SHA-256 pinning, implemented `scripts/audit_agentshield.py` (`AST01–AST10` `--strict --frozen-lockfile`, 0 Critical/High) synced with `scripts/agentshield_audit.py`, eliminated silent `except Exception` in `privacy_guard.py` & `clap_vad.py`, executed Derivability Test Ablation (`backup/pre-phase9-ablation`, `AGENTS.md` `22` lines, `lessons.md` `132` lines, `5,325 / 20,000` skill tok), updated `README.md` for `v1.0.0`, and passed `scripts/verify_phase9.py --live` (`tests/test_phase9_ast10_and_gate.py`).
-- [ ] **NEXT:** `Phase 9 Gate 5–6 (ACR & Release Closure) / Post-Phase-9 Gate 6 Voice & Side-Panel Follow-up Sweep`
+- [x] Gate 5 (ACR) — Hardened `orchestra/`, `roster/`, `inbox/`, `addons/`, `SkillScanner`, `RuntimeSkillLoader`, and `audit_agentshield.py` (`AST01–AST10`).
+- [x] Gate 6 (Final Verification & Handoff) — Final baseline verified (`605 passed in 542.72s`, `85.28%` total / `86.55%` Phase 9 coverage `>= 85%`, `ruff check .` + `mypy src` clean across `101` source files, `audit_agentshield.py --strict --frozen-lockfile` PASSED `0 Critical/High`, `audit_harness_budget.py` clean, `9.433 ms` 1,000-query fast-path p99 `< 50 ms`, `110.39 MiB` live RSS `<= 384 MiB`, `0.00 MB` idle add-on overhead, zero `torch`/`torchaudio`/`mediapipe`/`Electron`/`Baileys`), `lessons.md` & `docs/session_summary_phase9.md` written, Graphify map refreshed.
+- [ ] **NEXT:** `Post-Phase-9 Master Full-System Verification & Polish Sweep (before tagging v1.0.0)`
+
+---
+
+## Post-Phase-9 Master Full-System Verification & Polish Sweep (`[ ]` Pending — Before `v1.0.0` Tag)
+- [ ] **Empty Wispr Dictation Fallback:** Diagnose and fix `voice_wake.dispatch_failed err=[VOICE_BACKEND_ERROR] Captured dictation text was empty.` on Realtek mic (HP EliteBook 840 G2 Session 1).
+- [ ] **Chrome MV3 Side-Panel `SUSHI_EXTENSION_ORIGINS` CORS Preflight:** Fix `OPTIONS /api/presence/status` `403 Forbidden` (`No 'Access-Control-Allow-Origin' header`) / `"Failed to fetch"` for sideloaded `chrome-extension://gnpgmfhdlkepjppdkkjiieabkoibnhdb` in `server/{auth,app}.py`.
+- [ ] **`hey_sushi.onnx` Model Provisioning:** Provision `data/models/hey_sushi.onnx` (or run `scripts/download_voice_models.py`) to clear `wakeword.model_missing_degraded` on startup.
+- [ ] **Live Hardware & Realtime Voice Sign-off:** Verify exact Tray/Pill RSS (`<= 25 MB`), Integrated Sushi RSS (`<= 384 MB`), Gemini `3.8-live` realtime voice/barge-in/Red-tier modal, and `v1.0.0` tag.
