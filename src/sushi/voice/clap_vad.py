@@ -93,6 +93,7 @@ class BlockTelemetry:
     snr_ratio: float
     candidate: bool
     wake_event: WakeEvent | None
+    rejection_reason: str | None = None
 
 
 class OrtSessionProtocol(Protocol):
@@ -155,20 +156,35 @@ class DoubleClapDetector:
         self._imp_start_sample = 0
         self._imp_last_sample = 0
         self._imp_peak = 0.0
+        self._imp_noise_floor = 1e-4
+        self._imp_chunks: list[np.ndarray] = []
         self._imp_too_long = False
 
         self._pending_clap: tuple[float, float] | None = None
         self._last_trigger_s: float | None = None
         self._chatter_suppress_until_s: float | None = None
         self._last_candidate_accepted = False
+        self._last_rejection_reason: str | None = None
 
     def _finalize_impulse(self) -> WakeEvent | None:
         self._last_candidate_accepted = False
+        self._last_rejection_reason = None
         if not self._in_impulse:
             return None
         self._in_impulse = False
+        chunks = self._imp_chunks
+        self._imp_chunks = []
         duration_ms = (self._imp_last_sample - self._imp_start_sample) / self._sample_rate * 1000.0
+        if not self._imp_too_long and chunks:
+            # Measure peak core width (>= 50% peak) so room-reverb / Windows AGC decay tails
+            # do not falsely veto claps while sustained speech still exceeds max_duration_ms.
+            imp_abs = np.concatenate(chunks) if len(chunks) > 1 else chunks[0]
+            core_thresh = max(0.02, 0.50 * self._imp_peak, 3.0 * self._imp_noise_floor)
+            core_idx = np.flatnonzero(imp_abs >= core_thresh)
+            if core_idx.size > 0:
+                duration_ms = (int(core_idx[-1]) - int(core_idx[0])) / self._sample_rate * 1000.0
         if self._imp_too_long or duration_ms > self._max_duration_ms:
+            self._last_rejection_reason = "too_long"
             return None
 
         clap_s = self._imp_start_sample / self._sample_rate
@@ -213,6 +229,7 @@ class DoubleClapDetector:
     def process_block_with_telemetry(self, block: np.ndarray) -> BlockTelemetry:
         """Process one PCM block and return DSP telemetry plus any emitted `WakeEvent`."""
         self._last_candidate_accepted = False
+        self._last_rejection_reason = None
         samples = _to_float32(block)
         if samples.size == 0:
             return BlockTelemetry(
@@ -232,6 +249,7 @@ class DoubleClapDetector:
         block_rms = float(np.sqrt(np.mean(samples * samples)))
         noise_floor = max(float(np.median(self._noise_rms)) if self._noise_rms else 1e-4, 1e-4)
         snr_ratio = block_peak / noise_floor
+        tail_cap_ms = max(450.0, self._max_duration_ms * 3.0)
 
         if not self._in_impulse:
             entry_thresh = max(0.02, 0.25 * block_peak)
@@ -243,9 +261,14 @@ class DoubleClapDetector:
                 self._imp_start_sample = block_start + first_idx
                 self._imp_last_sample = block_start + last_idx
                 self._imp_peak = block_peak
-                self._imp_too_long = (
-                    (self._imp_last_sample - self._imp_start_sample) / self._sample_rate * 1000.0
-                ) > self._max_duration_ms
+                self._imp_noise_floor = noise_floor
+                span_ms = (
+                    (self._imp_last_sample - self._imp_start_sample)
+                    / self._sample_rate
+                    * 1000.0
+                )
+                self._imp_too_long = span_ms > tail_cap_ms
+                self._imp_chunks = [] if self._imp_too_long else [abs_samples.copy()]
             else:
                 self._noise_rms.append(block_rms)
             return BlockTelemetry(
@@ -257,15 +280,18 @@ class DoubleClapDetector:
                 wake_event=None,
             )
 
-        tail_thresh = max(0.02, 0.25 * self._imp_peak, 3.0 * noise_floor)
+        tail_thresh = max(0.02, 0.35 * self._imp_peak, 3.0 * noise_floor)
         active_indices = np.flatnonzero(abs_samples >= tail_thresh)
         if active_indices.size > 0 and block_peak >= tail_thresh:
             self._imp_last_sample = block_start + int(active_indices[-1])
             self._imp_peak = max(self._imp_peak, block_peak)
-            if (
-                (self._imp_last_sample - self._imp_start_sample) / self._sample_rate * 1000.0
-            ) > self._max_duration_ms:
+            self._imp_noise_floor = max(self._imp_noise_floor, noise_floor)
+            span_ms = (self._imp_last_sample - self._imp_start_sample) / self._sample_rate * 1000.0
+            if span_ms > tail_cap_ms:
                 self._imp_too_long = True
+                self._imp_chunks.clear()
+            elif not self._imp_too_long:
+                self._imp_chunks.append(abs_samples.copy())
             return BlockTelemetry(
                 rms=block_rms,
                 peak=block_peak,
@@ -284,6 +310,7 @@ class DoubleClapDetector:
             snr_ratio=snr_ratio,
             candidate=self._last_candidate_accepted,
             wake_event=wake_ev,
+            rejection_reason=self._last_rejection_reason,
         )
 
     def process_block(self, block: np.ndarray) -> WakeEvent | None:
@@ -392,9 +419,16 @@ class SileroVadGate:
         self._context = f32[:, -CONTEXT_SAMPLES:]
         return float(prob_arr[0])
 
-    def capture_speech(self, chunks: Iterable[np.ndarray]) -> bytes | None:
+    def capture_speech(
+        self, chunks: Iterable[np.ndarray], *, max_wait_s: float | None = None
+    ) -> bytes | None:
         """Segment speech from `chunks` until `700 ms` silence, `20s` cap, or onset timeout."""
         self.reset()
+        wait_cap = (
+            self._max_wait_blocks
+            if max_wait_s is None
+            else max(1, round(max_wait_s * self._sample_rate / BLOCK_SAMPLES))
+        )
         speech_started = False
         waited_blocks = 0
         silence_blocks = 0
@@ -414,7 +448,7 @@ class SileroVadGate:
                     silence_blocks = 0
                 else:
                     waited_blocks += 1
-                    if waited_blocks >= self._max_wait_blocks:
+                    if waited_blocks >= wait_cap:
                         return None
                 continue
 
@@ -652,6 +686,7 @@ def run_mic_diagnostic(
 
     candidates = 0
     wakes = 0
+    rejected_too_long = 0
     max_peak_seen = 0.0
     max_snr_seen = 0.0
     blocks_per_report = max(1, round(0.5 * SAMPLE_RATE / BLOCK_SAMPLES))
@@ -671,6 +706,8 @@ def run_mic_diagnostic(
             window_peaks.append(tel.peak)
             window_rms.append(tel.rms)
             noise_floors.append(tel.noise_floor)
+            if tel.rejection_reason == "too_long":
+                rejected_too_long += 1
 
             if tel.candidate:
                 candidates += 1
@@ -702,20 +739,32 @@ def run_mic_diagnostic(
     ambient_floor = max(float(np.median(noise_floors)) if noise_floors else 1e-4, 1e-4)
     if candidate_peaks:
         rec_peak_min = max(0.04, min(0.5, round(0.55 * min(candidate_peaks), 3)))
+        rec_rms_ratio = max(
+            3.5,
+            min(12.0, round((rec_peak_min / ambient_floor) * 0.7, 1)),
+        )
+    elif rejected_too_long > 0 and max_peak_seen >= detector._peak_min:
+        rec_peak_min = max(0.04, min(detector._peak_min, round(0.55 * max_peak_seen, 3)))
+        rec_rms_ratio = max(3.5, min(detector._rms_ratio, 8.0))
     else:
         rec_peak_min = max(
             0.05,
             min(0.5, round(max(ambient_floor * 6.0, max_peak_seen * 0.6, 0.06), 3)),
         )
-    rec_rms_ratio = max(
-        3.5,
-        min(12.0, round((rec_peak_min / ambient_floor) * 0.7, 1)),
-    )
+        rec_rms_ratio = max(
+            3.5,
+            min(12.0, round((rec_peak_min / ambient_floor) * 0.7, 1)),
+        )
     print(
         f"[sushi mic-test] Done: ambient_noise_floor={ambient_floor:.4f}, "
         f"max_peak={max_peak_seen:.4f}, max_snr={max_snr_seen:.1f}x, "
         f"clap_candidates={candidates}, double_clap_wakes={wakes}"
     )
+    if rejected_too_long > 0 and candidates == 0:
+        print(
+            f"[sushi mic-test] Hint: {rejected_too_long} impulse(s) cleared peak/SNR "
+            f"but exceeded max_duration_ms={detector._max_duration_ms:.0f}ms."
+        )
     print("[sushi mic-test] Recommended .env values:")
     print(f"  SUSHI_CLAP_PEAK_MIN={rec_peak_min:.3f}")
     print(f"  SUSHI_CLAP_RMS_RATIO={rec_rms_ratio:.1f}")
@@ -758,6 +807,7 @@ class VoiceWakeWorker:
         self._loop: asyncio.AbstractEventLoop | None = None
         self._dispatch_tasks: set[asyncio.Task[None]] = set()
         self._dispatch_active = threading.Event()
+        self._empty_noop_cooldown_until = 0.0
         self._stream_lock = threading.Lock()
         self._active_stream: Any = None
 
@@ -774,7 +824,7 @@ class VoiceWakeWorker:
         loop = self._loop
         if loop is None or loop.is_closed():
             return
-        if self._dispatch_active.is_set():
+        if self._dispatch_active.is_set() or time.monotonic() < self._empty_noop_cooldown_until:
             logger.debug("voice_wake.dispatch_skipped_active")
             return
         self._dispatch_active.set()
@@ -784,6 +834,7 @@ class VoiceWakeWorker:
 
             bus = self._audio_bus
             collected: list[np.ndarray] = []
+            block_rms_values: list[float] = []
             speech_blocks = 0
             rec_task: asyncio.Task[None] | None = None
 
@@ -794,9 +845,11 @@ class VoiceWakeWorker:
                     async for pcm_bytes in bus.subscribe_mic("wispr_fallback"):
                         arr = np.frombuffer(pcm_bytes, dtype=np.int16)
                         if arr.size:
-                            collected.append(arr)
                             f32 = _to_float32(arr)
-                            if float(np.sqrt(np.mean(f32 * f32))) >= 0.015:
+                            rms = float(np.sqrt(np.mean(f32 * f32)))
+                            collected.append(arr)
+                            block_rms_values.append(rms)
+                            if rms >= 0.003:
                                 speech_blocks += 1
                         if len(collected) >= 625:
                             break
@@ -812,9 +865,25 @@ class VoiceWakeWorker:
                     rec_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError, Exception):
                     await rec_task
-                if speech_blocks < 4 or not collected:
+                if not collected:
                     return None
-                return pcm_to_wav_bytes(np.concatenate(collected), sample_rate=SAMPLE_RATE)
+                vad_gate: SileroVadGate | None = None
+                with contextlib.suppress(AudioDeviceUnavailableError):
+                    vad_gate = self._vad_factory()
+                if vad_gate is not None:
+                    return vad_gate.capture_speech(
+                        collected, max_wait_s=VAD_MAX_SPEECH_S
+                    )
+                if speech_blocks < 4:
+                    return None
+                active_indices = [i for i, r in enumerate(block_rms_values) if r >= 0.002]
+                if not active_indices:
+                    return None
+                start_idx = max(0, active_indices[0] - 2)
+                end_idx = min(len(collected), active_indices[-1] + 3)
+                return pcm_to_wav_bytes(
+                    np.concatenate(collected[start_idx:end_idx]), sample_rate=SAMPLE_RATE
+                )
 
             try:
                 if rec_task is not None:
@@ -823,12 +892,20 @@ class VoiceWakeWorker:
                     )
                 else:
                     res = await self._bridge.capture_and_route(wav_bytes=wav_bytes)
-                logger.info(
-                    "voice_wake.dispatched backend=%s text=%r",
-                    res.backend,
-                    res.text[:80],
-                )
+                if res.silent_noop or not res.text.strip():
+                    self._empty_noop_cooldown_until = time.monotonic() + 0.8
+                    logger.info(
+                        "voice_wake.dictation_empty_or_cancelled backend=%s",
+                        res.backend,
+                    )
+                else:
+                    logger.info(
+                        "voice_wake.dispatched backend=%s text=%r",
+                        res.backend,
+                        res.text[:80],
+                    )
             except EmptyDictationError as exc:
+                self._empty_noop_cooldown_until = time.monotonic() + 0.8
                 logger.info("voice_wake.dictation_empty_or_cancelled err=%s", exc)
             except Exception as exc:
                 logger.warning("voice_wake.dispatch_failed err=%s", exc)

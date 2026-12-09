@@ -81,6 +81,30 @@ DESKTOP_TOOL_DECLARATIONS: tuple[str, ...] = (
     "a tool call executed and returned ok=true in this turn; report exact failures if any fail.",
 )
 
+ALLOWED_DESKTOP_TOOLS: frozenset[str] = frozenset(
+    {
+        "wait",
+        "launch_app",
+        "focus_window",
+        "list_windows",
+        "get_volume",
+        "set_volume",
+        "mute",
+        "unmute",
+        "read_clipboard",
+        "write_clipboard",
+        "list_workspace",
+        "create_workspace_item",
+        "delete_file",
+        "run_shell",
+        "get_desktop_state",
+        "click",
+        "type",
+        "scroll",
+        "hotkey",
+    }
+)
+
 
 @dataclass(frozen=True, slots=True)
 class ToolCallOutcome:

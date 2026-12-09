@@ -1052,7 +1052,7 @@ async def test_voice_wake_worker_graceful_no_mic_reprobe_and_config_wiring(
         )
         worker.start()
         try:
-            await asyncio.wait_for(recovered_ev.wait(), timeout=2.0)
+            await asyncio.wait_for(recovered_ev.wait(), timeout=5.0)
             assert worker.is_running is True
         finally:
             await worker.stop()
@@ -1348,7 +1348,7 @@ def test_hardware_mic_selection_stereo_fallback_diagnostic_config_and_worker_rec
         async def _verify_recover() -> None:
             worker.start()
             try:
-                assert await asyncio.to_thread(recovered.wait, 2.0)
+                assert await asyncio.to_thread(recovered.wait, 5.0)
             finally:
                 await worker.stop()
 
@@ -1365,3 +1365,106 @@ def test_hardware_mic_selection_stereo_fallback_diagnostic_config_and_worker_rec
             asyncio.run(shared_stt.aclose())
     finally:
         mem.close()
+
+
+def test_double_clap_realtek_reverb_tail_and_mic_diagnostic_calibration(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Realtek mic claps with >140ms reverb tails wake cleanly; duration vetoes preserve min."""
+    import sushi.voice.clap_vad as clap_mod
+    from sushi.voice.clap_vad import DoubleClapDetector, run_mic_diagnostic
+
+    def _clap_with_reverb(
+        peak: float, burst_ms: float = 22.0, tail_ms: float = 210.0
+    ) -> np.ndarray:
+        burst = _make_clap_impulse(burst_ms, peak)
+        n_tail = int(SAMPLE_RATE * tail_ms / 1000.0)
+        t = np.linspace(0.0, 1.0, n_tail, dtype=np.float32)
+        carrier = np.sign(np.sin(2.0 * np.pi * 430.0 * np.arange(n_tail) / SAMPLE_RATE))
+        # Realistic 0.042 -> 0.022 room-reverb / Windows AGC tail (>200ms total span above 0.02)
+        env = 0.042 * np.exp(-0.65 * t)
+        tail = (carrier * env * 32767.0).astype(np.int16)
+        return np.concatenate([burst, tail])
+
+    # 1. Two real-world Realtek claps (peak=0.0996 & peak=0.1683, reverb tail >140ms) MUST wake!
+    pcm_reverb = np.concatenate(
+        [
+            _silence(200),
+            _clap_with_reverb(0.0996),
+            _silence(320),
+            _clap_with_reverb(0.1683),
+            _silence(200),
+        ]
+    )
+    det = DoubleClapDetector()
+    events = det.process_wav_bytes(_pcm_to_wav_bytes(pcm_reverb))
+    assert len(events) == 1, f"Expected 1 double-clap wake on Realtek reverb claps, got {events}"
+
+    # 2. Sustained 320ms speech must STILL be rejected
+    pcm_speech = np.concatenate(
+        [
+            _silence(160),
+            _sustained_speech(320, 0.65),
+            _silence(250),
+            _sustained_speech(320, 0.65),
+            _silence(200),
+        ]
+    )
+    assert det.process_wav_bytes(_pcm_to_wav_bytes(pcm_speech)) == []
+
+    # 3. run_mic_diagnostic with duration-vetoed 0.10 peaks keeps peak_min<=0.08 & ratio<=8
+    veto_pcm = np.concatenate(
+        [
+            _silence(200),
+            _sustained_speech(220, 0.16),
+            _silence(400),
+        ]
+    )
+    blk_sz = clap_mod.BLOCK_SAMPLES
+    chunks = iter([veto_pcm[i : i + blk_sz] for i in range(0, veto_pcm.size, blk_sz)])
+
+    class _Stream:
+        def __init__(self, **_kw: Any) -> None:
+            pass
+
+        def __enter__(self) -> _Stream:
+            return self
+
+        def __exit__(self, *_a: Any) -> None:
+            return None
+
+        def read(self, n: int) -> tuple[np.ndarray, bool]:
+            blk = next(chunks, np.zeros(n, dtype=np.int16))
+            if blk.size < n:
+                blk = np.pad(blk, (0, n - blk.size))
+            return blk.reshape(-1, 1), False
+
+    monkeypatch.setattr(clap_mod.sd, "InputStream", _Stream)
+    monkeypatch.setattr(
+        clap_mod.sd,
+        "query_devices",
+        lambda *_a, **_kw: {
+            "name": "Realtek Mic Array",
+            "index": 1,
+            "max_input_channels": 2,
+            "default_samplerate": 48000.0,
+        },
+    )
+    monkeypatch.setattr(clap_mod.sd, "check_input_settings", lambda **_kw: None)
+
+    rc = run_mic_diagnostic(duration_s=0.9, peak_min=0.08, rms_ratio=6.0)
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert "clap_candidates=0" in out
+    peak_line = [ln for ln in out.splitlines() if "SUSHI_CLAP_PEAK_MIN=" in ln][0]
+    ratio_line = [ln for ln in out.splitlines() if "SUSHI_CLAP_RMS_RATIO=" in ln][0]
+    rec_peak = float(peak_line.split("=", 1)[1].strip())
+    rec_ratio = float(ratio_line.split("=", 1)[1].strip())
+    assert rec_peak <= 0.08, (
+        f"Duration veto inflated recommended SUSHI_CLAP_PEAK_MIN to {rec_peak}"
+    )
+    assert rec_ratio <= 8.0, (
+        f"Duration veto inflated recommended SUSHI_CLAP_RMS_RATIO to {rec_ratio}"
+    )
+

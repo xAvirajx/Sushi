@@ -80,6 +80,7 @@ class DictationResult:
     agent_reply: str | None = None
     fallback_used: bool = False
     latency_ms: float = 0.0
+    silent_noop: bool = False
 
 
 class CapturePillProtocol(Protocol):
@@ -445,18 +446,48 @@ class WisprBridge:
             latency_ms=latency_ms,
         )
 
+    def _reset_pill_idle(self) -> None:
+        if self._presence_pill is None:
+            return
+        hide_fn = getattr(self._presence_pill, "hide_input", None)
+        if callable(hide_fn):
+            with contextlib.suppress(Exception):
+                hide_fn()
+        show_fn = getattr(self._presence_pill, "show_state", None)
+        if callable(show_fn):
+            from sushi.presence.tray import PresenceState
+
+            with contextlib.suppress(Exception):
+                show_fn(PresenceState.IDLE, "Ready")
+
+    def _ensure_offline_stt(self) -> OfflineSttEngineProtocol:
+        if self._offline_stt is None:
+            from sushi.voice.stt_engine import OfflineSttEngine
+
+            self._offline_stt = OfflineSttEngine(config=self._config)
+        return self._offline_stt
+
+    async def _run_local_stt(self, wav_bytes: bytes, *, t0: float) -> DictationResult:
+        from sushi.voice.stt_engine import SpeechWorkerError
+
+        engine = self._ensure_offline_stt()
+        try:
+            local_text = await engine.transcribe(wav_bytes, language="en")
+        except SpeechWorkerError as exc:
+            raise VoiceBackendError(str(exc)) from exc
+        return await self.handle_dictated_text(
+            local_text,
+            backend="local_whisper",
+            fallback_used=True,
+            started_at=t0,
+        )
+
     async def _transcribe_with_groq_or_local(
         self, wav_bytes: bytes, *, primary_backend: str, t0: float
     ) -> DictationResult:
-        if not self._config.groq_api_key and self._offline_stt is not None:
+        if not self._config.groq_api_key:
             logger.info("wispr_bridge.offline_stt_fallback reason=groq_key_unset")
-            local_text = await self._offline_stt.transcribe(wav_bytes, language="en")
-            return await self.handle_dictated_text(
-                local_text,
-                backend="local_whisper",
-                fallback_used=True,
-                started_at=t0,
-            )
+            return await self._run_local_stt(wav_bytes, t0=t0)
         try:
             text = await transcribe_groq_wav(
                 wav_bytes,
@@ -470,19 +501,20 @@ class WisprBridge:
                 fallback_used=(primary_backend != "groq"),
                 started_at=t0,
             )
+        except EmptyDictationError:
+            raise
         except VoiceBackendError as groq_exc:
-            if self._offline_stt is None:
-                raise
             logger.warning(
                 "wispr_bridge.groq_fallback_local_whisper err=%s", groq_exc.message
             )
-            local_text = await self._offline_stt.transcribe(wav_bytes, language="en")
-            return await self.handle_dictated_text(
-                local_text,
-                backend="local_whisper",
-                fallback_used=True,
-                started_at=t0,
-            )
+            try:
+                return await self._run_local_stt(wav_bytes, t0=t0)
+            except EmptyDictationError:
+                raise
+            except VoiceBackendError as local_exc:
+                raise VoiceBackendError(
+                    f"{groq_exc.message}; offline fallback failed: {local_exc.message}"
+                ) from local_exc
 
     async def capture_and_route(
         self,
@@ -507,23 +539,64 @@ class WisprBridge:
                     fallback_wav = (
                         await supplied if inspect.isawaitable(supplied) else supplied
                     )
-                if fallback_wav and (self._config.groq_api_key or self._offline_stt is not None):
-                    logger.warning(
+                if fallback_wav:
+                    logger.info(
                         "wispr_bridge.empty_wispr_fallback_stt wav_bytes=%d",
                         len(fallback_wav),
                     )
-                    return await self._transcribe_with_groq_or_local(
-                        fallback_wav, primary_backend="wispr", t0=t0
+                    try:
+                        return await self._transcribe_with_groq_or_local(
+                            fallback_wav, primary_backend="wispr", t0=t0
+                        )
+                    except EmptyDictationError:
+                        pass
+                self._reset_pill_idle()
+                logger.info("wispr_bridge.silent_noop reason=empty_dictation")
+                return DictationResult(
+                    text="",
+                    backend="noop",
+                    fast_path=None,
+                    agent_reply=None,
+                    fallback_used=bool(fallback_wav),
+                    latency_ms=(time.perf_counter() - t0) * 1000.0,
+                    silent_noop=True,
+                )
+
+            fallback_wav = wav_bytes
+            if fallback_wav is None and wav_supplier is not None:
+                supplied = wav_supplier()
+                fallback_wav = (
+                    await supplied if inspect.isawaitable(supplied) else supplied
+                )
+                if not fallback_wav:
+                    self._reset_pill_idle()
+                    logger.info("wispr_bridge.silent_noop reason=no_speech_in_bus")
+                    return DictationResult(
+                        text="",
+                        backend="noop",
+                        fallback_used=False,
+                        latency_ms=(time.perf_counter() - t0) * 1000.0,
+                        silent_noop=True,
                     )
-                raise EmptyDictationError("Captured dictation text was empty.")
-            if wav_bytes is None:
+            if fallback_wav is None:
                 raise VoiceBackendError(
                     "Wispr Flow process not running and no VAD WAV audio provided "
                     "for Groq/local_whisper fallback."
                 )
-            return await self._transcribe_with_groq_or_local(
-                wav_bytes, primary_backend="wispr", t0=t0
-            )
+            try:
+                return await self._transcribe_with_groq_or_local(
+                    fallback_wav, primary_backend="wispr", t0=t0
+                )
+            except EmptyDictationError:
+                self._reset_pill_idle()
+                logger.info("wispr_bridge.silent_noop reason=stt_empty")
+                return DictationResult(
+                    text="",
+                    backend="noop",
+                    fallback_used=True,
+                    latency_ms=(time.perf_counter() - t0) * 1000.0,
+                    silent_noop=True,
+                )
 
         if mode == "groq":
             if wav_bytes is None:

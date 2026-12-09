@@ -19,11 +19,16 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 import numpy as np
 
-from sushi.body.desktop_tools import DesktopToolDispatcher, ToolCallOutcome
+from sushi.body.desktop_tools import (
+    ALLOWED_DESKTOP_TOOLS,
+    DesktopToolDispatcher,
+    ToolCallOutcome,
+)
 from sushi.body.safety import ExecutionRequest, SafetyError, SafetyGate, SafetyTier
 from sushi.body.vision_grounding import _SENSITIVE_WINDOW_RE
 from sushi.core.config import SushiConfig, validate_model_allowed
 from sushi.core.privacy_guard import PrivacyBlockedError, PrivacyRouterGuard
+from sushi.core.redaction import redact_secrets
 from sushi.presence.pill import PresencePillProtocol
 from sushi.presence.red_modal import NativeRedModal
 from sushi.presence.tray import PresenceState, TrayControllerProtocol
@@ -897,12 +902,15 @@ class LiveVoiceSession:
                 or self._privacy_guard.scan_text(window_title).sensitive
             ):
                 self._screen_share_enabled = False
+                safe_title = redact_secrets(
+                    self._privacy_guard.scan_text(window_title).redacted_text
+                )
                 await self._emit(
                     {
                         "type": "error",
                         "code": "VISION_PRIVACY_BLOCKED",
-                        "message": f"Screen share paused on sensitive window '{window_title}'.",
-                        "details": {"window_title": window_title},
+                        "message": f"Screen share paused on sensitive window '{safe_title}'.",
+                        "details": {"window_title": safe_title},
                     }
                 )
                 return False
@@ -1047,10 +1055,28 @@ class LiveVoiceSession:
             raise
 
     @staticmethod
-    def _tool_tier_level(name: str) -> int | None:
+    def _redact_tool_value(
+        value: Any, guard: PrivacyRouterGuard, *, _depth: int = 0
+    ) -> Any:
+        if _depth >= 4:
+            return "[...]"
+        if isinstance(value, str):
+            return redact_secrets(guard.scan_text(value).redacted_text)
+        if isinstance(value, Mapping):
+            return {
+                str(k): LiveVoiceSession._redact_tool_value(v, guard, _depth=_depth + 1)
+                for k, v in value.items()
+            }
+        if isinstance(value, list | tuple):
+            return [
+                LiveVoiceSession._redact_tool_value(item, guard, _depth=_depth + 1)
+                for item in value
+            ]
+        return value
+
+    @staticmethod
+    def _tool_tier_level(name: str) -> int:
         low = name.strip().lower()
-        if low == "wait":
-            return None
         if low in {"get_desktop_state", "click", "type", "scroll", "hotkey"}:
             return 2
         return 0
@@ -1058,26 +1084,71 @@ class LiveVoiceSession:
     async def _execute_tool_call(self, fc: Any) -> None:
         call_id = str(getattr(fc, "id", "") or "")
         name = str(getattr(fc, "name", "") or "").strip()
+        low_name = name.lower()
         raw_args = getattr(fc, "args", None)
-        args = dict(raw_args) if isinstance(raw_args, Mapping) else {}
-        tier_level = self._tool_tier_level(name)
-        tier = (
-            SafetyTier.GREEN
-            if tier_level is None
-            else self._safety_gate.classify(
-                ExecutionRequest(
-                    tool_name=name,
-                    tier_level=tier_level,
-                    args=args,
-                    session_id=self._session_cfg.session_id,
-                    source="live_voice",
+        outcome: ToolCallOutcome
+        if low_name not in ALLOWED_DESKTOP_TOOLS:
+            outcome = ToolCallOutcome(
+                tool=name,
+                args={},
+                ok=False,
+                error_code="UNKNOWN_TOOL",
+                error=f"Unsupported desktop tool '{name}'.",
+                safety_tier=SafetyTier.RED,
+            )
+            transport = self._transport
+            if transport is not None and self._running:
+                await transport.send_tool_response(
+                    function_responses=[
+                        {
+                            "id": call_id or name,
+                            "name": name,
+                            "response": outcome.to_dict(),
+                        }
+                    ]
                 )
+            return
+
+        if raw_args is not None and not isinstance(raw_args, Mapping):
+            outcome = ToolCallOutcome(
+                tool=name,
+                args={},
+                ok=False,
+                error_code="INVALID_TOOL_ARGS",
+                error=f"Desktop tool '{name}' arguments must be a JSON object.",
+                safety_tier=SafetyTier.RED,
+            )
+            transport = self._transport
+            if transport is not None and self._running:
+                await transport.send_tool_response(
+                    function_responses=[
+                        {
+                            "id": call_id or name,
+                            "name": name,
+                            "response": outcome.to_dict(),
+                        }
+                    ]
+                )
+            return
+
+        args = dict(raw_args) if isinstance(raw_args, Mapping) else {}
+        safe_modal_args = self._redact_tool_value(args, self._privacy_guard)
+        tier_level = self._tool_tier_level(name)
+        tier = self._safety_gate.classify(
+            ExecutionRequest(
+                tool_name=name,
+                tier_level=tier_level,
+                args=args,
+                session_id=self._session_cfg.session_id,
+                source="live_voice",
             )
         )
 
-        outcome: ToolCallOutcome
         try:
-            if tier == SafetyTier.RED and self._red_modal is not None:
+            gate_owns_modal = (
+                getattr(self._safety_gate, "_red_modal", None) is self._red_modal
+            )
+            if tier == SafetyTier.RED and self._red_modal is not None and not gate_owns_modal:
                 exec_task = asyncio.create_task(
                     self._dispatcher.execute(
                         name, args, session_id=self._session_cfg.session_id
@@ -1093,7 +1164,7 @@ class LiveVoiceSession:
                         self._red_modal.prompt_approval(
                             modal_req_id,
                             action=name,
-                            summary=f"Gemini Live tool '{name}' ({args})",
+                            summary=f"Gemini Live tool '{name}' ({safe_modal_args})",
                             timeout_s=self._session_cfg.approval_ttl_s,
                         ),
                         name=f"live-modal-{modal_req_id}",

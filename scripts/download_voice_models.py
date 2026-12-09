@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -79,7 +80,7 @@ def _file_sha256(path: Path) -> str:
 
 
 def check_voice_models(models_dir: Path) -> dict[str, str]:
-    """Return status map (`ok` | `missing` | `too_small` | `sha256_mismatch`) for base models."""
+    """Return status map (`ok` | `missing` | `too_small` | `sha256_mismatch`) for voice models."""
     statuses: dict[str, str] = {}
     for spec in DEFAULT_VOICE_MODELS:
         target = models_dir / spec.filename
@@ -91,6 +92,8 @@ def check_voice_models(models_dir: Path) -> dict[str, str]:
             statuses[spec.filename] = "sha256_mismatch"
         else:
             statuses[spec.filename] = "ok"
+    hey_sushi = models_dir / "hey_sushi.onnx"
+    statuses["hey_sushi.onnx"] = "ok" if hey_sushi.is_file() else "optional_untrained"
     return statuses
 
 
@@ -146,7 +149,15 @@ def main() -> int:
     if args.check:
         statuses = check_voice_models(models_dir)
         print(json.dumps(statuses, indent=2))
-        return 0 if all(v == "ok" for v in statuses.values()) else 1
+        if statuses.get("hey_sushi.onnx") == "optional_untrained":
+            print(
+                "[download_voice_models] Note: optional 'hey_sushi.onnx' is not trained yet "
+                "(double-clap + Silero VAD remain active; see "
+                "docs/hey_sushi_wakeword_training.md).",
+                file=sys.stderr,
+            )
+        base_ok = all(statuses.get(spec.filename) == "ok" for spec in DEFAULT_VOICE_MODELS)
+        return 0 if base_ok else 1
 
     download_voice_models(models_dir, force=bool(args.force))
     return 0

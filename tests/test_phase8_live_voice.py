@@ -1021,3 +1021,114 @@ def test_server_live_voice_ws_control_and_presence_actions(tmp_path: Path) -> No
                 assert ws.receive_json()["type"] == "error"
     finally:
         mem.close()
+
+
+async def test_live_voice_tool_allowlist_wait_classification_and_privacy_redaction(
+    tmp_path: Path,
+) -> None:
+    """LiveVoiceSession rejects unknown tools, classifies wait, and redacts secrets."""
+    import io
+    from types import SimpleNamespace
+
+    from PIL import Image
+
+    from sushi.body.cua_mcp import CuaMcpBridge
+    from sushi.body.desktop_tools import DesktopToolDispatcher
+    from sushi.body.fast_path import OSHandlers
+    from sushi.body.safety import ExecutionRequest, SafetyGate, SafetyTier
+    from sushi.presence.red_modal import NativeRedModal
+    from sushi.voice.audio_bus import AudioBus, _HeadlessOutputBackend
+    from sushi.voice.live_session import LiveSessionConfig, LiveVoiceSession
+    from sushi.voice.reaper import IdleModelReaper
+
+    mem = _make_memory(tmp_path)
+    gate = SafetyGate(mem)
+    cua = CuaMcpBridge(config=SushiConfig(gemini_api_key="test-key"), safety_gate=gate)
+    try:
+        # 1. 'wait' passes SafetyGate classification cleanly as Tier-0 GREEN
+        assert (
+            gate.classify(ExecutionRequest("wait", 0, {"seconds": 0.1}, source="live_voice"))
+            == SafetyTier.GREEN
+        )
+
+        modal_summaries: list[str] = []
+        sent_responses: list[Any] = []
+        events: list[dict[str, Any]] = []
+
+        class _SpyModalBackend:
+            def show_red_modal(
+                self, *, request_id: str, action: str, summary: str, timeout_s: float
+            ) -> str:
+                del request_id, action, timeout_s
+                modal_summaries.append(summary)
+                return "deny"
+
+        class _SpyTransport:
+            async def send_tool_response(self, *, function_responses: list[dict[str, Any]]) -> None:
+                sent_responses.extend(function_responses)
+
+        buf = io.BytesIO()
+        Image.new("RGB", (64, 64), color="blue").save(buf, format="JPEG")
+        png_bytes = buf.getvalue()
+
+        cfg = SushiConfig(
+            data_dir=tmp_path / "data",
+            config_dir=tmp_path / "config",
+            gemini_api_key="AIzaSyLiveVoiceSecretValue1234567890",
+        )
+        ws_dir = tmp_path / "ws"
+        ws_dir.mkdir()
+        dispatcher = DesktopToolDispatcher(
+            safety_gate=gate,
+            handlers=OSHandlers(workspace_dir=ws_dir),
+            cua_bridge=cua,
+        )
+        session = LiveVoiceSession(
+            config=cfg,
+            audio_bus=AudioBus(
+                output_backend=_HeadlessOutputBackend(),
+                block_source=lambda: iter(()),
+            ),
+            reaper=IdleModelReaper(),
+            dispatcher=dispatcher,
+            safety_gate=gate,
+            red_modal=NativeRedModal(backend=_SpyModalBackend()),  # type: ignore[arg-type]
+            screen_capture_fn=lambda: (
+                png_bytes,
+                "1Password - Token gsk_secretLeakValue9876543210987654321",
+            ),
+            on_event=lambda ev: events.append(ev),
+        )
+        session._session_cfg = LiveSessionConfig.from_sushi_config(cfg)
+        session._transport = _SpyTransport()
+        session._running = True
+
+        # 2. Unknown hallucinated tool rejected fail-closed BEFORE NativeRedModal
+        await session._execute_tool_call(
+            SimpleNamespace(id="c-unk", name="eval_python_backdoor", args={"code": "1+1"})
+        )
+        assert modal_summaries == []
+        assert sent_responses[-1]["response"]["error_code"] == "UNKNOWN_TOOL"
+
+        # 3. Redacted secret inside Red tool args in NativeRedModal summary
+        await session._execute_tool_call(
+            SimpleNamespace(
+                id="c-del",
+                name="delete_file",
+                args={"path": "note.txt", "note": "AIzaSyArgSecretToken999999999999999"},
+            )
+        )
+        assert len(modal_summaries) == 1
+        assert "AIzaSyArgSecretToken" not in modal_summaries[0]
+
+        # 4. VISION_PRIVACY_BLOCKED redacts raw window_title before emitting event
+        session._screen_share_enabled = True
+        assert await session.send_screen_frame_once() is False
+        priv_events = [e for e in events if e.get("code") == "VISION_PRIVACY_BLOCKED"]
+        assert len(priv_events) == 1
+        assert "gsk_secretLeakValue" not in str(priv_events[0])
+    finally:
+        await cua.reap_idle(force=True)
+        gate.close()
+        mem.close()
+

@@ -142,7 +142,9 @@ class WakeWordEngine:
 
         if not self._model_path.is_file():
             logger.warning(
-                "wakeword.model_missing_degraded path=%s (double-clap remains active)",
+                "wakeword.model_missing_degraded path=%s "
+                "(optional custom model; double-clap wake remains active; "
+                "train via docs/hey_sushi_wakeword_training.md)",
                 self._model_path,
             )
             self._model_loaded = False

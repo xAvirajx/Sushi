@@ -365,7 +365,10 @@ async def test_offline_stt_local_tts_barge_in_and_wispr_fallback_chain(tmp_path:
         mem.close()
 
 
-def test_download_voice_models_cli_check_and_wakeword_docs(tmp_path: Path) -> None:
+def test_download_voice_models_cli_check_and_wakeword_docs(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     """download_voice_models.py --check reports missing models cleanly & training doc exists."""
     import subprocess
 
@@ -385,3 +388,44 @@ def test_download_voice_models_cli_check_and_wakeword_docs(tmp_path: Path) -> No
     assert proc.returncode == 1
     out = json.loads(proc.stdout) if proc.stdout.strip().startswith("{") else proc.stdout
     assert "silero_vad.onnx" in str(out)
+    assert isinstance(out, dict) and out.get("hey_sushi.onnx") == "optional_untrained"
+
+    # Base models OK + optional hey_sushi.onnx absent -> --check exits 0 cleanly; log hint
+    import importlib.util
+    import logging
+
+    from sushi.voice.wakeword import WakeWordEngine
+
+    spec = importlib.util.spec_from_file_location("download_voice_models", script)
+    assert spec is not None and spec.loader is not None
+    dl_mod = importlib.util.module_from_spec(spec)
+    sys.modules["download_voice_models"] = dl_mod
+    try:
+        spec.loader.exec_module(dl_mod)
+
+        base_dir = tmp_path / "base_only"
+        base_dir.mkdir()
+        (base_dir / "silero_vad.onnx").write_bytes(b"ok-vad")
+        monkeypatch_list = (
+            dl_mod.VoiceModelSpec("silero_vad.onnx", "https://example/vad.onnx", 4, None),
+        )
+        orig_specs = dl_mod.DEFAULT_VOICE_MODELS
+        dl_mod.DEFAULT_VOICE_MODELS = monkeypatch_list
+        try:
+            orig_argv = sys.argv
+            sys.argv = ["download_voice_models.py", "--models-dir", str(base_dir), "--check"]
+            try:
+                assert dl_mod.main() == 0
+            finally:
+                sys.argv = orig_argv
+        finally:
+            dl_mod.DEFAULT_VOICE_MODELS = orig_specs
+    finally:
+        sys.modules.pop("download_voice_models", None)
+
+    with caplog.at_level(logging.WARNING, logger="sushi.voice.wakeword"):
+        eng = WakeWordEngine(model_path=base_dir / "hey_sushi.onnx")
+        assert eng.is_model_loaded is False
+    assert any(
+        "hey_sushi_wakeword_training.md" in r.getMessage() for r in caplog.records
+    )

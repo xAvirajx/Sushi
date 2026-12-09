@@ -647,3 +647,206 @@ async def test_voice_wake_worker_wispr_empty_with_spoken_audio_falls_back_via_au
     finally:
         gate.close()
         mem.close()
+
+
+async def test_empty_wispr_audio_bus_quiet_fallback_groq_to_local_and_silent_noop(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Empty Wispr falls back via AudioBus (quiet speech) -> Groq -> OfflineStt or noop."""
+    import httpx
+
+    import sushi.voice.clap_vad as clap_mod
+    import sushi.voice.stt_engine as stt_mod
+    from sushi.body.fast_path import FastPathRouter, OSHandlers
+    from sushi.body.safety import SafetyGate
+    from sushi.presence.pill import PresencePill, PresenceState
+    from sushi.voice.audio_bus import AudioBus, AudioBusMode, _HeadlessOutputBackend
+    from sushi.voice.wispr_bridge import WisprBridge
+
+    mem = _make_memory(tmp_path)
+    gate = SafetyGate(mem)
+    try:
+        fp = FastPathRouter(safety_gate=gate, handlers=OSHandlers())
+
+        # 1. Lazy OfflineSttEngine init when groq_api_key="" or Groq fails
+        lazy_inits: list[str] = []
+
+        class _LazyOfflineStub:
+            def __init__(self, *, config: SushiConfig, **_kw: Any) -> None:
+                lazy_inits.append(str(config.speech_idle_ttl_s))
+
+            async def transcribe(self, wav_bytes: bytes, *, language: str = "en") -> str:
+                assert len(wav_bytes) > 44
+                assert language == "en"
+                return "what is the current time"
+
+        monkeypatch.setattr(stt_mod, "OfflineSttEngine", _LazyOfflineStub)
+
+        # 1a. Groq fails (503) + offline_stt_engine=None -> lazy-inited OfflineSttEngine succeeds
+        pill = PresencePill(headless=True)
+        cfg_groq_fail = SushiConfig(
+            data_dir=tmp_path / "data",
+            config_dir=tmp_path / "config",
+            voice_backend="wispr",
+            groq_api_key="gsk-fail-key",
+        )
+        bridge_1a = WisprBridge(
+            config=cfg_groq_fail,
+            fast_path=fp,
+            presence_pill=pill,
+            is_wispr_running_fn=lambda: True,
+            hotkey_fn=lambda _hk: None,
+            http_client_factory=lambda: httpx.AsyncClient(
+                transport=httpx.MockTransport(lambda _r: httpx.Response(503, text="down"))
+            ),
+            pill_timeout_s=0.05,
+            focus_settle_s=0.0,
+        )
+        res_1a = await bridge_1a.capture_and_route(wav_bytes=b"RIFF" + b"\x01\x00" * 500)
+        assert res_1a.backend == "local_whisper"
+        assert res_1a.fallback_used is True
+        assert res_1a.text == "what is the current time"
+        assert len(lazy_inits) == 1
+
+        # 1b. Empty groq_api_key + empty Wispr + wav_bytes -> lazy OfflineSttEngine succeeds
+        cfg_nokey = SushiConfig(
+            data_dir=tmp_path / "data",
+            config_dir=tmp_path / "config",
+            voice_backend="wispr",
+            groq_api_key="",
+        )
+        bridge_1b = WisprBridge(
+            config=cfg_nokey,
+            fast_path=fp,
+            presence_pill=pill,
+            is_wispr_running_fn=lambda: True,
+            hotkey_fn=lambda _hk: None,
+            pill_timeout_s=0.05,
+            focus_settle_s=0.0,
+        )
+        res_1b = await bridge_1b.capture_and_route(wav_bytes=b"RIFF" + b"\x01\x00" * 500)
+        assert res_1b.backend == "local_whisper"
+        assert res_1b.fallback_used is True
+        assert len(lazy_inits) == 2
+
+        # 2. Genuine silence -> benign silent no-op, pill reset to IDLE, zero VOICE_BACKEND_ERROR
+        pill.show_state(PresenceState.LISTENING, "Listening...")
+        res_noop = await bridge_1b.capture_and_route()
+        assert res_noop.silent_noop is True
+        assert res_noop.text == ""
+        assert pill._backend.state == PresenceState.IDLE  # type: ignore[attr-defined]
+
+        # 3. VoiceWakeWorker + AudioBus with quiet speech (rms~0.004 < old 0.015 threshold) -> Groq
+        pill_opened = threading.Event()
+        speech_done = threading.Event()
+        groq_reqs: list[bytes] = []
+
+        class _SilentEmptyPill:
+            def focus(self) -> None:
+                pill_opened.set()
+
+            def await_text(self, timeout_s: float, **_kw: Any) -> str:
+                del timeout_s
+                speech_done.wait(timeout=1.5)
+                return ""
+
+            def hide_input(self) -> None:
+                return None
+
+            def show_state(self, state: PresenceState, status_text: str = "") -> None:
+                pill.show_state(state, status_text)
+
+            def destroy(self) -> None:
+                return None
+
+        t_blk = np.arange(clap_mod.BLOCK_SAMPLES, dtype=np.float32) / 16_000
+        # Quiet 0.006 peak (~0.0042 RMS) speech: below 0.015 old floor, well above 0.003 quiet floor
+        quiet_speech_blk = (0.006 * np.sin(2.0 * np.pi * 220.0 * t_blk) * 32767.0).astype(
+            np.int16
+        )
+        clap_pair = np.concatenate(
+            [
+                _silence(64),
+                _make_clap_impulse(30, 0.8),
+                _silence(240),
+                _make_clap_impulse(30, 0.8),
+                _silence(96),
+            ]
+        )
+        clap_blocks = [
+            clap_pair[i : i + clap_mod.BLOCK_SAMPLES]
+            for i in range(0, clap_pair.size, clap_mod.BLOCK_SAMPLES)
+        ]
+
+        cfg_groq_ok = SushiConfig(
+            data_dir=tmp_path / "data",
+            config_dir=tmp_path / "config",
+            voice_backend="wispr",
+            groq_api_key="gsk-ok-key",
+        )
+        bridge_quiet = WisprBridge(
+            config=cfg_groq_ok,
+            fast_path=fp,
+            presence_pill=_SilentEmptyPill(),  # type: ignore[arg-type]
+            is_wispr_running_fn=lambda: True,
+            hotkey_fn=lambda _hk: None,
+            http_client_factory=lambda: httpx.AsyncClient(
+                transport=httpx.MockTransport(
+                    lambda req: (
+                        groq_reqs.append(req.content),
+                        httpx.Response(200, json={"text": "what is the current time"}),
+                    )[1]
+                )
+            ),
+            focus_settle_s=0.0,
+        )
+        bus = AudioBus(output_backend=_HeadlessOutputBackend(), block_source=lambda: iter(()))
+        bus.set_mode(AudioBusMode.PASSIVE_WAKE)
+
+        def _mic_gen(**_kw: Any) -> Any:
+            for blk in clap_blocks:
+                yield np.pad(blk, (0, max(0, clap_mod.BLOCK_SAMPLES - blk.size)))
+            pill_opened.wait(timeout=1.5)
+            time.sleep(0.05)
+            for _ in range(5):
+                yield np.zeros(clap_mod.BLOCK_SAMPLES, dtype=np.int16)
+            for _ in range(4):
+                yield quiet_speech_blk
+            speech_done.set()
+            while True:
+                time.sleep(0.02)
+                yield np.zeros(clap_mod.BLOCK_SAMPLES, dtype=np.int16)
+
+        monkeypatch.setattr(clap_mod, "iter_microphone_blocks", _mic_gen)
+        caplog.set_level(logging.INFO, logger="sushi.voice.clap_vad")
+        worker = clap_mod.VoiceWakeWorker(
+            bridge=bridge_quiet,
+            audio_bus=bus,
+            detector_factory=lambda: clap_mod.DoubleClapDetector(cooldown_s=0.0),
+        )
+        worker.start()
+        try:
+            deadline = asyncio.get_running_loop().time() + 2.5
+            while asyncio.get_running_loop().time() < deadline:
+                if pill_opened.is_set() and speech_done.is_set() and not worker._dispatch_tasks:
+                    break
+                await asyncio.sleep(0.02)
+            for t in list(worker._dispatch_tasks):
+                await asyncio.wait_for(t, timeout=2.0)
+        finally:
+            speech_done.set()
+            await worker.stop()
+            await bus.stop()
+
+        assert len(groq_reqs) == 1
+        assert not any(
+            "VOICE_BACKEND_ERROR" in r.getMessage() or "dispatch_failed" in r.getMessage()
+            for r in caplog.records
+        )
+        pill.close()
+    finally:
+        gate.close()
+        mem.close()
+
