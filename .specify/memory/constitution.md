@@ -20,7 +20,7 @@ Every tool action MUST be classified into **Green** (auto-execute), **Amber** (l
 Every non-trivial task outcome MUST pass the 4-stage verification pipeline: (1) ground-truth evidence capture, (2) deterministic checks, (3) independent Cross-Model ACR Critic, and (4) a hard 3-attempt circuit breaker that halts and escalates to the user on repeated failure. Silent `except: pass` blocks are strictly forbidden—every error MUST be logged with structured context and surfaced.
 
 ### VI. Official Channels & Verified Late-2026 Free Endpoints
-WhatsApp integration MUST use the official Meta WhatsApp Business Cloud API (`hermes whatsapp-cloud`)—never Baileys self-chat and never WhatsApp Agent Platform beta. Urgent alerts MUST use forever-free CallMeBot Telegram Voice Call + `ntfy` Priority 5 (with optional Twilio). LLM routing MUST use verified late-2026 free tiers (`gemini-3.8-flash`, `gemini-2.5-pro`, Groq `openai/gpt-oss-120b`, `qwen/qwen3.8-27b`, `whisper-large-v3`, OpenRouter `:free`, NVIDIA NIM, Cloudflare Workers AI) and MUST hard-reject retired endpoints (GitHub Models, Groq `llama-3.3-70b-versatile`, Gemini `2.0-flash`, Cerebras free tier, Mistral free API).
+WhatsApp integration MUST use either the official Meta WhatsApp Business Cloud API (`X-Hub-Signature-256` + `WHATSAPP_ALLOWED_NUMBERS`) or the strictly opt-in, disabled-by-default WhatsApp Agent Platform outbound long-polling transport per [ADR 012 (Phase 9)](../../docs/adr/012-cross-app-orchestra-roster-addons-and-v1-release.md)—never unofficial Baileys self-chat. Urgent alerts MUST use forever-free CallMeBot Telegram Voice Call + `ntfy` Priority 5 (with optional Twilio). LLM routing MUST use verified late-2026 free tiers (`gemini-3.8-flash`, `gemini-2.5-pro`, Groq `openai/gpt-oss-120b`, `qwen/qwen3.8-27b`, `whisper-large-v3`, OpenRouter `:free`, NVIDIA NIM, Cloudflare Workers AI) and MUST hard-reject retired endpoints (GitHub Models, Groq `llama-3.3-70b-versatile`, Gemini `2.0-flash`, Cerebras free tier, Mistral free API).
 
 ### VII. Test-Driven Development, Modularity & Atomic Commits
 All code in `src/sushi/` MUST follow strict Python `>=3.12` typing (`mypy --strict`, `ruff`), be covered by deterministic unit/integration tests written before or alongside implementation (`uv run pytest`), avoid duplicated logic, and be committed atomically to `main` after verifying `git status` and updating `docs/codebase-map/`.
@@ -41,4 +41,4 @@ All code in `src/sushi/` MUST follow strict Python `>=3.12` typing (`mypy --stri
 
 This Constitution supersedes all ad-hoc decisions and earlier `sushi-v1-archive` habits. Amendments require an explicit ADR, a semantic version bump below, and updates to `AGENTS.md` / `design.md` if affected.
 
-**Version**: 1.0.0 | **Ratified**: 2026-12-01 | **Last Amended**: 2026-12-01
+**Version**: 1.1.0 | **Ratified**: 2026-12-01 | **Last Amended**: 2026-12-09

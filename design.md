@@ -690,3 +690,124 @@ extensions/sushi-sidepanel/
 - `SUSHI_WAKEWORD_MODEL=data/models/hey_sushi.onnx`, `SUSHI_SPEECH_IDLE_TTL_S=75.0`
 - `SUSHI_TTS_BACKEND=piper`, `SUSHI_PIPER_VOICE=en_US-lessac-low`
 - `SUSHI_LIVE_MODEL=gemini-3.8-live`, `SUSHI_LIVE_DUPLEX=false`, `SUSHI_LIVE_SCREEN_FPS=1.0`
+
+---
+
+## 16. Phase 9 Cross-App Orchestra, Roster, Inbox, Opt-In Add-Ons & OWASP AST10 Contracts
+
+Per [ADR 012 (Phase 9)](docs/adr/012-cross-app-orchestra-roster-addons-and-v1-release.md), Phase 9 completes `v1.0.0` GA with `src/sushi/orchestra/`, `src/sushi/roster/`, `src/sushi/inbox/`, `src/sushi/addons/`, `scripts/eval_3way_race.py`, `scripts/audit_agentshield.py`, and `scripts/verify_phase9.py` while keeping `0.00 MB` idle RSS delta for disabled add-ons, `< 50 ms` fast-path latency, `<= 384 MB` live RSS (`500 MB` hard cap), zero `torch`/`mediapipe`/Baileys, and `AGENTS.md` strictly `< 60` lines.
+
+### Module Layout (`src/sushi/`)
+```text
+src/sushi/orchestra/
+├── __init__.py       # Public exports (OrchestraEngine, OrchestraRunState, OrchestraStage, ...)
+├── models.py         # Pydantic/dataclass contracts, OrchestraError subclasses
+├── research.py       # ResearchBackendProtocol: gemini-api CLI -> google-genai Interactions -> attach-only CDP
+├── visual_qa.py      # VisualQaProtocol: before/after screenshot QA with cross-provider critic enforcement
+├── scaffold.py       # Path-jailed 7-file workspace generator (YELLOW new / RED overwrite)
+└── engine.py         # Resumable SQLite state machine, single-flight lock, RSS guard, 3-attempt breaker
+
+src/sushi/roster/
+├── __init__.py       # Public exports (RosterRunner, RosterProfile, DirectoryWriteLockManager, ...)
+├── profiles.py       # Immutable 5-profile registry (researcher, architect, coder, reviewer, ops)
+├── locks.py          # Sorted canonical directory write locks (asyncio.Lock + advisory lockfile)
+└── runner.py         # Single-harness flat non-recursive runner (max_steps <= 10, clean-context reviewer)
+
+src/sushi/inbox/
+├── __init__.py       # Public exports (InboxService, InboxTransportProtocol, InboundEmail, ...)
+├── transports.py     # GmailApiInboxBackend (account="agent_inbox"), ImapSmtpInboxBackend, opt-in Mailgun
+└── service.py        # <untrusted_email nonce="..."> fencing, PrivacyRouterGuard, sender allowlist, 200-row triage
+
+src/sushi/addons/
+├── __init__.py       # Strictly lazy exports (0.00 MB idle when unconfigured)
+├── split_rpc.py      # SUSHI_MODE=split Tailscale peer + HMAC-SHA256 RPC server/client + split_outbox fallback
+├── whatsapp.py       # Route 1 (WhatsApp Agent Platform long-poll) + Route 2 (Meta Cloud API HMAC + Red buttons)
+├── webcam_gestures.py# Ephemeral gesture_worker.py supervisor (180s auto-shutoff, BargeInEvent / YELLOW scroll)
+└── gesture_worker.py # Isolated opencv-python-headless CAP_DSHOW 8-10 FPS optical-flow worker (zero disk/net)
+```
+
+### Typed Pydantic / Protocol Contracts & Error Codes
+- **Cross-App Orchestra (`src/sushi/orchestra/models.py`):**
+  - `OrchestraStage(StrEnum)`: `"research" | "awaiting_grill" | "scaffold" | "build" | "visual_qa" | "completed" | "circuit_open" | "failed"`
+  - `ResearchBackendProtocol`: `async def run_research(self, goal: str, *, workspace_root: Path, timeout_s: float) -> ResearchArtifact`
+  - `VisualQaProtocol`: `async def evaluate_visual_diff(self, before_path: Path, after_path: Path, *, goal: str, generator_provider: str, dom_excerpt: str = "") -> VisualCriticVerdict`
+  - `OrchestraRequest(BaseModel)`: `goal: str`, `workspace_root: Path`, `session_id: str = "default"`, `critical: bool = False`, `max_attempts: int = 3` (`1..3`), `allow_cdp_fallback: bool = False`
+  - `OrchestraRunState(BaseModel)`: `run_id: str`, `session_id: str`, `goal: str`, `workspace_root: str`, `stage: OrchestraStage`, `status: str`, `attempt: int`, `max_attempts: int`, `research_summary: str`, `grill_questions: list[GrillQuestion]`, `grill_answers: dict[str, str]`, `scaffold_paths: list[str]`, `before_png_path: str | None`, `after_png_path: str | None`, `error_code: str | None`
+  - **Typed Errors:** `ORCHESTRA_BUSY` (`409`), `ORCHESTRA_RESEARCH_FAILED`, `ORCHESTRA_SCAFFOLD_VIOLATION`, `ORCHESTRA_CIRCUIT_OPEN`, `ORCHESTRA_INVALID_STATE` (`409`).
+- **Multi-Bot Teammate Roster (`src/sushi/roster/profiles.py`):**
+  - `RosterProfile(BaseModel, frozen=True)`: `name: Literal["researcher", "architect", "coder", "reviewer", "ops"]`, `allowed_tools: tuple[str, ...]`, `model_tier: TaskProfile`, `write_paths: tuple[str, ...]`, `read_only: bool`, `max_tokens: int` (`1..32768`), `clean_context: bool = False`.
+  - **Typed Errors:** `ROSTER_TOOL_FORBIDDEN`, `ROSTER_WRITE_FORBIDDEN`, `ROSTER_WRITE_LOCK_TIMEOUT`, `ROSTER_STEP_LIMIT_EXCEEDED`, `ROSTER_ISOLATION_VIOLATION`.
+- **Dedicated Agent Inbox (`src/sushi/inbox/`):**
+  - `InboxTransportProtocol`: `fetch_unread(limit: int = 20) -> list[InboundEmail]`, `mark_triaged(message_id: str, *, label: str, mark_seen: bool) -> None`, `create_draft(to: str, subject: str, body: str, *, thread_id: str | None = None) -> DraftRef`, `send_email(to: str, subject: str, body: str, *, thread_id: str | None = None) -> SendRef`, `aclose() -> None`.
+  - **Typed Errors:** `INBOX_UNCONFIGURED`, `INBOX_AUTH_FAILED`, `INBOX_SENDER_UNTRUSTED`, `INBOX_PRIVACY_BLOCKED`, `INBOX_MAILGUN_SIGNATURE_INVALID` (`401`/`403`).
+- **Opt-In Add-Ons (`src/sushi/addons/`):**
+  - `SplitRpcMethod(StrEnum)`: `"health" | "fast_path" | "os_exec" | "browser_action" | "cua_action" | "vision_inspect" | "orchestra_run" | "roster_run" | "approval_poll"`
+  - `SplitRpcRequest(BaseModel)`: `request_id: str`, `method: SplitRpcMethod`, `params: dict[str, Any]`, `session_id: str = "default"`, `idempotency_key: str`
+  - `SplitRpcResponse(BaseModel)`: `ok: bool`, `request_id: str`, `result: Any = None`, `error_code: str | None = None`, `safety_tier: SafetyTier = SafetyTier.GREEN`
+  - `WhatsAppTransportProtocol`: `poll_outbound() -> list[WhatsAppInboundEvent]`, `send_text(to_e164: str, body: str) -> str`, `send_approval_buttons(to_e164: str, request_id: str, summary: str) -> str`
+  - `GestureType(StrEnum)`: `"stop" | "scroll_up" | "scroll_down"`
+  - `GestureProtocol`: `start(timeout_s: float = 180.0) -> None`, `stop() -> None`, `is_active: bool`
+  - **Typed Errors:** `SPLIT_AUTH_FAILED` (`401`/`403`), `SPLIT_METHOD_FORBIDDEN` (`403`), `SPLIT_BODY_OFFLINE` (`503`), `SPLIT_OUTBOX_FULL` (`429`), `WHATSAPP_SIGNATURE_INVALID` (`403`), `WHATSAPP_SENDER_FORBIDDEN` (`403`), `WHATSAPP_ROUTE_UNAVAILABLE`, `GESTURE_DEPENDENCY_MISSING`, `GESTURE_CAMERA_UNAVAILABLE`, `GESTURE_TIMEOUT_SHUTOFF`.
+
+### SQLite Migrations (`src/sushi/core/memory.py`)
+1. **`orchestra_runs`:** `run_id TEXT PRIMARY KEY`, `session_id TEXT NOT NULL`, `goal TEXT NOT NULL`, `workspace_root TEXT NOT NULL`, `stage TEXT NOT NULL`, `status TEXT NOT NULL`, `attempt INTEGER NOT NULL DEFAULT 1`, `max_attempts INTEGER NOT NULL DEFAULT 3`, `research_summary TEXT NOT NULL DEFAULT ''`, `grill_questions_json TEXT NOT NULL DEFAULT '[]'`, `grill_answers_json TEXT NOT NULL DEFAULT '{}'`, `scaffold_paths_json TEXT NOT NULL DEFAULT '[]'`, `before_png_path TEXT`, `after_png_path TEXT`, `error_code TEXT`, `lease_expires_at TEXT`, `created_at TEXT NOT NULL`, `updated_at TEXT NOT NULL`.
+2. **`orchestra_steps`:** `step_id INTEGER PRIMARY KEY AUTOINCREMENT`, `run_id TEXT NOT NULL`, `attempt INTEGER NOT NULL`, `stage TEXT NOT NULL`, `status TEXT NOT NULL`, `summary TEXT NOT NULL`, `artifact_path TEXT`, `created_at TEXT NOT NULL`, `FOREIGN KEY(run_id) REFERENCES orchestra_runs(run_id)`.
+3. **`inbox_triage` (capped at `200` latest rows):** `triage_id TEXT PRIMARY KEY`, `message_id TEXT UNIQUE NOT NULL`, `sender TEXT NOT NULL`, `subject_redacted TEXT NOT NULL`, `classification TEXT NOT NULL`, `privacy_blocked INTEGER NOT NULL DEFAULT 0`, `draft_id TEXT`, `created_at TEXT NOT NULL`.
+4. **`split_outbox` (capped at `50` pending rows, `24h` TTL):** `item_id TEXT PRIMARY KEY`, `idempotency_key TEXT UNIQUE NOT NULL`, `method TEXT NOT NULL`, `params_json TEXT NOT NULL`, `safety_tier TEXT NOT NULL`, `status TEXT NOT NULL`, `created_at TEXT NOT NULL`, `expires_at TEXT NOT NULL`.
+
+### REST & WebSocket API Contracts (`src/sushi/server/app.py`)
+- **Orchestra:**
+  - `POST /api/orchestra/runs` (`201`, cookie/Bearer + CSRF Origin, optional `Idempotency-Key`) → starts run, returns `OrchestraRunState`.
+  - `GET /api/orchestra/runs/{run_id}` (`200` | `404`) → returns `OrchestraRunState`.
+  - `POST /api/orchestra/runs/{run_id}/resume` (`200` | `409`) → supplies `{"answers": {...}}` for `AWAITING_GRILL`.
+  - WS events: `orchestra_stage_changed`, `orchestra_grill_prompt`, `orchestra_completed`, `orchestra_circuit_open`.
+- **Inbox & Webhooks:**
+  - `POST /api/webhooks/mailgun` (`401`/`403` invalid HMAC, `200` accepted) — active only when `MAILGUN_WEBHOOK_SIGNING_KEY` is configured.
+  - `GET /api/webhooks/whatsapp` (`hub.verify_token` challenge) & `POST /api/webhooks/whatsapp` (raw-byte `X-Hub-Signature-256` `hmac.compare_digest` before JSON parse, `WHATSAPP_ALLOWED_NUMBERS`, `wamid` dedup, interactive `[Approve]`/`[Deny]` resolution bound to `pending_approvals.request_id`).
+- **Split-Mode Tailscale RPC:**
+  - `POST /api/split/rpc` (`401`/`403` on non-tailnet/non-loopback peer or invalid/replayed `X-Sushi-Origin-*` `SUSHI_SPLIT_SECRET` signature, `200` `SplitRpcResponse`; local `SafetyGate` invoked for all side effects).
+
+### `skills-lock.json` v2 AST10 Schema & Phase 9 State Machines
+```json
+{
+  "version": 2,
+  "skills": {
+    "<skill-slug>": {
+      "source": "local|anthropics/skills",
+      "sourceType": "local|github|learned",
+      "commit": "<git-sha-or-local>",
+      "skillPath": "<repo-relative-path>/SKILL.md",
+      "computedHash": "<sha256-hex-of-SKILL.md>",
+      "filesSha256": { "<rel-path>": "<sha256-hex>" },
+      "ast10Tier": "green|yellow|red",
+      "pinnedAt": "<iso8601-utc>"
+    }
+  }
+}
+```
+
+```text
+1. Cross-App Orchestra State Machine
+   [RESEARCH] --> [AWAITING_GRILL (paused in SQLite; WS/CLI resume)]
+                     └── answers submitted --> [SCAFFOLD (YELLOW new / RED overwrite)]
+                                                  └── [BUILD (AgyCliBackend single-flight + RSS >= 150MB)]
+                                                         └── [VISUAL_QA (cross-provider before/after PNG)]
+                                                               ├── PASS --> [COMPLETED]
+                                                               └── FAIL (attempt < 3, non-RED) --> [BUILD]
+                                                               └── FAIL (attempt == 3 or RED) --> [CIRCUIT_OPEN]
+
+2. Ephemeral On-Demand Webcam Gesture Subprocess
+   [IDLE (0 MB, camera closed)]
+     └── explicit voice/command trigger --> [ACTIVE_GESTURE_WORKER (CAP_DSHOW, 320x240, 8-10 FPS)]
+           ├── stop gesture --> BargeInEvent(reason="gesture_stop") [GREEN]
+           ├── vertical optical flow --> 400ms debounced scroll [YELLOW] (paused on USER_CONTROL / sensitive window)
+           └── stop command / error / 180s timer --> finally: cap.release() + zero RAM + kill_proc_tree() --> [IDLE (0 MB)]
+```
+
+### Phase 9 Environment Variables (`.env.example` Spec)
+- Orchestra: `SUSHI_ORCHESTRA_MAX_ATTEMPTS=3`, `SUSHI_ORCHESTRA_RESEARCH_BACKEND=auto`
+- Dedicated Inbox: `SUSHI_INBOX_ENABLED=false`, `SUSHI_INBOX_EMAIL=`, `SUSHI_INBOX_TRANSPORT=auto`, `SUSHI_INBOX_ALLOWED_SENDERS=`, `SUSHI_INBOX_POLL_INTERVAL_S=180`, `MAILGUN_API_KEY=`, `MAILGUN_DOMAIN=`, `MAILGUN_WEBHOOK_SIGNING_KEY=`
+- Split RPC: `SUSHI_SPLIT_BODY_URL=`, `SUSHI_SPLIT_SECRET=`, `SUSHI_SPLIT_SQLITE_RETENTION_DAYS=30`
+- WhatsApp: `SUSHI_WHATSAPP_ENABLED=false`, `SUSHI_WHATSAPP_ROUTE=cloud_api`, `WHATSAPP_AGENT_PLATFORM_URL=`, `WHATSAPP_AGENT_PLATFORM_TOKEN=`
+- Webcam Gestures: `SUSHI_GESTURES_ENABLED=false`, `SUSHI_GESTURES_CAMERA_INDEX=0`, `SUSHI_GESTURES_FPS=9.0`, `SUSHI_GESTURES_MAX_DURATION_S=180.0`
+
