@@ -327,10 +327,13 @@ def validate_workspace_paths(
         )
 
     raw_ws = workspace_root.expanduser()
-    if is_symlink_or_junction(raw_ws):
-        raise BridgeSafetyError(
-            f"Workspace root '{workspace_root}' cannot be a symlink or NTFS junction."
-        )
+    for ancestor in (raw_ws, *raw_ws.parents):
+        if ancestor.parent == ancestor:
+            break
+        if is_symlink_or_junction(ancestor):
+            raise BridgeSafetyError(
+                f"Workspace root '{workspace_root}' contains symlink or NTFS junction '{ancestor}'."
+            )
 
     root = expand_windows_short_path(raw_ws).resolve(strict=False)
     resolved_targets: list[Path] = []

@@ -141,7 +141,7 @@ ROSTER_PROFILES: dict[str, RosterProfile] = {
             "whatsapp_draft",
         ),
         model_tier=TaskProfile.FAST,
-        write_paths=("data", "workspace"),
+        write_paths=("workspace",),
         read_only=False,
         max_tokens=8192,
         clean_context=False,

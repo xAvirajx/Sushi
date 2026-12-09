@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import os
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 
+from sushi.body.path_jail import is_protected_relative_path
 from sushi.body.safety import ExecutionRequest, SafetyError, SafetyGate
 from sushi.bridge.models import BridgeSafetyError
 from sushi.bridge.safety_guard import validate_workspace_paths
@@ -99,8 +101,21 @@ class WorkspaceScaffolder:
     ) -> ScaffoldResult:
         """Create missing 7-file docs (`YELLOW`) or overwrite existing (`RED` fail-closed)."""
         all_rel: list[str] = list(REQUIRED_SCAFFOLD_FILES) + ["CLAUDE.md"]
-        for extra in extra_relative_paths:
-            all_rel.append(str(extra))
+        extra_rel_strs: list[str] = [str(extra) for extra in extra_relative_paths]
+        if extra_rel_strs:
+            try:
+                extra_root, extra_resolved = validate_workspace_paths(
+                    workspace_root, extra_rel_strs
+                )
+            except BridgeSafetyError as exc:
+                raise OrchestraScaffoldError(str(exc)) from exc
+            for r_extra in extra_resolved:
+                rel_extra = r_extra.relative_to(extra_root).as_posix()
+                if is_protected_relative_path(rel_extra):
+                    raise OrchestraScaffoldError(
+                        f"Refusing to scaffold protected extra path '{rel_extra}'."
+                    )
+            all_rel.extend(extra_rel_strs)
 
         try:
             root, resolved_targets = validate_workspace_paths(workspace_root, all_rel)
@@ -114,14 +129,40 @@ class WorkspaceScaffolder:
         )
         existing_rel: list[str] = []
         missing_rel: list[str] = []
-        target_pairs: list[tuple[str, Path]] = []
         for _rel_str, resolved in zip(all_rel, resolved_targets, strict=True):
             rel_norm = resolved.relative_to(root).as_posix()
-            target_pairs.append((rel_norm, resolved))
             if resolved.exists():
                 existing_rel.append(rel_norm)
             else:
                 missing_rel.append(rel_norm)
+
+        gate_targets = [p for p in all_rel if p.strip().lower() != "lessons.md"]
+
+        def _write_atomically_verified() -> list[str]:
+            try:
+                checked_root, checked_targets = validate_workspace_paths(workspace_root, all_rel)
+            except BridgeSafetyError as exc:
+                raise OrchestraScaffoldError(str(exc)) from exc
+
+            written_inside: list[str] = []
+            for resolved_dest in checked_targets:
+                rel_norm = resolved_dest.relative_to(checked_root).as_posix()
+                content = templates.get(rel_norm)
+                if content is None:
+                    written_inside.append(rel_norm)
+                    continue
+                if resolved_dest.exists() and not overwrite_existing:
+                    written_inside.append(rel_norm)
+                    continue
+                resolved_dest.parent.mkdir(parents=True, exist_ok=True)
+                tmp_path = resolved_dest.with_name(f".{resolved_dest.name}.tmp-{os.getpid()}")
+                try:
+                    tmp_path.write_text(content, encoding="utf-8")
+                    os.replace(tmp_path, resolved_dest)
+                finally:
+                    tmp_path.unlink(missing_ok=True)
+                written_inside.append(rel_norm)
+            return written_inside
 
         overwriting = bool(overwrite_existing and existing_rel)
         if overwriting:
@@ -132,6 +173,7 @@ class WorkspaceScaffolder:
                     "workspace_name": root.name,
                     "overwrite": True,
                     "file_count": len(existing_rel),
+                    "target_paths": gate_targets,
                 },
                 session_id=session_id,
                 source="orchestra_scaffold",
@@ -140,7 +182,7 @@ class WorkspaceScaffolder:
             try:
                 res = await self._safety_gate.gate_and_execute(
                     req,
-                    executor=lambda: len(existing_rel),
+                    executor=_write_atomically_verified,
                 )
             except SafetyError as exc:
                 raise OrchestraScaffoldError(str(exc)) from exc
@@ -152,6 +194,7 @@ class WorkspaceScaffolder:
                 args={
                     "workspace_name": root.name,
                     "count": len(missing_rel),
+                    "target_paths": gate_targets,
                 },
                 session_id=session_id,
                 source="orchestra_scaffold",
@@ -159,24 +202,13 @@ class WorkspaceScaffolder:
             try:
                 res = await self._safety_gate.gate_and_execute(
                     req,
-                    executor=lambda: len(missing_rel),
+                    executor=_write_atomically_verified,
                 )
             except SafetyError as exc:
                 raise OrchestraScaffoldError(str(exc)) from exc
             used_tier = res.safety_tier
 
-        written_paths: list[str] = []
-        for rel_norm, dest in target_pairs:
-            content = templates.get(rel_norm)
-            if content is None:
-                written_paths.append(rel_norm)
-                continue
-            if dest.exists() and not overwrite_existing:
-                written_paths.append(rel_norm)
-                continue
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            dest.write_text(content, encoding="utf-8")
-            written_paths.append(rel_norm)
+        written_paths = list(res.output or ())
 
         return ScaffoldResult(
             workspace_root=str(root),

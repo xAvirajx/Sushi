@@ -12,7 +12,6 @@ from typing import Any
 from sushi.body.safety import SafetyGate, SafetyTier
 from sushi.bridge import AntigravityBridge
 from sushi.bridge.models import (
-    BridgeMemoryBudgetError,
     DelegationMode,
     DelegationRequest,
 )
@@ -283,7 +282,7 @@ class OrchestraEngine:
                     "expected 'awaiting_grill'."
                 )
 
-            ws_root = Path(rec.workspace_root)
+            ws_root, _ = validate_workspace_paths(Path(rec.workspace_root), ())
             clean_answers = {str(k): str(v) for k, v in answers.items()}
             rec = self._memory.update_orchestra_run(
                 run_id,
@@ -302,214 +301,275 @@ class OrchestraEngine:
                 }
             )
 
-            scaffold_res = await self._scaffolder.scaffold_workspace(
-                workspace_root=ws_root,
-                goal=rec.goal,
-                research_summary=rec.research_summary,
-                grill_answers=clean_answers,
-                session_id=rec.session_id,
-                overwrite_existing=overwrite_existing,
-            )
-            rec = self._memory.update_orchestra_run(
-                run_id,
-                scaffold_paths=list(scaffold_res.scaffold_paths),
-            ) or rec
-            self._memory.append_orchestra_step(
-                run_id=run_id,
-                attempt=rec.attempt,
-                stage=OrchestraStage.SCAFFOLD.value,
-                status="ok",
-                summary=f"Scaffolded {len(scaffold_res.scaffold_paths)} path(s).",
-            )
-
+            current_stage = OrchestraStage.SCAFFOLD
+            current_attempt = int(rec.attempt)
             try:
+                scaffold_res = await self._scaffolder.scaffold_workspace(
+                    workspace_root=ws_root,
+                    goal=rec.goal,
+                    research_summary=rec.research_summary,
+                    grill_answers=clean_answers,
+                    session_id=rec.session_id,
+                    overwrite_existing=overwrite_existing,
+                )
+                rec = self._memory.update_orchestra_run(
+                    run_id,
+                    scaffold_paths=list(scaffold_res.scaffold_paths),
+                ) or rec
+                self._memory.append_orchestra_step(
+                    run_id=run_id,
+                    attempt=rec.attempt,
+                    stage=OrchestraStage.SCAFFOLD.value,
+                    status="ok",
+                    summary=f"Scaffolded {len(scaffold_res.scaffold_paths)} path(s).",
+                )
+
+                current_stage = OrchestraStage.BUILD
                 check_agy_rss_headroom(
                     self._config,
                     rss_fn=self._rss_fn,
                     label="Orchestra",
                 )
-            except BridgeMemoryBudgetError as exc:
-                self._memory.update_orchestra_run(
-                    run_id,
-                    stage=OrchestraStage.FAILED.value,
-                    status="failed",
-                    error_code=exc.error_code,
+
+                editable_targets = tuple(
+                    Path(p)
+                    for p in scaffold_res.scaffold_paths
+                    if p in EDITABLE_BUILD_SCAFFOLD_FILES
+                ) or tuple(Path(p) for p in EDITABLE_BUILD_SCAFFOLD_FILES)
+
+                _, (run_art_dir,) = validate_workspace_paths(
+                    ws_root, (Path(".sushi") / "orchestra" / run_id,)
                 )
-                self._memory.append_orchestra_step(
-                    run_id=run_id,
-                    attempt=rec.attempt,
-                    stage=OrchestraStage.BUILD.value,
-                    status="failed",
-                    summary=redact_secrets(str(exc), config=self._config),
-                )
-                raise
-
-            editable_targets = tuple(
-                Path(p)
-                for p in scaffold_res.scaffold_paths
-                if p in EDITABLE_BUILD_SCAFFOLD_FILES
-            ) or tuple(Path(p) for p in EDITABLE_BUILD_SCAFFOLD_FILES)
-
-            run_art_dir = ws_root / ".sushi" / "orchestra" / run_id
-            retry_hint = ""
-            last_discrepancies: tuple[str, ...] = ()
-            max_attempts = max(1, min(3, int(rec.max_attempts)))
-
-            for attempt in range(1, max_attempts + 1):
-                rec = self._memory.update_orchestra_run(
-                    run_id,
-                    stage=OrchestraStage.BUILD.value,
-                    status="running",
-                    attempt=attempt,
-                ) or rec
-                await self._emit(
-                    {
-                        "type": "orchestra_stage_changed",
-                        "run_id": run_id,
-                        "session_id": rec.session_id,
-                        "stage": OrchestraStage.BUILD.value,
-                        "attempt": attempt,
-                    }
-                )
-
                 before_path = await self._screenshot_fn(run_art_dir, "before")
-                plan_prompt = (
-                    f"Plan implementation for goal: {rec.goal}\n"
-                    f"Research: {rec.research_summary[:1200]}\n"
-                    f"Grill decisions: {clean_answers}\n"
-                    f"Tracked scaffold docs: {', '.join(scaffold_res.scaffold_paths)}"
-                )
-                plan_req = DelegationRequest(
-                    prompt=plan_prompt,
-                    workspace_root=ws_root,
-                    mode=DelegationMode.PLAN,
-                    target_paths=editable_targets,
-                    session_id=rec.session_id,
-                    critical=critical,
-                    goal=rec.goal,
-                )
-                await self._bridge.delegate(plan_req)
+                retry_hint = ""
+                last_discrepancies: tuple[str, ...] = ()
+                max_attempts = max(1, min(3, int(rec.max_attempts)))
 
-                build_prompt = (
-                    f"Implement goal: {rec.goal}\n"
-                    f"Follow scaffold specs ({', '.join(scaffold_res.scaffold_paths)})."
-                )
-                if retry_hint:
-                    build_prompt += f"\nFix Visual QA discrepancy from prior attempt: {retry_hint}"
-
-                build_req = DelegationRequest(
-                    prompt=build_prompt,
-                    workspace_root=ws_root,
-                    mode=DelegationMode.ACCEPT_EDITS,
-                    target_paths=editable_targets,
-                    session_id=rec.session_id,
-                    critical=critical,
-                    goal=rec.goal,
-                )
-                build_res = await self._bridge.delegate(build_req)
-                after_path = await self._screenshot_fn(run_art_dir, "after")
-
-                rec = self._memory.update_orchestra_run(
-                    run_id,
-                    stage=OrchestraStage.VISUAL_QA.value,
-                    before_png_path=str(before_path),
-                    after_png_path=str(after_path),
-                ) or rec
-                self._memory.append_orchestra_step(
-                    run_id=run_id,
-                    attempt=attempt,
-                    stage=OrchestraStage.BUILD.value,
-                    status="ok" if build_res.ok else "failed",
-                    summary=build_res.summary[:1000] or "Antigravity build finished.",
-                    artifact_path=str(after_path),
-                )
-                await self._emit(
-                    {
-                        "type": "orchestra_stage_changed",
-                        "run_id": run_id,
-                        "session_id": rec.session_id,
-                        "stage": OrchestraStage.VISUAL_QA.value,
-                        "attempt": attempt,
-                    }
-                )
-
-                try:
-                    verdict = await self._visual_qa.evaluate_visual_diff(
-                        before_path,
-                        after_path,
-                        goal=rec.goal,
-                        generator_provider="gemini",
-                        generator_model=self._config.agy_model or self._config.primary_model,
+                for attempt in range(1, max_attempts + 1):
+                    current_attempt = attempt
+                    current_stage = OrchestraStage.BUILD
+                    rec = self._memory.update_orchestra_run(
+                        run_id,
+                        stage=OrchestraStage.BUILD.value,
+                        status="running",
+                        attempt=attempt,
+                    ) or rec
+                    await self._emit(
+                        {
+                            "type": "orchestra_stage_changed",
+                            "run_id": run_id,
+                            "session_id": rec.session_id,
+                            "stage": OrchestraStage.BUILD.value,
+                            "attempt": attempt,
+                        }
                     )
-                except CriticUnavailableError as exc:
-                    err_summary = redact_secrets(str(exc), config=self._config)
-                    last_discrepancies = (err_summary,)
+
+                    plan_prompt = (
+                        f"Plan implementation for goal: {rec.goal}\n"
+                        f"Research: {rec.research_summary[:1200]}\n"
+                        f"Grill decisions: {clean_answers}\n"
+                        f"Tracked scaffold docs: {', '.join(scaffold_res.scaffold_paths)}"
+                    )
+                    plan_req = DelegationRequest(
+                        prompt=plan_prompt,
+                        workspace_root=ws_root,
+                        mode=DelegationMode.PLAN,
+                        target_paths=editable_targets,
+                        session_id=rec.session_id,
+                        critical=critical,
+                        goal=rec.goal,
+                        verify=False,
+                    )
+                    await self._bridge.delegate(plan_req)
+
+                    build_prompt = (
+                        f"Implement goal: {rec.goal}\n"
+                        f"Follow scaffold specs ({', '.join(scaffold_res.scaffold_paths)})."
+                    )
+                    if retry_hint:
+                        build_prompt += (
+                            f"\nFix Visual QA discrepancy from prior attempt: {retry_hint}"
+                        )
+
+                    build_req = DelegationRequest(
+                        prompt=build_prompt,
+                        workspace_root=ws_root,
+                        mode=DelegationMode.ACCEPT_EDITS,
+                        target_paths=editable_targets,
+                        session_id=rec.session_id,
+                        critical=critical,
+                        goal=rec.goal,
+                        verify=False,
+                    )
+                    build_res = await self._bridge.delegate(build_req)
+                    if not build_res.ok:
+                        err_code = build_res.error_code or "ORCHESTRA_BUILD_FAILED"
+                        self._memory.append_orchestra_step(
+                            run_id=run_id,
+                            attempt=attempt,
+                            stage=OrchestraStage.BUILD.value,
+                            status="failed",
+                            summary=redact_secrets(
+                                build_res.summary[:1000] or err_code, config=self._config
+                            ),
+                        )
+                        failed_build = self._memory.update_orchestra_run(
+                            run_id,
+                            stage=OrchestraStage.FAILED.value,
+                            status="failed",
+                            error_code=err_code,
+                            before_png_path=str(before_path),
+                        )
+                        assert failed_build is not None
+                        await self._emit(
+                            {
+                                "type": "orchestra_failed",
+                                "run_id": run_id,
+                                "session_id": failed_build.session_id,
+                                "attempt": attempt,
+                                "error_code": err_code,
+                            }
+                        )
+                        return _record_to_state(failed_build)
+
+                    after_path = await self._screenshot_fn(run_art_dir, "after")
+                    current_stage = OrchestraStage.VISUAL_QA
+                    rec = self._memory.update_orchestra_run(
+                        run_id,
+                        stage=OrchestraStage.VISUAL_QA.value,
+                        before_png_path=str(before_path),
+                        after_png_path=str(after_path),
+                    ) or rec
+                    self._memory.append_orchestra_step(
+                        run_id=run_id,
+                        attempt=attempt,
+                        stage=OrchestraStage.BUILD.value,
+                        status="ok",
+                        summary=build_res.summary[:1000] or "Antigravity build finished.",
+                        artifact_path=str(after_path),
+                    )
+                    await self._emit(
+                        {
+                            "type": "orchestra_stage_changed",
+                            "run_id": run_id,
+                            "session_id": rec.session_id,
+                            "stage": OrchestraStage.VISUAL_QA.value,
+                            "attempt": attempt,
+                        }
+                    )
+
+                    try:
+                        verdict = await self._visual_qa.evaluate_visual_diff(
+                            before_path,
+                            after_path,
+                            goal=rec.goal,
+                            generator_provider="gemini",
+                            generator_model=self._config.agy_model or self._config.primary_model,
+                        )
+                    except CriticUnavailableError as exc:
+                        err_summary = redact_secrets(str(exc), config=self._config)
+                        last_discrepancies = (err_summary,)
+                        self._memory.append_orchestra_step(
+                            run_id=run_id,
+                            attempt=attempt,
+                            stage=OrchestraStage.VISUAL_QA.value,
+                            status="failed",
+                            summary=err_summary,
+                            artifact_path=str(after_path),
+                        )
+                        break
+
                     self._memory.append_orchestra_step(
                         run_id=run_id,
                         attempt=attempt,
                         stage=OrchestraStage.VISUAL_QA.value,
-                        status="failed",
-                        summary=err_summary,
+                        status=verdict.action.lower(),
+                        summary=(
+                            f"{verdict.action} "
+                            f"({verdict.critic_provider}:{verdict.critic_model})"
+                        ),
                         artifact_path=str(after_path),
                     )
-                    break
 
+                    if verdict.action == "PASS":
+                        done = self._memory.update_orchestra_run(
+                            run_id,
+                            stage=OrchestraStage.COMPLETED.value,
+                            status="completed",
+                            attempt=attempt,
+                            clear_error_code=True,
+                        )
+                        assert done is not None
+                        await self._emit(
+                            {
+                                "type": "orchestra_completed",
+                                "run_id": run_id,
+                                "session_id": done.session_id,
+                                "attempt": attempt,
+                                "before_png_path": str(before_path),
+                                "after_png_path": str(after_path),
+                            }
+                        )
+                        return _record_to_state(done)
+
+                    last_discrepancies = verdict.unmet_criteria
+                    retry_hint = verdict.retry_hint
+                    if build_res.safety_tier == SafetyTier.RED or verdict.action == "ESCALATE":
+                        break
+
+                # Circuit breaker tripped
+                tripped = self._memory.update_orchestra_run(
+                    run_id,
+                    stage=OrchestraStage.CIRCUIT_OPEN.value,
+                    status="circuit_open",
+                    error_code="ORCHESTRA_CIRCUIT_OPEN",
+                )
+                assert tripped is not None
+                await self._emit(
+                    {
+                        "type": "orchestra_circuit_open",
+                        "run_id": run_id,
+                        "session_id": tripped.session_id,
+                        "attempt": tripped.attempt,
+                        "discrepancies": list(last_discrepancies),
+                    }
+                )
+                if critical:
+                    await send_urgent_alert(
+                        self._config,
+                        title="Sushi Orchestra Circuit Open",
+                        message=f"Run {run_id} halted after {tripped.attempt} attempt(s).",
+                    )
+                return _record_to_state(tripped)
+            except asyncio.CancelledError:
+                self._memory.update_orchestra_run(
+                    run_id,
+                    stage=OrchestraStage.FAILED.value,
+                    status="failed",
+                    error_code="ORCHESTRA_CANCELLED",
+                )
                 self._memory.append_orchestra_step(
                     run_id=run_id,
-                    attempt=attempt,
-                    stage=OrchestraStage.VISUAL_QA.value,
-                    status=verdict.action.lower(),
-                    summary=f"{verdict.action} ({verdict.critic_provider}:{verdict.critic_model})",
-                    artifact_path=str(after_path),
+                    attempt=current_attempt,
+                    stage=current_stage.value,
+                    status="failed",
+                    summary="Orchestra run cancelled.",
                 )
-
-                if verdict.action == "PASS":
-                    done = self._memory.update_orchestra_run(
-                        run_id,
-                        stage=OrchestraStage.COMPLETED.value,
-                        status="completed",
-                        attempt=attempt,
-                        clear_error_code=True,
-                    )
-                    assert done is not None
-                    await self._emit(
-                        {
-                            "type": "orchestra_completed",
-                            "run_id": run_id,
-                            "session_id": done.session_id,
-                            "attempt": attempt,
-                            "before_png_path": str(before_path),
-                            "after_png_path": str(after_path),
-                        }
-                    )
-                    return _record_to_state(done)
-
-                last_discrepancies = verdict.unmet_criteria
-                retry_hint = verdict.retry_hint
-                if build_res.safety_tier == SafetyTier.RED or verdict.action == "ESCALATE":
-                    break
-
-            # Circuit breaker tripped
-            tripped = self._memory.update_orchestra_run(
-                run_id,
-                stage=OrchestraStage.CIRCUIT_OPEN.value,
-                status="circuit_open",
-                error_code="ORCHESTRA_CIRCUIT_OPEN",
-            )
-            assert tripped is not None
-            await self._emit(
-                {
-                    "type": "orchestra_circuit_open",
-                    "run_id": run_id,
-                    "session_id": tripped.session_id,
-                    "attempt": tripped.attempt,
-                    "discrepancies": list(last_discrepancies),
-                }
-            )
-            if critical:
-                await send_urgent_alert(
-                    self._config,
-                    title="Sushi Orchestra Circuit Open",
-                    message=f"Run {run_id} halted after {tripped.attempt} attempt(s).",
+                raise
+            except Exception as exc:
+                err_code = str(getattr(exc, "error_code", None) or type(exc).__name__)[:64]
+                err_msg = redact_secrets(str(exc), config=self._config) or err_code
+                self._memory.update_orchestra_run(
+                    run_id,
+                    stage=OrchestraStage.FAILED.value,
+                    status="failed",
+                    error_code=err_code,
                 )
-            return _record_to_state(tripped)
+                self._memory.append_orchestra_step(
+                    run_id=run_id,
+                    attempt=current_attempt,
+                    stage=current_stage.value,
+                    status="failed",
+                    summary=err_msg[:1000],
+                )
+                raise

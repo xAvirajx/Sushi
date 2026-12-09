@@ -86,6 +86,17 @@ class RosterRunner:
         self._safety_gate = safety_gate
         self._router = router or LLMRouter(config)
         self._lock_manager = lock_manager
+        self._lock_managers: dict[Path, DirectoryWriteLockManager] = {}
+
+    def _get_lock_manager(self, workspace_root: Path) -> DirectoryWriteLockManager:
+        if self._lock_manager is not None:
+            return self._lock_manager
+        resolved_root, _ = validate_workspace_paths(workspace_root, ())
+        cached = self._lock_managers.get(resolved_root)
+        if cached is None:
+            cached = DirectoryWriteLockManager(workspace_root=resolved_root)
+            self._lock_managers[resolved_root] = cached
+        return cached
 
     def get_profile(self, name: str) -> RosterProfile:
         """Look up an immutable `RosterProfile` or raise `RosterToolForbiddenError`."""
@@ -167,22 +178,42 @@ class RosterRunner:
         messages.append(ChatMessage(role="user", content=user_content))
 
         exclude_providers: set[str] | None = None
+        exclude_models: set[str] | None = None
+        gen_prov = task.generator_provider.strip().lower()
+        gen_model = task.generator_model.strip().lower()
+        complete_kwargs: dict[str, Any] = {}
         if profile.model_tier == TaskProfile.CRITIC:
             exclude_providers = {"gemini"}
-            gen_prov = task.generator_provider.strip().lower()
             if gen_prov and gen_prov not in {"antigravity", "none", "unknown"}:
                 exclude_providers.add(gen_prov)
+            if gen_model:
+                exclude_models = {gen_model}
+                complete_kwargs["exclude_models"] = exclude_models
+            complete_kwargs["temperature"] = 0.0
 
-        lock_mgr = self._lock_manager or DirectoryWriteLockManager(
-            workspace_root=task.workspace_root
-        )
+        lock_mgr = self._get_lock_manager(task.workspace_root)
         async with lock_mgr.acquire(task.write_targets) as locked_paths:
             resp = await self._router.complete(
                 messages,
                 profile=profile.model_tier,
                 max_tokens=profile.max_tokens,
                 exclude_providers=exclude_providers,
+                **complete_kwargs,
             )
+
+        if profile.model_tier == TaskProfile.CRITIC:
+            resp_prov = resp.provider.strip().lower()
+            resp_model = resp.model.strip().lower()
+            same_provider = (
+                bool(gen_prov)
+                and gen_prov not in {"antigravity", "none", "unknown"}
+                and resp_prov == gen_prov
+            )
+            if same_provider or (gen_model and resp_model == gen_model):
+                raise RosterIsolationViolationError(
+                    f"Reviewer response model '{resp.provider}:{resp.model}' violates "
+                    "cross-model independence against generator."
+                )
 
         self._memory.log_audit(
             "roster_run",

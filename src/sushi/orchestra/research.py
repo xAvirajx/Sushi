@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import sys
@@ -28,9 +29,26 @@ _IS_WIN = sys.platform == "win32"
 _CREATE_NO_WINDOW = 0x08000000 if _IS_WIN else 0
 _DEEP_RESEARCH_AGENT = "deep-research-preview-04-2026"
 _MAX_RESEARCH_SUMMARY_CHARS = 8000
+_MAX_CLI_STREAM_BYTES = 2 * 1024 * 1024
 
 CliRunner = Callable[..., Awaitable[tuple[int, str, str]]]
 SdkRunner = Callable[..., Awaitable[str]]
+
+
+async def _drain_stream_bounded(
+    stream: asyncio.StreamReader | None, limit_bytes: int
+) -> bytes:
+    if stream is None:
+        return b""
+    buf = bytearray()
+    while True:
+        chunk = await stream.read(65_536)
+        if not chunk:
+            break
+        remaining = limit_bytes - len(buf)
+        if remaining > 0:
+            buf.extend(chunk[:remaining])
+    return bytes(buf)
 
 
 async def _default_cli_runner(
@@ -48,10 +66,19 @@ async def _default_cli_runner(
         creationflags=_CREATE_NO_WINDOW,
     )
     try:
-        raw_out, raw_err = await asyncio.wait_for(proc.communicate(), timeout=timeout_s)
+        raw_out, raw_err = await asyncio.wait_for(
+            asyncio.gather(
+                _drain_stream_bounded(proc.stdout, _MAX_CLI_STREAM_BYTES),
+                _drain_stream_bounded(proc.stderr, _MAX_CLI_STREAM_BYTES // 4),
+            ),
+            timeout=timeout_s,
+        )
+        await asyncio.wait_for(proc.wait(), timeout=2.0)
     except (TimeoutError, asyncio.CancelledError):
         if proc.pid:
             kill_proc_tree(proc.pid)
+        with contextlib.suppress(Exception):
+            await asyncio.wait_for(proc.wait(), timeout=2.0)
         raise
     return (
         int(proc.returncode or 0),
@@ -193,19 +220,32 @@ class CompositeResearchBackend(ResearchBackendProtocol):
                 from google import genai
 
                 client = genai.Client(api_key=api_key)
-                interaction = await asyncio.wait_for(
-                    client.aio.interactions.create(
-                        agent=_DEEP_RESEARCH_AGENT,
-                        input=goal,
-                        background=False,
-                    ),
-                    timeout=timeout_s,
-                )
-                text, _ = _extract_interaction_text(
-                    interaction.model_dump() if hasattr(interaction, "model_dump") else interaction
-                )
-                if text:
-                    return text, "google_genai_sdk"
+                try:
+                    interaction = await asyncio.wait_for(
+                        client.aio.interactions.create(
+                            agent=_DEEP_RESEARCH_AGENT,
+                            input=goal,
+                            background=False,
+                        ),
+                        timeout=timeout_s,
+                    )
+                    text, _ = _extract_interaction_text(
+                        interaction.model_dump()
+                        if hasattr(interaction, "model_dump")
+                        else interaction
+                    )
+                    if text:
+                        return text, "google_genai_sdk"
+                finally:
+                    aio = getattr(client, "aio", None)
+                    aclose = getattr(aio, "aclose", None)
+                    if callable(aclose):
+                        with contextlib.suppress(Exception):
+                            await aclose()
+                    sync_close = getattr(client, "close", None)
+                    if callable(sync_close):
+                        with contextlib.suppress(Exception):
+                            sync_close()
             except Exception as exc:
                 logger.warning(
                     "orchestra.research_genai_fallback_to_router err=%s",

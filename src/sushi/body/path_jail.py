@@ -249,12 +249,21 @@ def _relative_segments_for_8_3_check(
         return raw_path.parts
     if workspace_root is None:
         return raw_path.parts[1:] if raw_path.anchor else raw_path.parts
+    raw_exp = raw_path.expanduser()
+    ws_exp = workspace_root.expanduser()
     try:
-        return raw_path.expanduser().relative_to(workspace_root.expanduser()).parts
+        return raw_exp.relative_to(ws_exp).parts
     except ValueError:
+        raw_norm = str(raw_exp).replace("\\", "/").rstrip("/")
+        ws_norm = str(ws_exp).replace("\\", "/").rstrip("/")
+        if raw_norm.lower() == ws_norm.lower():
+            return ()
+        if raw_norm.lower().startswith(ws_norm.lower() + "/"):
+            tail = raw_norm[len(ws_norm) + 1 :]
+            return tuple(seg for seg in tail.split("/") if seg)
         try:
-            exp_raw = expand_windows_short_path(raw_path.expanduser()).resolve(strict=False)
-            exp_ws = expand_windows_short_path(workspace_root.expanduser()).resolve(strict=False)
+            exp_raw = expand_windows_short_path(raw_exp).resolve(strict=False)
+            exp_ws = expand_windows_short_path(ws_exp).resolve(strict=False)
             return exp_raw.relative_to(exp_ws).parts
         except ValueError:
             return ()

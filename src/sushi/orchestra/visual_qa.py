@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import logging
 from pathlib import Path
 from typing import Literal
 
+from sushi.body.path_jail import is_symlink_or_junction
 from sushi.body.safety import SafetyTier
 from sushi.core.config import SushiConfig
 from sushi.core.router import ImagePart, LLMRouter
@@ -25,7 +27,12 @@ _MAX_SCREENSHOT_BYTES = 2 * 1024 * 1024
 
 
 def _load_image_part(path: Path) -> ImagePart:
-    resolved = path.expanduser().resolve(strict=False)
+    candidate = path.expanduser()
+    if is_symlink_or_junction(candidate) or is_symlink_or_junction(candidate.parent):
+        raise ValueError(f"Visual QA screenshot '{candidate}' cannot be a symlink or junction.")
+    resolved = candidate.resolve(strict=False)
+    if is_symlink_or_junction(resolved):
+        raise ValueError(f"Visual QA screenshot '{resolved}' cannot be a symlink or junction.")
     if not resolved.is_file():
         raise CriticUnavailableError(f"Visual QA screenshot missing: {resolved}")
     raw = resolved.read_bytes()
@@ -66,8 +73,10 @@ class CrossModelVisualQa(VisualQaProtocol):
         dom_excerpt: str = "",
     ) -> VisualCriticVerdict:
         """Evaluate before/after screenshots with strict cross-provider independence."""
-        before_part = _load_image_part(before_path)
-        after_part = _load_image_part(after_path)
+        before_part, after_part = await asyncio.gather(
+            asyncio.to_thread(_load_image_part, before_path),
+            asyncio.to_thread(_load_image_part, after_path),
+        )
         spec = VerificationSpec(
             task_id="orchestra-visual-qa",
             session_id="orchestra",

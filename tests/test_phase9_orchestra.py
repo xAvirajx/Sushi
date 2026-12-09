@@ -703,3 +703,244 @@ async def test_orchestra_state_machine_pause_resume_circuit_breaker_and_api(
     rc = cli_main(["orchestra", "status", "--run-id", run_id, "--env-file", str(env_path)])
     assert rc == 0
     store.close()
+
+
+@pytest.mark.asyncio
+async def test_orchestra_resume_failure_marks_failed_captures_before_once_and_no_double_verify(
+    tmp_path: Path,
+) -> None:
+    """Gate 5B RED: resume_run marks FAILED on error/cancel and captures before.png once."""
+    from sushi.orchestra import OrchestraEngine
+    from sushi.orchestra.models import OrchestraRequest, OrchestraStage, ResearchArtifact
+    from sushi.verification.models import VisualCriticVerdict
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    _init_git_repo(ws)
+
+    cfg = SushiConfig(data_dir=tmp_path / "data", config_dir=tmp_path / "cfg")
+    store = MemoryStore(data_dir=cfg.data_dir, config_dir=cfg.config_dir)
+    gate = SafetyGate(store, default_ttl_seconds=5.0)
+
+    delegate_calls: list[DelegationRequest] = []
+
+    class _FakeBridge:
+        async def delegate(
+            self, req: DelegationRequest, *, min_tier: SafetyTier | None = None
+        ) -> DelegationResult:
+            delegate_calls.append(req)
+            if req.session_id == "fail-build" and req.mode == DelegationMode.ACCEPT_EDITS:
+                return DelegationResult(
+                    ok=False,
+                    exit_code=1,
+                    mode=req.mode,
+                    safety_tier=SafetyTier.YELLOW,
+                    summary="build failed",
+                    error_code="BUILD_ERR",
+                )
+            return DelegationResult(
+                ok=True,
+                exit_code=0,
+                mode=req.mode,
+                safety_tier=SafetyTier.YELLOW,
+                summary="ok",
+            )
+
+    screenshots: list[str] = []
+
+    async def _shot(run_dir: Path, label: str) -> Path:
+        screenshots.append(label)
+        run_dir.mkdir(parents=True, exist_ok=True)
+        p = run_dir / f"{label}-{len(screenshots)}.png"
+        p.write_bytes(_make_png_bytes())
+        return p
+
+    vqa_calls = 0
+
+    class _RetryVisualQa:
+        async def evaluate_visual_diff(
+            self,
+            before_path: Path,
+            after_path: Path,
+            *,
+            goal: str,
+            generator_provider: str = "gemini",
+            generator_model: str = "",
+            dom_excerpt: str = "",
+        ) -> VisualCriticVerdict:
+            nonlocal vqa_calls
+            vqa_calls += 1
+            return VisualCriticVerdict(
+                action="PATCH",
+                confidence=0.4,
+                unmet_criteria=("needs work",),
+                weakest_assumptions=("layout",),
+                retry_hint="fix padding",
+                critic_provider="openrouter",
+                critic_model="qwen/qwen2.5-vl-72b-instruct:free",
+            )
+
+    class _BoomScaffolder:
+        async def scaffold_workspace(self, **_kwargs: Any) -> Any:
+            raise RuntimeError("scaffold crash")
+
+    class _OkResearch:
+        async def run_research(
+            self,
+            goal: str,
+            *,
+            workspace_root: Path,
+            timeout_s: float = 60.0,
+            allow_cdp_fallback: bool = False,
+        ) -> ResearchArtifact:
+            return ResearchArtifact(goal=goal, summary="research", backend="stub")
+
+    # 1. Error in SCAFFOLD transitions SQLite stage to FAILED and re-raises
+    eng_fail_scaffold = OrchestraEngine(
+        config=cfg,
+        memory=store,
+        safety_gate=gate,
+        bridge=_FakeBridge(),  # type: ignore[arg-type]
+        research_backend=_OkResearch(),
+        scaffolder=_BoomScaffolder(),  # type: ignore[arg-type]
+        visual_qa=_RetryVisualQa(),
+        screenshot_fn=_shot,
+        rss_fn=lambda _pid: 120.0,
+    )
+    st = await eng_fail_scaffold.start_run(
+        OrchestraRequest(goal="Build demo", workspace_root=ws, session_id="session-1")
+    )
+    ans = {q.key: "yes" for q in st.grill_questions}
+    with pytest.raises(RuntimeError, match="scaffold crash"):
+        await eng_fail_scaffold.resume_run(st.run_id, answers=ans)
+    after_err = store.get_orchestra_run(st.run_id)
+    assert after_err is not None and after_err.stage == OrchestraStage.FAILED.value
+    assert after_err.status == "failed"
+
+    # 2. Failed build skips Visual QA, verify=False on bridge reqs, before captured once
+    screenshots.clear()
+    delegate_calls.clear()
+    eng_fail_build = OrchestraEngine(
+        config=cfg,
+        memory=store,
+        safety_gate=gate,
+        bridge=_FakeBridge(),  # type: ignore[arg-type]
+        research_backend=_OkResearch(),
+        visual_qa=_RetryVisualQa(),
+        screenshot_fn=_shot,
+        rss_fn=lambda _pid: 120.0,
+    )
+    st2 = await eng_fail_build.start_run(
+        OrchestraRequest(goal="Build failing app", workspace_root=ws, session_id="fail-build")
+    )
+    ans2 = {q.key: "yes" for q in st2.grill_questions}
+    res2 = await eng_fail_build.resume_run(st2.run_id, answers=ans2)
+    assert res2.stage == OrchestraStage.FAILED
+    assert screenshots.count("before") == 1
+    assert vqa_calls == 0
+    assert all(req.verify is False for req in delegate_calls)
+    store.close()
+
+
+@pytest.mark.asyncio
+async def test_workspace_scaffolder_blocks_protected_extra_and_toctou_symlink(
+    tmp_path: Path,
+) -> None:
+    """Gate 5B RED: Scaffolder rejects protected extra_relative_paths & TOCTOU symlinks."""
+    from sushi.orchestra.models import OrchestraScaffoldError
+    from sushi.orchestra.scaffold import WorkspaceScaffolder
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    outside = tmp_path / "secret.txt"
+    outside.write_text("do-not-overwrite", encoding="utf-8")
+
+    cfg = SushiConfig(data_dir=tmp_path / "data", config_dir=tmp_path / "cfg")
+    store = MemoryStore(data_dir=cfg.data_dir, config_dir=cfg.config_dir)
+    gate = SafetyGate(store, default_ttl_seconds=5.0)
+
+    scaffolder = WorkspaceScaffolder(safety_gate=gate)
+    with pytest.raises(OrchestraScaffoldError):
+        await scaffolder.scaffold_workspace(
+            workspace_root=ws,
+            goal="Goal",
+            research_summary="Summary",
+            grill_answers={"scope": "x"},
+            session_id="s1",
+            extra_relative_paths=[Path(".env")],
+        )
+
+    class _ToctouGate(SafetyGate):
+        async def gate_and_execute(
+            self, req: Any, executor: Any, **_kwargs: Any
+        ) -> Any:
+            target = ws / "spec.md"
+            if target.exists():
+                target.unlink()
+            try:
+                target.symlink_to(outside)
+            except OSError:
+                pytest.skip("Symlink creation requires elevated privileges on this host")
+            return await super().gate_and_execute(req, executor, **_kwargs)
+
+    toctou_scaffolder = WorkspaceScaffolder(safety_gate=_ToctouGate(store, default_ttl_seconds=5.0))
+    with pytest.raises((OrchestraScaffoldError, Exception)):
+        await toctou_scaffolder.scaffold_workspace(
+            workspace_root=ws,
+            goal="Goal",
+            research_summary="Summary",
+            grill_answers={"scope": "x"},
+            session_id="s1",
+        )
+    assert outside.read_text(encoding="utf-8") == "do-not-overwrite"
+    store.close()
+
+
+@pytest.mark.asyncio
+async def test_visual_qa_rejects_symlink_and_path_jail_case_short_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Gate 5B RED: Visual QA rejects symlinks; path_jail handles mixed-case 8.3 prefixes."""
+    from sushi.body.path_jail import PathJailViolation, check_windows_path_hygiene
+    from sushi.orchestra.visual_qa import _load_image_part
+
+    secret_png = tmp_path / "secret.png"
+    secret_png.write_bytes(_make_png_bytes())
+    link_png = tmp_path / "link.png"
+    try:
+        link_png.symlink_to(secret_png)
+    except OSError:
+        link_png = secret_png
+    if link_png is not secret_png:
+        with pytest.raises(ValueError, match="symlink|junction"):
+            _load_image_part(link_png)
+
+    ws_upper = tmp_path / "WSROOT"
+    ws_upper.mkdir()
+    monkeypatch.setattr(
+        "sushi.body.path_jail.is_symlink_or_junction",
+        lambda _p: False,
+    )
+    bad_short = Path(str(ws_upper).lower()) / "PROGRA~1" / "file.txt"
+    with pytest.raises(PathJailViolation):
+        check_windows_path_hygiene(bad_short, bad_short, workspace_root=ws_upper)
+
+    # Verify _default_cli_runner bounded stdout/stderr drain and timeout tree kill
+    import sys
+
+    from sushi.orchestra.research import _default_cli_runner
+
+    rc_ok, out_ok, err_ok = await _default_cli_runner(
+        [sys.executable, "-c", "import sys; print('hello'); print('warn', file=sys.stderr)"],
+        env={"PATH": ""},
+        timeout_s=5.0,
+    )
+    assert rc_ok == 0 and "hello" in out_ok and "warn" in err_ok
+
+    with pytest.raises(TimeoutError):
+        await _default_cli_runner(
+            [sys.executable, "-c", "import time; time.sleep(5)"],
+            env={"PATH": ""},
+            timeout_s=0.15,
+        )
+
