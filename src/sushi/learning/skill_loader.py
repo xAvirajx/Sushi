@@ -63,9 +63,38 @@ def verify_skill_against_lockfile(skill_dir: Path, lockfile_path: Path) -> tuple
     if not isinstance(skills_map, dict):
         return False, "skills-lock.json missing 'skills' object."
 
-    entry = skills_map.get(skill_dir.name)
+    rel_dir: str | None = None
+    try:
+        rel_dir = skill_dir.resolve().relative_to(lockfile_path.parent.resolve()).as_posix()
+    except ValueError:
+        rel_dir = None
+
+    entry = skills_map.get(rel_dir) if rel_dir else None
+    if not isinstance(entry, dict):
+        candidate = skills_map.get(skill_dir.name)
+        if isinstance(candidate, dict):
+            entry = candidate
+        elif rel_dir:
+            expected_path = f"{rel_dir}/SKILL.md"
+            for cand in skills_map.values():
+                if (
+                    isinstance(cand, dict)
+                    and str(cand.get("skillPath") or "").strip().replace("\\", "/") == expected_path
+                ):
+                    entry = cand
+                    break
     if not isinstance(entry, dict):
         return False, f"Skill '{skill_dir.name}' is not pinned in skills-lock.json."
+
+    if rel_dir is not None:
+        pinned_skill_path = str(entry.get("skillPath") or "").strip().replace("\\", "/")
+        expected_skill_path = f"{rel_dir}/SKILL.md"
+        if pinned_skill_path and pinned_skill_path != expected_skill_path:
+            return (
+                False,
+                f"skillPath mismatch for '{skill_dir.name}': "
+                f"expected '{expected_skill_path}', got '{pinned_skill_path}'.",
+            )
 
     try:
         actual_skill_hash, actual_files = compute_skill_files_sha256(skill_dir)
@@ -143,6 +172,11 @@ class RuntimeSkillLoader:
     ) -> None:
         default_dir = _REPO_ROOT / "skills" / "runtime"
         self._skills_dir = Path(skills_dir) if skills_dir is not None else default_dir
+        self._skills_dirs: tuple[Path, ...] = (
+            (Path(skills_dir),)
+            if skills_dir is not None
+            else (default_dir, _REPO_ROOT / "skills" / "learned")
+        )
         self._scanner = scanner or SkillScanner()
         if lockfile_path is not None:
             self._lockfile_path: Path | None = Path(lockfile_path)
@@ -166,27 +200,29 @@ class RuntimeSkillLoader:
     def refresh_index(self) -> list[RuntimeSkillMeta]:
         """Scan frontmatter headers only (no bodies retained in RAM)."""
         index: dict[str, RuntimeSkillMeta] = {}
-        if not self._skills_dir.is_dir():
-            self._index = index
-            return []
-        for skill_md in sorted(self._skills_dir.glob("*/SKILL.md")):
-            if is_symlink_or_junction(skill_md.parent) or is_symlink_or_junction(skill_md):
+        for base_dir in self._skills_dirs:
+            if not base_dir.is_dir():
                 continue
-            raw = skill_md.read_text(encoding="utf-8")
-            fields, raw_fm, _ = parse_skill_frontmatter(raw)
-            if not raw_fm:
-                continue
-            name = fields.get("name", "").strip()
-            desc = fields.get("description", "").strip()
-            if not name or name != skill_md.parent.name or not desc:
-                continue
-            dmi = fields.get("disable-model-invocation", "").strip().lower() == "true"
-            index[name] = RuntimeSkillMeta(
-                name=name,
-                description=desc,
-                path=skill_md,
-                disable_model_invocation=dmi,
-            )
+            for skill_md in sorted(base_dir.glob("*/SKILL.md")):
+                if is_symlink_or_junction(skill_md.parent) or is_symlink_or_junction(skill_md):
+                    continue
+                raw = skill_md.read_text(encoding="utf-8")
+                fields, raw_fm, _ = parse_skill_frontmatter(raw)
+                if not raw_fm:
+                    continue
+                name = fields.get("name", "").strip()
+                desc = fields.get("description", "").strip()
+                if not name or name != skill_md.parent.name or not desc:
+                    continue
+                if name in index:
+                    continue
+                dmi = fields.get("disable-model-invocation", "").strip().lower() == "true"
+                index[name] = RuntimeSkillMeta(
+                    name=name,
+                    description=desc,
+                    path=skill_md,
+                    disable_model_invocation=dmi,
+                )
         self._index = index
         return list(index.values())
 

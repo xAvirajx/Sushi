@@ -238,9 +238,11 @@ def run_audit(repo_root: Path = REPO_ROOT) -> list[str]:
     try:
         from scripts.audit_agentshield import run_ast10_audit
 
-        ast10 = run_ast10_audit(root, frozen_lockfile=False)
+        has_lockfile = (root / "skills-lock.json").is_file()
+        ast10 = run_ast10_audit(root, frozen_lockfile=has_lockfile)
+        checked_controls = {"AST04", "AST05", "AST09"} | ({"AST01"} if has_lockfile else set())
         for f in ast10["findings"]:
-            if f["control_id"] in {"AST04", "AST05", "AST09"} and f["severity"] in {
+            if f["control_id"] in checked_controls and f["severity"] in {
                 "critical",
                 "high",
             }:

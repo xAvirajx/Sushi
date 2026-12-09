@@ -399,3 +399,141 @@ def test_ast10_runtime_skills_junction_null_hash_ast_and_budget_folded_yaml(
     assert "First folded line." in fields.get("description", "")
     assert "Second line." in fields.get("description", "")
 
+
+def test_runtime_skill_loader_scans_learned_dir_and_qualified_lockfile_keys(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """RuntimeSkillLoader scans learned dir, honors qualified lock keys, & AST01 enforces."""
+    import hashlib
+
+    import sushi.learning.skill_loader as loader_mod
+    from sushi.learning.skill_loader import verify_skill_against_lockfile
+
+    repo = tmp_path / "repo"
+    (repo / "src" / "sushi" / "core").mkdir(parents=True)
+    (repo / "scripts" / "hooks").mkdir(parents=True)
+    (repo / ".claude" / "rules").mkdir(parents=True)
+    (repo / "AGENTS.md").write_text("# Agents\n", encoding="utf-8")
+    (repo / "CLAUDE.md").write_text("# Agents\n", encoding="utf-8")
+    (repo / "lessons.md").write_text("# Lessons\n", encoding="utf-8")
+    (repo / "LICENSE").write_text("MIT License\n", encoding="utf-8")
+    (repo / "README.md").write_text("# Sushi\nQuickstart\n## Security\n", encoding="utf-8")
+    (repo / "pyproject.toml").write_text(
+        '[project]\nname = "sushi"\nversion = "1.0.0"\n',
+        encoding="utf-8",
+    )
+    (repo / ".agents").mkdir(parents=True)
+    (repo / ".agents" / "hooks.json").write_text("{}", encoding="utf-8")
+
+    # 1. Default RuntimeSkillLoader discovers skills/runtime + learned without shadowing
+    runtime_r1 = repo / "skills" / "runtime" / "r1"
+    learned_l1 = repo / "skills" / "learned" / "l1"
+    shadow_r1 = repo / "skills" / "learned" / "r1"
+    for d, n, body in (
+        (runtime_r1, "r1", "Official runtime body"),
+        (learned_l1, "l1", "Verified learned body"),
+        (shadow_r1, "r1", "Shadow override attempt"),
+    ):
+        d.mkdir(parents=True)
+        (d / "SKILL.md").write_text(
+            f"---\nname: {n}\n"
+            f"description: Use when testing {n}. Don't use otherwise.\n---\n\n{body}\n",
+            encoding="utf-8",
+        )
+
+    h_r1 = hashlib.sha256((runtime_r1 / "SKILL.md").read_bytes()).hexdigest()
+    h_l1 = hashlib.sha256((learned_l1 / "SKILL.md").read_bytes()).hexdigest()
+
+    # 2. Path-qualified lockfile key `.claude/skills/shared-skill` alongside bare `shared-skill`
+    agents_shared = repo / ".agents" / "skills" / "shared-skill"
+    claude_shared = repo / ".claude" / "skills" / "shared-skill"
+    agents_shared.mkdir(parents=True)
+    claude_shared.mkdir(parents=True)
+    (agents_shared / "SKILL.md").write_text(
+        "---\nname: shared-skill\ndescription: Agents copy.\n---\nAgents\n",
+        encoding="utf-8",
+    )
+    (claude_shared / "SKILL.md").write_text(
+        "---\nname: shared-skill\ndescription: Claude copy.\n---\nClaude\n",
+        encoding="utf-8",
+    )
+    h_ag = hashlib.sha256((agents_shared / "SKILL.md").read_bytes()).hexdigest()
+    h_cl = hashlib.sha256((claude_shared / "SKILL.md").read_bytes()).hexdigest()
+
+    lockfile = repo / "skills-lock.json"
+    lockfile.write_text(
+        json.dumps(
+            {
+                "version": 2,
+                "skills": {
+                    "r1": {
+                        "source": "local",
+                        "sourceType": "local",
+                        "commit": "local",
+                        "skillPath": "skills/runtime/r1/SKILL.md",
+                        "computedHash": h_r1,
+                        "filesSha256": {"SKILL.md": h_r1},
+                    },
+                    "l1": {
+                        "source": "local",
+                        "sourceType": "learned",
+                        "commit": "local",
+                        "skillPath": "skills/learned/l1/SKILL.md",
+                        "computedHash": h_l1,
+                        "filesSha256": {"SKILL.md": h_l1},
+                    },
+                    "shared-skill": {
+                        "source": "local",
+                        "sourceType": "local",
+                        "commit": "local",
+                        "skillPath": ".agents/skills/shared-skill/SKILL.md",
+                        "computedHash": h_ag,
+                        "filesSha256": {"SKILL.md": h_ag},
+                    },
+                    ".claude/skills/shared-skill": {
+                        "source": "local",
+                        "sourceType": "local",
+                        "commit": "local",
+                        "skillPath": ".claude/skills/shared-skill/SKILL.md",
+                        "computedHash": h_cl,
+                        "filesSha256": {"SKILL.md": h_cl},
+                    },
+                    "stale-ghost": {
+                        "source": "local",
+                        "sourceType": "local",
+                        "commit": "local",
+                        "skillPath": ".agents/skills/stale-ghost/SKILL.md",
+                        "computedHash": h_ag,
+                        "filesSha256": {"SKILL.md": h_ag},
+                    },
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(loader_mod, "_REPO_ROOT", repo)
+    monkeypatch.setattr(loader_mod, "DEFAULT_LOCKFILE_PATH", lockfile)
+    loader = RuntimeSkillLoader()
+    names = {m.name for m in loader.list_metadata()}
+    assert names == {"r1", "l1"}
+    r1_body = loader.load_skill_body("r1")
+    l1_body = loader.load_skill_body("l1")
+    assert r1_body is not None and "Official runtime body" in r1_body
+    assert "Shadow override" not in r1_body
+    assert l1_body is not None and "Verified learned body" in l1_body
+
+    ok_claude, reason_claude = verify_skill_against_lockfile(claude_shared, lockfile)
+    assert ok_claude is True, reason_claude
+
+    # Spoofed skillPath mismatch must fail closed
+    spoof_dir = repo / "skills" / "learned" / "r1"
+    ok_spoof, _ = verify_skill_against_lockfile(spoof_dir, lockfile)
+    assert ok_spoof is False
+
+    # 3. agentshield_audit.py must surface AST01 failures when skills-lock.json exists
+    wrapper_mod = _load_script("agentshield_audit", "agentshield_audit.py")
+    issues = wrapper_mod.run_audit(repo)
+    assert any("[AST01]" in item and "stale-ghost" in item for item in issues), issues
+
+
