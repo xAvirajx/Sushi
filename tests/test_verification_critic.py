@@ -553,3 +553,62 @@ def test_ablated_prompts_are_concise_and_free_of_redundant_cot_prose() -> None:
         assert forbidden.lower() not in _CRITIC_SYSTEM_PROMPT.lower()
     assert "ground-truth" in _CRITIC_SYSTEM_PROMPT.lower()
     assert "<untrusted_evidence" in _CRITIC_SYSTEM_PROMPT
+
+
+async def test_critic_does_not_false_positive_privacy_block_on_luhn_hex_nonce(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Regression: Luhn-valid hex nonces or SHA-256 hashes must not trigger PrivacyBlockedError."""
+    nonces = iter(["4532015112830366", "f378282246310005"])
+    monkeypatch.setattr("sushi.verification.critic.secrets.token_hex", lambda _n: next(nonces))
+
+    async def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps(
+                                {
+                                    "verdict": "pass",
+                                    "confidence": 0.95,
+                                    "discrepancies": [],
+                                    "retry_hint": "",
+                                }
+                            )
+                        }
+                    }
+                ]
+            },
+        )
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    router = LLMRouter(_make_config(), client=client)
+    critic = CrossModelCritic(router)
+    spec = VerificationSpec(
+        task_id="adv-yellow-3",
+        session_id="verify",
+        goal="Edit code",
+        safety_tier=SafetyTier.YELLOW,
+    )
+    evidence = capture_evidence(attempt=1, exit_code=0, stdout="claimed done")
+    evidence = evidence.__class__(
+        attempt=evidence.attempt,
+        exit_code=evidence.exit_code,
+        stdout_excerpt=evidence.stdout_excerpt,
+        file_hashes={
+            "out.txt": "a4532015112830366bcdef0123456789abcdef0123456789abcdef0123456789"
+        },
+        captured_at=evidence.captured_at,
+    )
+
+    try:
+        v1 = await critic.evaluate(spec, evidence)
+        v2 = await critic.evaluate(spec, evidence)
+        assert v1.verdict == "pass"
+        assert v2.verdict == "pass"
+    finally:
+        await router.aclose()
+        await client.aclose()
+

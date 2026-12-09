@@ -420,3 +420,56 @@ async def test_verification_pipeline_handles_critic_privacy_block_without_crashi
         await http_client.aclose()
         mem.close()
 
+
+def test_privacy_guard_ignores_luhn_digit_runs_in_hex_hashes_uuids_and_nonces() -> None:
+    """Hex nonces, SHA-256 digests, and UUIDs must not false-positive as credit_card PANs."""
+    guard = PrivacyRouterGuard()
+
+    false_positive_samples = [
+        # 16-char hex nonce with hex letter prefix + 15 Luhn-valid digits
+        (
+            '<untrusted_evidence nonce="f378282246310005">\n'
+            '{"stdout_excerpt": "ok"}\n</untrusted_evidence>'
+        ),
+        # 16-char hex nonce that happens to be 16 all-decimal Luhn-valid digits
+        '<task_context nonce="4532015112830366">\n{"goal": "Edit code"}\n</task_context>',
+        (
+            '<untrusted_evidence nonce="4532015112830366">\n'
+            '{"stdout_excerpt": "ok"}\n</untrusted_evidence>'
+        ),
+        # 64-char SHA-256 hex digest containing a 16-digit Luhn-valid run
+        (
+            '{"file_hashes": {"out.txt": '
+            '"a4532015112830366bcdef0123456789abcdef0123456789abcdef0123456789"}}'
+        ),
+        # UUID whose 4-12 tail groups form a Luhn-valid 16-digit hyphenated run
+        "session_id=550e8400-e29b-41d4-4532-015112830366",
+    ]
+    for text in false_positive_samples:
+        res = guard.scan_text(text)
+        assert "credit_card" not in res.categories, f"False positive credit_card on {text!r}"
+        assert res.sensitive is False, (
+            f"Expected sensitive=False for {text!r}, got {res.categories}"
+        )
+
+    # Real 13-19 digit PANs (plain, spaced, hyphenated, and inside evidence body) remain blocked
+    real_pans = [
+        ("4000000000006", "4000000000006"),
+        ("Amex 378282246310005", "378282246310005"),
+        ("Card 4532 0151 1283 0366", "4532 0151 1283 0366"),
+        ("Card 4532-0151-1283-0366", "4532-0151-1283-0366"),
+        ("PAN 4000000000000000006", "4000000000000000006"),
+        (
+            '<untrusted_evidence nonce="4532015112830366">\n'
+            '{"stdout_excerpt": "leaked 4532-0151-1283-0366"}\n'
+            "</untrusted_evidence>",
+            "4532-0151-1283-0366",
+        ),
+    ]
+    for text, secret in real_pans:
+        res = guard.scan_text(text)
+        assert res.sensitive is True, f"Missed real PAN in {text!r}"
+        assert "credit_card" in res.categories, f"Missing credit_card for {text!r}"
+        assert secret not in res.redacted_text, f"Leaked PAN {secret!r} in {res.redacted_text!r}"
+
+

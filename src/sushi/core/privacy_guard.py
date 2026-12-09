@@ -57,7 +57,14 @@ _INDIAN_IFSC_RE = re.compile(r"\b[A-Z]{4}0[A-Z0-9]{6}\b", re.IGNORECASE)
 _BANK_ACCOUNT_RE = re.compile(
     r"(?i)\b((?:bank\s+)?(?:account\s*(?:no\.?|number|#)|a/c|acct)\s*(?:[:=#-]|\bis\b)\s*)(\d{9,18})\b"
 )
-_CARD_CANDIDATE_RE = re.compile(r"(?<!\d)(?:\d[ -]?){13,19}(?!\d)")
+_CARD_CANDIDATE_RE = re.compile(r"(?<![0-9a-fA-F])(?:\d(?:[ -]?\d){12,18})(?![0-9a-fA-F])")
+_SYNTHETIC_NONCE_ATTR_RE = re.compile(
+    r'<(?:task_context|untrusted_evidence)\s+nonce="([0-9a-fA-F]{8,64})"'
+    r'(?:\s+source="[a-zA-Z0-9_.-]{1,32}")?>'
+)
+_UUID_RE = re.compile(
+    r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b"
+)
 _OPAQUE_TOKEN_RE = re.compile(r"\b[A-Za-z0-9_+/=-]{24,}\b")
 _PCT_TOKEN_RE = re.compile(r"[^\s'\"<>]*%[0-9A-Fa-f]{2}[^\s'\"<>]*")
 _B64_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9+/=_-])[A-Za-z0-9+/_-]{12,}={0,2}(?![A-Za-z0-9+/=_-])")
@@ -211,10 +218,21 @@ class PrivacyRouterGuard:
             _add("env_secret")
             out = _ENV_KEY_RE.sub(rf"\1{REDACTED}", out)
 
+        ignored_card_spans: list[tuple[int, int]] | None = None
+
+        def _is_ignored_card_span(start: int, end: int) -> bool:
+            nonlocal ignored_card_spans
+            if ignored_card_spans is None:
+                ignored_card_spans = [
+                    *[m.span(1) for m in _SYNTHETIC_NONCE_ATTR_RE.finditer(out)],
+                    *[m.span(0) for m in _UUID_RE.finditer(out)],
+                ]
+            return any(s <= start and end <= e for s, e in ignored_card_spans)
+
         def _replace_card(match: re.Match[str]) -> str:
             raw = match.group(0)
             digits = "".join(ch for ch in raw if ch.isdigit())
-            if _is_valid_luhn(digits):
+            if _is_valid_luhn(digits) and not _is_ignored_card_span(match.start(), match.end()):
                 _add("credit_card")
                 return REDACTED
             return raw
