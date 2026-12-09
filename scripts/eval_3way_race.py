@@ -20,6 +20,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(REPO_ROOT / "src"))
 
+from sushi.body.watchdog import kill_proc_tree  # noqa: E402
 from sushi.core.config import (  # noqa: E402
     ERGO_MAX_OUTPUT_TOKENS_CAP,
     SushiConfig,
@@ -64,7 +65,7 @@ def _validate_verify_cmd(cmd: Sequence[str]) -> list[str]:
             raise EvalRaceError(f"Shell metacharacter '{bad}' forbidden in verify_cmd.")
     head = tuple(parts[:3])
     allowed = any(parts[: len(prefix)] == list(prefix) for prefix in _ALLOWED_VERIFY_PREFIXES)
-    if not allowed and not (len(parts) >= 2 and parts[0] == "uv" and parts[1] == "run"):
+    if not allowed:
         raise EvalRaceError(f"verify_cmd '{head}' is not in the deterministic allowlist.")
     return parts
 
@@ -96,20 +97,30 @@ def build_race_plan(config: SushiConfig, *, allow_paid_ergo: bool) -> list[str]:
 
 def _run_subprocess(cmd: list[str], cwd: Path, *, timeout_s: float = 120.0) -> tuple[int, str, str]:
     try:
-        proc = subprocess.run(
+        proc = subprocess.Popen(
             cmd,
             cwd=str(cwd),
             env=scrub_child_env(os.environ),
             shell=False,
             stdin=subprocess.DEVNULL,
-            capture_output=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             text=True,
-            timeout=timeout_s,
-            check=False,
         )
-        return (proc.returncode, proc.stdout or "", proc.stderr or "")
-    except (OSError, subprocess.TimeoutExpired) as exc:
+    except OSError as exc:
         return (1, "", str(exc))
+    try:
+        stdout_s, stderr_s = proc.communicate(timeout=timeout_s)
+        return (int(proc.returncode or 0), stdout_s or "", stderr_s or "")
+    except subprocess.TimeoutExpired:
+        if proc.pid:
+            kill_proc_tree(proc.pid)
+        try:
+            stdout_s, stderr_s = proc.communicate(timeout=5.0)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            stdout_s, stderr_s = proc.communicate()
+        return (1, stdout_s or "", (stderr_s or "") + f"\nTimed out after {timeout_s}s.")
 
 
 def _default_competitor_runner(
@@ -221,41 +232,32 @@ def run_3way_race(
     if not _SLUG_RE.fullmatch(raw_race_id):
         raise EvalRaceError(f"Invalid race_id '{raw_race_id}'.")
     base_ref = str(manifest.get("base_ref") or "HEAD").strip()
+    if base_ref.startswith("-") or not base_ref:
+        raise EvalRaceError(f"Invalid base_ref '{base_ref}'.")
     tasks = manifest.get("tasks") or []
     if not isinstance(tasks, list) or not tasks:
         raise EvalRaceError("Race manifest must contain a non-empty 'tasks' array.")
 
     competitors = build_race_plan(config, allow_paid_ergo=allow_paid_ergo)
     selected_tasks = tasks[:1] if dry_run else tasks
-    race_root = repo_root / ".sushi" / "worktrees" / raw_race_id
+    race_root = (repo_root / ".sushi" / "worktrees" / raw_race_id).resolve()
     eval_dir = repo_root / ".sushi" / "eval_logs"
     eval_dir.mkdir(parents=True, exist_ok=True)
 
     results: list[dict[str, Any]] = []
     try:
         for task in selected_tasks:
-            task_id = str(task.get("task_id") or "task-0")
+            task_id = str(task.get("task_id") or "task-0").strip()
+            if not _SLUG_RE.fullmatch(task_id):
+                raise EvalRaceError(f"Invalid task_id '{task_id}'.")
             prompt = str(task.get("prompt") or "")
             verify_cmd = _validate_verify_cmd(task.get("verify_cmd") or [])
             for comp in competitors:
-                wt_dir = race_root / f"{task_id}-{comp}"
+                wt_dir = (race_root / f"{task_id}-{comp}").resolve()
+                if not wt_dir.is_relative_to(race_root):
+                    raise EvalRaceError(f"Worktree path '{wt_dir}' escapes race root.")
                 branch_name = f"eval/{raw_race_id}/{task_id}-{comp}"
                 wt_dir.parent.mkdir(parents=True, exist_ok=True)
-                rc_wt, out_wt, err_wt = _run_subprocess(
-                    [
-                        "git",
-                        "-C",
-                        str(repo_root),
-                        "worktree",
-                        "add",
-                        "-B",
-                        branch_name,
-                        str(wt_dir),
-                        base_ref,
-                    ],
-                    repo_root,
-                    timeout_s=30.0,
-                )
                 t0 = time.monotonic()
                 comp_rc = 1
                 comp_out = ""
@@ -265,6 +267,21 @@ def run_3way_race(
                 v_err = ""
                 error_text = ""
                 try:
+                    rc_wt, out_wt, err_wt = _run_subprocess(
+                        [
+                            "git",
+                            "-C",
+                            str(repo_root),
+                            "worktree",
+                            "add",
+                            "-B",
+                            branch_name,
+                            str(wt_dir),
+                            base_ref,
+                        ],
+                        repo_root,
+                        timeout_s=30.0,
+                    )
                     if rc_wt != 0:
                         raise EvalRaceError(f"git worktree add failed: {err_wt or out_wt}")
                     if competitor_runner is not None:
@@ -285,6 +302,8 @@ def run_3way_race(
                 finally:
                     _cleanup_worktree(repo_root, wt_dir, branch_name)
 
+                safe_stdout = redact_secrets(comp_out, config=config)
+                safe_stderr = redact_secrets((comp_err or v_err or error_text), config=config)
                 results.append(
                     {
                         "task_id": task_id,
@@ -293,15 +312,16 @@ def run_3way_race(
                         "verified": comp_rc == 0 and v_rc == 0 and not error_text,
                         "verify_exit_code": v_rc,
                         "duration_s": round(time.monotonic() - t0, 3),
-                        "stdout_tail": redact_secrets(comp_out[-400:], config=config),
-                        "stderr_tail": redact_secrets(
-                            (comp_err or v_err or error_text)[-400:], config=config
-                        ),
+                        "stdout_tail": safe_stdout[-400:],
+                        "stderr_tail": safe_stderr[-400:],
                     }
                 )
     finally:
         if race_root.exists():
             shutil.rmtree(race_root, ignore_errors=True)
+        _run_subprocess(
+            ["git", "-C", str(repo_root), "worktree", "prune"], repo_root, timeout_s=15.0
+        )
         _prune_empty_worktrees_root(repo_root, race_root)
 
     report: dict[str, Any] = {

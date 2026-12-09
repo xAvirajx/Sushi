@@ -77,10 +77,11 @@ def verify_skill_against_lockfile(skill_dir: Path, lockfile_path: Path) -> tuple
         return False, f"SKILL.md SHA-256 mismatch for '{skill_dir.name}'."
 
     pinned_files = entry.get("filesSha256")
-    if isinstance(pinned_files, dict):
-        normalized_pinned = {str(k): str(v).strip().lower() for k, v in pinned_files.items()}
-        if normalized_pinned != actual_files:
-            return False, f"filesSha256 mismatch for '{skill_dir.name}'."
+    if not isinstance(pinned_files, dict) or not pinned_files:
+        return False, f"Missing/invalid filesSha256 map for '{skill_dir.name}'."
+    normalized_pinned = {str(k): str(v).strip().lower() for k, v in pinned_files.items()}
+    if normalized_pinned != actual_files:
+        return False, f"filesSha256 mismatch for '{skill_dir.name}'."
     return True, "ok"
 
 

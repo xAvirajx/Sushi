@@ -2,7 +2,7 @@
 description: Use this skill when reviewing Python code for common anti-patterns to
   avoid. Use as a checklist when reviewing code, before finalizing implementations,
   or when debugging issues that might stem from known bad practices.
-name: python-anti-patterns
+name: wshobson-python-anti-patterns
 ---
 
 # Python Anti-Patterns Checklist

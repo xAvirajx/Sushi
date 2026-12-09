@@ -41,10 +41,29 @@ def _parse_frontmatter(text: str) -> tuple[dict[str, str], str, str]:
     fm_lines = lines[1:end_idx]
     body = "\n".join(lines[end_idx + 1 :]).lstrip()
     fields: dict[str, str] = {}
-    for line in fm_lines:
-        if ":" in line:
+    i = 0
+    while i < len(fm_lines):
+        line = fm_lines[i]
+        if ":" in line and not line[0].isspace():
             key, val = line.split(":", 1)
-            fields[key.strip()] = val.strip().strip('"').strip("'")
+            k = key.strip()
+            v = val.strip()
+            if v in {">", ">-", "|", "|-"} or not v:
+                cont: list[str] = []
+                j = i + 1
+                while j < len(fm_lines):
+                    nxt = fm_lines[j]
+                    if nxt and not nxt[0].isspace() and ":" in nxt:
+                        break
+                    cont.append(nxt.strip())
+                    j += 1
+                if cont and any(cont):
+                    sep = "\n" if v.startswith("|") else " "
+                    fields[k] = sep.join(part for part in cont if part).strip()
+                    i = j
+                    continue
+            fields[k] = v.strip('"').strip("'")
+        i += 1
     return fields, "\n".join(fm_lines), body
 
 

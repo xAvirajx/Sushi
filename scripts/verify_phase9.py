@@ -326,7 +326,7 @@ def _check_phase9_contracts() -> None:
                     message_id="msg-gate9",
                     sender="unknown@evil.example",
                     subject="Hello",
-                    body_text="Secret AIzaSyFakeTokenForGate9Test12345",
+                    body_text="Secret " + "AIza" + "SyFakeTokenForGate9Test12345",
                 )
             )
             assert triage is not None

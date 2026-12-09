@@ -11,4 +11,4 @@ Automated validator ensuring all Antigravity and Claude Code skills meet product
 1. Valid YAML frontmatter (`name`, `description`).
 2. Exact matching directory names.
 3. Clean cross-platform path handling (Windows forward-slashes and backslashes).
-4. Zero unescaped syntax errors in code examples.\n
+4. Zero unescaped syntax errors in code examples.

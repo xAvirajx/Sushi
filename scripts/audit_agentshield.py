@@ -10,6 +10,7 @@ import re
 import subprocess
 import sys
 import tomllib
+import unicodedata
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
@@ -18,8 +19,12 @@ from typing import Any
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
+if str(REPO_ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT / "src"))
 
 from scripts.audit_harness_budget import collect_harness_budget  # noqa: E402
+from sushi.body.path_jail import is_symlink_or_junction  # noqa: E402
+from sushi.learning.skill_scanner import SkillScanner  # noqa: E402
 
 _SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("Google API key", re.compile(r"\bAIza[0-9A-Za-z_-]{20,}\b")),
@@ -36,6 +41,10 @@ _SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 _TEXT_EXTS = frozenset(
     {".py", ".ts", ".js", ".json", ".md", ".toml", ".ps1", ".sh", ".yml", ".yaml", ".sql"}
 )
+_SKILL_SCAN_EXTS = frozenset(
+    {".md", ".py", ".sh", ".ps1", ".js", ".ts", ".json", ".toml", ".yml", ".yaml", ".xsd"}
+)
+_COMMIT_HEX_RE = re.compile(r"^[0-9a-f]{7,40}$")
 _SKIP_DIRS = frozenset(
     {".git", ".venv", "node_modules", "__pycache__", ".mypy_cache", ".pytest_cache", ".sushi"}
 )
@@ -51,6 +60,8 @@ _KNOWN_TEST_FIXTURE_TOKENS = frozenset(
 )
 _FORBIDDEN_CODEPOINTS = frozenset(
     {
+        0x00AD,
+        0x180E,
         0x200B,
         0x200C,
         0x200D,
@@ -66,7 +77,9 @@ _FORBIDDEN_CODEPOINTS = frozenset(
         0x2067,
         0x2068,
         0x2069,
+        0x3164,
         0xFEFF,
+        0xFFA0,
     }
 )
 _UNTRUSTED_INSTR_URL_RE = re.compile(
@@ -140,6 +153,7 @@ def _discover_skill_dirs(repo_root: Path) -> list[tuple[Path, str, str]]:
     found: list[tuple[Path, str, str]] = []
     specs = (
         (repo_root / ".agents" / "skills", "local", "yellow"),
+        (repo_root / ".claude" / "skills", "local", "yellow"),
         (repo_root / "skills" / "runtime", "local", "green"),
         (repo_root / "skills" / "learned", "learned", "red"),
     )
@@ -153,10 +167,12 @@ def _discover_skill_dirs(repo_root: Path) -> list[tuple[Path, str, str]]:
 
 
 def _compute_dir_hashes(skill_dir: Path) -> tuple[str, dict[str, str]]:
+    if is_symlink_or_junction(skill_dir):
+        raise ValueError(f"Symlink/junction detected for skill directory: {skill_dir}")
     files_map: dict[str, str] = {}
     for child in sorted(skill_dir.rglob("*")):
-        if child.is_symlink():
-            raise ValueError(f"Symlink detected inside skill directory: {child}")
+        if is_symlink_or_junction(child):
+            raise ValueError(f"Symlink/junction detected inside skill directory: {child}")
         if not child.is_file():
             continue
         rel = child.relative_to(skill_dir).as_posix()
@@ -165,6 +181,13 @@ def _compute_dir_hashes(skill_dir: Path) -> tuple[str, dict[str, str]]:
     if not skill_hash:
         raise ValueError(f"Missing SKILL.md inside {skill_dir}")
     return skill_hash, files_map
+
+
+def _lockfile_key(skill_dir: Path, repo_root: Path) -> str:
+    rel_parts = skill_dir.relative_to(repo_root).parts
+    if len(rel_parts) >= 2 and rel_parts[0] == ".claude":
+        return f".claude/{rel_parts[1]}/{skill_dir.name}"
+    return skill_dir.name
 
 
 def pin_skills_lockfile(repo_root: Path = REPO_ROOT) -> dict[str, Any]:
@@ -183,7 +206,7 @@ def pin_skills_lockfile(repo_root: Path = REPO_ROOT) -> dict[str, Any]:
     pinned: dict[str, Any] = {}
     now_iso = datetime.now(UTC).isoformat()
     for skill_dir, default_source_type, tier in _discover_skill_dirs(root):
-        slug = skill_dir.name
+        slug = _lockfile_key(skill_dir, root)
         skill_hash, files_map = _compute_dir_hashes(skill_dir)
         prev = existing_skills.get(slug) if isinstance(existing_skills.get(slug), dict) else {}
         rel_skill_md = (skill_dir / "SKILL.md").relative_to(root).as_posix()
@@ -241,16 +264,16 @@ def _check_ast01_supply_chain_and_secrets(
         else:
             skills_map: dict[str, Any] = lock_data["skills"]
             discovered = _discover_skill_dirs(repo_root)
-            discovered_slugs = {d.name for d, _, _ in discovered}
+            discovered_slugs = {_lockfile_key(d, repo_root) for d, _, _ in discovered}
             for skill_dir, _src_type, _tier in discovered:
-                slug = skill_dir.name
+                slug = _lockfile_key(skill_dir, repo_root)
                 rel_dir = skill_dir.relative_to(repo_root).as_posix()
-                if skill_dir.is_symlink():
+                if is_symlink_or_junction(skill_dir):
                     _add_finding(
                         findings,
                         control_id="AST01",
                         severity="critical",
-                        message=f"Symlinked skill directory forbidden: {rel_dir}",
+                        message=f"Symlink or junction skill directory forbidden: {rel_dir}",
                         path=rel_dir,
                     )
                     continue
@@ -264,6 +287,37 @@ def _check_ast01_supply_chain_and_secrets(
                         path=rel_dir,
                     )
                     continue
+                expected_skill_path = (skill_dir / "SKILL.md").relative_to(repo_root).as_posix()
+                locked_skill_path = str(entry.get("skillPath") or "").strip()
+                if locked_skill_path and locked_skill_path != expected_skill_path:
+                    _add_finding(
+                        findings,
+                        control_id="AST05",
+                        severity="critical",
+                        message=(
+                            f"skillPath mismatch for '{slug}': locked '{locked_skill_path}' "
+                            f"!= '{expected_skill_path}'."
+                        ),
+                        path=rel_dir,
+                    )
+                source_val = str(entry.get("source") or "").strip()
+                commit_val = str(entry.get("commit") or "").strip()
+                if source_val.lower().startswith(("http://", "https://", "git://", "ssh://")):
+                    _add_finding(
+                        findings,
+                        control_id="AST05",
+                        severity="critical",
+                        message=f"Mutable remote skill URL forbidden for '{slug}': {source_val}",
+                        path=rel_dir,
+                    )
+                if commit_val != "local" and not _COMMIT_HEX_RE.fullmatch(commit_val.lower()):
+                    _add_finding(
+                        findings,
+                        control_id="AST05",
+                        severity="critical",
+                        message=f"Unpinned non-SHA commit ref '{commit_val}' for skill '{slug}'.",
+                        path=rel_dir,
+                    )
                 try:
                     actual_hash, actual_files = _compute_dir_hashes(skill_dir)
                 except ValueError as exc:
@@ -341,10 +395,16 @@ def _check_ast01_supply_chain_and_secrets(
                     break
 
 
-def _has_invisible_unicode(text: str) -> str | None:
-    for ch in text:
+def _has_invisible_unicode(text: str, *, allow_leading_bom: bool = False) -> str | None:
+    for idx, ch in enumerate(text):
         cp = ord(ch)
-        if (0xE0000 <= cp <= 0xE007F) or (cp in _FORBIDDEN_CODEPOINTS):
+        if cp == 0xFEFF and allow_leading_bom and idx == 0:
+            continue
+        if (
+            (0xE0000 <= cp <= 0xE007F)
+            or (0xE0100 <= cp <= 0xE01EF)
+            or (cp in _FORBIDDEN_CODEPOINTS)
+        ):
             return f"U+{cp:04X}"
     return None
 
@@ -358,22 +418,68 @@ def _check_ast02_04_05_skills_and_unicode(
         repo_root / "skills",
         repo_root / ".claude",
     ]
-    md_targets: list[Path] = []
+    scanner = SkillScanner()
+    for skill_base in (repo_root / "skills" / "runtime", repo_root / "skills" / "learned"):
+        if not skill_base.is_dir():
+            continue
+        for child in sorted(skill_base.iterdir()):
+            if child.is_dir():
+                res = scanner.scan_directory(child, expected_dir_name=child.name)
+                if not res.passed:
+                    rel_child = child.relative_to(repo_root).as_posix()
+                    _add_finding(
+                        findings,
+                        control_id="AST06",
+                        severity="critical",
+                        message=(
+                            f"SkillScanner blocked '{rel_child}': "
+                            f"{'; '.join(res.findings[:3])}"
+                        ),
+                        path=rel_child,
+                    )
+
+    file_targets: list[Path] = []
     for root_name in ("AGENTS.md", "CLAUDE.md"):
         p = repo_root / root_name
         if p.is_file():
-            md_targets.append(p)
+            file_targets.append(p)
     cfg_dir = repo_root / "config"
     if cfg_dir.is_dir():
-        md_targets.extend(sorted(cfg_dir.glob("*.md")))
-    for d in scan_dirs:
-        if d.is_dir():
-            md_targets.extend(sorted(d.rglob("*.md")))
+        file_targets.extend(sorted(cfg_dir.glob("*.md")))
 
-    for md_path in md_targets:
-        rel_posix = md_path.relative_to(repo_root).as_posix()
-        txt = md_path.read_text(encoding="utf-8", errors="ignore")
-        bad_cp = _has_invisible_unicode(txt)
+    for d in scan_dirs:
+        if not d.is_dir():
+            continue
+        if is_symlink_or_junction(d):
+            rel_d = d.relative_to(repo_root).as_posix()
+            _add_finding(
+                findings,
+                control_id="AST05",
+                severity="critical",
+                message=f"Symlink or junction skill root forbidden: {rel_d}",
+                path=rel_d,
+            )
+            continue
+        for entry_path in sorted(d.rglob("*")):
+            if is_symlink_or_junction(entry_path):
+                rel_e = entry_path.relative_to(repo_root).as_posix()
+                _add_finding(
+                    findings,
+                    control_id="AST05",
+                    severity="critical",
+                    message=f"Symlink or junction forbidden under skills tree: {rel_e}",
+                    path=rel_e,
+                )
+                continue
+            if entry_path.is_file() and entry_path.suffix.lower() in _SKILL_SCAN_EXTS:
+                file_targets.append(entry_path)
+
+    for target_path in file_targets:
+        rel_posix = target_path.relative_to(repo_root).as_posix()
+        txt = target_path.read_text(encoding="utf-8", errors="ignore")
+        bad_cp = _has_invisible_unicode(
+            txt, allow_leading_bom=(target_path.suffix.lower() == ".xsd")
+        )
         if bad_cp is not None:
             _add_finding(
                 findings,
@@ -382,7 +488,8 @@ def _check_ast02_04_05_skills_and_unicode(
                 message=f"Invisible Unicode Tag / bidi char ({bad_cp}) detected in {rel_posix}.",
                 path=rel_posix,
             )
-        if _UNTRUSTED_INSTR_URL_RE.search(txt):
+        norm_txt = unicodedata.normalize("NFKC", txt)
+        if _UNTRUSTED_INSTR_URL_RE.search(txt) or _UNTRUSTED_INSTR_URL_RE.search(norm_txt):
             _add_finding(
                 findings,
                 control_id="AST05",
@@ -390,7 +497,7 @@ def _check_ast02_04_05_skills_and_unicode(
                 message=f"Untrusted external instruction URL detected in {rel_posix}.",
                 path=rel_posix,
             )
-        if "test_" not in rel_posix and _PROMPT_INJECTION_RE.search(txt):
+        if _PROMPT_INJECTION_RE.search(txt) or _PROMPT_INJECTION_RE.search(norm_txt):
             _add_finding(
                 findings,
                 control_id="AST02",
@@ -398,6 +505,14 @@ def _check_ast02_04_05_skills_and_unicode(
                 message=f"Prompt-injection override pattern detected in {rel_posix}.",
                 path=rel_posix,
             )
+            if target_path.suffix.lower() in {".py", ".sh", ".ps1", ".js", ".ts"}:
+                _add_finding(
+                    findings,
+                    control_id="AST06",
+                    severity="critical",
+                    message=f"Prompt-injection override in executable skill script {rel_posix}.",
+                    path=rel_posix,
+                )
 
 
 def _is_silent_broad_except(node: ast.ExceptHandler) -> bool:
@@ -460,6 +575,28 @@ def _check_ast03_09_python_ast(repo_root: Path, findings: list[dict[str, str]]) 
                                 ),
                                 path=rel_posix,
                             )
+                        elif kw.arg is None and isinstance(kw.value, ast.Dict):
+                            for k_node, v_node in zip(
+                                kw.value.keys, kw.value.values, strict=False
+                            ):
+                                if (
+                                    isinstance(k_node, ast.Constant)
+                                    and k_node.value == "shell"
+                                    and not (
+                                        isinstance(v_node, ast.Constant)
+                                        and v_node.value is False
+                                    )
+                                ):
+                                    _add_finding(
+                                        findings,
+                                        control_id="AST09",
+                                        severity="critical",
+                                        message=(
+                                            f"Forbidden kwargs shell=True bypass in "
+                                            f"{rel_posix}:{node.lineno}"
+                                        ),
+                                        path=rel_posix,
+                                    )
                     if isinstance(node.func, ast.Attribute) and node.func.attr in {
                         "create_subprocess_shell",
                         "system",
@@ -471,6 +608,20 @@ def _check_ast03_09_python_ast(repo_root: Path, findings: list[dict[str, str]]) 
                             severity="critical",
                             message=(
                                 f"Forbidden shell execution ({node.func.attr}) in "
+                                f"{rel_posix}:{node.lineno}"
+                            ),
+                            path=rel_posix,
+                        )
+                    elif isinstance(node.func, ast.Attribute) and (
+                        node.func.attr in {"getoutput", "getstatusoutput"}
+                        or node.func.attr.startswith(("spawn", "execl", "execv"))
+                    ):
+                        _add_finding(
+                            findings,
+                            control_id="AST09",
+                            severity="critical",
+                            message=(
+                                f"Forbidden unsafe process call ({node.func.attr}) in "
                                 f"{rel_posix}:{node.lineno}"
                             ),
                             path=rel_posix,
@@ -771,6 +922,11 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Fail closed if skills-lock.json is missing, stale, or mismatched.",
     )
     parser.add_argument(
+        "--no-frozen-lockfile",
+        action="store_true",
+        help="Downgrade missing/stale lockfile entries to medium severity.",
+    )
+    parser.add_argument(
         "--pin-skills",
         action="store_true",
         help="Regenerate skills-lock.json v2 SHA-256 pins for all repo skills.",
@@ -782,7 +938,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = _build_parser().parse_args(list(argv) if argv is not None else None)
     if args.pin_skills:
         pin_skills_lockfile(args.repo_root)
-    report = run_ast10_audit(args.repo_root, frozen_lockfile=True if args.frozen_lockfile else True)
+    report = run_ast10_audit(
+        args.repo_root, frozen_lockfile=not bool(args.no_frozen_lockfile)
+    )
     if args.json:
         print(json.dumps(report, indent=2))
     else:
