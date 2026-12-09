@@ -426,12 +426,14 @@ class WhatsAppService:
         transport: WhatsAppTransportProtocol | None = None,
         approval_resolver: ApprovalResolver | None = None,
         on_inbound_text: Callable[[WhatsAppInboundEvent], Awaitable[None]] | None = None,
+        poll_idle_s: float = 0.25,
     ) -> None:
         self._config = config
         self._memory = memory
         self._transport = transport
         self._approval_resolver = approval_resolver
         self._on_inbound_text = on_inbound_text
+        self._poll_idle_s = max(0.01, float(poll_idle_s))
         self._poll_task: asyncio.Task[None] | None = None
         self._stop_event = asyncio.Event()
 
@@ -537,6 +539,14 @@ class WhatsAppService:
                         await self.handle_inbound_event(ev)
                     except WhatsAppSenderForbiddenError as exc:
                         logger.warning("whatsapp.poll_forbidden err=%s", exc)
+                if not events:
+                    with contextlib.suppress(TimeoutError):
+                        await asyncio.wait_for(
+                            self._stop_event.wait(),
+                            timeout=self._poll_idle_s,
+                        )
+                else:
+                    await asyncio.sleep(0)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:

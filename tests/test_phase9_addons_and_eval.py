@@ -808,3 +808,445 @@ def test_eval_3way_race_dry_run_ergo_opt_in_and_worktree_cleanup(tmp_path: Path)
     eval_logs = list((repo / ".sushi" / "eval_logs").glob("*.json"))
     assert len(eval_logs) == 1
     assert "agy" in (repo / "lessons.md").read_text(encoding="utf-8")
+
+
+def test_gesture_worker_motion_classification_and_loop(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """gesture_worker classifies OPEN_PALM/PINCH motion, releases camera, & handles missing cv2."""
+    from types import ModuleType
+
+    import numpy as np
+
+    from sushi.addons.gesture_worker import classify_motion_delta, main, run_gesture_loop
+
+    # 1. Motion classification unit checks
+    assert classify_motion_delta(np.zeros((10, 10)), np.zeros((8, 8))) is None
+    assert classify_motion_delta(np.zeros((10, 10)), np.zeros((10, 10))) is None
+    assert classify_motion_delta(
+        np.zeros((20, 20), dtype=np.uint8),
+        np.full((20, 20), 200, dtype=np.uint8),
+    ) == ("OPEN_PALM", "stop")
+
+    prev_g = np.zeros((60, 60), dtype=np.uint8)
+    prev_g[40:55, 20:40] = 220
+    curr_up = np.zeros((60, 60), dtype=np.uint8)
+    curr_up[10:25, 20:40] = 220
+    assert classify_motion_delta(prev_g, curr_up) == ("PINCH", "scroll_up")
+
+    curr_dn = np.zeros((60, 60), dtype=np.uint8)
+    curr_dn[45:58, 20:40] = 220
+    prev_top = np.zeros((60, 60), dtype=np.uint8)
+    prev_top[10:25, 20:40] = 220
+    assert classify_motion_delta(prev_top, curr_dn) == ("PINCH", "scroll_down")
+
+    # 2. Fake cv2 module covering closed camera, active frame loop, and release
+    released: list[bool] = []
+    frames = [
+        np.zeros((240, 320, 3), dtype=np.uint8),
+        np.full((240, 320, 3), 240, dtype=np.uint8),
+    ]
+    opened_flag = [False]
+
+    class _FakeCap:
+        def __init__(self, _idx: int, _backend: int) -> None:
+            self._idx = 0
+
+        def isOpened(self) -> bool:
+            return opened_flag[0]
+
+        def set(self, _prop: int, _val: float) -> bool:
+            return True
+
+        def read(self) -> tuple[bool, Any]:
+            if self._idx >= len(frames):
+                return (False, None)
+            f = frames[self._idx].copy()
+            self._idx += 1
+            return (True, f)
+
+        def release(self) -> None:
+            released.append(True)
+
+    fake_cv2 = ModuleType("cv2")
+    fake_cv2.CAP_DSHOW = 700  # type: ignore[attr-defined]
+    fake_cv2.CAP_ANY = 0  # type: ignore[attr-defined]
+    fake_cv2.CAP_PROP_FRAME_WIDTH = 3  # type: ignore[attr-defined]
+    fake_cv2.CAP_PROP_FRAME_HEIGHT = 4  # type: ignore[attr-defined]
+    fake_cv2.CAP_PROP_FPS = 5  # type: ignore[attr-defined]
+    fake_cv2.COLOR_BGR2GRAY = 6  # type: ignore[attr-defined]
+    fake_cv2.VideoCapture = _FakeCap  # type: ignore[attr-defined]
+    fake_cv2.resize = lambda f, _sz: f  # type: ignore[attr-defined]
+    fake_cv2.cvtColor = lambda f, _code: f[:, :, 0]  # type: ignore[attr-defined]
+
+    with monkeypatch.context() as m:
+        m.setitem(sys.modules, "cv2", fake_cv2)
+        assert run_gesture_loop(camera_index=0, fps=9.0, max_duration_s=1.0) == 3
+        opened_flag[0] = True
+        assert main(["--camera-index", "0", "--fps", "9.0", "--max-duration-s", "1.0"]) == 0
+        out = capsys.readouterr().out
+        assert "OPEN_PALM" in out
+        assert len(released) >= 2
+
+    # 3. Missing cv2 returns exit code 2
+    import builtins
+
+    real_import = builtins.__import__
+
+    def _no_cv2(name: str, *args: Any, **kwargs: Any) -> Any:
+        if name == "cv2":
+            raise ImportError("no cv2")
+        return real_import(name, *args, **kwargs)
+
+    with monkeypatch.context() as m:
+        m.delitem(sys.modules, "cv2", raising=False)
+        m.setattr(builtins, "__import__", _no_cv2)
+        assert run_gesture_loop() == 2
+
+
+@pytest.mark.asyncio
+async def test_addons_edge_branches_split_whatsapp_gestures_and_inbox(
+    tmp_path: Path,
+) -> None:
+    """Exercise remaining branches in addons/* and inbox/transports.py."""
+    import email
+    import imaplib
+    from email.message import EmailMessage
+
+    import sushi.addons as addons_pkg
+    from sushi.addons.split_rpc import (
+        BodyToBrainFallback,
+        SplitBodyClient,
+        SplitRpcDispatcher,
+        SplitRpcMethod,
+        SplitRpcRequest,
+    )
+    from sushi.addons.webcam_gestures import GestureError, GestureType, WebcamGestureController
+    from sushi.addons.whatsapp import (
+        AgentPlatformWhatsAppTransport,
+        MetaCloudApiTransport,
+        WhatsAppRouteUnavailableError,
+        WhatsAppSenderForbiddenError,
+        WhatsAppService,
+        extract_meta_webhook_events,
+        verify_meta_webhook_signature,
+    )
+    from sushi.inbox.transports import (
+        ImapSmtpInboxBackend,
+        InboxAuthFailedError,
+        InboxUnconfiguredError,
+        MailgunInboxBackend,
+    )
+
+    assert addons_pkg.SplitRpcMethod is SplitRpcMethod
+    with pytest.raises(AttributeError):
+        _ = addons_pkg.NonExistentAddonSymbol  # type: ignore[attr-defined]
+
+    mem = _make_memory(tmp_path)
+    gate = SafetyGate(mem, default_ttl_seconds=0.5)
+    cfg = SushiConfig(
+        mode=SushiMode.SPLIT,
+        app_secret="edge-app-secret-123",
+        split_secret="edge-split-secret-123",
+        split_body_url="https://body.tailnet.ts.net",
+        inbox_email="agent@example.com",
+        mailgun_api_key="mg-key-123",
+        mailgun_domain="mg.example.com",
+        whatsapp_enabled=True,
+        whatsapp_route="agent_platform",
+        whatsapp_agent_platform_url="https://ap.example.com",
+        whatsapp_agent_platform_token="ap-tok-123",
+        whatsapp_cloud_access_token="meta-tok-123",
+        whatsapp_phone_number_id="999",
+        whatsapp_allowed_numbers="+919876543210",
+        gestures_enabled=False,
+        data_dir=tmp_path / "data",
+        config_dir=tmp_path / "cfg",
+    )
+
+    # SplitRpcDispatcher: HEALTH, APPROVAL_POLL, custom BROWSER_ACTION
+    mem.create_pending_approval(
+        session_id="default",
+        tier="red",
+        action="delete_file",
+        summary="Test",
+        details={},
+    )
+    dispatcher = SplitRpcDispatcher(
+        memory=mem,
+        safety_gate=gate,
+        handlers={
+            SplitRpcMethod.BROWSER_ACTION: lambda req: asyncio.sleep(
+                0, result={"url": req.params.get("url")}
+            )
+        },
+    )
+    h_resp = await dispatcher.dispatch(
+        SplitRpcRequest(request_id="r-h", method=SplitRpcMethod.HEALTH, idempotency_key="k-h")
+    )
+    assert h_resp.ok is True
+    p_resp = await dispatcher.dispatch(
+        SplitRpcRequest(
+            request_id="r-p", method=SplitRpcMethod.APPROVAL_POLL, idempotency_key="k-p"
+        )
+    )
+    assert len(p_resp.result["approvals"]) == 1
+    b_resp = await dispatcher.dispatch(
+        SplitRpcRequest(
+            request_id="r-b",
+            method=SplitRpcMethod.BROWSER_ACTION,
+            params={"action": "page_info", "url": "https://example.com"},
+            idempotency_key="k-b",
+        )
+    )
+    assert b_resp.ok is True
+    assert b_resp.result["url"] == "https://example.com"
+
+    # SplitBodyClient online + empty URL + BodyToBrainFallback LOCAL mode
+    empty_client = SplitBodyClient(body_url="", split_secret="", memory=mem)
+    assert await empty_client.probe_health() is False
+    await empty_client.aclose()
+    fb = BodyToBrainFallback(brain_url="")
+    assert await fb.effective_mode(SushiMode.LOCAL) == SushiMode.LOCAL
+    await fb.aclose()
+
+    # WhatsApp edge branches: Route 1 unconfigured/forbidden, buttons, Route 2 text, Service poll
+    assert verify_meta_webhook_signature(b"a", "badprefix", app_secret="sec") is False
+    assert verify_meta_webhook_signature(b"a", "sha256=short", app_secret="sec") is False
+    text_events = extract_meta_webhook_events(
+        {
+            "entry": [
+                {
+                    "changes": [
+                        {
+                            "value": {
+                                "messages": [
+                                    {
+                                        "id": "wamid.txt.1",
+                                        "from": "+919876543210",
+                                        "type": "text",
+                                        "text": {"body": "hello"},
+                                    }
+                                ]
+                            }
+                        }
+                    ]
+                }
+            ]
+        }
+    )
+    assert text_events[0].text == "hello"
+
+    unconf_ap = AgentPlatformWhatsAppTransport(config=SushiConfig())
+    with pytest.raises(WhatsAppRouteUnavailableError):
+        await unconf_ap.poll_outbound()
+    with pytest.raises(WhatsAppRouteUnavailableError):
+        await unconf_ap.send_text("+919876543210", "hi")
+    await unconf_ap.aclose()
+
+    seen_ap: list[dict[str, Any]] = []
+    poll_count = [0]
+
+    async def ap_handler(req: httpx.Request) -> httpx.Response:
+        if req.method == "GET":
+            poll_count[0] += 1
+            if poll_count[0] == 1:
+                return httpx.Response(
+                    200,
+                    json={
+                        "events": [
+                            {
+                                "message_id": "ap-poll-1",
+                                "from": "+919876543210",
+                                "text": "ping",
+                            }
+                        ]
+                    },
+                )
+            return httpx.Response(200, json={"events": []})
+        seen_ap.append(json.loads(req.content.decode("utf-8")))
+        return httpx.Response(200, json={"message_id": "ap-btn-1"})
+
+    ap_http = httpx.AsyncClient(transport=httpx.MockTransport(ap_handler))
+    ap_tx = AgentPlatformWhatsAppTransport(config=cfg, http_client=ap_http)
+    with pytest.raises(WhatsAppSenderForbiddenError):
+        await ap_tx.send_text("+910000000000", "nope")
+    btn_id = await ap_tx.send_approval_buttons("+919876543210", "req-ap-1", "Confirm?")
+    assert btn_id == "ap-btn-1"
+    assert seen_ap[0]["buttons"][0]["id"] == "approve:req-ap-1"
+
+    inbound_texts: list[str] = []
+    wa_svc = WhatsAppService(
+        config=cfg,
+        memory=mem,
+        transport=ap_tx,
+        on_inbound_text=lambda ev: asyncio.sleep(0, result=inbound_texts.append(ev.text)),
+    )
+    wa_svc.start()
+    await asyncio.sleep(0.05)
+    await wa_svc.stop()
+    assert inbound_texts == ["ping"]
+
+    # Deny button resolution & invalid/missing request_id fail-closed
+    from sushi.addons.whatsapp import WhatsAppInboundEvent
+
+    deny_rec = mem.create_pending_approval(
+        session_id="default",
+        tier="red",
+        action="delete_file",
+        summary="Deny test",
+        details={},
+    )
+    deny_res = await wa_svc.handle_inbound_event(
+        WhatsAppInboundEvent(
+            wamid="wamid.deny.1",
+            from_e164="+919876543210",
+            button_reply_id=f"deny:{deny_rec.request_id}",
+        )
+    )
+    assert deny_res["status"] == "approval_resolved"
+    assert deny_res["decision"] == "deny"
+    bad_btn = await wa_svc.handle_inbound_event(
+        WhatsAppInboundEvent(
+            wamid="wamid.missing.1",
+            from_e164="+919876543210",
+            button_reply_id="approve:nonexistent-id",
+        )
+    )
+    assert bad_btn["status"] == "approval_failed"
+    await ap_http.aclose()
+
+    meta_http = httpx.AsyncClient(
+        transport=httpx.MockTransport(
+            lambda _r: httpx.Response(200, json={"messages": [{"id": "wamid.txt.out"}]})
+        )
+    )
+    meta_tx = MetaCloudApiTransport(config=cfg, http_client=meta_http)
+    assert await meta_tx.send_text("+919876543210", "hi") == "wamid.txt.out"
+    await meta_http.aclose()
+
+    # WebcamGestureController disabled + map_gesture branches
+    disabled_ctrl = WebcamGestureController(config=cfg, safety_gate=gate)
+    with pytest.raises(GestureError, match="GESTURES_DISABLED"):
+        await disabled_ctrl.start(trigger_source="voice")
+    assert disabled_ctrl._map_gesture({"gesture": "SCROLL_UP"}) == GestureType.SCROLL_UP
+    assert disabled_ctrl._map_gesture({"gesture": "SCROLL_DOWN"}) == GestureType.SCROLL_DOWN
+    assert disabled_ctrl._map_gesture({"gesture": "UNKNOWN"}) is None
+    await disabled_ctrl.stop()
+
+    # ImapSmtpInboxBackend & MailgunInboxBackend
+    class _FakeTokenStore:
+        def __init__(self, pw: str | None) -> None:
+            self._pw = pw
+
+        def get_token(self, _svc: str, _acct: str) -> str | None:
+            return self._pw
+
+        def set_token(self, _svc: str, _acct: str, _val: str) -> None:
+            return None
+
+    unconf_imap = ImapSmtpInboxBackend(config=cfg, token_store=_FakeTokenStore(None))
+    assert unconf_imap.is_configured is False
+    with pytest.raises(InboxUnconfiguredError):
+        await unconf_imap.fetch_unread()
+
+    sample_msg = EmailMessage()
+    sample_msg["Message-ID"] = "<imap-1@example.com>"
+    sample_msg["From"] = "alice@example.com"
+    sample_msg["Subject"] = "Status"
+    sample_msg.set_content("Body text")
+    raw_rfc822 = sample_msg.as_bytes()
+    imap_ops: list[str] = []
+
+    class _FakeImap:
+        def __init__(self, _h: str, _p: int) -> None:
+            self.fail_fetch = False
+
+        def login(self, _u: str, _pw: str) -> tuple[str, list[bytes]]:
+            return ("OK", [b"ok"])
+
+        def select(self, _mb: str) -> tuple[str, list[bytes]]:
+            return ("OK", [b"1"])
+
+        def uid(self, op: str, *args: Any) -> tuple[str, Any]:
+            imap_ops.append(op)
+            if op == "search":
+                return ("OK", [b"42"])
+            if op == "fetch":
+                return ("OK", [(b"42 (BODY.PEEK[] {1})", raw_rfc822)])
+            return ("OK", [])
+
+        def append(self, *_args: Any) -> tuple[str, list[bytes]]:
+            imap_ops.append("append")
+            return ("OK", [])
+
+        def logout(self) -> tuple[str, list[bytes]]:
+            return ("BYE", [])
+
+    class _FakeSmtp:
+        def __init__(self, _h: str, _p: int) -> None:
+            pass
+
+        def __enter__(self) -> _FakeSmtp:
+            return self
+
+        def __exit__(self, *_a: Any) -> None:
+            return None
+
+        def login(self, _u: str, _pw: str) -> None:
+            return None
+
+        def send_message(self, _msg: email.message.Message) -> None:
+            imap_ops.append("smtp_send")
+
+    imap_backend = ImapSmtpInboxBackend(
+        config=cfg,
+        token_store=_FakeTokenStore("app-pw-123"),
+        imap_factory=lambda h, p: _FakeImap(h, p),  # type: ignore[arg-type, return-value]
+        smtp_factory=lambda h, p: _FakeSmtp(h, p),  # type: ignore[arg-type, return-value]
+    )
+    assert imap_backend.is_configured is True
+    unread = await imap_backend.fetch_unread()
+    assert len(unread) == 1
+    assert unread[0].message_id == "<imap-1@example.com>"
+    await imap_backend.mark_triaged("<imap-1@example.com>", label="Triaged", mark_seen=True)
+    draft_ref = await imap_backend.create_draft("alice@example.com", "Re:", "Ok", thread_id="t1")
+    assert draft_ref.provider == "imap"
+    send_ref = await imap_backend.send_email("alice@example.com", "Re:", "Sent", thread_id="t1")
+    assert send_ref.provider == "smtp"
+    assert "append" in imap_ops and "smtp_send" in imap_ops
+    await imap_backend.aclose()
+
+    class _FailImap(_FakeImap):
+        def login(self, _u: str, _pw: str) -> tuple[str, list[bytes]]:
+            raise imaplib.IMAP4.error("bad creds")
+
+    fail_imap = ImapSmtpInboxBackend(
+        config=cfg,
+        token_store=_FakeTokenStore("pw"),
+        imap_factory=lambda h, p: _FailImap(h, p),  # type: ignore[arg-type, return-value]
+    )
+    with pytest.raises(InboxAuthFailedError):
+        await fail_imap.fetch_unread()
+
+    async def mg_handler(req: httpx.Request) -> httpx.Response:
+        if "fail" in req.content.decode("utf-8"):
+            return httpx.Response(401, text="denied")
+        return httpx.Response(200, json={"id": "<mg-1>"})
+
+    mg_http = httpx.AsyncClient(transport=httpx.MockTransport(mg_handler))
+    mg = MailgunInboxBackend(config=cfg, http_client=mg_http)
+    assert mg.is_configured is True
+    assert await mg.fetch_unread() == []
+    await mg.mark_triaged("m1", label="ok", mark_seen=True)
+    assert (await mg.create_draft("a@b.com", "s", "b")).provider == "mailgun"
+    assert (await mg.send_email("a@b.com", "s", "ok", thread_id="t1")).message_id == "<mg-1>"
+    with pytest.raises(InboxAuthFailedError):
+        await mg.send_email("a@b.com", "s", "fail")
+    await mg.aclose()
+    await mg_http.aclose()
+
+    gate.close()
+    mem.close()
+

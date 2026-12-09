@@ -203,9 +203,14 @@ class SplitRpcDispatcher:
         if req.method == SplitRpcMethod.FAST_PATH:
             return "fast_path", SafetyTier.GREEN
         action = str(req.params.get("action") or req.method.value)
+        tier_lvl = (
+            0
+            if req.method == SplitRpcMethod.OS_EXEC
+            else (1 if req.method == SplitRpcMethod.BROWSER_ACTION else 2)
+        )
         exec_req = ExecutionRequest(
             tool_name=action,
-            tier_level=0 if req.method == SplitRpcMethod.OS_EXEC else 2,
+            tier_level=tier_lvl,
             args=dict(req.params),
             session_id=req.session_id,
             source="split_rpc",
@@ -273,11 +278,16 @@ class SplitRpcDispatcher:
                 return await handler(req)
             return {"accepted": True, "method": req.method.value, "action": action}
 
+        tier_lvl = (
+            0
+            if req.method == SplitRpcMethod.OS_EXEC
+            else (1 if req.method == SplitRpcMethod.BROWSER_ACTION else 2)
+        )
         try:
             exec_res = await self._safety_gate.gate_and_execute(
                 ExecutionRequest(
                     tool_name=action,
-                    tier_level=0 if req.method == SplitRpcMethod.OS_EXEC else 2,
+                    tier_level=tier_lvl,
                     args=dict(req.params),
                     session_id=req.session_id,
                     source="split_rpc",
