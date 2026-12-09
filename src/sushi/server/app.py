@@ -94,6 +94,15 @@ from sushi.core.router import (
 from sushi.learning.skill_distiller import SkillDistiller
 from sushi.learning.skill_loader import RuntimeSkillLoader
 from sushi.mcp.hub import McpHub
+from sushi.orchestra import (
+    OrchestraBusyError,
+    OrchestraEngine,
+    OrchestraError,
+    OrchestraInvalidStateError,
+    OrchestraNotFoundError,
+    OrchestraRequest,
+    OrchestraScaffoldError,
+)
 from sushi.presence.dpi_and_dll import OrtShadowingError, init_dpi_and_ort_dll_guard
 from sushi.presence.pill import PresencePill, PresencePillProtocol
 from sushi.presence.red_modal import NativeRedModal
@@ -374,6 +383,25 @@ class SidePanelAmberPayload(BaseModel):
     session_id: str = Field(default="default", max_length=128)
 
 
+class OrchestraStartPayload(BaseModel):
+    """JSON body for POST /api/orchestra/runs."""
+
+    goal: str = Field(min_length=1, max_length=4000)
+    workspace_root: str = Field(min_length=1, max_length=1024)
+    session_id: str = Field(default="default", max_length=128)
+    critical: bool = False
+    allow_cdp_fallback: bool = False
+    overwrite_existing: bool = False
+
+
+class OrchestraResumePayload(BaseModel):
+    """JSON body for POST /api/orchestra/runs/{run_id}/resume."""
+
+    answers: dict[str, str] = Field(default_factory=dict)
+    overwrite_existing: bool = False
+    critical: bool = False
+
+
 def _approval_to_event(
     record: ApprovalRecord, *, browser_approve_allowed: bool = True
 ) -> dict[str, Any]:
@@ -460,6 +488,7 @@ def create_app(
     os_handlers: OSHandlers | None = None,
     verification_pipeline: VerificationPipeline | None = None,
     antigravity_bridge: AntigravityBridge | None = None,
+    orchestra_engine: OrchestraEngine | None = None,
     wake_worker: Any | None = None,
     tray_controller: TrayControllerProtocol | None = None,
     presence_pill: PresencePillProtocol | None = None,
@@ -607,6 +636,15 @@ def create_app(
         safety_gate=active_safety_gate,
         verification_pipeline=active_verification_pipeline,
     )
+    active_orchestra_engine = orchestra_engine or OrchestraEngine(
+        config=config,
+        memory=memory_store,
+        safety_gate=active_safety_gate,
+        bridge=active_antigravity_bridge,
+        router=llm_router,
+        on_event=_broadcast,
+    )
+    orchestra_idempotency_cache: OrderedDict[str, dict[str, Any]] = OrderedDict()
     active_proactive_monitor = ProactiveMonitor(
         config=config,
         pwa_emit_fn=_broadcast,
@@ -993,6 +1031,7 @@ def create_app(
         fastapi_app.state.speech_reaper = active_speech_reaper
         fastapi_app.state.audio_bus = active_audio_bus
         fastapi_app.state.wake_engine = active_wake_engine
+        fastapi_app.state.orchestra_engine = active_orchestra_engine
         if config.tray_enabled:
             try:
                 init_dpi_and_ort_dll_guard()
@@ -1796,6 +1835,78 @@ def create_app(
                 status_code=404, detail=redact_secrets(str(exc), config=config)
             ) from exc
         return JSONResponse(resolved)
+
+    @app.post("/api/orchestra/runs", status_code=201)
+    async def start_orchestra_run(request: Request) -> JSONResponse:
+        _require_cookie_or_bearer_auth(request)
+        idem_key = request.headers.get("idempotency-key", "").strip()
+        if idem_key and idem_key in orchestra_idempotency_cache:
+            return JSONResponse(orchestra_idempotency_cache[idem_key], status_code=201)
+        payload = await _read_json_payload(request, OrchestraStartPayload)
+        try:
+            state = await active_orchestra_engine.start_run(
+                OrchestraRequest(
+                    goal=payload.goal,
+                    workspace_root=Path(payload.workspace_root),
+                    session_id=payload.session_id,
+                    critical=payload.critical,
+                    max_attempts=config.orchestra_max_attempts,
+                    allow_cdp_fallback=payload.allow_cdp_fallback,
+                    overwrite_existing=payload.overwrite_existing,
+                )
+            )
+        except OrchestraBusyError as exc:
+            raise HTTPException(
+                status_code=409, detail=redact_secrets(str(exc), config=config)
+            ) from exc
+        except (OrchestraError, ValueError) as exc:
+            raise HTTPException(
+                status_code=400, detail=redact_secrets(str(exc), config=config)
+            ) from exc
+        dumped = state.model_dump()
+        if idem_key:
+            orchestra_idempotency_cache[idem_key] = dumped
+            while len(orchestra_idempotency_cache) > 64:
+                orchestra_idempotency_cache.popitem(last=False)
+        return JSONResponse(dumped, status_code=201)
+
+    @app.get("/api/orchestra/runs/{run_id}")
+    async def get_orchestra_run(run_id: str, request: Request) -> JSONResponse:
+        _require_cookie_or_bearer_auth(request)
+        try:
+            state = active_orchestra_engine.get_run(run_id)
+        except OrchestraNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return JSONResponse(state.model_dump())
+
+    @app.post("/api/orchestra/runs/{run_id}/resume")
+    async def resume_orchestra_run(run_id: str, request: Request) -> JSONResponse:
+        _require_cookie_or_bearer_auth(request)
+        payload = await _read_json_payload(request, OrchestraResumePayload)
+        try:
+            state = await active_orchestra_engine.resume_run(
+                run_id,
+                answers=payload.answers,
+                overwrite_existing=payload.overwrite_existing,
+                critical=payload.critical,
+            )
+        except OrchestraNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (OrchestraBusyError, OrchestraInvalidStateError) as exc:
+            raise HTTPException(
+                status_code=409, detail=redact_secrets(str(exc), config=config)
+            ) from exc
+        except OrchestraScaffoldError as exc:
+            raise HTTPException(
+                status_code=400, detail=redact_secrets(str(exc), config=config)
+            ) from exc
+        except Exception as exc:
+            if getattr(exc, "error_code", None) == "BRIDGE_MEMORY_BUDGET_EXCEEDED":
+                raise HTTPException(
+                    status_code=503, detail=redact_secrets(str(exc), config=config)
+                ) from exc
+            raise
+        return JSONResponse(state.model_dump())
 
     @app.post("/api/webhooks/local-trigger")
     async def local_trigger_webhook(request: Request) -> JSONResponse:

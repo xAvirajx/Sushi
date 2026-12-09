@@ -275,6 +275,35 @@ class SushiConfig:
     live_duplex: bool = False
     live_screen_fps: float = 1.0
 
+    # Phase 9 Cross-App Orchestra, Roster, Inbox & Opt-In Add-Ons (ADR-012)
+    orchestra_max_attempts: int = 3
+    orchestra_research_backend: str = "auto"
+    inbox_enabled: bool = False
+    inbox_email: str = ""
+    inbox_transport: str = "auto"
+    inbox_allowed_senders: str = ""
+    inbox_poll_interval_s: int = 180
+    mailgun_api_key: str = ""
+    mailgun_domain: str = ""
+    mailgun_webhook_signing_key: str = ""
+    split_body_url: str = ""
+    split_secret: str = ""
+    split_sqlite_retention_days: int = 30
+    whatsapp_enabled: bool = False
+    whatsapp_route: str = "cloud_api"
+    whatsapp_agent_platform_url: str = ""
+    whatsapp_agent_platform_token: str = ""
+    whatsapp_cloud_access_token: str = ""
+    whatsapp_phone_number_id: str = ""
+    whatsapp_business_account_id: str = ""
+    whatsapp_verify_token: str = ""
+    whatsapp_app_secret: str = ""
+    whatsapp_allowed_numbers: str = ""
+    gestures_enabled: bool = False
+    gestures_camera_index: int = 0
+    gestures_fps: float = 9.0
+    gestures_max_duration_s: float = 180.0
+
     @property
     def local_webhook_secret(self) -> str:
         """Alias for `local_trigger_secret` (`SUSHI_LOCAL_WEBHOOK_SECRET`)."""
@@ -319,6 +348,24 @@ class SushiConfig:
         if not raw:
             return None
         return int(raw) if raw.isdigit() else raw
+
+    @property
+    def parsed_inbox_allowed_senders(self) -> tuple[str, ...]:
+        """Return normalized lowercase allowlisted sender emails for Agent Inbox."""
+        return tuple(
+            item.strip().lower()
+            for item in self.inbox_allowed_senders.split(",")
+            if item.strip()
+        )
+
+    @property
+    def parsed_whatsapp_allowed_numbers(self) -> tuple[str, ...]:
+        """Return normalized allowlisted E.164 WhatsApp sender phone numbers."""
+        return tuple(
+            item.strip()
+            for item in self.whatsapp_allowed_numbers.split(",")
+            if item.strip()
+        )
 
     def validate(self) -> None:
         """Enforce constitutional invariants and banned-model guards."""
@@ -496,6 +543,53 @@ class SushiConfig:
         validate_model_allowed(self.live_model)
         if not math.isfinite(self.live_screen_fps) or not (0.0 < self.live_screen_fps <= 5.0):
             raise ConfigError("SUSHI_LIVE_SCREEN_FPS must be in (0.0, 5.0].")
+        if self.orchestra_max_attempts < 1 or self.orchestra_max_attempts > 3:
+            raise ConfigError("SUSHI_ORCHESTRA_MAX_ATTEMPTS must be between 1 and 3.")
+        if self.orchestra_research_backend.strip().lower() not in {
+            "auto",
+            "cli",
+            "sdk",
+            "router",
+            "cdp",
+        }:
+            raise ConfigError(
+                f"Invalid SUSHI_ORCHESTRA_RESEARCH_BACKEND='{self.orchestra_research_backend}'. "
+                "Expected one of: auto, cli, sdk, router, cdp."
+            )
+        if self.inbox_transport.strip().lower() not in {"auto", "gmail_api", "imap", "mailgun"}:
+            raise ConfigError(
+                f"Invalid SUSHI_INBOX_TRANSPORT='{self.inbox_transport}'. "
+                "Expected one of: auto, gmail_api, imap, mailgun."
+            )
+        if self.inbox_poll_interval_s < 1:
+            raise ConfigError("SUSHI_INBOX_POLL_INTERVAL_S must be >= 1.")
+        if self.split_body_url:
+            parsed_split = urlparse(self.split_body_url)
+            split_host = (parsed_split.hostname or "").lower()
+            is_split_loopback = split_host in {"127.0.0.1", "localhost", "::1"}
+            if not parsed_split.netloc or (
+                parsed_split.scheme != "https"
+                and not (parsed_split.scheme == "http" and is_split_loopback)
+            ):
+                raise ConfigError(
+                    "SUSHI_SPLIT_BODY_URL must use https:// (or loopback http:// for tests)."
+                )
+        if self.split_sqlite_retention_days < 1:
+            raise ConfigError("SUSHI_SPLIT_SQLITE_RETENTION_DAYS must be >= 1.")
+        if self.whatsapp_route.strip().lower() not in {"cloud_api", "agent_platform", "auto"}:
+            raise ConfigError(
+                f"Invalid SUSHI_WHATSAPP_ROUTE='{self.whatsapp_route}'. "
+                "Expected one of: cloud_api, agent_platform, auto."
+            )
+        if self.gestures_camera_index < 0:
+            raise ConfigError("SUSHI_GESTURES_CAMERA_INDEX must be >= 0.")
+        if not math.isfinite(self.gestures_fps) or not (0.0 < self.gestures_fps <= 30.0):
+            raise ConfigError("SUSHI_GESTURES_FPS must be in (0.0, 30.0].")
+        if (
+            not math.isfinite(self.gestures_max_duration_s)
+            or not (0.0 < self.gestures_max_duration_s <= 180.0)
+        ):
+            raise ConfigError("SUSHI_GESTURES_MAX_DURATION_S must be in (0.0, 180.0].")
 
 
 def load_config(
@@ -768,6 +862,60 @@ def load_config(
         live_screen_fps=_parse_float(
             get("SUSHI_LIVE_SCREEN_FPS", "1.0"),
             field_name="SUSHI_LIVE_SCREEN_FPS",
+        ),
+        orchestra_max_attempts=_parse_int(
+            get("SUSHI_ORCHESTRA_MAX_ATTEMPTS", "3"),
+            field_name="SUSHI_ORCHESTRA_MAX_ATTEMPTS",
+        ),
+        orchestra_research_backend=get("SUSHI_ORCHESTRA_RESEARCH_BACKEND", "auto").lower(),
+        inbox_enabled=_parse_bool(
+            get("SUSHI_INBOX_ENABLED", "false"),
+            field_name="SUSHI_INBOX_ENABLED",
+        ),
+        inbox_email=get("SUSHI_INBOX_EMAIL", ""),
+        inbox_transport=get("SUSHI_INBOX_TRANSPORT", "auto").lower(),
+        inbox_allowed_senders=get("SUSHI_INBOX_ALLOWED_SENDERS", ""),
+        inbox_poll_interval_s=_parse_int(
+            get("SUSHI_INBOX_POLL_INTERVAL_S", "180"),
+            field_name="SUSHI_INBOX_POLL_INTERVAL_S",
+        ),
+        mailgun_api_key=get("MAILGUN_API_KEY", ""),
+        mailgun_domain=get("MAILGUN_DOMAIN", ""),
+        mailgun_webhook_signing_key=get("MAILGUN_WEBHOOK_SIGNING_KEY", ""),
+        split_body_url=get("SUSHI_SPLIT_BODY_URL", "").rstrip("/"),
+        split_secret=get("SUSHI_SPLIT_SECRET", ""),
+        split_sqlite_retention_days=_parse_int(
+            get("SUSHI_SPLIT_SQLITE_RETENTION_DAYS", "30"),
+            field_name="SUSHI_SPLIT_SQLITE_RETENTION_DAYS",
+        ),
+        whatsapp_enabled=_parse_bool(
+            get("SUSHI_WHATSAPP_ENABLED", "false"),
+            field_name="SUSHI_WHATSAPP_ENABLED",
+        ),
+        whatsapp_route=get("SUSHI_WHATSAPP_ROUTE", "cloud_api").lower(),
+        whatsapp_agent_platform_url=get("WHATSAPP_AGENT_PLATFORM_URL", "").rstrip("/"),
+        whatsapp_agent_platform_token=get("WHATSAPP_AGENT_PLATFORM_TOKEN", ""),
+        whatsapp_cloud_access_token=get("WHATSAPP_CLOUD_ACCESS_TOKEN", ""),
+        whatsapp_phone_number_id=get("WHATSAPP_PHONE_NUMBER_ID", ""),
+        whatsapp_business_account_id=get("WHATSAPP_BUSINESS_ACCOUNT_ID", ""),
+        whatsapp_verify_token=get("WHATSAPP_VERIFY_TOKEN", ""),
+        whatsapp_app_secret=get("WHATSAPP_APP_SECRET", ""),
+        whatsapp_allowed_numbers=get("WHATSAPP_ALLOWED_NUMBERS", ""),
+        gestures_enabled=_parse_bool(
+            get("SUSHI_GESTURES_ENABLED", "false"),
+            field_name="SUSHI_GESTURES_ENABLED",
+        ),
+        gestures_camera_index=_parse_int(
+            get("SUSHI_GESTURES_CAMERA_INDEX", "0"),
+            field_name="SUSHI_GESTURES_CAMERA_INDEX",
+        ),
+        gestures_fps=_parse_float(
+            get("SUSHI_GESTURES_FPS", "9.0"),
+            field_name="SUSHI_GESTURES_FPS",
+        ),
+        gestures_max_duration_s=_parse_float(
+            get("SUSHI_GESTURES_MAX_DURATION_S", "180.0"),
+            field_name="SUSHI_GESTURES_MAX_DURATION_S",
         ),
     )
     cfg.validate()

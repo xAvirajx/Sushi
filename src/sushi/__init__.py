@@ -216,6 +216,33 @@ def _build_parser() -> argparse.ArgumentParser:
         default=".env",
         help="Path to .env configuration file (default: .env).",
     )
+
+    orch_parser = subparsers.add_parser(
+        "orchestra",
+        help="Manage Cross-App Orchestra runs (start, status, resume).",
+    )
+    orch_parser.add_argument(
+        "action",
+        choices=("start", "status", "resume"),
+        help="Orchestra operation to perform.",
+    )
+    orch_parser.add_argument("--goal", default="", help="Goal text for `start`.")
+    orch_parser.add_argument(
+        "--workspace",
+        default=".",
+        help="Target workspace root for `start` (default: current directory).",
+    )
+    orch_parser.add_argument("--run-id", default="", help="Run ID for `status` or `resume`.")
+    orch_parser.add_argument(
+        "--answers",
+        default="{}",
+        help="JSON object of Grill answers for `resume`.",
+    )
+    orch_parser.add_argument(
+        "--env-file",
+        default=".env",
+        help="Path to .env configuration file (default: .env).",
+    )
     return parser
 
 
@@ -338,6 +365,73 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0
 
         return asyncio.run(_pair())
+
+    if args.command == "orchestra":
+        import asyncio
+        import json
+        from pathlib import Path
+
+        from sushi.body.safety import SafetyGate
+        from sushi.bridge import AntigravityBridge
+        from sushi.core.memory import MemoryStore
+        from sushi.core.redaction import collect_configured_secrets
+        from sushi.orchestra import OrchestraEngine, OrchestraNotFoundError, OrchestraRequest
+
+        cfg = load_config(env_file=args.env_file)
+        mem = MemoryStore(
+            data_dir=cfg.data_dir,
+            config_dir=cfg.config_dir,
+            secrets=collect_configured_secrets(cfg),
+        )
+        try:
+            gate = SafetyGate(mem, default_ttl_seconds=cfg.approval_ttl_s)
+            bridge = AntigravityBridge(config=cfg, safety_gate=gate)
+            engine = OrchestraEngine(
+                config=cfg,
+                memory=mem,
+                safety_gate=gate,
+                bridge=bridge,
+            )
+            if args.action == "status":
+                if args.run_id:
+                    try:
+                        run_state = engine.get_run(args.run_id)
+                        print(json.dumps(run_state.model_dump(), indent=2))
+                        return 0
+                    except OrchestraNotFoundError as exc:
+                        print(str(exc))
+                        return 1
+                runs = engine.list_runs(limit=10)
+                print(json.dumps([r.model_dump() for r in runs], indent=2))
+                return 0
+            if args.action == "start":
+                if not str(args.goal).strip():
+                    parser.error("--goal is required for `sushi orchestra start`.")
+                res = asyncio.run(
+                    engine.start_run(
+                        OrchestraRequest(
+                            goal=str(args.goal),
+                            workspace_root=Path(args.workspace),
+                            max_attempts=cfg.orchestra_max_attempts,
+                        )
+                    )
+                )
+                print(json.dumps(res.model_dump(), indent=2))
+                return 0
+            if args.action == "resume":
+                if not str(args.run_id).strip():
+                    parser.error("--run-id is required for `sushi orchestra resume`.")
+                parsed_answers = json.loads(str(args.answers))
+                res = asyncio.run(
+                    engine.resume_run(
+                        str(args.run_id),
+                        answers={str(k): str(v) for k, v in parsed_answers.items()},
+                    )
+                )
+                print(json.dumps(res.model_dump(), indent=2))
+                return 0
+        finally:
+            mem.close()
 
     parser.print_help()
     return 0

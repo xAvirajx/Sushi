@@ -311,6 +311,44 @@ class SkillDraftRecord:
     created_at: str
 
 
+@dataclass(frozen=True, slots=True)
+class OrchestraRunRecord:
+    """Persisted Cross-App Orchestra run cursor and bounded state."""
+
+    run_id: str
+    session_id: str
+    goal: str
+    workspace_root: str
+    stage: str
+    status: str
+    attempt: int
+    max_attempts: int
+    research_summary: str
+    grill_questions: tuple[dict[str, Any], ...]
+    grill_answers: dict[str, str]
+    scaffold_paths: tuple[str, ...]
+    before_png_path: str | None
+    after_png_path: str | None
+    error_code: str | None
+    lease_expires_at: str | None
+    created_at: str
+    updated_at: str
+
+
+@dataclass(frozen=True, slots=True)
+class OrchestraStepRecord:
+    """Persisted Cross-App Orchestra stage step audit row (disk path only, zero BLOBs)."""
+
+    step_id: int
+    run_id: str
+    attempt: int
+    stage: str
+    status: str
+    summary: str
+    artifact_path: str | None
+    created_at: str
+
+
 def _utc_now() -> datetime:
     return datetime.now(UTC)
 
@@ -693,6 +731,45 @@ class MemoryStore:
             INSERT INTO memory_observations_fts(rowid, title, summary, full_text)
             VALUES (new.obs_id, new.title, new.summary, new.full_text);
         END;
+
+        CREATE TABLE IF NOT EXISTS orchestra_runs (
+            run_id TEXT PRIMARY KEY,
+            session_id TEXT NOT NULL,
+            goal TEXT NOT NULL,
+            workspace_root TEXT NOT NULL,
+            stage TEXT NOT NULL,
+            status TEXT NOT NULL,
+            attempt INTEGER NOT NULL DEFAULT 1,
+            max_attempts INTEGER NOT NULL DEFAULT 3,
+            research_summary TEXT NOT NULL DEFAULT '',
+            grill_questions_json TEXT NOT NULL DEFAULT '[]',
+            grill_answers_json TEXT NOT NULL DEFAULT '{}',
+            scaffold_paths_json TEXT NOT NULL DEFAULT '[]',
+            before_png_path TEXT,
+            after_png_path TEXT,
+            error_code TEXT,
+            lease_expires_at TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_orchestra_runs_session_updated
+            ON orchestra_runs(session_id, updated_at);
+
+        CREATE TABLE IF NOT EXISTS orchestra_steps (
+            step_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            run_id TEXT NOT NULL,
+            attempt INTEGER NOT NULL,
+            stage TEXT NOT NULL,
+            status TEXT NOT NULL,
+            summary TEXT NOT NULL,
+            artifact_path TEXT,
+            created_at TEXT NOT NULL,
+            FOREIGN KEY(run_id) REFERENCES orchestra_runs(run_id)
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_orchestra_steps_run_id
+            ON orchestra_steps(run_id, step_id);
         """
         with self._lock:
             self._conn.executescript(schema)
@@ -2427,3 +2504,239 @@ class MemoryStore:
                 "SELECT * FROM skill_drafts WHERE draft_id = ?", (draft_id,)
             ).fetchone()
         return self._row_to_skill_draft(row) if row is not None else None
+
+    def _row_to_orchestra_run(self, row: sqlite3.Row) -> OrchestraRunRecord:
+        raw_qs = json.loads(str(row["grill_questions_json"] or "[]"))
+        raw_ans = json.loads(str(row["grill_answers_json"] or "{}"))
+        raw_paths = json.loads(str(row["scaffold_paths_json"] or "[]"))
+        return OrchestraRunRecord(
+            run_id=str(row["run_id"]),
+            session_id=str(row["session_id"]),
+            goal=str(row["goal"]),
+            workspace_root=str(row["workspace_root"]),
+            stage=str(row["stage"]),
+            status=str(row["status"]),
+            attempt=int(row["attempt"]),
+            max_attempts=int(row["max_attempts"]),
+            research_summary=str(row["research_summary"] or ""),
+            grill_questions=tuple(dict(q) for q in raw_qs if isinstance(q, dict)),
+            grill_answers={str(k): str(v) for k, v in raw_ans.items()}
+            if isinstance(raw_ans, dict)
+            else {},
+            scaffold_paths=tuple(str(p) for p in raw_paths),
+            before_png_path=str(row["before_png_path"]) if row["before_png_path"] else None,
+            after_png_path=str(row["after_png_path"]) if row["after_png_path"] else None,
+            error_code=str(row["error_code"]) if row["error_code"] else None,
+            lease_expires_at=str(row["lease_expires_at"]) if row["lease_expires_at"] else None,
+            created_at=str(row["created_at"]),
+            updated_at=str(row["updated_at"]),
+        )
+
+    def _row_to_orchestra_step(self, row: sqlite3.Row) -> OrchestraStepRecord:
+        return OrchestraStepRecord(
+            step_id=int(row["step_id"]),
+            run_id=str(row["run_id"]),
+            attempt=int(row["attempt"]),
+            stage=str(row["stage"]),
+            status=str(row["status"]),
+            summary=str(row["summary"]),
+            artifact_path=str(row["artifact_path"]) if row["artifact_path"] else None,
+            created_at=str(row["created_at"]),
+        )
+
+    def create_orchestra_run(
+        self,
+        *,
+        run_id: str | None = None,
+        session_id: str = "default",
+        goal: str,
+        workspace_root: str,
+        stage: str = "research",
+        status: str = "running",
+        attempt: int = 1,
+        max_attempts: int = 3,
+        lease_expires_at: str | None = None,
+    ) -> OrchestraRunRecord:
+        """Create and persist a new Cross-App Orchestra run record."""
+        rid = run_id or str(uuid.uuid4())
+        now_iso = _format_iso(self._now())
+        safe_goal = redact_secrets(goal, extra_secrets=self._secrets)
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO orchestra_runs(
+                    run_id, session_id, goal, workspace_root, stage, status,
+                    attempt, max_attempts, lease_expires_at, created_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    rid,
+                    session_id,
+                    safe_goal,
+                    workspace_root,
+                    stage,
+                    status,
+                    int(attempt),
+                    max(1, min(3, int(max_attempts))),
+                    lease_expires_at,
+                    now_iso,
+                    now_iso,
+                ),
+            )
+            self._commit_unlocked()
+            row = self._conn.execute(
+                "SELECT * FROM orchestra_runs WHERE run_id = ?", (rid,)
+            ).fetchone()
+            assert row is not None
+            return self._row_to_orchestra_run(row)
+
+    def update_orchestra_run(
+        self,
+        run_id: str,
+        *,
+        stage: str | None = None,
+        status: str | None = None,
+        attempt: int | None = None,
+        research_summary: str | None = None,
+        grill_questions: Sequence[Mapping[str, Any]] | None = None,
+        grill_answers: Mapping[str, str] | None = None,
+        scaffold_paths: Sequence[str] | None = None,
+        before_png_path: str | None = None,
+        after_png_path: str | None = None,
+        error_code: str | None = None,
+        clear_error_code: bool = False,
+        lease_expires_at: str | None = None,
+    ) -> OrchestraRunRecord | None:
+        """Update mutable fields on an existing Orchestra run record."""
+        updates: list[str] = ["updated_at = ?"]
+        now_iso = _format_iso(self._now())
+        params: list[Any] = [now_iso]
+        if stage is not None:
+            updates.append("stage = ?")
+            params.append(stage)
+        if status is not None:
+            updates.append("status = ?")
+            params.append(status)
+        if attempt is not None:
+            updates.append("attempt = ?")
+            params.append(int(attempt))
+        if research_summary is not None:
+            updates.append("research_summary = ?")
+            params.append(
+                redact_secrets(research_summary[:8000], extra_secrets=self._secrets)
+            )
+        if grill_questions is not None:
+            safe_qs = redact_value([dict(q) for q in grill_questions], extra_secrets=self._secrets)
+            updates.append("grill_questions_json = ?")
+            params.append(json.dumps(safe_qs))
+        if grill_answers is not None:
+            safe_ans = redact_value(dict(grill_answers), extra_secrets=self._secrets)
+            updates.append("grill_answers_json = ?")
+            params.append(json.dumps(safe_ans))
+        if scaffold_paths is not None:
+            updates.append("scaffold_paths_json = ?")
+            params.append(json.dumps([str(p) for p in scaffold_paths]))
+        if before_png_path is not None:
+            updates.append("before_png_path = ?")
+            params.append(before_png_path)
+        if after_png_path is not None:
+            updates.append("after_png_path = ?")
+            params.append(after_png_path)
+        if clear_error_code:
+            updates.append("error_code = NULL")
+        elif error_code is not None:
+            updates.append("error_code = ?")
+            params.append(redact_secrets(error_code, extra_secrets=self._secrets))
+        if lease_expires_at is not None:
+            updates.append("lease_expires_at = ?")
+            params.append(lease_expires_at)
+
+        params.append(run_id)
+        with self._lock:
+            self._conn.execute(
+                f"UPDATE orchestra_runs SET {', '.join(updates)} WHERE run_id = ?",
+                params,
+            )
+            self._commit_unlocked()
+            row = self._conn.execute(
+                "SELECT * FROM orchestra_runs WHERE run_id = ?", (run_id,)
+            ).fetchone()
+        return self._row_to_orchestra_run(row) if row is not None else None
+
+    def get_orchestra_run(self, run_id: str) -> OrchestraRunRecord | None:
+        """Return a persisted `orchestra_runs` record by ID, or None."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM orchestra_runs WHERE run_id = ?", (run_id,)
+            ).fetchone()
+        return self._row_to_orchestra_run(row) if row is not None else None
+
+    def list_orchestra_runs(
+        self, *, session_id: str | None = None, limit: int = 20
+    ) -> list[OrchestraRunRecord]:
+        """List recent Orchestra runs ordered newest-first."""
+        if limit <= 0:
+            return []
+        with self._lock:
+            if session_id is None:
+                rows = self._conn.execute(
+                    "SELECT * FROM orchestra_runs ORDER BY updated_at DESC LIMIT ?",
+                    (limit,),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    """
+                    SELECT * FROM orchestra_runs
+                    WHERE session_id = ?
+                    ORDER BY updated_at DESC
+                    LIMIT ?
+                    """,
+                    (session_id, limit),
+                ).fetchall()
+        return [self._row_to_orchestra_run(row) for row in rows]
+
+    def append_orchestra_step(
+        self,
+        *,
+        run_id: str,
+        attempt: int,
+        stage: str,
+        status: str,
+        summary: str,
+        artifact_path: str | None = None,
+    ) -> OrchestraStepRecord:
+        """Append a bounded Orchestra stage step record (`artifact_path` on disk, zero BLOBs)."""
+        now_iso = _format_iso(self._now())
+        safe_summary = redact_secrets(summary[:4000], extra_secrets=self._secrets)
+        with self._lock:
+            cursor = self._conn.execute(
+                """
+                INSERT INTO orchestra_steps(
+                    run_id, attempt, stage, status, summary, artifact_path, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (run_id, int(attempt), stage, status, safe_summary, artifact_path, now_iso),
+            )
+            step_id = int(cursor.lastrowid or 0)
+            self._commit_unlocked()
+        return OrchestraStepRecord(
+            step_id=step_id,
+            run_id=run_id,
+            attempt=int(attempt),
+            stage=stage,
+            status=status,
+            summary=safe_summary,
+            artifact_path=artifact_path,
+            created_at=now_iso,
+        )
+
+    def list_orchestra_steps(self, run_id: str) -> list[OrchestraStepRecord]:
+        """List step audit records for an Orchestra run in chronological order."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM orchestra_steps WHERE run_id = ? ORDER BY step_id ASC",
+                (run_id,),
+            ).fetchall()
+        return [self._row_to_orchestra_step(row) for row in rows]

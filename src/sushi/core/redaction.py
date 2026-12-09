@@ -53,6 +53,13 @@ _CONFIG_SECRET_ATTRS: tuple[str, ...] = (
     "twilio_auth_token",
     "callmebot_telegram_user",
     "azure_foundry_api_key",
+    "split_secret",
+    "whatsapp_agent_platform_token",
+    "whatsapp_cloud_access_token",
+    "whatsapp_app_secret",
+    "whatsapp_verify_token",
+    "mailgun_api_key",
+    "mailgun_webhook_signing_key",
 )
 
 _NTFY_URL_RE = re.compile(
