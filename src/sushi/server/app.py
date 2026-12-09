@@ -19,7 +19,7 @@ from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 from urllib.parse import parse_qs, quote, urlparse
 
 if TYPE_CHECKING:
@@ -208,7 +208,7 @@ class SecurityHeadersAndCsrfMiddleware:
         if origin not in self.allowed_extension_origins:
             return False
         referer = req.headers.get("referer", "").strip().lower()
-        return not referer or referer.startswith(f"{origin}/")
+        return not referer or referer == origin or referer.startswith(f"{origin}/")
 
     def _apply_security_headers(
         self, headers: MutableHeaders, *, path: str, cors_origin: str | None = None
@@ -2002,6 +2002,32 @@ def create_app(
         except OrchestraNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         return JSONResponse(state.model_dump())
+
+    @app.get("/api/orchestra/runs/{run_id}/artifacts/{kind}", response_model=None)
+    async def get_orchestra_run_artifact(
+        run_id: str,
+        kind: Literal["before", "after"],
+        request: Request,
+    ) -> FileResponse:
+        _require_cookie_or_bearer_auth(request)
+        try:
+            state = active_orchestra_engine.get_run(run_id)
+        except OrchestraNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        raw_path = state.before_png_path if kind == "before" else state.after_png_path
+        if not raw_path:
+            raise HTTPException(
+                status_code=404,
+                detail=f"Orchestra '{kind}' artifact not available.",
+            )
+        artifact_path = Path(raw_path).resolve(strict=False)
+        if not artifact_path.is_file() or artifact_path.suffix.lower() != ".png":
+            raise HTTPException(status_code=404, detail=f"Orchestra '{kind}' PNG artifact missing.")
+        return FileResponse(
+            path=artifact_path,
+            media_type="image/png",
+            headers={"Cache-Control": "no-store"},
+        )
 
     @app.post("/api/orchestra/runs/{run_id}/resume")
     async def resume_orchestra_run(run_id: str, request: Request) -> JSONResponse:

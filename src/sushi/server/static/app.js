@@ -7,6 +7,9 @@ const logoutBtn = document.getElementById("logout-btn");
 const wsStatus = document.getElementById("ws-status");
 const offlineBanner = document.getElementById("offline-banner");
 const sleepBanner = document.getElementById("sleep-banner");
+const userControlBanner = document.getElementById("user-control-banner");
+const priorityAlertsStrip = document.getElementById("priority-alerts-strip");
+const streamLockBadge = document.getElementById("stream-lock-badge");
 const chatFeed = document.getElementById("chat-feed");
 const approvalsTray = document.getElementById("approvals-tray");
 const composerForm = document.getElementById("composer-form");
@@ -22,6 +25,40 @@ let audioChunks = [];
 const streamingBubbles = new Map();
 const approvalTimers = new Map();
 const pendingApprovalTimeouts = new Map();
+
+const MAX_MOUNTED_BLOCKS = 30;
+let opBlockSeq = 0;
+const archivedBlocks = [];
+let streamAutoFollow = true;
+const pendingChunkDeltas = new Map();
+let chunkRafId = null;
+let briefUnreadCount = 0;
+let orchestraUnreadCount = 0;
+let activeOrchestraRunId = "";
+let activeOrchestraAttempt = 1;
+let activeOrchestraMaxAttempts = 3;
+let lastActiveOrchestraStage = "research";
+let activeInspectorTab = "orchestra";
+let liveVoiceWs = null;
+let liveVoiceActive = false;
+let liveVoiceMicActive = false;
+let liveVoiceScreenShare = false;
+let liveVoiceStream = null;
+let liveVoiceAudioCtx = null;
+let liveVoiceSourceNode = null;
+let liveVoiceWorkletNode = null;
+let liveVoiceScriptNode = null;
+let liveVoiceAnalyser = null;
+let liveVoiceTimeDomainBuf = null;
+let voiceCanvasRafId = null;
+let voiceCanvasLastDrawMs = 0;
+let hinglishHoldTimer = null;
+let bargeCutFlashTimer = null;
+const MAX_VOICE_LOG_ENTRIES = 40;
+let voiceOverlayActive = false;
+let voiceFadeTimer = null;
+const voiceControlMap = new Map();
+let cockpitControlsApi = null;
 
 function unlockApprovalCard(card) {
   if (!card || card.dataset.expired === "1") {
@@ -71,9 +108,27 @@ function showLogin(errorText = "") {
     clearTimeout(timeoutId);
   }
   pendingApprovalTimeouts.clear();
+  pendingChunkDeltas.clear();
+  if (chunkRafId !== null && typeof cancelAnimationFrame === "function") {
+    cancelAnimationFrame(chunkRafId);
+  }
+  chunkRafId = null;
   streamingBubbles.clear();
+  archivedBlocks.length = 0;
+  opBlockSeq = 0;
+  briefUnreadCount = 0;
+  orchestraUnreadCount = 0;
+  activeOrchestraRunId = "";
+  cleanupLiveVoiceResources();
   if (approvalsTray) {
     approvalsTray.textContent = "";
+  }
+  if (priorityAlertsStrip) {
+    priorityAlertsStrip.textContent = "";
+  }
+  if (userControlBanner) {
+    userControlBanner.textContent = "";
+    userControlBanner.classList.add("hidden");
   }
   if (chatFeed) {
     chatFeed.textContent = "";
@@ -91,14 +146,30 @@ function showLogin(errorText = "") {
 function showApp() {
   loginView.classList.add("hidden");
   appView.classList.remove("hidden");
+  if (chatFeed && chatFeed.children.length === 0) {
+    appendMessage(
+      "assistant",
+      "Connected locally. Ask anything, hold/tap the mic for Groq Whisper, or confirm Red-tier cards here.",
+      "System"
+    );
+  }
   hydratePendingApprovals();
   hydratePendingEscalations();
+  hydratePresenceStatus();
   checkRelayHealth().finally(() => connectWebSocket());
 }
 
 function setWsBadge(state, label) {
   wsStatus.className = `status-pill ${state}`;
   wsStatus.textContent = label;
+  const flagWs = document.getElementById("flag-ws");
+  if (flagWs) {
+    if (state === "online") {
+      flagWs.classList.add("is-active");
+    } else {
+      flagWs.classList.remove("is-active");
+    }
+  }
 }
 
 function setSleepMode(isSleeping, queuedCount = 0) {
@@ -117,6 +188,23 @@ function setSleepMode(isSleeping, queuedCount = 0) {
   }
 }
 
+function updateTelemetryStrip(data) {
+  const rssEl = document.getElementById("telemetry-rss");
+  const modeEl = document.getElementById("telemetry-mode");
+  const tasksEl = document.getElementById("telemetry-tasks");
+  if (rssEl && data && Number.isFinite(Number(data.rss_mb))) {
+    rssEl.textContent = `RSS ${Number(data.rss_mb).toFixed(1)} MB`;
+  }
+  if (modeEl && data && data.mode) {
+    modeEl.textContent = `MODE: ${String(data.mode).toUpperCase()}`;
+  }
+  if (tasksEl && data) {
+    const tasks = Number.isFinite(Number(data.asyncio_tasks)) ? Number(data.asyncio_tasks) : 0;
+    const queued = Number.isFinite(Number(data.queued_count)) ? Number(data.queued_count) : 0;
+    tasksEl.textContent = `TASKS: ${tasks} · QUEUE: ${queued}`;
+  }
+}
+
 async function checkRelayHealth() {
   try {
     const res = await fetch("/api/health");
@@ -124,6 +212,7 @@ async function checkRelayHealth() {
       return;
     }
     const data = await res.json();
+    updateTelemetryStrip(data);
     if (data && data.laptop_online === false) {
       setSleepMode(true, Number(data.queued_count || 0));
     } else {
@@ -134,25 +223,346 @@ async function checkRelayHealth() {
   }
 }
 
-function appendMessage(role, text, meta = role === "user" ? "You" : "Sushi", queued = false) {
-  const wrapper = document.createElement("div");
-  wrapper.className = `msg ${role}`;
-  const metaEl = document.createElement("div");
-  metaEl.className = "msg-meta";
-  metaEl.textContent = meta;
-  if (queued) {
-    const badge = document.createElement("span");
-    badge.className = "msg-badge queued";
-    badge.textContent = "Queued for laptop wake";
-    metaEl.appendChild(badge);
+function formatClockTime() {
+  const now = new Date();
+  const hh = String(now.getHours()).padStart(2, "0");
+  const mm = String(now.getMinutes()).padStart(2, "0");
+  const ss = String(now.getSeconds()).padStart(2, "0");
+  return `${hh}:${mm}:${ss}`;
+}
+
+function updateGlanceStrip(committedText, provisionalText, stageName) {
+  const committedEl = document.getElementById("transcript-committed");
+  const provisionalEl = document.getElementById("transcript-provisional");
+  if (committedEl && committedText) {
+    committedEl.textContent = String(committedText);
   }
+  if (provisionalEl && provisionalText) {
+    provisionalEl.textContent = String(provisionalText);
+  }
+  if (stageName) {
+    const stageStrip = document.getElementById("stage-tracker-strip");
+    if (stageStrip) {
+      const target = String(stageName).toUpperCase();
+      let matched = false;
+      stageStrip.querySelectorAll(".stage-pill").forEach((pill) => {
+        if (pill.textContent.trim().toUpperCase() === target) {
+          pill.classList.add("is-active");
+          matched = true;
+        } else {
+          pill.classList.remove("is-active");
+        }
+      });
+      if (!matched && target === "USER_CONTROL") {
+        let ucPill = stageStrip.querySelector(".stage-pill.stage-uc");
+        if (!ucPill) {
+          ucPill = document.createElement("span");
+          ucPill.className = "stage-pill stage-uc is-active";
+          ucPill.textContent = "USER_CONTROL";
+          stageStrip.appendChild(ucPill);
+        } else {
+          ucPill.classList.add("is-active");
+        }
+      }
+    }
+  }
+}
+
+function setStreamLockState(autoFollow) {
+  streamAutoFollow = Boolean(autoFollow);
+  if (!streamLockBadge) {
+    return;
+  }
+  if (streamAutoFollow) {
+    streamLockBadge.textContent = "LIVE";
+    streamLockBadge.classList.remove("is-paused");
+    streamLockBadge.classList.add("is-live");
+  } else {
+    streamLockBadge.textContent = "PAUSED-INSPECT";
+    streamLockBadge.classList.remove("is-live");
+    streamLockBadge.classList.add("is-paused");
+  }
+}
+
+function scrollFeedToBottom() {
+  if (chatFeed && streamAutoFollow) {
+    chatFeed.scrollTop = chatFeed.scrollHeight;
+  }
+}
+
+if (chatFeed && typeof chatFeed.addEventListener === "function") {
+  chatFeed.addEventListener("scroll", () => {
+    const distFromBottom = chatFeed.scrollHeight - chatFeed.scrollTop - (chatFeed.clientHeight || 0);
+    setStreamLockState(distFromBottom <= 24);
+  });
+}
+
+if (streamLockBadge && typeof streamLockBadge.addEventListener === "function") {
+  streamLockBadge.addEventListener("click", () => {
+    setStreamLockState(true);
+    if (chatFeed) {
+      chatFeed.scrollTop = chatFeed.scrollHeight;
+    }
+  });
+}
+
+function resolveBlockRoleBadge(role, meta, queued) {
+  if (queued) {
+    return "QUEUED";
+  }
+  if (role === "user") {
+    return "USER";
+  }
+  if (role === "error") {
+    return "SYSTEM";
+  }
+  const low = String(meta || "").toLowerCase();
+  if (low.includes("fast_path")) {
+    return "FAST_PATH";
+  }
+  if (low.includes("body")) {
+    return "BODY";
+  }
+  if (low.includes("reasoning")) {
+    return "REASONING";
+  }
+  if (low.includes("fast")) {
+    return "FAST";
+  }
+  if (!meta || low === "sushi") {
+    return "SYSTEM";
+  }
+  return String(meta).toUpperCase();
+}
+
+function applyBlockTextAndTools(wrapper, bodyEl, toolsEl, text, provider) {
+  const raw = String(text || "");
+  const isBody = provider === "body" || (wrapper && wrapper.dataset.provider === "body");
+  if (!isBody || !toolsEl) {
+    bodyEl.textContent = raw;
+    return;
+  }
+  const lines = raw.split(/\r?\n/);
+  const toolLines = [];
+  const bodyLines = [];
+  for (const line of lines) {
+    if (/^\s*•\s*Running\s+.+/.test(line)) {
+      toolLines.push(line.replace(/^\s*•\s*/, "").trim());
+    } else {
+      bodyLines.push(line);
+    }
+  }
+  toolsEl.textContent = "";
+  for (const tl of toolLines) {
+    const pill = document.createElement("span");
+    pill.className = "tool-step-pill";
+    pill.textContent = tl;
+    toolsEl.appendChild(pill);
+    updateGlanceStrip(null, tl, "PLAN");
+  }
+  if (toolLines.length > 0) {
+    toolsEl.classList.remove("hidden");
+  } else {
+    toolsEl.classList.add("hidden");
+  }
+  bodyEl.textContent = bodyLines.join("\n").trimStart();
+}
+
+function updateLoadEarlierButton() {
+  if (!chatFeed) {
+    return;
+  }
+  let btn = chatFeed.querySelector(".load-earlier-btn");
+  if (archivedBlocks.length === 0) {
+    if (btn) {
+      btn.remove();
+    }
+    return;
+  }
+  if (!btn) {
+    btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "load-earlier-btn";
+    btn.addEventListener("click", () => {
+      const batch = archivedBlocks.splice(Math.max(0, archivedBlocks.length - 15), 15);
+      for (let i = batch.length - 1; i >= 0; i--) {
+        if (typeof chatFeed.prepend === "function") {
+          chatFeed.prepend(batch[i]);
+        } else {
+          chatFeed.appendChild(batch[i]);
+        }
+      }
+      updateLoadEarlierButton();
+    });
+    if (typeof chatFeed.prepend === "function") {
+      chatFeed.prepend(btn);
+    } else {
+      chatFeed.appendChild(btn);
+    }
+  }
+  btn.textContent = `LOAD EARLIER BLOCKS (${archivedBlocks.length})`;
+}
+
+function enforceBoundedFeedWindow() {
+  if (!chatFeed) {
+    return;
+  }
+  const mounted = Array.from(chatFeed.querySelectorAll(".op-block"));
+  while (mounted.length > MAX_MOUNTED_BLOCKS) {
+    const oldest = mounted.shift();
+    if (!oldest) {
+      break;
+    }
+    oldest.remove();
+    archivedBlocks.push(oldest);
+  }
+  updateLoadEarlierButton();
+}
+
+function copyTextSafe(text, btnEl) {
+  const val = String(text || "");
+  const markCopied = () => {
+    if (!btnEl) {
+      return;
+    }
+    btnEl.textContent = "COPIED";
+    setTimeout(() => {
+      btnEl.textContent = "Copy";
+    }, 1200);
+  };
+  if (typeof navigator !== "undefined" && navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+    navigator.clipboard.writeText(val).then(markCopied).catch(() => {});
+  } else {
+    markCopied();
+  }
+}
+
+function appendMessage(role, text, meta = role === "user" ? "You" : "Sushi", queued = false) {
+  const wrapper = document.createElement("article");
+  wrapper.className = `msg ${role} op-block`;
+  const seqNum = ++opBlockSeq;
+  const roleBadgeText = resolveBlockRoleBadge(role, meta, queued);
+  if (roleBadgeText === "BODY") {
+    wrapper.dataset.provider = "body";
+  }
+
+  const head = document.createElement("header");
+  head.className = "op-block-head";
+
+  const metaEl = document.createElement("div");
+  metaEl.className = "op-block-meta-left";
+
+  const seqEl = document.createElement("span");
+  seqEl.className = "op-seq";
+  seqEl.textContent = `#${String(seqNum).padStart(3, "0")}`;
+
+  const badgeEl = document.createElement("span");
+  badgeEl.className = "op-role-badge";
+  badgeEl.textContent = roleBadgeText;
+
+  const timeEl = document.createElement("span");
+  timeEl.className = "op-time";
+  timeEl.textContent = formatClockTime();
+
+  metaEl.append(seqEl, badgeEl, timeEl);
+
+  if (queued) {
+    const qBadge = document.createElement("span");
+    qBadge.className = "msg-badge queued";
+    qBadge.textContent = "Queued for laptop wake";
+    metaEl.appendChild(qBadge);
+  }
+
+  const actionsEl = document.createElement("div");
+  actionsEl.className = "op-block-actions";
+
   const bodyEl = document.createElement("div");
-  bodyEl.className = "msg-body";
-  bodyEl.textContent = text;
-  wrapper.append(metaEl, bodyEl);
+  bodyEl.className = "msg-body op-block-body";
+
+  const toolsEl = document.createElement("div");
+  toolsEl.className = "op-tools-list hidden";
+
+  const copyBtn = document.createElement("button");
+  copyBtn.type = "button";
+  copyBtn.className = "op-action-btn op-copy-btn";
+  copyBtn.textContent = "Copy";
+  copyBtn.addEventListener("click", () => copyTextSafe(bodyEl.textContent, copyBtn));
+
+  const collapseBtn = document.createElement("button");
+  collapseBtn.type = "button";
+  collapseBtn.className = "op-action-btn op-collapse-btn";
+  collapseBtn.textContent = "Collapse";
+  collapseBtn.addEventListener("click", () => {
+    const collapsed = wrapper.classList.toggle("is-collapsed");
+    collapseBtn.textContent = collapsed ? "Expand" : "Collapse";
+  });
+
+  actionsEl.append(copyBtn, collapseBtn);
+  head.append(metaEl, actionsEl);
+
+  applyBlockTextAndTools(wrapper, bodyEl, toolsEl, text, wrapper.dataset.provider || "");
+  wrapper.append(head, toolsEl, bodyEl);
   chatFeed.appendChild(wrapper);
-  chatFeed.scrollTop = chatFeed.scrollHeight;
-  return { wrapper, metaEl, bodyEl };
+  enforceBoundedFeedWindow();
+  scrollFeedToBottom();
+
+  if (role === "user" && text) {
+    updateGlanceStrip(`USER: ${String(text).slice(0, 120)}`, "Processing turn...", "PLAN");
+  } else if (role === "assistant" && text) {
+    updateGlanceStrip(`SUSHI (${roleBadgeText}): ${String(text).slice(0, 120)}`, "Turn complete", "IDLE");
+  }
+
+  return { wrapper, metaEl, bodyEl, toolsEl, badgeEl };
+}
+
+function flushChunkQueue() {
+  chunkRafId = null;
+  if (pendingChunkDeltas.size === 0) {
+    return;
+  }
+  for (const [messageId, entry] of pendingChunkDeltas.entries()) {
+    let item = streamingBubbles.get(messageId);
+    if (!item) {
+      const created = appendMessage("assistant", "", `Sushi (${entry.provider || "local"})`);
+      item = {
+        wrapper: created.wrapper,
+        bodyEl: created.bodyEl,
+        toolsEl: created.toolsEl,
+        provider: entry.provider || "",
+        rawText: "",
+      };
+      if (entry.provider === "body") {
+        created.wrapper.dataset.provider = "body";
+      }
+      streamingBubbles.set(messageId, item);
+    }
+    item.rawText += entry.delta;
+    applyBlockTextAndTools(item.wrapper, item.bodyEl, item.toolsEl, item.rawText, item.provider);
+  }
+  pendingChunkDeltas.clear();
+  scrollFeedToBottom();
+}
+
+function enqueueAssistantChunk(messageId, delta, provider) {
+  const existing = pendingChunkDeltas.get(messageId);
+  if (existing) {
+    existing.delta += String(delta || "");
+    if (provider && !existing.provider) {
+      existing.provider = provider;
+    }
+  } else {
+    pendingChunkDeltas.set(messageId, {
+      delta: String(delta || ""),
+      provider: provider || "",
+    });
+  }
+  if (typeof requestAnimationFrame === "function") {
+    if (chunkRafId === null) {
+      chunkRafId = requestAnimationFrame(flushChunkQueue);
+    }
+  } else {
+    flushChunkQueue();
+  }
 }
 
 function clearApprovalTimer(requestId) {
@@ -368,29 +778,44 @@ function renderEscalationCard(ev) {
 
   const countdown = document.createElement("span");
   countdown.className = "escalation-countdown";
-  header.append(titleGroup, countdown);
+  const confSpan = document.createElement("span");
+  confSpan.className = "escalation-confidence";
+  const confVal = Number(ev.confidence);
+  confSpan.textContent = Number.isFinite(confVal) ? `CONF ${Math.round(confVal * 100)}%` : "CONF --%";
+  const rightGroup = document.createElement("div");
+  rightGroup.className = "approval-title-group";
+  rightGroup.append(confSpan, countdown);
+  header.append(titleGroup, rightGroup);
 
   const summary = document.createElement("p");
   summary.className = "approval-summary";
   summary.textContent = String(ev.reason || "Verification halted");
 
-  const detailsEl = document.createElement("details");
-  detailsEl.className = "approval-details";
-  const detailsSummary = document.createElement("summary");
-  detailsSummary.textContent = "Unmet criteria & assumptions";
-  const detailsPre = document.createElement("pre");
-  detailsPre.className = "approval-details-pre";
-  detailsPre.textContent = JSON.stringify(
-    {
-      task_id: ev.task_id,
-      confidence: ev.confidence,
-      unmet_criteria: ev.unmet_criteria || [],
-      weakest_assumptions: ev.weakest_assumptions || [],
-    },
-    null,
-    2
-  );
-  detailsEl.append(detailsSummary, detailsPre);
+  const makeListDetails = (label, items) => {
+    const det = document.createElement("details");
+    det.className = "approval-details";
+    const sum = document.createElement("summary");
+    const arr = Array.isArray(items) ? items : [];
+    sum.textContent = `${label} (${arr.length})`;
+    const ul = document.createElement("ul");
+    ul.className = "brief-list";
+    if (arr.length === 0) {
+      const li = document.createElement("li");
+      li.textContent = "None reported";
+      ul.appendChild(li);
+    } else {
+      for (const item of arr) {
+        const li = document.createElement("li");
+        li.textContent = String(item);
+        ul.appendChild(li);
+      }
+    }
+    det.append(sum, ul);
+    return det;
+  };
+
+  const criteriaDetails = makeListDetails("Unmet criteria", ev.unmet_criteria);
+  const assumptionsDetails = makeListDetails("Weakest assumptions", ev.weakest_assumptions);
 
   const hintLabel = document.createElement("label");
   hintLabel.className = "field-label";
@@ -428,7 +853,7 @@ function renderEscalationCard(ev) {
   abortBtn.addEventListener("click", () => sendEscalation(ev.ticket_id, "abort", ""));
 
   actions.append(retryBtn, takeOverBtn, abortBtn);
-  card.append(header, summary, detailsEl, hintLabel, hintInput, actions);
+  card.append(header, summary, criteriaDetails, assumptionsDetails, hintLabel, hintInput, actions);
   approvalsTray.appendChild(card);
 
   const expiresMs = ev.expires_at ? Date.parse(ev.expires_at) : NaN;
@@ -660,6 +1085,1646 @@ function renderPrivacyBlockedCard(ev) {
   approvalsTray.focus();
 }
 
+function bumpBriefUnread() {
+  if (activeInspectorTab === "brief") {
+    return;
+  }
+  briefUnreadCount += 1;
+  const badge = document.getElementById("brief-unread-badge");
+  if (badge) {
+    badge.textContent = String(briefUnreadCount);
+    badge.classList.remove("hidden");
+  }
+}
+
+function clearBriefUnread() {
+  briefUnreadCount = 0;
+  const badge = document.getElementById("brief-unread-badge");
+  if (badge) {
+    badge.textContent = "0";
+    badge.classList.add("hidden");
+  }
+}
+
+function bumpOrchestraUnread() {
+  if (activeInspectorTab === "orchestra") {
+    return;
+  }
+  orchestraUnreadCount += 1;
+  const badge = document.getElementById("orchestra-unread-badge");
+  if (badge) {
+    badge.textContent = String(orchestraUnreadCount);
+    badge.classList.remove("hidden");
+  }
+}
+
+function clearOrchestraUnread() {
+  orchestraUnreadCount = 0;
+  const badge = document.getElementById("orchestra-unread-badge");
+  if (badge) {
+    badge.textContent = "0";
+    badge.classList.add("hidden");
+  }
+}
+
+const ORCHESTRA_STAGES = [
+  "research",
+  "awaiting_grill",
+  "scaffold",
+  "build",
+  "visual_qa",
+];
+
+const ORCHESTRA_STAGE_CLASSES = [
+  "stage-pending",
+  "stage-active",
+  "stage-waiting",
+  "stage-done",
+  "stage-failed",
+  "stage-circuit-open",
+];
+
+function formatOrchestraStageLabel(stage) {
+  const s = String(stage || "idle").toLowerCase();
+  if (s === "research") return "RESEARCH";
+  if (s === "awaiting_grill") return "GRILL";
+  if (s === "scaffold") return "SCAFFOLD";
+  if (s === "build") return "BUILD";
+  if (s === "visual_qa") return "VISUAL QA";
+  if (s === "completed") return "COMPLETED";
+  if (s === "circuit_open") return "CIRCUIT OPEN";
+  if (s === "failed") return "FAILED";
+  return s.toUpperCase();
+}
+
+function syncOrchestraStageTracker(stage, attempt, maxAttempts, runId) {
+  const normStage = String(stage || "idle").toLowerCase();
+  const att = Number.isFinite(Number(attempt)) && Number(attempt) > 0 ? Number(attempt) : 1;
+  const maxAtt =
+    Number.isFinite(Number(maxAttempts)) && Number(maxAttempts) > 0 ? Number(maxAttempts) : 3;
+  activeOrchestraAttempt = att;
+  activeOrchestraMaxAttempts = maxAtt;
+  if (runId) {
+    activeOrchestraRunId = String(runId);
+  }
+  if (ORCHESTRA_STAGES.includes(normStage)) {
+    lastActiveOrchestraStage = normStage;
+  }
+
+  const runIdEl = document.getElementById("orchestra-run-id-display");
+  if (runIdEl) {
+    runIdEl.textContent = `RUN: ${activeOrchestraRunId || "--"}`;
+  }
+  const attemptEl = document.getElementById("orchestra-attempt-display");
+  if (attemptEl) {
+    attemptEl.textContent = `ATTEMPT ${att}/${maxAtt}`;
+  }
+  const statusBadge = document.getElementById("orchestra-status-badge");
+  if (statusBadge) {
+    statusBadge.textContent = formatOrchestraStageLabel(normStage);
+  }
+
+  const rail = document.getElementById("orchestra-stage-rail");
+  if (rail) {
+    const activeIdx = ORCHESTRA_STAGES.indexOf(normStage);
+    const failIdx = ORCHESTRA_STAGES.indexOf(lastActiveOrchestraStage);
+    rail.querySelectorAll(".orch-stage-cell").forEach((cell, idx) => {
+      for (const cls of ORCHESTRA_STAGE_CLASSES) {
+        cell.classList.remove(cls);
+      }
+      if (normStage === "completed") {
+        cell.classList.add("stage-done");
+      } else if (normStage === "circuit_open") {
+        cell.classList.add(idx < 4 ? "stage-done" : "stage-circuit-open");
+      } else if (normStage === "failed") {
+        const targetFail = failIdx >= 0 ? failIdx : 0;
+        if (idx < targetFail) {
+          cell.classList.add("stage-done");
+        } else if (idx === targetFail) {
+          cell.classList.add("stage-failed");
+        } else {
+          cell.classList.add("stage-pending");
+        }
+      } else if (activeIdx >= 0) {
+        if (idx < activeIdx) {
+          cell.classList.add("stage-done");
+        } else if (idx === activeIdx) {
+          cell.classList.add(normStage === "awaiting_grill" ? "stage-waiting" : "stage-active");
+        } else {
+          cell.classList.add("stage-pending");
+        }
+      } else {
+        cell.classList.add("stage-pending");
+      }
+    });
+  }
+
+  const syncPill = document.getElementById("stage-orch-sync");
+  if (syncPill) {
+    for (const cls of ORCHESTRA_STAGE_CLASSES) {
+      syncPill.classList.remove(cls);
+    }
+    syncPill.classList.remove("hidden");
+    syncPill.textContent = `ORCH · ${formatOrchestraStageLabel(normStage)} · ${att}/${maxAtt}`;
+    if (normStage === "awaiting_grill") {
+      syncPill.classList.add("stage-waiting");
+    } else if (normStage === "completed") {
+      syncPill.classList.add("stage-done");
+    } else if (normStage === "failed") {
+      syncPill.classList.add("stage-failed");
+    } else if (normStage === "circuit_open") {
+      syncPill.classList.add("stage-circuit-open");
+    } else {
+      syncPill.classList.add("stage-active");
+    }
+  }
+
+  let glanceStage = "PLAN";
+  if (normStage === "awaiting_grill") {
+    glanceStage = "GATE";
+  } else if (normStage === "visual_qa") {
+    glanceStage = "VERIFY";
+  } else if (normStage === "completed" || normStage === "failed" || normStage === "circuit_open") {
+    glanceStage = "IDLE";
+  }
+  updateGlanceStrip(null, null, glanceStage);
+}
+
+function showOrchestraBanner(text, showRefresh = true) {
+  const banner = document.getElementById("orchestra-banner");
+  const textEl = document.getElementById("orchestra-banner-text");
+  const refreshBtn = document.getElementById("orchestra-refresh-run-btn");
+  if (textEl) {
+    textEl.textContent = String(text || "");
+  }
+  if (refreshBtn) {
+    if (showRefresh) {
+      refreshBtn.classList.remove("hidden");
+    } else {
+      refreshBtn.classList.add("hidden");
+    }
+  }
+  if (banner) {
+    banner.classList.remove("hidden");
+  }
+}
+
+function hideOrchestraBanner() {
+  const banner = document.getElementById("orchestra-banner");
+  if (banner) {
+    banner.classList.add("hidden");
+  }
+}
+
+function hideOrchestraOutcomes() {
+  const vqa = document.getElementById("orchestra-visual-qa");
+  const failed = document.getElementById("orchestra-failed-card");
+  const circuit = document.getElementById("orchestra-circuit-card");
+  if (vqa) vqa.classList.add("hidden");
+  if (failed) failed.classList.add("hidden");
+  if (circuit) circuit.classList.add("hidden");
+}
+
+function populateGrillPanel(runId, researchSummary, questions) {
+  if (runId) {
+    activeOrchestraRunId = String(runId);
+  }
+  const panel = document.getElementById("orchestra-grill-panel");
+  const summaryEl = document.getElementById("orchestra-research-summary");
+  const listEl = document.getElementById("orchestra-grill-questions");
+  const errEl = document.getElementById("orchestra-grill-error");
+  const resumeBtn = document.getElementById("orchestra-resume-btn");
+  if (!panel || !listEl) {
+    return;
+  }
+  if (summaryEl) {
+    summaryEl.textContent = String(researchSummary || "Research stage completed.");
+  }
+  if (errEl) {
+    errEl.textContent = "";
+    errEl.classList.add("hidden");
+  }
+  if (resumeBtn) {
+    resumeBtn.disabled = false;
+  }
+  listEl.textContent = "";
+  const items = Array.isArray(questions) ? questions : [];
+  items.forEach((q, idx) => {
+    let key = `q${idx}`;
+    let promptText = `Question ${idx + 1}`;
+    let defaultVal = "";
+    let options = null;
+    if (typeof q === "string") {
+      promptText = q;
+    } else if (q && typeof q === "object") {
+      key = String(q.key || q.id || `q${idx}`);
+      promptText = String(q.prompt || q.question || q.label || key);
+      if (q.default !== undefined && q.default !== null) {
+        defaultVal = String(q.default);
+      }
+      if (Array.isArray(q.options) && q.options.length > 0) {
+        options = q.options;
+      }
+    }
+    const field = document.createElement("div");
+    field.className = "orch-grill-field";
+    const lbl = document.createElement("label");
+    lbl.className = "field-label";
+    const inputId = `orch-grill-q-${idx}`;
+    lbl.htmlFor = inputId;
+    lbl.textContent = promptText;
+
+    let ctrl;
+    if (options) {
+      ctrl = document.createElement("select");
+      for (const optVal of options) {
+        const opt = document.createElement("option");
+        opt.value = String(optVal);
+        opt.textContent = String(optVal);
+        ctrl.appendChild(opt);
+      }
+      if (defaultVal) {
+        ctrl.value = defaultVal;
+      }
+    } else {
+      ctrl = document.createElement("input");
+      ctrl.type = "text";
+      ctrl.placeholder = "Enter decision...";
+      ctrl.value = defaultVal;
+    }
+    ctrl.id = inputId;
+    ctrl.className = "orch-input";
+    ctrl.dataset.grillKey = key;
+    field.append(lbl, ctrl);
+    listEl.appendChild(field);
+  });
+  panel.classList.remove("hidden");
+}
+
+function showOrchestraVisualQa(runId, beforePath, afterPath, attempt) {
+  hideOrchestraOutcomes();
+  const grillPanel = document.getElementById("orchestra-grill-panel");
+  if (grillPanel) {
+    grillPanel.classList.add("hidden");
+  }
+  const panel = document.getElementById("orchestra-visual-qa");
+  if (!panel) {
+    return;
+  }
+  const summaryEl = document.getElementById("orch-vqa-summary");
+  if (summaryEl) {
+    summaryEl.textContent = `Run ${runId} completed in ${attempt || 1} attempt(s).`;
+  }
+  const beforeImg = document.getElementById("orch-vqa-before-img");
+  const beforeCap = document.getElementById("orch-vqa-before-caption");
+  const afterImg = document.getElementById("orch-vqa-after-img");
+  const afterCap = document.getElementById("orch-vqa-after-caption");
+  if (beforeImg) {
+    beforeImg.src = beforePath
+      ? `/api/orchestra/runs/${encodeURIComponent(runId)}/artifacts/before`
+      : "";
+  }
+  if (beforeCap) {
+    beforeCap.textContent = beforePath ? String(beforePath) : "before.png (not recorded)";
+  }
+  if (afterImg) {
+    afterImg.src = afterPath
+      ? `/api/orchestra/runs/${encodeURIComponent(runId)}/artifacts/after`
+      : "";
+  }
+  if (afterCap) {
+    afterCap.textContent = afterPath ? String(afterPath) : "after.png (not recorded)";
+  }
+  panel.classList.remove("hidden");
+}
+
+function showOrchestraFailed(runId, attempt, errorCode) {
+  hideOrchestraOutcomes();
+  const grillPanel = document.getElementById("orchestra-grill-panel");
+  if (grillPanel) {
+    grillPanel.classList.add("hidden");
+  }
+  const card = document.getElementById("orchestra-failed-card");
+  if (!card) {
+    return;
+  }
+  const attemptEl = document.getElementById("orch-failed-attempt");
+  const codeEl = document.getElementById("orch-failed-code");
+  if (attemptEl) {
+    attemptEl.textContent = `ATTEMPT ${attempt || 1}`;
+  }
+  if (codeEl) {
+    codeEl.textContent = `${errorCode || "ORCHESTRA_FAILED"} (${runId || ""})`;
+  }
+  card.classList.remove("hidden");
+}
+
+function showOrchestraCircuitOpen(runId, attempt, discrepancies) {
+  hideOrchestraOutcomes();
+  const grillPanel = document.getElementById("orchestra-grill-panel");
+  if (grillPanel) {
+    grillPanel.classList.add("hidden");
+  }
+  const card = document.getElementById("orchestra-circuit-card");
+  if (!card) {
+    return;
+  }
+  const attEl = document.getElementById("orch-circuit-attempt");
+  const listEl = document.getElementById("orch-circuit-discrepancies");
+  if (attEl) {
+    attEl.textContent = `ATTEMPT ${attempt || 3} · ${runId || ""}`;
+  }
+  if (listEl) {
+    listEl.textContent = "";
+    const items = Array.isArray(discrepancies) ? discrepancies : [];
+    if (items.length === 0) {
+      const li = document.createElement("li");
+      li.textContent = "Bounded repair attempts exhausted without PASS verdict.";
+      listEl.appendChild(li);
+    } else {
+      for (const item of items) {
+        const li = document.createElement("li");
+        li.textContent = String(item);
+        listEl.appendChild(li);
+      }
+    }
+  }
+  card.classList.remove("hidden");
+}
+
+function hydrateOrchestraRun(state) {
+  if (!state || !state.run_id) {
+    return;
+  }
+  hideOrchestraBanner();
+  activeOrchestraRunId = String(state.run_id);
+  const runInput = document.getElementById("orchestra-run-id-input");
+  if (runInput && !runInput.value) {
+    runInput.value = activeOrchestraRunId;
+  }
+  const stage = String(state.stage || "research").toLowerCase();
+  const attempt = Number(state.attempt || 1);
+  const maxAttempts = Number(state.max_attempts || 3);
+  syncOrchestraStageTracker(stage, attempt, maxAttempts, activeOrchestraRunId);
+  hideOrchestraOutcomes();
+  const grillPanel = document.getElementById("orchestra-grill-panel");
+  if (stage === "awaiting_grill") {
+    populateGrillPanel(activeOrchestraRunId, state.research_summary, state.grill_questions);
+  } else if (grillPanel) {
+    grillPanel.classList.add("hidden");
+  }
+  if (stage === "completed") {
+    showOrchestraVisualQa(
+      activeOrchestraRunId,
+      state.before_png_path,
+      state.after_png_path,
+      attempt
+    );
+  } else if (stage === "failed") {
+    showOrchestraFailed(activeOrchestraRunId, attempt, state.error_code);
+  } else if (stage === "circuit_open") {
+    showOrchestraCircuitOpen(activeOrchestraRunId, attempt, []);
+  }
+}
+
+async function fetchAndHydrateOrchestraRun(runId) {
+  const cleanId = String(runId || "").trim();
+  if (!cleanId) {
+    showOrchestraBanner("Enter a run ID to load or refresh.", false);
+    return;
+  }
+  try {
+    const res = await fetch(`/api/orchestra/runs/${encodeURIComponent(cleanId)}`, {
+      credentials: "same-origin",
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({ detail: `HTTP ${res.status}` }));
+      showOrchestraBanner(err.detail || `Run '${cleanId}' not found.`, false);
+      return;
+    }
+    const state = await res.json();
+    hydrateOrchestraRun(state);
+  } catch {
+    showOrchestraBanner("Network error loading Orchestra run.", false);
+  }
+}
+
+function initOrchestraCockpit() {
+  const launchForm = document.getElementById("orchestra-launch-form");
+  const lookupForm = document.getElementById("orchestra-lookup-form");
+  const refreshBtn = document.getElementById("orchestra-refresh-run-btn");
+  const resumeBtn = document.getElementById("orchestra-resume-btn");
+  const beforeBtn = document.getElementById("orch-vqa-before-btn");
+  const afterBtn = document.getElementById("orch-vqa-after-btn");
+  const sideBtn = document.getElementById("orch-vqa-side-btn");
+  const vqaGrid = document.getElementById("orch-vqa-grid");
+
+  if (launchForm) {
+    launchForm.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      hideOrchestraBanner();
+      const goalEl = document.getElementById("orchestra-goal");
+      const wsEl = document.getElementById("orchestra-workspace");
+      const critEl = document.getElementById("orchestra-critical");
+      const cdpEl = document.getElementById("orchestra-cdp-fallback");
+      const ovwEl = document.getElementById("orchestra-overwrite");
+      const startBtn = document.getElementById("orchestra-start-btn");
+      const goal = goalEl ? String(goalEl.value || "").trim() : "";
+      const workspaceRoot = wsEl ? String(wsEl.value || "").trim() : "";
+      if (!goal || !workspaceRoot) {
+        showOrchestraBanner("Goal and workspace root are required.", false);
+        return;
+      }
+      const idemKey = `sushi-orch-${Date.now()}-${Math.random().toString(16).slice(2, 10)}`;
+      if (startBtn) startBtn.disabled = true;
+      try {
+        const res = await fetch("/api/orchestra/runs", {
+          method: "POST",
+          credentials: "same-origin",
+          headers: {
+            "Content-Type": "application/json",
+            "Idempotency-Key": idemKey,
+          },
+          body: JSON.stringify({
+            goal,
+            workspace_root: workspaceRoot,
+            session_id: "default",
+            critical: Boolean(critEl && critEl.checked),
+            allow_cdp_fallback: Boolean(cdpEl && cdpEl.checked),
+            overwrite_existing: Boolean(ovwEl && ovwEl.checked),
+          }),
+        });
+        if (res.status === 409) {
+          showOrchestraBanner("Orchestra run already active", true);
+          return;
+        }
+        if (!res.ok) {
+          const err = await res.json().catch(() => ({ detail: `Launch failed (${res.status})` }));
+          showOrchestraBanner(err.detail || `Launch failed (${res.status})`, false);
+          return;
+        }
+        const state = await res.json();
+        hydrateOrchestraRun(state);
+      } catch {
+        showOrchestraBanner("Network error launching Orchestra run.", false);
+      } finally {
+        if (startBtn) startBtn.disabled = false;
+      }
+    });
+  }
+
+  if (lookupForm) {
+    lookupForm.addEventListener("submit", (e) => {
+      e.preventDefault();
+      const runInput = document.getElementById("orchestra-run-id-input");
+      fetchAndHydrateOrchestraRun(runInput ? runInput.value : "");
+    });
+  }
+
+  if (refreshBtn) {
+    refreshBtn.addEventListener("click", () => {
+      const runInput = document.getElementById("orchestra-run-id-input");
+      const targetId = activeOrchestraRunId || (runInput ? runInput.value : "");
+      fetchAndHydrateOrchestraRun(targetId);
+    });
+  }
+
+  if (resumeBtn) {
+    resumeBtn.addEventListener("click", async () => {
+      if (!activeOrchestraRunId) {
+        return;
+      }
+      const listEl = document.getElementById("orchestra-grill-questions");
+      const errEl = document.getElementById("orchestra-grill-error");
+      const critEl = document.getElementById("orchestra-critical");
+      const ovwEl = document.getElementById("orchestra-overwrite");
+      const answers = {};
+      if (listEl) {
+        listEl.querySelectorAll("input, textarea, select").forEach((ctrl) => {
+          const key = ctrl.dataset && ctrl.dataset.grillKey ? ctrl.dataset.grillKey : "";
+          if (key) {
+            answers[key] = String(ctrl.value || "").trim();
+          }
+        });
+      }
+      if (errEl) {
+        errEl.textContent = "";
+        errEl.classList.add("hidden");
+      }
+      resumeBtn.disabled = true;
+      try {
+        const res = await fetch(
+          `/api/orchestra/runs/${encodeURIComponent(activeOrchestraRunId)}/resume`,
+          {
+            method: "POST",
+            credentials: "same-origin",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              answers,
+              overwrite_existing: Boolean(ovwEl && ovwEl.checked),
+              critical: Boolean(critEl && critEl.checked),
+            }),
+          }
+        );
+        if (!res.ok) {
+          const err = await res.json().catch(() => ({ detail: `Resume failed (${res.status})` }));
+          if (errEl) {
+            errEl.textContent = err.detail || `Resume failed (${res.status})`;
+            errEl.classList.remove("hidden");
+          }
+          resumeBtn.disabled = false;
+          return;
+        }
+        const state = await res.json();
+        hydrateOrchestraRun(state);
+      } catch {
+        if (errEl) {
+          errEl.textContent = "Network error resuming Orchestra run.";
+          errEl.classList.remove("hidden");
+        }
+        resumeBtn.disabled = false;
+      }
+    });
+  }
+
+  const setVqaMode = (mode) => {
+    if (!vqaGrid) {
+      return;
+    }
+    vqaGrid.classList.remove("mode-before", "mode-after", "mode-side-by-side");
+    vqaGrid.classList.add(`mode-${mode}`);
+    if (beforeBtn) beforeBtn.classList.toggle("is-selected", mode === "before");
+    if (afterBtn) afterBtn.classList.toggle("is-selected", mode === "after");
+    if (sideBtn) sideBtn.classList.toggle("is-selected", mode === "side-by-side");
+  };
+  if (beforeBtn) beforeBtn.addEventListener("click", () => setVqaMode("before"));
+  if (afterBtn) afterBtn.addEventListener("click", () => setVqaMode("after"));
+  if (sideBtn) sideBtn.addEventListener("click", () => setVqaMode("side-by-side"));
+}
+
+function downsampleFloat32ToInt16(float32Samples, inputSampleRate, targetRate = 16000) {
+  if (!float32Samples || float32Samples.length === 0) {
+    return new Int16Array(0);
+  }
+  const inRate = Number(inputSampleRate) > 0 ? Number(inputSampleRate) : 48000;
+  const ratio = inRate / targetRate;
+  if (ratio <= 1.001 && ratio >= 0.999) {
+    const out = new Int16Array(float32Samples.length);
+    for (let i = 0; i < float32Samples.length; i++) {
+      const c = Math.max(-1, Math.min(1, float32Samples[i]));
+      out[i] = c < 0 ? Math.round(c * 32768) : Math.round(c * 32767);
+    }
+    return out;
+  }
+  const outLen = Math.max(1, Math.floor(float32Samples.length / ratio));
+  const out = new Int16Array(outLen);
+  for (let i = 0; i < outLen; i++) {
+    const pos = i * ratio;
+    const idx0 = Math.floor(pos);
+    const idx1 = Math.min(float32Samples.length - 1, idx0 + 1);
+    const frac = pos - idx0;
+    const sample = float32Samples[idx0] * (1 - frac) + float32Samples[idx1] * frac;
+    const c = Math.max(-1, Math.min(1, sample));
+    out[i] = c < 0 ? Math.round(c * 32768) : Math.round(c * 32767);
+  }
+  return out;
+}
+
+function updateHinglishHoldTicks(litCount, holdMs = 650) {
+  const ticksEl = document.getElementById("hinglish-hold-ticks");
+  if (!ticksEl) {
+    return;
+  }
+  if (hinglishHoldTimer !== null) {
+    clearTimeout(hinglishHoldTimer);
+    hinglishHoldTimer = null;
+  }
+  const ticks = Array.from(ticksEl.querySelectorAll(".hold-tick"));
+  const clamped = Math.max(0, Math.min(ticks.length, Number(litCount) || 0));
+  ticks.forEach((tick, idx) => {
+    tick.classList.toggle("is-lit", idx < clamped);
+  });
+  if (clamped > 0 && holdMs > 0) {
+    hinglishHoldTimer = setTimeout(() => {
+      hinglishHoldTimer = null;
+      ticks.forEach((tick) => tick.classList.remove("is-lit"));
+    }, holdMs);
+  }
+}
+
+function appendVoiceLogEntry(role, text, offline) {
+  const logEl = document.getElementById("voice-transcript-log");
+  if (!logEl || !text) {
+    return;
+  }
+  const entry = document.createElement("div");
+  const normRole = role === "user" ? "user" : "assistant";
+  entry.className = `voice-log-entry role-${normRole}`;
+  const meta = document.createElement("span");
+  meta.className = "voice-log-meta";
+  meta.textContent = `${normRole.toUpperCase()}${offline ? " · OFFLINE" : ""} · ${formatClockTime()}`;
+  const body = document.createElement("span");
+  body.className = "voice-log-text";
+  body.textContent = String(text);
+  entry.append(meta, body);
+  logEl.appendChild(entry);
+  while (logEl.children.length > MAX_VOICE_LOG_ENTRIES) {
+    const first = logEl.children[0];
+    if (first && typeof first.remove === "function") {
+      first.remove();
+    } else {
+      break;
+    }
+  }
+  logEl.scrollTop = logEl.scrollHeight;
+}
+
+function showLiveVoiceError(message) {
+  const errEl = document.getElementById("live-voice-error-banner");
+  if (!errEl) {
+    return;
+  }
+  if (!message) {
+    errEl.textContent = "";
+    errEl.classList.add("hidden");
+    return;
+  }
+  errEl.textContent = String(message);
+  errEl.classList.remove("hidden");
+}
+
+function applyPresenceStatus(status) {
+  if (!status || typeof status !== "object") {
+    return;
+  }
+  const stateStr = String(status.state || "idle").toLowerCase();
+  if (typeof status.live_voice_active === "boolean") {
+    liveVoiceActive = status.live_voice_active;
+  } else if (typeof status.live_voice === "boolean") {
+    liveVoiceActive = status.live_voice;
+  }
+  if (typeof status.screen_share_active === "boolean") {
+    liveVoiceScreenShare = status.screen_share_active;
+  } else if (typeof status.screen_share === "boolean") {
+    liveVoiceScreenShare = status.screen_share;
+  }
+
+  const stateBadge = document.getElementById("presence-state-badge");
+  if (stateBadge) {
+    stateBadge.textContent = `STATE: ${stateStr.toUpperCase()}`;
+    stateBadge.classList.remove("is-listening", "is-speaking", "is-thinking", "is-alert");
+    if (stateStr === "listening") stateBadge.classList.add("is-listening");
+    else if (stateStr === "speaking") stateBadge.classList.add("is-speaking");
+    else if (stateStr === "thinking") stateBadge.classList.add("is-thinking");
+    else if (stateStr === "approval_needed" || stateStr === "offline_error") {
+      stateBadge.classList.add("is-alert");
+    }
+  }
+
+  const workerBadge = document.getElementById("presence-worker-badge");
+  if (workerBadge && status.active_speech_worker !== undefined) {
+    workerBadge.textContent = `WORKER: ${String(status.active_speech_worker || "none").toUpperCase()}`;
+  }
+
+  const wakeBadge = document.getElementById("presence-wake-badge");
+  if (wakeBadge && status.hey_sushi_loaded !== undefined) {
+    const loaded = Boolean(status.hey_sushi_loaded);
+    wakeBadge.textContent = loaded ? "HEY_SUSHI: LOADED" : "HEY_SUSHI: STANDBY";
+    wakeBadge.classList.toggle("is-nominal", loaded);
+  }
+
+  const rssBadge = document.getElementById("presence-rss-badge");
+  if (rssBadge && Number.isFinite(Number(status.tree_rss_mb))) {
+    rssBadge.textContent = `TREE RSS ${Number(status.tree_rss_mb).toFixed(1)} MB`;
+  }
+
+  const lvBtn = document.getElementById("live-voice-toggle-btn");
+  if (lvBtn) {
+    const active = Boolean(liveVoiceActive || (liveVoiceWs && liveVoiceWs.readyState === WebSocket.OPEN));
+    lvBtn.classList.toggle("is-active", active);
+    lvBtn.setAttribute("aria-pressed", active ? "true" : "false");
+  }
+
+  const ssBtn = document.getElementById("screen-share-toggle-btn");
+  if (ssBtn) {
+    ssBtn.classList.toggle("is-active", liveVoiceScreenShare);
+    ssBtn.setAttribute("aria-pressed", liveVoiceScreenShare ? "true" : "false");
+  }
+
+  const wakeBtn = document.getElementById("wake-toggle-btn");
+  if (wakeBtn && typeof status.wake_enabled === "boolean") {
+    wakeBtn.classList.toggle("is-active", status.wake_enabled);
+    wakeBtn.setAttribute("aria-pressed", status.wake_enabled ? "true" : "false");
+  }
+
+  const muteBtn = document.getElementById("mute-tts-btn");
+  if (muteBtn && typeof status.tts_muted === "boolean") {
+    muteBtn.classList.toggle("is-active", status.tts_muted);
+    muteBtn.setAttribute("aria-pressed", status.tts_muted ? "true" : "false");
+  }
+
+  syncVoiceCanvasLoop();
+}
+
+async function hydratePresenceStatus() {
+  try {
+    const res = await fetch("/api/presence/status", { credentials: "same-origin" });
+    if (!res.ok) {
+      return;
+    }
+    const data = await res.json();
+    applyPresenceStatus(data);
+  } catch {
+    // Non-fatal offline
+  }
+}
+
+async function postPresenceAction(action) {
+  showLiveVoiceError("");
+  try {
+    const res = await fetch("/api/presence/action", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ action }),
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({ detail: `Action '${action}' failed (${res.status})` }));
+      showLiveVoiceError(err.detail || `Action '${action}' failed`);
+      return null;
+    }
+    const data = await res.json();
+    applyPresenceStatus(data);
+    return data;
+  } catch {
+    showLiveVoiceError("Network error dispatching presence action.");
+    return null;
+  }
+}
+
+function handleLiveVoiceEvent(data) {
+  if (!data || typeof data !== "object") {
+    return;
+  }
+  const evType = data.type;
+  if (evType === "presence_state") {
+    applyPresenceStatus(data);
+  } else if (evType === "live_voice_ready") {
+    liveVoiceActive = true;
+    showLiveVoiceError("");
+    const fallbackBanner = document.getElementById("live-voice-fallback-banner");
+    if (fallbackBanner) {
+      fallbackBanner.classList.add("hidden");
+    }
+    applyPresenceStatus({
+      state: "listening",
+      live_voice: true,
+      screen_share: Boolean(data.screen_share),
+    });
+  } else if (evType === "live_voice_transcript") {
+    const role = String(data.role || "user");
+    const txt = String(data.text || "");
+    const isFinal = Boolean(data.final);
+    const isOffline = Boolean(data.offline);
+    if (isFinal) {
+      const prefix = `${role === "user" ? "YOU" : "SUSHI"}${isOffline ? " [OFFLINE]" : ""}: `;
+      updateGlanceStrip(`${prefix}${txt}`, "Buffer synced", "IDLE");
+      updateHinglishHoldTicks(0, 0);
+      appendVoiceLogEntry(role, txt, isOffline);
+    } else {
+      updateGlanceStrip(null, txt, "PLAN");
+      const segs = Math.max(1, Math.min(5, Math.ceil(txt.trim().length / 10)));
+      updateHinglishHoldTicks(segs, 650);
+    }
+  } else if (evType === "live_voice_fallback") {
+    liveVoiceActive = false;
+    liveVoiceScreenShare = false;
+    const banner = document.getElementById("live-voice-fallback-banner");
+    if (banner) {
+      const mode = String(data.mode || "local_whisper_piper");
+      const reason = String(data.reason || "Live session unavailable");
+      banner.textContent = `OFFLINE FALLBACK: ${mode} — ${reason}`;
+      banner.classList.remove("hidden");
+    }
+    applyPresenceStatus({ state: "idle", live_voice: false, screen_share: false });
+  } else if (evType === "barge_in") {
+    const ms = Math.round(Number(data.flushed_ms || 0));
+    const readout = document.getElementById("live-voice-barge-readout");
+    if (readout) {
+      readout.textContent = `INTERRUPTED · ${ms} ms`;
+      readout.classList.add("is-interrupted");
+    }
+    updateGlanceStrip(null, `INTERRUPTED (${ms} ms flushed)`, "IDLE");
+  } else if (evType === "error" && (data.code === "live_voice_error" || data.code === "VISION_PRIVACY_BLOCKED")) {
+    showLiveVoiceError(data.message || "Live voice error");
+    if (data.code === "VISION_PRIVACY_BLOCKED") {
+      applyPresenceStatus({ screen_share: false });
+    }
+  }
+}
+
+function stopVoiceCanvasLoop() {
+  if (voiceCanvasRafId !== null && typeof cancelAnimationFrame === "function") {
+    cancelAnimationFrame(voiceCanvasRafId);
+  }
+  voiceCanvasRafId = null;
+}
+
+function drawVoiceRmsFrame(isStaticResting = false) {
+  const canvas = document.getElementById("voice-rms-canvas");
+  if (!canvas || typeof canvas.getContext !== "function") {
+    return;
+  }
+  const ctx = canvas.getContext("2d");
+  if (!ctx) {
+    return;
+  }
+  const w = Number(canvas.width) || 400;
+  const h = Number(canvas.height) || 120;
+
+  let bgCol = "#1F1B17";
+  let gridCol = "rgba(136, 126, 114, 0.36)";
+  let threshCol = "#EAB143";
+  let waveCol = "#7AC98E";
+  let meterCol = "#8BC2EA";
+  if (typeof getComputedStyle === "function" && document.documentElement) {
+    try {
+      const cs = getComputedStyle(document.documentElement);
+      bgCol = cs.getPropertyValue("--bg-deck").trim() || bgCol;
+      gridCol = cs.getPropertyValue("--border-subtle").trim() || gridCol;
+      threshCol = cs.getPropertyValue("--signal-caution").trim() || threshCol;
+      waveCol = cs.getPropertyValue("--signal-nominal").trim() || waveCol;
+      meterCol = cs.getPropertyValue("--signal-focus").trim() || meterCol;
+    } catch {
+      // Use dark defaults
+    }
+  }
+
+  ctx.fillStyle = bgCol;
+  ctx.fillRect(0, 0, w, h);
+
+  // Tektronix 10x8 micro-grid graticule with +0.5 physical-pixel centering
+  ctx.save();
+  ctx.strokeStyle = gridCol;
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  for (let gx = 1; gx < 10; gx++) {
+    const x = Math.floor((w * gx) / 10) + 0.5;
+    ctx.moveTo(x, 0);
+    ctx.lineTo(x, h);
+  }
+  for (let gy = 1; gy < 8; gy++) {
+    const y = Math.floor((h * gy) / 8) + 0.5;
+    ctx.moveTo(0, y);
+    ctx.lineTo(w, y);
+  }
+  ctx.stroke();
+
+  // Crisp -55 dBFS whisper threshold line
+  const threshY = Math.floor(h * 0.72) + 0.5;
+  ctx.strokeStyle = threshCol;
+  if (typeof ctx.setLineDash === "function") {
+    ctx.setLineDash([4, 4]);
+  }
+  ctx.beginPath();
+  ctx.moveTo(0, threshY);
+  ctx.lineTo(w, threshY);
+  ctx.stroke();
+  if (typeof ctx.setLineDash === "function") {
+    ctx.setLineDash([]);
+  }
+
+  // Compute waveform & RMS
+  let rms = 0;
+  const midY = Math.floor(h / 2) + 0.5;
+  ctx.strokeStyle = waveCol;
+  ctx.lineWidth = 1.5;
+  ctx.beginPath();
+
+  if (!isStaticResting && liveVoiceAnalyser && liveVoiceTimeDomainBuf) {
+    if (typeof liveVoiceAnalyser.getFloatTimeDomainData === "function") {
+      liveVoiceAnalyser.getFloatTimeDomainData(liveVoiceTimeDomainBuf);
+      const len = liveVoiceTimeDomainBuf.length;
+      let sumSq = 0;
+      const step = Math.max(1, Math.floor(len / w));
+      for (let px = 0; px < w - 12; px++) {
+        const sample = liveVoiceTimeDomainBuf[Math.min(len - 1, px * step)] || 0;
+        sumSq += sample * sample;
+        const y = midY + sample * (h * 0.42);
+        if (px === 0) ctx.moveTo(px, y);
+        else ctx.lineTo(px, y);
+      }
+      rms = Math.sqrt(sumSq / Math.max(1, w - 12));
+    }
+  } else {
+    const amp = isStaticResting ? 0 : liveVoiceActive ? 6 : 0;
+    const phase = Date.now() / 160;
+    for (let px = 0; px < w - 12; px += 4) {
+      const y = midY + (amp > 0 ? Math.sin(px * 0.08 + phase) * amp : 0);
+      if (px === 0) ctx.moveTo(px, y);
+      else ctx.lineTo(px, y);
+    }
+    rms = liveVoiceActive ? 0.002 : 0;
+  }
+  ctx.stroke();
+
+  // Right-edge RMS bar
+  const rmsDb = 20 * Math.log10(Math.max(rms, 1e-5));
+  const normLevel = Math.max(0, Math.min(1, (rmsDb + 80) / 80));
+  const barH = Math.round(normLevel * (h - 8));
+  ctx.fillStyle = meterCol;
+  ctx.fillRect(w - 8, h - 4 - barH, 5, barH);
+  ctx.restore();
+
+  const whisperCue = document.getElementById("whisper-gain-cue");
+  if (whisperCue) {
+    const inWhisperBand = !isStaticResting && (liveVoiceActive || liveVoiceMicActive) && rmsDb < -55;
+    whisperCue.classList.toggle("is-active", inWhisperBand);
+  }
+}
+
+function syncVoiceCanvasLoop() {
+  const canRun =
+    activeInspectorTab === "voice" &&
+    (!document || !document.hidden) &&
+    (liveVoiceActive || liveVoiceMicActive);
+
+  if (!canRun) {
+    stopVoiceCanvasLoop();
+    return;
+  }
+  if (voiceCanvasRafId !== null || typeof requestAnimationFrame !== "function") {
+    return;
+  }
+  const tick = (now) => {
+    const stillRun =
+      activeInspectorTab === "voice" &&
+      (!document || !document.hidden) &&
+      (liveVoiceActive || liveVoiceMicActive);
+    if (!stillRun) {
+      voiceCanvasRafId = null;
+      return;
+    }
+    const ts = typeof now === "number" ? now : Date.now();
+    if (ts - voiceCanvasLastDrawMs >= 33.4) {
+      voiceCanvasLastDrawMs = ts;
+      drawVoiceRmsFrame(false);
+    }
+    voiceCanvasRafId = requestAnimationFrame(tick);
+  };
+  voiceCanvasRafId = requestAnimationFrame(tick);
+}
+
+function stopLiveMicCapture() {
+  liveVoiceMicActive = false;
+  if (liveVoiceWorkletNode) {
+    try {
+      liveVoiceWorkletNode.port.onmessage = null;
+      liveVoiceWorkletNode.disconnect();
+    } catch {
+      // Ignore disconnect errors
+    }
+    liveVoiceWorkletNode = null;
+  }
+  if (liveVoiceScriptNode) {
+    try {
+      liveVoiceScriptNode.onaudioprocess = null;
+      liveVoiceScriptNode.disconnect();
+    } catch {
+      // Ignore disconnect errors
+    }
+    liveVoiceScriptNode = null;
+  }
+  if (liveVoiceSourceNode) {
+    try {
+      liveVoiceSourceNode.disconnect();
+    } catch {
+      // Ignore disconnect errors
+    }
+    liveVoiceSourceNode = null;
+  }
+  if (liveVoiceAnalyser) {
+    try {
+      liveVoiceAnalyser.disconnect();
+    } catch {
+      // Ignore disconnect errors
+    }
+    liveVoiceAnalyser = null;
+  }
+  liveVoiceTimeDomainBuf = null;
+  if (liveVoiceStream) {
+    try {
+      liveVoiceStream.getTracks().forEach((t) => t.stop());
+    } catch {
+      // Ignore track stop errors
+    }
+    liveVoiceStream = null;
+  }
+  if (liveVoiceAudioCtx) {
+    try {
+      liveVoiceAudioCtx.close();
+    } catch {
+      // Ignore close errors
+    }
+    liveVoiceAudioCtx = null;
+  }
+  syncVoiceCanvasLoop();
+}
+
+async function startLiveMicCapture() {
+  if (
+    liveVoiceMicActive ||
+    typeof navigator === "undefined" ||
+    !navigator.mediaDevices ||
+    typeof navigator.mediaDevices.getUserMedia !== "function"
+  ) {
+    return;
+  }
+  const AudioCtx =
+    typeof AudioContext !== "undefined"
+      ? AudioContext
+      : typeof webkitAudioContext !== "undefined"
+        ? webkitAudioContext
+        : null;
+  if (!AudioCtx) {
+    return;
+  }
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    const ctx = new AudioCtx();
+    const source = ctx.createMediaStreamSource(stream);
+    const analyser = ctx.createAnalyser();
+    analyser.fftSize = 256;
+    source.connect(analyser);
+
+    liveVoiceStream = stream;
+    liveVoiceAudioCtx = ctx;
+    liveVoiceSourceNode = source;
+    liveVoiceAnalyser = analyser;
+    liveVoiceTimeDomainBuf = new Float32Array(analyser.fftSize);
+    liveVoiceMicActive = true;
+
+    const forwardPcmBuffer = (buf) => {
+      if (liveVoiceWs && liveVoiceWs.readyState === WebSocket.OPEN && buf && buf.byteLength > 0) {
+        liveVoiceWs.send(buf);
+      }
+    };
+
+    if (ctx.audioWorklet && typeof ctx.audioWorklet.addModule === "function" && typeof AudioWorkletNode !== "undefined") {
+      try {
+        await ctx.audioWorklet.addModule("/static/pcm-worklet.js");
+        const workletNode = new AudioWorkletNode(ctx, "sushi-pcm16-processor");
+        workletNode.port.onmessage = (evt) => {
+          if (evt && evt.data instanceof ArrayBuffer) {
+            forwardPcmBuffer(evt.data);
+          }
+        };
+        source.connect(workletNode);
+        liveVoiceWorkletNode = workletNode;
+        syncVoiceCanvasLoop();
+        return;
+      } catch {
+        // Fallback cleanly to ScriptProcessorNode if AudioWorklet module fails
+      }
+    }
+
+    if (typeof ctx.createScriptProcessor === "function") {
+      const scriptNode = ctx.createScriptProcessor(2048, 1, 1);
+      scriptNode.onaudioprocess = (evt) => {
+        const input = evt.inputBuffer ? evt.inputBuffer.getChannelData(0) : null;
+        if (!input) {
+          return;
+        }
+        const pcm = downsampleFloat32ToInt16(input, ctx.sampleRate || 48000, 16000);
+        if (pcm.byteLength > 0) {
+          forwardPcmBuffer(pcm.buffer);
+        }
+      };
+      source.connect(scriptNode);
+      scriptNode.connect(ctx.destination);
+      liveVoiceScriptNode = scriptNode;
+    }
+    syncVoiceCanvasLoop();
+  } catch (err) {
+    showLiveVoiceError(`Mic unavailable: ${err && err.message ? err.message : err}`);
+  }
+}
+
+function cleanupLiveVoiceResources() {
+  stopVoiceCanvasLoop();
+  stopLiveMicCapture();
+  liveVoiceActive = false;
+  liveVoiceScreenShare = false;
+  if (hinglishHoldTimer !== null) {
+    clearTimeout(hinglishHoldTimer);
+    hinglishHoldTimer = null;
+  }
+  if (bargeCutFlashTimer !== null) {
+    clearTimeout(bargeCutFlashTimer);
+    bargeCutFlashTimer = null;
+  }
+  if (liveVoiceWs) {
+    try {
+      if (liveVoiceWs.readyState === WebSocket.OPEN) {
+        liveVoiceWs.send(JSON.stringify({ type: "live_voice_control", action: "stop" }));
+      }
+      liveVoiceWs.close();
+    } catch {
+      // Ignore socket close error
+    }
+    liveVoiceWs = null;
+  }
+}
+
+function startLiveVoiceSession() {
+  showLiveVoiceError("");
+  if (liveVoiceWs && (liveVoiceWs.readyState === WebSocket.OPEN || liveVoiceWs.readyState === WebSocket.CONNECTING)) {
+    if (liveVoiceWs.readyState === WebSocket.OPEN) {
+      liveVoiceWs.send(JSON.stringify({ type: "live_voice_control", action: "start" }));
+      startLiveMicCapture();
+    }
+    return;
+  }
+  const proto = location.protocol === "https:" ? "wss:" : "ws:";
+  const sock = new WebSocket(`${proto}//${location.host}/ws/live-voice`);
+  liveVoiceWs = sock;
+
+  sock.addEventListener("open", () => {
+    sock.send(JSON.stringify({ type: "live_voice_control", action: "start" }));
+    startLiveMicCapture();
+  });
+
+  sock.addEventListener("message", (event) => {
+    let payload;
+    try {
+      payload = JSON.parse(event.data);
+    } catch {
+      return;
+    }
+    handleLiveVoiceEvent(payload);
+  });
+
+  sock.addEventListener("close", () => {
+    if (liveVoiceWs === sock) {
+      liveVoiceWs = null;
+    }
+    stopLiveMicCapture();
+    liveVoiceActive = false;
+    applyPresenceStatus({ state: "idle", live_voice: false, screen_share: false });
+  });
+}
+
+function toggleLiveVoice() {
+  const isRunning = Boolean(
+    liveVoiceActive || (liveVoiceWs && liveVoiceWs.readyState === WebSocket.OPEN)
+  );
+  if (isRunning) {
+    cleanupLiveVoiceResources();
+    applyPresenceStatus({ state: "idle", live_voice: false, screen_share: false });
+  } else {
+    startLiveVoiceSession();
+  }
+}
+
+function triggerBargeIn() {
+  showLiveVoiceError("");
+  const btn = document.getElementById("barge-in-btn");
+  if (btn) {
+    if (bargeCutFlashTimer !== null) {
+      clearTimeout(bargeCutFlashTimer);
+    }
+    btn.classList.add("is-cut");
+    btn.textContent = "CUT";
+    bargeCutFlashTimer = setTimeout(() => {
+      bargeCutFlashTimer = null;
+      btn.classList.remove("is-cut");
+      btn.textContent = "STOP AUDIO / BARGE-IN";
+    }, 150);
+  }
+  const frame = JSON.stringify({ type: "live_voice_control", action: "barge_in" });
+  if (ws && ws.readyState === WebSocket.OPEN) {
+    ws.send(frame);
+  }
+  if (liveVoiceWs && liveVoiceWs.readyState === WebSocket.OPEN) {
+    liveVoiceWs.send(frame);
+  }
+  postPresenceAction("stop_speaking");
+}
+
+function toggleScreenShare() {
+  showLiveVoiceError("");
+  const nextAction = liveVoiceScreenShare ? "screen_share_off" : "screen_share_on";
+  if (ws && ws.readyState === WebSocket.OPEN) {
+    ws.send(JSON.stringify({ type: "live_voice_control", action: nextAction }));
+    return;
+  }
+  if (liveVoiceWs && liveVoiceWs.readyState === WebSocket.OPEN) {
+    liveVoiceWs.send(JSON.stringify({ type: "live_voice_control", action: nextAction }));
+    return;
+  }
+  postPresenceAction("toggle_screen_share");
+}
+
+function initLiveVoiceDeck() {
+  const liveBtn = document.getElementById("live-voice-toggle-btn");
+  const bargeBtn = document.getElementById("barge-in-btn");
+  const ssBtn = document.getElementById("screen-share-toggle-btn");
+  const wakeBtn = document.getElementById("wake-toggle-btn");
+  const muteBtn = document.getElementById("mute-tts-btn");
+  const textForm = document.getElementById("live-voice-text-form");
+  const textInput = document.getElementById("live-voice-text-input");
+
+  if (liveBtn) liveBtn.addEventListener("click", toggleLiveVoice);
+  if (bargeBtn) bargeBtn.addEventListener("click", triggerBargeIn);
+  if (ssBtn) ssBtn.addEventListener("click", toggleScreenShare);
+  if (wakeBtn) wakeBtn.addEventListener("click", () => postPresenceAction("toggle_wake"));
+  if (muteBtn) muteBtn.addEventListener("click", () => postPresenceAction("mute_tts"));
+
+  if (textForm) {
+    textForm.addEventListener("submit", (e) => {
+      e.preventDefault();
+      const val = textInput ? String(textInput.value || "").trim() : "";
+      if (!val) {
+        return;
+      }
+      if (!liveVoiceWs || liveVoiceWs.readyState !== WebSocket.OPEN) {
+        showLiveVoiceError("Connect LIVE VOICE before injecting a text turn.");
+        return;
+      }
+      liveVoiceWs.send(JSON.stringify({ type: "text", text: val }));
+      if (textInput) {
+        textInput.value = "";
+      }
+    });
+  }
+
+  if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+    document.addEventListener("visibilitychange", syncVoiceCanvasLoop);
+  }
+  if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+    window.addEventListener("beforeunload", cleanupLiveVoiceResources);
+  }
+}
+
+function appendBriefCard(card) {
+  const listEl = document.getElementById("brief-cards-list") || document.getElementById("pane-brief");
+  if (!listEl || !card) {
+    return;
+  }
+  const placeholder = listEl.querySelector(".pane-placeholder");
+  if (placeholder) {
+    placeholder.remove();
+  }
+  if (typeof listEl.prepend === "function") {
+    listEl.prepend(card);
+  } else {
+    listEl.appendChild(card);
+  }
+  bumpBriefUnread();
+}
+
+function addPriorityBanner(text, onDismiss) {
+  if (!priorityAlertsStrip) {
+    return null;
+  }
+  const banner = document.createElement("div");
+  banner.className = "priority-alert-banner";
+  const span = document.createElement("span");
+  span.textContent = text;
+  const dismissBtn = document.createElement("button");
+  dismissBtn.type = "button";
+  dismissBtn.className = "op-action-btn";
+  dismissBtn.textContent = "Dismiss";
+  dismissBtn.addEventListener("click", () => {
+    banner.remove();
+    if (typeof onDismiss === "function") {
+      onDismiss();
+    }
+  });
+  banner.append(span, dismissBtn);
+  priorityAlertsStrip.appendChild(banner);
+  return banner;
+}
+
+function renderProactiveDiskWarning(ev) {
+  const path = String(ev.path || "");
+  const freeMb = Number.isFinite(Number(ev.free_mb)) ? Number(ev.free_mb).toFixed(1) : "--";
+  const freePct = Number.isFinite(Number(ev.free_pct)) ? Number(ev.free_pct).toFixed(1) : "--";
+  const msg = String(ev.message || "Low disk space detected");
+
+  const card = document.createElement("article");
+  card.className = "brief-card tone-caution";
+
+  const head = document.createElement("div");
+  head.className = "brief-card-head";
+  const badge = document.createElement("span");
+  badge.className = "brief-card-badge";
+  badge.textContent = "DISK WARNING";
+  const timeEl = document.createElement("span");
+  timeEl.className = "brief-card-time";
+  timeEl.textContent = `${freeMb} MB (${freePct}%)`;
+  head.append(badge, timeEl);
+
+  const body = document.createElement("p");
+  body.className = "brief-card-body";
+  body.textContent = `${path ? path + " — " : ""}${msg}`;
+
+  const actions = document.createElement("div");
+  actions.className = "brief-actions";
+  const dismissBtn = document.createElement("button");
+  dismissBtn.type = "button";
+  dismissBtn.className = "brief-btn";
+  dismissBtn.textContent = "Dismiss";
+  dismissBtn.addEventListener("click", () => card.remove());
+  actions.appendChild(dismissBtn);
+
+  card.append(head, body, actions);
+  appendBriefCard(card);
+  addPriorityBanner(`DISK WARNING (${path}): ${freeMb} MB (${freePct}%) — ${msg}`);
+  appendMessage("assistant", `Disk warning (${path}): ${freeMb} MB (${freePct}%) — ${msg}`, "Proactive");
+}
+
+function renderProactiveDebugOffer(ev) {
+  const lang = String(ev.language || "unknown");
+  const excerpt = String(ev.excerpt || "");
+  const ts = String(ev.timestamp || formatClockTime());
+
+  const card = document.createElement("article");
+  card.className = "brief-card tone-focus";
+
+  const head = document.createElement("div");
+  head.className = "brief-card-head";
+  const badge = document.createElement("span");
+  badge.className = "brief-card-badge";
+  badge.textContent = `DEBUG · ${lang.toUpperCase()}`;
+  const timeEl = document.createElement("span");
+  timeEl.className = "brief-card-time";
+  timeEl.textContent = ts;
+  head.append(badge, timeEl);
+
+  const pre = document.createElement("pre");
+  pre.className = "brief-excerpt";
+  pre.textContent = excerpt;
+
+  const actions = document.createElement("div");
+  actions.className = "brief-actions";
+
+  const debugBtn = document.createElement("button");
+  debugBtn.type = "button";
+  debugBtn.className = "brief-btn primary";
+  debugBtn.textContent = "Debug This";
+  debugBtn.addEventListener("click", () => {
+    if (messageInput) {
+      messageInput.value = `Debug this ${lang} traceback:\n${excerpt}`;
+      messageInput.focus();
+    }
+    if (cockpitControlsApi && typeof cockpitControlsApi.setMobileView === "function") {
+      cockpitControlsApi.setMobileView("stream");
+    }
+  });
+
+  const dismissBtn = document.createElement("button");
+  dismissBtn.type = "button";
+  dismissBtn.className = "brief-btn";
+  dismissBtn.textContent = "Dismiss";
+  dismissBtn.addEventListener("click", () => card.remove());
+
+  actions.append(debugBtn, dismissBtn);
+  card.append(head, pre, actions);
+  appendBriefCard(card);
+}
+
+function renderMorningBriefCard(ev) {
+  const card = document.createElement("article");
+  card.className = "brief-card tone-nominal";
+
+  const head = document.createElement("div");
+  head.className = "brief-card-head";
+  const badge = document.createElement("span");
+  badge.className = "brief-card-badge";
+  badge.textContent = "MORNING BRIEF";
+  const timeEl = document.createElement("span");
+  timeEl.className = "brief-card-time";
+  timeEl.textContent = String(ev.generated_at || formatClockTime());
+  head.append(badge, timeEl);
+
+  const metrics = document.createElement("div");
+  metrics.className = "brief-metrics-grid";
+  const cells = [
+    ["EVENTS", ev.event_count ?? 0],
+    ["EMAILS", ev.email_count ?? 0],
+    ["APPROVALS", ev.pending_approvals_count ?? 0],
+    ["BUFFERED", ev.buffered_replies_count ?? 0],
+    ["RSS MB", Number.isFinite(Number(ev.rss_mb)) ? Number(ev.rss_mb).toFixed(1) : "--"],
+  ];
+  for (const [label, val] of cells) {
+    const cell = document.createElement("div");
+    cell.className = "brief-metric-cell";
+    const lbl = document.createElement("span");
+    lbl.className = "brief-metric-label";
+    lbl.textContent = label;
+    const v = document.createElement("span");
+    v.className = "brief-metric-val";
+    v.textContent = String(val);
+    cell.append(lbl, v);
+    metrics.appendChild(cell);
+  }
+
+  const body = document.createElement("p");
+  body.className = "brief-card-body";
+  body.textContent = String(ev.text || "");
+
+  card.append(head, metrics, body);
+  appendBriefCard(card);
+  appendMessage("assistant", String(ev.text || ""), "Morning Brief");
+}
+
+function renderUrgentCallStatusCard(ev) {
+  const alertId = String(ev.alert_id || "unknown");
+  const tier = String(ev.tier || "ntfy");
+  const status = String(ev.status || "dispatched");
+
+  const card = document.createElement("article");
+  card.className = "brief-card tone-alert";
+
+  const head = document.createElement("div");
+  head.className = "brief-card-head";
+  const badge = document.createElement("span");
+  badge.className = "brief-card-badge";
+  badge.textContent = `URGENT · ${tier.toUpperCase()}`;
+  const statusEl = document.createElement("span");
+  statusEl.className = "brief-card-time";
+  statusEl.textContent = status.toUpperCase();
+  head.append(badge, statusEl);
+
+  const body = document.createElement("p");
+  body.className = "brief-card-body";
+  body.textContent = `Alert ID: ${alertId} · Channel: ${tier} · Status: ${status}`;
+
+  const errEl = document.createElement("p");
+  errEl.className = "brief-error-text hidden";
+
+  const actions = document.createElement("div");
+  actions.className = "brief-actions";
+  const ackBtn = document.createElement("button");
+  ackBtn.type = "button";
+  ackBtn.className = "brief-btn primary";
+  ackBtn.textContent = "Acknowledge";
+  ackBtn.addEventListener("click", async () => {
+    ackBtn.disabled = true;
+    errEl.classList.add("hidden");
+    try {
+      const res = await fetch(`/api/alerts/${encodeURIComponent(alertId)}/ack`, {
+        method: "POST",
+        credentials: "same-origin",
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({ detail: "Acknowledge failed" }));
+        errEl.textContent = err.detail || "Acknowledge failed";
+        errEl.classList.remove("hidden");
+        ackBtn.disabled = false;
+        return;
+      }
+      statusEl.textContent = "ACKNOWLEDGED";
+      ackBtn.textContent = "Acknowledged";
+    } catch {
+      errEl.textContent = "Network error acknowledging alert.";
+      errEl.classList.remove("hidden");
+      ackBtn.disabled = false;
+    }
+  });
+  actions.appendChild(ackBtn);
+
+  card.append(head, body, errEl, actions);
+  appendBriefCard(card);
+  addPriorityBanner(`URGENT ALERT (${tier}): ${status} [${alertId}]`);
+  appendMessage("assistant", `Urgent alert (${tier}): ${status} [${alertId}]`, "Alerts");
+}
+
+function renderSkillDraftProposedCard(ev) {
+  const skillName = String(ev.skill_name || "unnamed");
+  const desc = String(ev.description || "");
+  const draftId = String(ev.draft_id || "");
+  const requestId = String(ev.request_id || "");
+  const scanPassed = Boolean(ev.scan_passed);
+
+  const card = document.createElement("article");
+  card.className = scanPassed ? "brief-card tone-nominal" : "brief-card tone-alert";
+
+  const head = document.createElement("div");
+  head.className = "brief-card-head";
+  const badge = document.createElement("span");
+  badge.className = "brief-card-badge";
+  badge.textContent = scanPassed ? "SKILL DRAFT · SCAN PASS" : "SKILL DRAFT · SCAN FAIL";
+  const idEl = document.createElement("span");
+  idEl.className = "brief-card-time";
+  idEl.textContent = draftId;
+  head.append(badge, idEl);
+
+  const body = document.createElement("p");
+  body.className = "brief-card-body";
+  body.textContent = `${skillName}: ${desc}`;
+
+  const actions = document.createElement("div");
+  actions.className = "brief-actions";
+  const jumpBtn = document.createElement("button");
+  jumpBtn.type = "button";
+  jumpBtn.className = "brief-btn primary";
+  jumpBtn.textContent = "Jump to Approval";
+  jumpBtn.addEventListener("click", () => {
+    const targetCard = requestId ? document.getElementById(`approval-${requestId}`) : null;
+    if (targetCard && typeof targetCard.focus === "function") {
+      targetCard.focus();
+    } else if (approvalsTray) {
+      approvalsTray.focus();
+    }
+  });
+  actions.appendChild(jumpBtn);
+
+  card.append(head, body, actions);
+  appendBriefCard(card);
+  appendMessage(
+    "assistant",
+    `Learned skill draft '${skillName}' (${scanPassed ? "SCAN PASS" : "SCAN FAIL"}) awaits Red approval.`,
+    "SkillDistiller"
+  );
+}
+
+function renderUserControlBanner(ev) {
+  if (!userControlBanner) {
+    return;
+  }
+  const state = String(ev.state || "active");
+  const reason = String(ev.reason || "user");
+  const extra = [];
+  if (ev.delta_px !== undefined && ev.delta_px !== null) {
+    extra.push(`delta=${ev.delta_px}px`);
+  }
+  if (ev.task_id) {
+    extra.push(`task=${ev.task_id}`);
+  }
+  userControlBanner.textContent = "";
+  const label = document.createElement("span");
+  label.textContent = `USER_CONTROL ACTIVE (${state}) — ${reason}${extra.length ? " · " + extra.join(" ") : ""}`;
+  const dismissBtn = document.createElement("button");
+  dismissBtn.type = "button";
+  dismissBtn.className = "op-action-btn";
+  dismissBtn.textContent = "Dismiss";
+  dismissBtn.addEventListener("click", () => {
+    userControlBanner.classList.add("hidden");
+    updateGlanceStrip(null, "User control dismissed", "IDLE");
+  });
+  userControlBanner.append(label, dismissBtn);
+  userControlBanner.classList.remove("hidden");
+  updateGlanceStrip(`USER_CONTROL: ${state} (${reason})`, "Automation paused for user input", "USER_CONTROL");
+  appendMessage("assistant", `Desktop control state: ${state} (${reason})`, "Control");
+}
+
+function renderVerificationFailedCard(ev) {
+  const taskId = String(ev.task_id || "unknown");
+  const status = String(ev.status || "failed");
+  const attempts = ev.attempts_used || 1;
+  const safetyTier = String(ev.safety_tier || "green").toUpperCase();
+  const escalated = Boolean(ev.escalated_ntfy);
+  const discrepancies = Array.isArray(ev.discrepancies) ? ev.discrepancies : [];
+
+  const card = document.createElement("article");
+  card.className = "brief-card tone-alert";
+
+  const head = document.createElement("div");
+  head.className = "brief-card-head";
+  const badge = document.createElement("span");
+  badge.className = "brief-card-badge";
+  badge.textContent = `VERIFY ${status.toUpperCase()} · ${safetyTier}`;
+  const meta = document.createElement("span");
+  meta.className = "brief-card-time";
+  meta.textContent = `${taskId} · ${attempts} attempt(s)${escalated ? " · NTFY" : ""}`;
+  head.append(badge, meta);
+
+  const ul = document.createElement("ul");
+  ul.className = "brief-list";
+  if (discrepancies.length === 0) {
+    const li = document.createElement("li");
+    li.textContent = "No discrepancy details provided.";
+    ul.appendChild(li);
+  } else {
+    for (const d of discrepancies) {
+      const li = document.createElement("li");
+      li.textContent = String(d);
+      ul.appendChild(li);
+    }
+  }
+
+  card.append(head, ul);
+  appendBriefCard(card);
+  updateGlanceStrip(`VERIFY FAILED (${taskId})`, `${discrepancies.length} discrepancy item(s)`, "VERIFY");
+  appendMessage(
+    "error",
+    `Verification ${status} (${attempts} attempt(s), ${safetyTier}): ${discrepancies.join("; ") || taskId}`,
+    "Verification"
+  );
+}
+
 function connectWebSocket() {
   if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
     return;
@@ -674,6 +2739,7 @@ function connectWebSocket() {
     setWsBadge("online", "Online");
     hydratePendingApprovals();
     hydratePendingEscalations();
+    hydratePresenceStatus();
   });
 
   ws.addEventListener("close", (event) => {
@@ -713,18 +2779,27 @@ function connectWebSocket() {
         setSleepMode(false, 0);
       }
     } else if (data.type === "assistant_chunk") {
-      let bodyEl = streamingBubbles.get(data.message_id);
-      if (!bodyEl) {
-        bodyEl = appendMessage("assistant", "", `Sushi (${data.provider})`).bodyEl;
-        streamingBubbles.set(data.message_id, bodyEl);
-      }
-      bodyEl.textContent += data.delta;
-      chatFeed.scrollTop = chatFeed.scrollHeight;
+      enqueueAssistantChunk(data.message_id, data.delta, data.provider);
     } else if (data.type === "assistant_done") {
-      const bodyEl = streamingBubbles.get(data.message_id);
-      if (bodyEl) {
-        bodyEl.textContent = data.full_text;
+      if (pendingChunkDeltas.has(data.message_id)) {
+        pendingChunkDeltas.delete(data.message_id);
+      }
+      const item = streamingBubbles.get(data.message_id);
+      if (item) {
+        applyBlockTextAndTools(
+          item.wrapper,
+          item.bodyEl,
+          item.toolsEl,
+          data.full_text,
+          data.provider || item.provider
+        );
         streamingBubbles.delete(data.message_id);
+        updateGlanceStrip(
+          `SUSHI (${String(data.provider || item.provider || "local").toUpperCase()}): ${String(data.full_text || "").slice(0, 120)}`,
+          "Turn complete",
+          "IDLE"
+        );
+        scrollFeedToBottom();
       } else {
         appendMessage("assistant", data.full_text, `Sushi (${data.provider})`);
       }
@@ -738,12 +2813,7 @@ function connectWebSocket() {
       }
       appendMessage("assistant", `Action ${data.status}: ${data.request_id}`, "Audit");
     } else if (data.type === "verification_failed") {
-      const reasons = Array.isArray(data.discrepancies) ? data.discrepancies.join("; ") : "";
-      appendMessage(
-        "error",
-        `Verification ${data.status || "failed"} (${data.attempts_used || 1} attempt(s)): ${reasons || data.task_id}`,
-        "Verification"
-      );
+      renderVerificationFailedCard(data);
     } else if (data.type === "verification_escalated") {
       renderEscalationCard(data);
     } else if (data.type === "escalation_resolved") {
@@ -754,31 +2824,83 @@ function connectWebSocket() {
       }
       appendMessage("assistant", `Escalation ${data.decision}: ${data.ticket_id}`, "Verification");
     } else if (data.type === "user_control_changed") {
-      appendMessage(
-        "assistant",
-        `Desktop control state: ${data.state} (${data.reason || "user"})`,
-        "Control"
-      );
+      renderUserControlBanner(data);
     } else if (data.type === "privacy_blocked") {
       renderPrivacyBlockedCard(data);
     } else if (data.type === "skill_draft_proposed") {
-      appendMessage(
-        "assistant",
-        `Learned skill draft '${data.skill_name}' passed security scan and awaits Red approval.`,
-        "SkillDistiller"
-      );
+      renderSkillDraftProposedCard(data);
     } else if (data.type === "urgent_call_status") {
-      appendMessage(
-        "assistant",
-        `Urgent alert (${data.tier}): ${data.status} [${data.alert_id}]`,
-        "Alerts"
-      );
+      renderUrgentCallStatusCard(data);
     } else if (data.type === "morning_brief") {
-      appendMessage("assistant", String(data.text || ""), "Morning Brief");
+      renderMorningBriefCard(data);
+    } else if (data.type === "proactive_disk_warning") {
+      renderProactiveDiskWarning(data);
+    } else if (data.type === "proactive_debug_offer") {
+      renderProactiveDebugOffer(data);
+    } else if (data.type === "orchestra_stage_changed") {
+      syncOrchestraStageTracker(
+        data.stage,
+        data.attempt,
+        activeOrchestraMaxAttempts,
+        data.run_id
+      );
+    } else if (data.type === "orchestra_grill_prompt") {
+      syncOrchestraStageTracker(
+        "awaiting_grill",
+        data.attempt || activeOrchestraAttempt,
+        activeOrchestraMaxAttempts,
+        data.run_id
+      );
+      populateGrillPanel(data.run_id, data.research_summary, data.questions);
+      bumpOrchestraUnread();
+    } else if (data.type === "orchestra_completed") {
+      syncOrchestraStageTracker(
+        "completed",
+        data.attempt || activeOrchestraAttempt,
+        activeOrchestraMaxAttempts,
+        data.run_id
+      );
+      showOrchestraVisualQa(
+        data.run_id,
+        data.before_png_path,
+        data.after_png_path,
+        data.attempt
+      );
+    } else if (data.type === "orchestra_failed") {
+      syncOrchestraStageTracker(
+        "failed",
+        data.attempt || activeOrchestraAttempt,
+        activeOrchestraMaxAttempts,
+        data.run_id
+      );
+      showOrchestraFailed(data.run_id, data.attempt, data.error_code);
+    } else if (data.type === "orchestra_circuit_open") {
+      syncOrchestraStageTracker(
+        "circuit_open",
+        data.attempt || activeOrchestraAttempt,
+        activeOrchestraMaxAttempts,
+        data.run_id
+      );
+      showOrchestraCircuitOpen(data.run_id, data.attempt, data.discrepancies);
+      bumpOrchestraUnread();
+    } else if (
+      data.type === "presence_state" ||
+      data.type === "live_voice_ready" ||
+      data.type === "live_voice_transcript" ||
+      data.type === "live_voice_fallback" ||
+      data.type === "barge_in"
+    ) {
+      handleLiveVoiceEvent(data);
     } else if (data.type === "error") {
+      if (data.code === "live_voice_error" || data.code === "VISION_PRIVACY_BLOCKED") {
+        handleLiveVoiceEvent(data);
+        return;
+      }
       if (data.details && data.details.message_id) {
+        pendingChunkDeltas.delete(data.details.message_id);
         streamingBubbles.delete(data.details.message_id);
       } else {
+        pendingChunkDeltas.clear();
         streamingBubbles.clear();
       }
       appendMessage("error", data.message || "Request error", "Error");
@@ -1049,6 +3171,629 @@ micBtn.addEventListener("click", async () => {
     appendMessage("error", `Mic error: ${err.message || err}`, "Voice");
   }
 });
+
+function initCockpitShellControls() {
+  const rootEl = document.documentElement;
+  const themeToggleBtn = document.getElementById("theme-toggle-btn");
+  const hudToggleBtn = document.getElementById("hud-toggle-btn");
+  const voiceNumsBtn = document.getElementById("voice-nums-btn");
+  const paletteOpenBtn = document.getElementById("palette-open-btn");
+  const inspectorTabsEl = document.getElementById("inspector-tabs");
+  const pilotPanel = document.getElementById("pilot-panel");
+  const mobileNav = document.getElementById("mobile-nav");
+  const commandPalette = document.getElementById("command-palette");
+  const paletteInput = document.getElementById("palette-input");
+  const paletteList = document.getElementById("palette-list");
+
+  const TAB_NAMES = ["orchestra", "voice", "brief", "memory", "ops", "system"];
+  const PALETTE_GROUPS = ["Actions", "Views", "Polarity & Posture", "System"];
+
+  function readStorage(key) {
+    try {
+      return typeof localStorage !== "undefined" ? localStorage.getItem(key) : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function writeStorage(key, val) {
+    try {
+      if (typeof localStorage !== "undefined") {
+        localStorage.setItem(key, val);
+      }
+    } catch {
+      // Ignore storage failures in restricted contexts
+    }
+  }
+
+  function applyTheme(theme) {
+    const next = theme === "light" ? "light" : "dark";
+    if (rootEl && rootEl.dataset) {
+      rootEl.dataset.theme = next;
+    }
+    writeStorage("sushi_theme", next);
+    if (themeToggleBtn) {
+      themeToggleBtn.textContent = next === "light" ? "LIGHT" : "DARK";
+      themeToggleBtn.setAttribute("aria-pressed", next === "light" ? "true" : "false");
+    }
+    if (voiceOverlayActive) {
+      renderVoiceNumbers();
+    }
+    if (activeInspectorTab === "voice") {
+      drawVoiceRmsFrame(!liveVoiceActive && !liveVoiceMicActive);
+    }
+  }
+
+  function toggleTheme() {
+    const cur = rootEl && rootEl.dataset ? rootEl.dataset.theme : "dark";
+    applyTheme(cur === "light" ? "dark" : "light");
+  }
+
+  function applyRegister(register) {
+    const next = register === "hud" ? "hud" : "desk";
+    if (rootEl && rootEl.dataset) {
+      rootEl.dataset.register = next;
+    }
+    if (hudToggleBtn) {
+      hudToggleBtn.textContent = next === "hud" ? "HUD" : "DESK";
+      hudToggleBtn.setAttribute("aria-pressed", next === "hud" ? "true" : "false");
+    }
+    if (voiceOverlayActive) {
+      renderVoiceNumbers();
+    }
+    if (activeInspectorTab === "voice") {
+      drawVoiceRmsFrame(!liveVoiceActive && !liveVoiceMicActive);
+    }
+  }
+
+  function toggleRegister() {
+    const cur = rootEl && rootEl.dataset ? rootEl.dataset.register : "desk";
+    applyRegister(cur === "hud" ? "desk" : "hud");
+  }
+
+  function activateInspectorTab(tabName) {
+    if (!TAB_NAMES.includes(tabName)) {
+      return;
+    }
+    activeInspectorTab = tabName;
+    if (tabName === "brief") {
+      clearBriefUnread();
+    } else if (tabName === "orchestra") {
+      clearOrchestraUnread();
+    }
+    if (inspectorTabsEl) {
+      inspectorTabsEl.querySelectorAll(".inspector-tab").forEach((btn) => {
+        const active = btn.dataset.tab === tabName;
+        if (active) {
+          btn.classList.add("is-active");
+        } else {
+          btn.classList.remove("is-active");
+        }
+        btn.setAttribute("aria-selected", active ? "true" : "false");
+      });
+    }
+    for (const name of TAB_NAMES) {
+      const pane = document.getElementById(`pane-${name}`);
+      if (!pane) {
+        continue;
+      }
+      if (name === tabName) {
+        pane.classList.remove("hidden");
+      } else {
+        pane.classList.add("hidden");
+      }
+    }
+    if (tabName === "voice") {
+      drawVoiceRmsFrame(true);
+    }
+    syncVoiceCanvasLoop();
+  }
+
+  function setMobileView(viewName) {
+    const showInspector = viewName === "inspector";
+    if (pilotPanel) {
+      if (showInspector) {
+        pilotPanel.classList.add("mobile-inspector");
+      } else {
+        pilotPanel.classList.remove("mobile-inspector");
+      }
+    }
+    if (mobileNav) {
+      mobileNav.querySelectorAll(".mobile-nav-btn").forEach((btn) => {
+        const active = btn.dataset.mobileView === (showInspector ? "inspector" : "stream");
+        if (active) {
+          btn.classList.add("is-active");
+        } else {
+          btn.classList.remove("is-active");
+        }
+      });
+    }
+  }
+
+  function clearVoiceNumbers() {
+    if (voiceFadeTimer !== null) {
+      clearTimeout(voiceFadeTimer);
+      voiceFadeTimer = null;
+    }
+    voiceControlMap.clear();
+    if (appView && typeof appView.querySelectorAll === "function") {
+      appView.querySelectorAll(".voice-num-badge").forEach((b) => b.remove());
+    }
+  }
+
+  function scheduleVoiceFade() {
+    if (voiceFadeTimer !== null) {
+      clearTimeout(voiceFadeTimer);
+      voiceFadeTimer = null;
+    }
+    if (!voiceOverlayActive || !appView || typeof appView.querySelectorAll !== "function") {
+      return;
+    }
+    appView.querySelectorAll(".voice-num-badge").forEach((b) => b.classList.remove("is-faded"));
+    voiceFadeTimer = setTimeout(() => {
+      if (!voiceOverlayActive || !appView) {
+        return;
+      }
+      appView.querySelectorAll(".voice-num-badge").forEach((b) => b.classList.add("is-faded"));
+    }, 8000);
+  }
+
+  function isControlVisible(el) {
+    if (!el || el.disabled) {
+      return false;
+    }
+    let cur = el;
+    while (cur && cur !== appView) {
+      if (cur.classList && cur.classList.contains("hidden")) {
+        return false;
+      }
+      cur = cur.parentNode;
+    }
+    if (typeof el.getBoundingClientRect === "function") {
+      const rect = el.getBoundingClientRect();
+      if (!rect || rect.width <= 0 || rect.height <= 0) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  function renderVoiceNumbers() {
+    clearVoiceNumbers();
+    if (!voiceOverlayActive || !appView || typeof appView.querySelectorAll !== "function") {
+      return;
+    }
+    const candidates = Array.from(appView.querySelectorAll("button, select, input, textarea"));
+    let num = 0;
+    for (const el of candidates) {
+      if (num >= 25) {
+        break;
+      }
+      if (!isControlVisible(el)) {
+        continue;
+      }
+      num += 1;
+      voiceControlMap.set(num, el);
+      const badge = document.createElement("span");
+      badge.className = "voice-num-badge";
+      badge.textContent = String(num);
+      const tag = String(el.tagName || "").toUpperCase();
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") {
+        badge.classList.add("is-inline");
+        if (el.parentNode) {
+          if (typeof el.parentNode.insertBefore === "function") {
+            el.parentNode.insertBefore(badge, el.nextSibling || null);
+          } else if (typeof el.parentNode.appendChild === "function") {
+            el.parentNode.appendChild(badge);
+          }
+        }
+      } else {
+        if (el.classList) {
+          el.classList.add("voice-num-anchor");
+        }
+        el.appendChild(badge);
+      }
+    }
+    scheduleVoiceFade();
+  }
+
+  function toggleVoiceNumbers(forceState) {
+    voiceOverlayActive = typeof forceState === "boolean" ? forceState : !voiceOverlayActive;
+    if (voiceNumsBtn) {
+      voiceNumsBtn.setAttribute("aria-pressed", voiceOverlayActive ? "true" : "false");
+    }
+    if (voiceOverlayActive) {
+      renderVoiceNumbers();
+    } else {
+      clearVoiceNumbers();
+    }
+  }
+
+  function activateVoiceNumber(num) {
+    if (!Number.isInteger(num) || num < 1 || num > 25) {
+      return false;
+    }
+    if (!voiceOverlayActive) {
+      toggleVoiceNumbers(true);
+    }
+    const target = voiceControlMap.get(num);
+    if (!target) {
+      return false;
+    }
+    const tag = String(target.tagName || "").toUpperCase();
+    if (typeof target.focus === "function") {
+      target.focus();
+    }
+    if (tag !== "INPUT" && tag !== "TEXTAREA" && tag !== "SELECT" && typeof target.click === "function") {
+      target.click();
+    }
+    scheduleVoiceFade();
+    return true;
+  }
+
+  const paletteCommands = [
+    {
+      id: "cmd-focus-composer",
+      group: "Actions",
+      label: "Focus Message Composer",
+      shortcut: "/",
+      run: () => {
+        setMobileView("stream");
+        if (messageInput) {
+          messageInput.focus();
+        }
+      },
+    },
+    {
+      id: "cmd-refresh-health",
+      group: "Actions",
+      label: "Refresh Relay & Watchdog Health",
+      shortcut: "",
+      run: () => {
+        checkRelayHealth();
+      },
+    },
+    {
+      id: "cmd-launch-orchestra",
+      group: "Actions",
+      label: "Launch Orchestra Run",
+      shortcut: "",
+      run: () => {
+        activateInspectorTab("orchestra");
+        setMobileView("inspector");
+        const goalEl = document.getElementById("orchestra-goal");
+        if (goalEl && typeof goalEl.focus === "function") {
+          goalEl.focus();
+        }
+      },
+    },
+    {
+      id: "cmd-toggle-live-voice",
+      group: "Actions",
+      label: "Toggle Live Voice",
+      shortcut: "",
+      run: () => {
+        activateInspectorTab("voice");
+        setMobileView("inspector");
+        toggleLiveVoice();
+      },
+    },
+    {
+      id: "cmd-barge-in",
+      group: "Actions",
+      label: "Barge-In / Stop Audio",
+      shortcut: "",
+      run: () => {
+        triggerBargeIn();
+      },
+    },
+    {
+      id: "cmd-toggle-screen-share",
+      group: "Actions",
+      label: "Toggle 1 FPS Screen Share",
+      shortcut: "",
+      run: () => {
+        toggleScreenShare();
+      },
+    },
+    {
+      id: "cmd-tab-orchestra",
+      group: "Views",
+      label: "Inspector: Orchestra DAG",
+      shortcut: "",
+      run: () => {
+        activateInspectorTab("orchestra");
+        setMobileView("inspector");
+      },
+    },
+    {
+      id: "cmd-tab-voice",
+      group: "Views",
+      label: "Inspector: Live Voice DSP",
+      shortcut: "",
+      run: () => {
+        activateInspectorTab("voice");
+        setMobileView("inspector");
+      },
+    },
+    {
+      id: "cmd-tab-brief",
+      group: "Views",
+      label: "Inspector: Morning Brief",
+      shortcut: "",
+      run: () => {
+        activateInspectorTab("brief");
+        setMobileView("inspector");
+      },
+    },
+    {
+      id: "cmd-tab-memory",
+      group: "Views",
+      label: "Inspector: Memory & Cap Meter",
+      shortcut: "",
+      run: () => {
+        activateInspectorTab("memory");
+        setMobileView("inspector");
+      },
+    },
+    {
+      id: "cmd-tab-ops",
+      group: "Views",
+      label: "Inspector: Ops & Alerts",
+      shortcut: "",
+      run: () => {
+        activateInspectorTab("ops");
+        setMobileView("inspector");
+      },
+    },
+    {
+      id: "cmd-tab-system",
+      group: "Views",
+      label: "Inspector: System & Zone 1",
+      shortcut: "",
+      run: () => {
+        activateInspectorTab("system");
+        setMobileView("inspector");
+      },
+    },
+    {
+      id: "cmd-toggle-theme",
+      group: "Polarity & Posture",
+      label: "Switch Polarity (Espresso Dark / Warm Bone Light)",
+      shortcut: "Alt+T",
+      run: () => toggleTheme(),
+    },
+    {
+      id: "cmd-toggle-hud",
+      group: "Polarity & Posture",
+      label: "Toggle Lean-Back Voice HUD Register",
+      shortcut: "Ctrl+Shift+H",
+      run: () => toggleRegister(),
+    },
+    {
+      id: "cmd-toggle-voice-nums",
+      group: "Polarity & Posture",
+      label: "Toggle Voice Numbers (1–25)",
+      shortcut: "Alt+N",
+      run: () => toggleVoiceNumbers(),
+    },
+    {
+      id: "cmd-lock-session",
+      group: "System",
+      label: "Lock Sushi Session",
+      shortcut: "",
+      run: () => {
+        if (logoutBtn && typeof logoutBtn.click === "function") {
+          logoutBtn.click();
+        }
+      },
+    },
+  ];
+
+  let filteredCommands = [];
+  let selectedIndex = 0;
+
+  function updatePaletteSelection() {
+    if (!paletteList || !paletteInput) {
+      return;
+    }
+    const items = Array.from(paletteList.querySelectorAll(".palette-item"));
+    items.forEach((btn, idx) => {
+      if (idx === selectedIndex) {
+        btn.classList.add("is-selected");
+        btn.setAttribute("aria-selected", "true");
+        paletteInput.setAttribute("aria-activedescendant", btn.id);
+      } else {
+        btn.classList.remove("is-selected");
+        btn.setAttribute("aria-selected", "false");
+      }
+    });
+    if (items.length === 0) {
+      paletteInput.setAttribute("aria-activedescendant", "");
+    }
+  }
+
+  function renderPaletteList(queryText) {
+    if (!paletteList) {
+      return;
+    }
+    const q = String(queryText || "").trim().toLowerCase();
+    filteredCommands = paletteCommands.filter(
+      (cmd) =>
+        !q ||
+        cmd.label.toLowerCase().includes(q) ||
+        cmd.group.toLowerCase().includes(q)
+    );
+    paletteList.textContent = "";
+    selectedIndex = 0;
+
+    for (const groupName of PALETTE_GROUPS) {
+      const groupItems = filteredCommands.filter((c) => c.group === groupName);
+      if (groupItems.length === 0) {
+        continue;
+      }
+      const groupHeader = document.createElement("div");
+      groupHeader.className = "palette-group-label";
+      groupHeader.textContent = groupName;
+      paletteList.appendChild(groupHeader);
+
+      for (const cmd of groupItems) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.id = cmd.id;
+        btn.className = "palette-item";
+        btn.setAttribute("role", "option");
+        const labelSpan = document.createElement("span");
+        labelSpan.textContent = cmd.label;
+        const keySpan = document.createElement("span");
+        keySpan.className = "palette-shortcut";
+        keySpan.textContent = cmd.shortcut;
+        btn.append(labelSpan, keySpan);
+        btn.addEventListener("click", () => {
+          closePalette();
+          cmd.run();
+        });
+        paletteList.appendChild(btn);
+      }
+    }
+    updatePaletteSelection();
+  }
+
+  function openPalette() {
+    if (!commandPalette || !paletteInput) {
+      return;
+    }
+    commandPalette.classList.remove("hidden");
+    paletteInput.value = "";
+    renderPaletteList("");
+    paletteInput.focus();
+  }
+
+  function closePalette() {
+    if (!commandPalette) {
+      return;
+    }
+    commandPalette.classList.add("hidden");
+  }
+
+  applyTheme(readStorage("sushi_theme") || "dark");
+  applyRegister("desk");
+
+  if (themeToggleBtn) {
+    themeToggleBtn.addEventListener("click", toggleTheme);
+  }
+  if (hudToggleBtn) {
+    hudToggleBtn.addEventListener("click", toggleRegister);
+  }
+  if (voiceNumsBtn) {
+    voiceNumsBtn.addEventListener("click", () => toggleVoiceNumbers());
+  }
+  if (paletteOpenBtn) {
+    paletteOpenBtn.addEventListener("click", openPalette);
+  }
+  if (inspectorTabsEl) {
+    inspectorTabsEl.addEventListener("click", (e) => {
+      const btn = e.target && e.target.closest ? e.target.closest(".inspector-tab") : null;
+      if (btn && btn.dataset && btn.dataset.tab) {
+        activateInspectorTab(btn.dataset.tab);
+      }
+    });
+  }
+  if (mobileNav) {
+    mobileNav.addEventListener("click", (e) => {
+      const btn = e.target && e.target.closest ? e.target.closest(".mobile-nav-btn") : null;
+      if (btn && btn.dataset && btn.dataset.mobileView) {
+        setMobileView(btn.dataset.mobileView);
+      }
+    });
+  }
+  if (commandPalette) {
+    commandPalette.addEventListener("click", (e) => {
+      if (e.target === commandPalette) {
+        closePalette();
+      }
+    });
+  }
+  if (paletteInput) {
+    paletteInput.addEventListener("input", () => {
+      renderPaletteList(paletteInput.value);
+    });
+    paletteInput.addEventListener("keydown", (e) => {
+      if (e.key === "ArrowDown") {
+        e.preventDefault();
+        if (filteredCommands.length > 0) {
+          selectedIndex = (selectedIndex + 1) % filteredCommands.length;
+          updatePaletteSelection();
+        }
+      } else if (e.key === "ArrowUp") {
+        e.preventDefault();
+        if (filteredCommands.length > 0) {
+          selectedIndex = (selectedIndex - 1 + filteredCommands.length) % filteredCommands.length;
+          updatePaletteSelection();
+        }
+      } else if (e.key === "Enter") {
+        e.preventDefault();
+        const numMatch = /^#(\d{1,2})$/.exec(String(paletteInput.value || "").trim());
+        if (numMatch) {
+          const n = Number(numMatch[1]);
+          closePalette();
+          activateVoiceNumber(n);
+          return;
+        }
+        const chosen = filteredCommands[selectedIndex];
+        if (chosen) {
+          closePalette();
+          chosen.run();
+        }
+      } else if (e.key === "Escape") {
+        e.preventDefault();
+        closePalette();
+      }
+    });
+  }
+
+  if (typeof document.addEventListener === "function") {
+    const refreshVoiceActivity = () => {
+      if (voiceOverlayActive) {
+        scheduleVoiceFade();
+      }
+    };
+    document.addEventListener("pointerdown", refreshVoiceActivity);
+    document.addEventListener("keydown", (e) => {
+      refreshVoiceActivity();
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        if (commandPalette && !commandPalette.classList.contains("hidden")) {
+          closePalette();
+        } else {
+          openPalette();
+        }
+      } else if (e.altKey && e.key.toLowerCase() === "t") {
+        e.preventDefault();
+        toggleTheme();
+      } else if (e.altKey && e.key.toLowerCase() === "n") {
+        e.preventDefault();
+        toggleVoiceNumbers();
+      } else if (e.altKey && /^[1-9]$/.test(e.key)) {
+        e.preventDefault();
+        activateVoiceNumber(Number(e.key));
+      } else if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === "h") {
+        e.preventDefault();
+        toggleRegister();
+      } else if (e.key === "Escape" && commandPalette && !commandPalette.classList.contains("hidden")) {
+        e.preventDefault();
+        closePalette();
+      }
+    });
+  }
+
+  cockpitControlsApi = { setMobileView, activateInspectorTab };
+}
+
+initCockpitShellControls();
+initOrchestraCockpit();
+initLiveVoiceDeck();
+initOrchestraCockpit();
 
 (async function boot() {
   try {

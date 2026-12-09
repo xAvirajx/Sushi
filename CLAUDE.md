@@ -2,16 +2,23 @@
 
 ## Exact Commands
 - Test suite: `NO_PROXY=127.0.0.1,localhost uv run pytest`
+- UI verification gate: `NO_PROXY=127.0.0.1,localhost uv run pytest tests/test_pwa_approvals_e2e.py tests/test_pwa_escalation_card.py tests/test_pwa_hybrid.py tests/test_server.py tests/test_phase8_sidepanel_and_gate.py`
 - Lint: `uv run ruff check .`
 - Type check: `uv run mypy src`
 - Live Phase 3 gate: `uv run python scripts/verify_phase3.py --live`
 - Git push: Antigravity's sandbox proxy (`127.0.0.1:57954`) blocks `git push`; run `git push origin main` from normal Windows PowerShell.
 
 ## Locked Non-Negotiable Invariants
-- **Budget & Runtime:** Live RSS `<= 384 MB` (`500 MB` hard watchdog cap); zero `torch`/`torchaudio`; `< 50 ms` fast-path bypass; `₹0` local default (zero Azure runtime dependency); Windows Interactive Session 1 runtime (never Session 0).
-- **Execution & Safety:** Strictly `shell=False`; fail-closed `SafetyGate` (`120s` expiry); `skills.write_approval: true` & `memory.write_approval: true`; zero silent `except: pass`.
+- **Budget & Runtime:** Live RSS `<= 384 MB` (`500 MB` hard watchdog cap); Zone 1 Win32 `ctypes` delta `<= 25 MB` (zero `D3D11`/`DirectComposition`); zero `torch`/`torchaudio`; `< 50 ms` fast-path bypass; `₹0` local default (zero Azure runtime dependency); Windows Interactive Session 1 runtime (never Session 0).
+- **Execution & Safety:** Strictly `shell=False`; fail-closed `SafetyGate` (`120s` Red TTL; extensions `Deny`-only); `skills.write_approval: true` & `memory.write_approval: true`; zero silent `except: pass`.
 - **Secrets & Protection:** Never read or print `.env*` (except `.env.example`), secrets, or credentials; redact tokens in logs. Never push directly to `main` from untrusted automation or modify/delete `"D:\sushi-v1-archive"`.
 - **Path-Scoped & Progressive Rules:** Consult `.claude/rules/` for domain rules and `docs/codebase-map/GRAPH_REPORT.md` before broad searches.
+
+## UI, CSP & Broadwell-U Rules (Overrides Global Web Guidance)
+- **Design System Gate:** Invoke `/sushi-ui-system` before editing any UI surface (`src/sushi/server/static/`, `extensions/sushi-sidepanel/`, `src/sushi/presence/`).
+- **Zero-Build Vanilla Stack (Port `8090`):** Vanilla HTML5/CSS3/ES JS only — zero Node/Vite/React/Tailwind. Preserve SSE `POST /api/chat` hybrid fallback and all 15 legacy PWA DOM IDs.
+- **`STRICT_LOCAL_CSP`:** Zero inline `<script>`/`<style>`, zero `style="..."` or `.style.*` mutations, zero `innerHTML`/`outerHTML`/`insertAdjacentHTML`/`document.write`/`eval`/`new Function`, zero CDNs or external URLs.
+- **Broadwell-U GPU Wall:** Zero `backdrop-filter`, zero blurred `box-shadow`, `0px` structural `border-radius` (`50%` only on status dots), zero WebGL/Three.js, `0 Hz` idle redraws.
 
 ## Engineering Principles
 1. **Think Before Coding:** State assumptions; push back if ambiguous or if a simpler design exists.

@@ -32,6 +32,16 @@
             "timeout": 15
           }
         ]
+      },
+      {
+        "matcher": "write_file|edit_file|replace_file_content|multi_replace_file_content",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "uv run python ../scripts/hooks/ui_guard.py",
+            "timeout": 10
+          }
+        ]
       }
     ],
     "Stop": [

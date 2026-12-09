@@ -726,3 +726,108 @@ async def test_safety_gate_wires_native_red_modal_without_live_duplicate(
         mem.close()
 
 
+def test_sidepanel_options_cors_preflight_headers_and_extension_boundaries(
+    tmp_path: Path,
+) -> None:
+    """OPTIONS /api/presence/status preflight allows pinned ext headers, blocks evil & Red/login."""
+    from sushi.core.config import SushiMode
+    from sushi.server.app import create_app
+
+    pinned_id = "gnpgmfhdlkepjppdkkjiieabkoibnhdb"
+    pinned_origin = f"chrome-extension://{pinned_id}"
+
+    # Verify both LOCAL (PWA/extension loopback) and HYBRID (outermost preflight) modes
+    for idx, mode in enumerate((SushiMode.LOCAL, SushiMode.HYBRID)):
+        sub = tmp_path / f"mode_{idx}"
+        mem = _make_memory(sub)
+        cfg = SushiConfig(
+            mode=mode,
+            relay_secret="relay-secret-preflight-123" if mode == SushiMode.HYBRID else "",
+            data_dir=sub / "data",
+            config_dir=sub / "config",
+            app_secret="preflight-secret-123",
+            extension_id=pinned_id,
+            tray_enabled=False,
+            wake_enabled=False,
+            cron_enabled=False,
+        )
+        app = create_app(cfg, memory=mem)
+        try:
+            with TestClient(app) as client:
+                # 1. Pinned extension preflight with Access-Control-Request-* succeeds (204)
+                preflight = client.options(
+                    "/api/presence/status",
+                    headers={
+                        "Origin": pinned_origin,
+                        "Access-Control-Request-Method": "GET",
+                        "Access-Control-Request-Headers": "authorization,content-type",
+                    },
+                )
+                assert preflight.status_code in (200, 204)
+                assert preflight.headers.get("access-control-allow-origin") == pinned_origin
+                allow_hdrs = preflight.headers.get("access-control-allow-headers", "").lower()
+                assert "authorization" in allow_hdrs
+                assert "content-type" in allow_hdrs
+
+                # Bare Referer matching exact origin also preserves ACAO header
+                preflight_ref = client.options(
+                    "/api/presence/status",
+                    headers={
+                        "Origin": pinned_origin,
+                        "Referer": pinned_origin,
+                        "Access-Control-Request-Method": "GET",
+                        "Access-Control-Request-Headers": "authorization,content-type",
+                    },
+                )
+                assert preflight_ref.status_code in (200, 204)
+                assert preflight_ref.headers.get("access-control-allow-origin") == pinned_origin
+
+                # 2. Untrusted/evil origins are rejected (403) without ACAO header leak
+                for bad_origin in (
+                    "https://evil.example",
+                    "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                ):
+                    bad_opt = client.options(
+                        "/api/presence/status",
+                        headers={
+                            "Origin": bad_origin,
+                            "Access-Control-Request-Method": "GET",
+                            "Access-Control-Request-Headers": "authorization,content-type",
+                        },
+                    )
+                    assert bad_opt.status_code == 403
+                    assert "access-control-allow-origin" not in bad_opt.headers
+
+                if mode == SushiMode.LOCAL:
+                    # 3. Extension origin cannot mint PWA cookie via POST /api/auth/login (403)
+                    ext_login = client.post(
+                        "/api/auth/login",
+                        headers={"Origin": pinned_origin},
+                        json={"secret": "preflight-secret-123"},
+                    )
+                    assert ext_login.status_code == 403
+
+                    # 4. Extension origin cannot approve SafetyTier.RED via POST (403)
+                    rec = mem.create_pending_approval(
+                        session_id="default",
+                        tier="red",
+                        action="delete_file",
+                        summary="Delete critical artifact",
+                        details={},
+                        ttl_seconds=120.0,
+                    )
+                    ext_red = client.post(
+                        f"/api/approvals/{rec.request_id}",
+                        headers={
+                            "Origin": pinned_origin,
+                            "Authorization": "Bearer preflight-secret-123",
+                        },
+                        json={"decision": "approve"},
+                    )
+                    assert ext_red.status_code == 403
+                    assert "RED_APPROVAL_BROWSER_FORBIDDEN" in ext_red.text
+        finally:
+            mem.close()
+
+
+
