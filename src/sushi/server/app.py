@@ -19,8 +19,11 @@ from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qs, quote, urlparse
+
+if TYPE_CHECKING:
+    from sushi.inbox.service import InboxService
 
 import httpx
 import psutil
@@ -489,6 +492,7 @@ def create_app(
     verification_pipeline: VerificationPipeline | None = None,
     antigravity_bridge: AntigravityBridge | None = None,
     orchestra_engine: OrchestraEngine | None = None,
+    inbox_service: InboxService | None = None,
     wake_worker: Any | None = None,
     tray_controller: TrayControllerProtocol | None = None,
     presence_pill: PresencePillProtocol | None = None,
@@ -680,10 +684,22 @@ def create_app(
         memory=memory_store,
         morning_brief_fn=_run_morning_brief_job,
     )
+    active_inbox_service: InboxService | None = inbox_service
+    if active_inbox_service is None and config.inbox_enabled:
+        from sushi.inbox.service import InboxService
+
+        active_inbox_service = InboxService(
+            config=config,
+            memory=memory_store,
+            safety_gate=active_safety_gate,
+            router=llm_router,
+            on_event=_broadcast,
+        )
     active_local_triggers = LocalTriggerEngine(
         config=config,
         memory=memory_store,
         gmail=active_gmail_connector,
+        inbox_service=active_inbox_service,
     )
     active_urgent_cascade = UrgentCallCascade(
         config=config,
@@ -1032,6 +1048,7 @@ def create_app(
         fastapi_app.state.audio_bus = active_audio_bus
         fastapi_app.state.wake_engine = active_wake_engine
         fastapi_app.state.orchestra_engine = active_orchestra_engine
+        fastapi_app.state.inbox_service = active_inbox_service
         if config.tray_enabled:
             try:
                 init_dpi_and_ort_dll_guard()
@@ -1049,7 +1066,9 @@ def create_app(
             await active_proactive_monitor.start()
         if config.cron_enabled:
             active_personal_cron.start()
-        if active_gmail_connector.is_configured:
+        if active_gmail_connector.is_configured or (
+            active_inbox_service is not None and active_inbox_service.is_configured
+        ):
             active_local_triggers.start()
         try:
             yield
@@ -1075,6 +1094,8 @@ def create_app(
             active_sockets.clear()
             socket_locks.clear()
             await _run_cleanup_step("local_triggers.stop", active_local_triggers.stop)
+            if active_inbox_service is not None:
+                await _run_cleanup_step("inbox_service.aclose", active_inbox_service.aclose)
             await _run_cleanup_step("personal_cron.stop", active_personal_cron.stop)
             await _run_cleanup_step("urgent_cascade.aclose", active_urgent_cascade.aclose)
             await _run_cleanup_step("gmail.aclose", active_gmail_connector.aclose)
@@ -1157,16 +1178,16 @@ def create_app(
     app.state.socket_locks = socket_locks
     app.state.ws_tasks = all_ws_tasks
     if config.mode == SushiMode.HYBRID:
-        twilio_paths = (
-            ("/api/twilio/twiml", "/api/twilio/gather")
-            if config.twilio_auth_token.strip()
-            else ()
-        )
+        signed_webhook_paths: list[str] = []
+        if config.twilio_auth_token.strip():
+            signed_webhook_paths.extend(("/api/twilio/twiml", "/api/twilio/gather"))
+        if config.mailgun_webhook_signing_key.strip():
+            signed_webhook_paths.append("/api/webhooks/mailgun")
         app.add_middleware(
             OriginAuthMiddleware,
             relay_secret=config.relay_secret,
             clock=clock,
-            allow_signed_webhook_paths=twilio_paths,
+            allow_signed_webhook_paths=tuple(signed_webhook_paths),
         )
     app.add_middleware(
         SecurityHeadersAndCsrfMiddleware,
@@ -2004,6 +2025,112 @@ def create_app(
                 "deduplicated": result.deduplicated,
                 "event_id": result.event_id,
                 "wrapped_payload": result.wrapped_payload,
+            }
+        )
+
+    @app.post("/api/webhooks/mailgun")
+    async def mailgun_webhook(request: Request) -> JSONResponse:
+        signing_key = config.mailgun_webhook_signing_key.strip()
+        if not signing_key:
+            raise HTTPException(
+                status_code=403,
+                detail="Mailgun webhook signing key is not configured.",
+            )
+
+        raw_cl = request.headers.get("content-length")
+        if raw_cl is not None:
+            try:
+                parsed_cl = int(raw_cl)
+            except ValueError as exc:
+                raise HTTPException(
+                    status_code=400, detail="Invalid Content-Length header."
+                ) from exc
+            if parsed_cl < 0 or parsed_cl > MAX_JSON_BODY_BYTES:
+                raise HTTPException(status_code=413, detail="Webhook payload exceeds size limit.")
+
+        chunks: list[bytes] = []
+        total = 0
+        async for chunk in request.stream():
+            total += len(chunk)
+            if total > MAX_JSON_BODY_BYTES:
+                raise HTTPException(status_code=413, detail="Webhook payload exceeds size limit.")
+            if chunk:
+                chunks.append(chunk)
+        raw_bytes = b"".join(chunks)
+
+        ctype = request.headers.get("content-type", "").lower()
+        body_dict: dict[str, Any] = {}
+        if "application/x-www-form-urlencoded" in ctype:
+            parsed_qs = parse_qs(raw_bytes.decode("utf-8", errors="replace"))
+            body_dict = {k: (v[0] if v else "") for k, v in parsed_qs.items()}
+        else:
+            try:
+                parsed_json = json.loads(raw_bytes.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError) as exc:
+                raise HTTPException(status_code=400, detail="Invalid Mailgun payload.") from exc
+            if not isinstance(parsed_json, dict):
+                raise HTTPException(status_code=400, detail="Mailgun payload must be an object.")
+            body_dict = parsed_json
+
+        sig_obj = body_dict.get("signature")
+        if isinstance(sig_obj, dict):
+            ts_val = str(sig_obj.get("timestamp") or "")
+            tok_val = str(sig_obj.get("token") or "")
+            sig_val = str(sig_obj.get("signature") or "")
+        else:
+            ts_val = str(body_dict.get("timestamp") or "")
+            tok_val = str(body_dict.get("token") or "")
+            sig_val = str(sig_obj or "")
+
+        from sushi.inbox.service import InboxService
+        from sushi.inbox.transports import InboundEmail, verify_mailgun_signature
+
+        now_ts = clock() if clock is not None else time.time()
+        if not verify_mailgun_signature(
+            ts_val,
+            tok_val,
+            sig_val,
+            signing_key=signing_key,
+            now=now_ts,
+        ):
+            raise HTTPException(
+                status_code=403,
+                detail="INBOX_MAILGUN_SIGNATURE_INVALID: Invalid Mailgun webhook signature.",
+            )
+
+        msg_id = str(
+            body_dict.get("Message-Id")
+            or body_dict.get("message-id")
+            or f"mailgun-{tok_val[:16]}"
+        )
+        sender = str(body_dict.get("sender") or body_dict.get("from") or "unknown")
+        subject = str(body_dict.get("subject") or "")
+        body_plain = str(
+            body_dict.get("body-plain") or body_dict.get("stripped-text") or ""
+        )
+
+        svc = active_inbox_service or InboxService(
+            config=config,
+            memory=memory_store,
+            safety_gate=active_safety_gate,
+            router=llm_router,
+            on_event=_broadcast,
+        )
+        triage = await svc.triage_message(
+            InboundEmail(
+                message_id=msg_id,
+                sender=sender,
+                subject=subject,
+                body_text=body_plain,
+            )
+        )
+        return JSONResponse(
+            {
+                "accepted": True,
+                "deduplicated": triage is None,
+                "message_id": msg_id,
+                "classification": triage.classification if triage else "deduplicated",
+                "privacy_blocked": triage.privacy_blocked if triage else False,
             }
         )
 

@@ -48,11 +48,13 @@ class LocalTriggerEngine:
         config: SushiConfig,
         memory: MemoryStore,
         gmail: GmailConnector | None = None,
+        inbox_service: Any | None = None,
         now_fn: Callable[[], datetime] | None = None,
     ) -> None:
         self._config = config
         self._memory = memory
         self._gmail = gmail
+        self._inbox = inbox_service
         self._now = now_fn or (lambda: datetime.now(UTC))
         self._poll_lock = asyncio.Lock()
         self._flush_lock = asyncio.Lock()
@@ -210,12 +212,15 @@ class LocalTriggerEngine:
             return dispatched
 
     async def poll_once(self) -> int:
-        """Run one deterministic poll cycle over unread Gmail messages and flush ready drafts."""
+        """Run one deterministic poll cycle over unread Gmail/Agent Inbox and flush drafts."""
+        processed_messages = 0
+        if self._inbox is not None and self._inbox.is_configured:
+            inbox_results = await self._inbox.poll_once()
+            processed_messages += len(inbox_results)
         if self._gmail is None or not self._gmail.is_configured:
-            return 0
+            return processed_messages
         async with self._poll_lock:
             rules = self._memory.list_trigger_rules(source="gmail", enabled_only=True)
-            processed_messages = 0
             if rules:
                 messages = await self._gmail.search_messages("is:unread", max_results=20)
                 for msg in messages:
@@ -301,12 +306,10 @@ class LocalTriggerEngine:
         )
 
     def start(self) -> None:
-        """Start the background trigger poller only when Gmail connector is configured."""
-        if (
-            self.is_running
-            or self._gmail is None
-            or not self._gmail.is_configured
-        ):
+        """Start the background trigger poller only when Gmail or Inbox is configured."""
+        gmail_ready = self._gmail is not None and self._gmail.is_configured
+        inbox_ready = self._inbox is not None and self._inbox.is_configured
+        if self.is_running or (not gmail_ready and not inbox_ready):
             return
         self._stop_event = asyncio.Event()
         interval = float(self._config.trigger_poll_interval_s)

@@ -243,6 +243,31 @@ def _build_parser() -> argparse.ArgumentParser:
         default=".env",
         help="Path to .env configuration file (default: .env).",
     )
+
+    roster_parser = subparsers.add_parser(
+        "roster",
+        help="Inspect or run single-harness Teammate Roster profiles.",
+    )
+    roster_parser.add_argument(
+        "action",
+        choices=("list", "run"),
+        help="Roster operation to perform.",
+    )
+    roster_parser.add_argument("--profile", default="researcher", help="Profile name.")
+    roster_parser.add_argument("--goal", default="", help="Goal text for `run`.")
+    roster_parser.add_argument("--workspace", default=".", help="Workspace root.")
+    roster_parser.add_argument("--env-file", default=".env", help="Path to .env config file.")
+
+    inbox_parser = subparsers.add_parser(
+        "inbox",
+        help="Poll or inspect Dedicated Agent Inbox triage metadata.",
+    )
+    inbox_parser.add_argument(
+        "action",
+        choices=("poll", "list"),
+        help="Inbox operation to perform.",
+    )
+    inbox_parser.add_argument("--env-file", default=".env", help="Path to .env config file.")
     return parser
 
 
@@ -430,6 +455,98 @@ def main(argv: Sequence[str] | None = None) -> int:
                 )
                 print(json.dumps(res.model_dump(), indent=2))
                 return 0
+        finally:
+            mem.close()
+
+    if args.command == "roster":
+        import asyncio
+        import json
+        from pathlib import Path
+
+        from sushi.body.safety import SafetyGate
+        from sushi.core.memory import MemoryStore
+        from sushi.core.redaction import collect_configured_secrets
+        from sushi.roster import ROSTER_PROFILES, RosterRunner, RosterTask
+
+        if args.action == "list":
+            print(
+                json.dumps(
+                    {k: v.model_dump() for k, v in ROSTER_PROFILES.items()},
+                    indent=2,
+                )
+            )
+            return 0
+        if not str(args.goal).strip():
+            parser.error("--goal is required for `sushi roster run`.")
+        cfg = load_config(env_file=args.env_file)
+        mem = MemoryStore(
+            data_dir=cfg.data_dir,
+            config_dir=cfg.config_dir,
+            secrets=collect_configured_secrets(cfg),
+        )
+        try:
+            gate = SafetyGate(mem, default_ttl_seconds=cfg.approval_ttl_s)
+            runner = RosterRunner(config=cfg, memory=mem, safety_gate=gate)
+            roster_res = asyncio.run(
+                runner.run_task(
+                    RosterTask(
+                        profile_name=str(args.profile),
+                        goal=str(args.goal),
+                        workspace_root=Path(args.workspace),
+                    )
+                )
+            )
+            print(json.dumps(roster_res.model_dump(), indent=2))
+            return 0
+        finally:
+            mem.close()
+
+    if args.command == "inbox":
+        import asyncio
+        import json
+
+        from sushi.body.safety import SafetyGate
+        from sushi.core.memory import MemoryStore
+        from sushi.core.redaction import collect_configured_secrets
+        from sushi.inbox import InboxService
+
+        cfg = load_config(env_file=args.env_file)
+        mem = MemoryStore(
+            data_dir=cfg.data_dir,
+            config_dir=cfg.config_dir,
+            secrets=collect_configured_secrets(cfg),
+        )
+        try:
+            if args.action == "list":
+                rows = mem.list_inbox_triage()
+                print(
+                    json.dumps(
+                        [
+                            {
+                                "message_id": r.message_id,
+                                "sender": r.sender,
+                                "classification": r.classification,
+                                "privacy_blocked": r.privacy_blocked,
+                                "draft_id": r.draft_id,
+                            }
+                            for r in rows
+                        ],
+                        indent=2,
+                    )
+                )
+                return 0
+            gate = SafetyGate(mem, default_ttl_seconds=cfg.approval_ttl_s)
+            svc = InboxService(config=cfg, memory=mem, safety_gate=gate)
+
+            async def _poll() -> int:
+                try:
+                    outcomes = await svc.poll_once()
+                    print(json.dumps({"processed": len(outcomes)}, indent=2))
+                    return 0
+                finally:
+                    await svc.aclose()
+
+            return asyncio.run(_poll())
         finally:
             mem.close()
 

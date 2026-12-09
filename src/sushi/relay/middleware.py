@@ -174,14 +174,18 @@ class OriginAuthMiddleware:
         path_and_query = f"{path}?{raw_qs}" if raw_qs else path
         method = str(scope.get("method", "GET")).upper()
 
-        if (
-            scope_type == "http"
-            and method == "POST"
-            and path in self._allow_signed_webhook_paths
-            and _extract_header(scope, "x-twilio-signature") is not None
-        ):
-            await self.app(scope, receive, send)
-            return
+        if scope_type == "http" and path in self._allow_signed_webhook_paths:
+            if path == "/api/webhooks/mailgun" and method == "POST":
+                await self.app(scope, receive, send)
+                return
+            if path == "/api/webhooks/whatsapp" and (
+                method == "GET" or _extract_header(scope, "x-hub-signature-256") is not None
+            ):
+                await self.app(scope, receive, send)
+                return
+            if method == "POST" and _extract_header(scope, "x-twilio-signature") is not None:
+                await self.app(scope, receive, send)
+                return
 
         ts_hdr = _extract_header(scope, ORIGIN_TIMESTAMP_HEADER)
         sig_hdr = _extract_header(scope, ORIGIN_SIGNATURE_HEADER)

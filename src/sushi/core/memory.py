@@ -349,6 +349,20 @@ class OrchestraStepRecord:
     created_at: str
 
 
+@dataclass(frozen=True, slots=True)
+class InboxTriageRecord:
+    """Persisted bounded Agent Inbox triage metadata row (capped at 200 latest)."""
+
+    triage_id: str
+    message_id: str
+    sender: str
+    subject_redacted: str
+    classification: str
+    privacy_blocked: bool
+    draft_id: str | None
+    created_at: str
+
+
 def _utc_now() -> datetime:
     return datetime.now(UTC)
 
@@ -770,6 +784,20 @@ class MemoryStore:
 
         CREATE INDEX IF NOT EXISTS idx_orchestra_steps_run_id
             ON orchestra_steps(run_id, step_id);
+
+        CREATE TABLE IF NOT EXISTS inbox_triage (
+            triage_id TEXT PRIMARY KEY,
+            message_id TEXT UNIQUE NOT NULL,
+            sender TEXT NOT NULL,
+            subject_redacted TEXT NOT NULL,
+            classification TEXT NOT NULL,
+            privacy_blocked INTEGER NOT NULL DEFAULT 0,
+            draft_id TEXT,
+            created_at TEXT NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_inbox_triage_created
+            ON inbox_triage(created_at);
         """
         with self._lock:
             self._conn.executescript(schema)
@@ -2740,3 +2768,95 @@ class MemoryStore:
                 (run_id,),
             ).fetchall()
         return [self._row_to_orchestra_step(row) for row in rows]
+
+    def record_inbox_triage(
+        self,
+        *,
+        message_id: str,
+        sender: str,
+        subject_redacted: str,
+        classification: str,
+        privacy_blocked: bool = False,
+        draft_id: str | None = None,
+        max_rows: int = 200,
+    ) -> InboxTriageRecord:
+        """Persist bounded Agent Inbox triage metadata, pruning oldest rows over 200."""
+        tid = str(uuid.uuid4())
+        now_iso = _format_iso(self._now())
+        safe_sender = redact_secrets(sender[:256], extra_secrets=self._secrets)
+        safe_subject = redact_secrets(subject_redacted[:300], extra_secrets=self._secrets)
+        cap = max(1, min(200, int(max_rows)))
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO inbox_triage(
+                    triage_id, message_id, sender, subject_redacted,
+                    classification, privacy_blocked, draft_id, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(message_id) DO UPDATE SET
+                    classification = excluded.classification,
+                    privacy_blocked = excluded.privacy_blocked,
+                    draft_id = COALESCE(excluded.draft_id, inbox_triage.draft_id)
+                """,
+                (
+                    tid,
+                    message_id,
+                    safe_sender,
+                    safe_subject,
+                    classification,
+                    1 if privacy_blocked else 0,
+                    draft_id,
+                    now_iso,
+                ),
+            )
+            self._conn.execute(
+                """
+                DELETE FROM inbox_triage
+                WHERE triage_id NOT IN (
+                    SELECT triage_id FROM inbox_triage
+                    ORDER BY rowid DESC
+                    LIMIT ?
+                )
+                """,
+                (cap,),
+            )
+            self._commit_unlocked()
+            row = self._conn.execute(
+                "SELECT * FROM inbox_triage WHERE message_id = ?",
+                (message_id,),
+            ).fetchone()
+            assert row is not None
+            return InboxTriageRecord(
+                triage_id=str(row["triage_id"]),
+                message_id=str(row["message_id"]),
+                sender=str(row["sender"]),
+                subject_redacted=str(row["subject_redacted"]),
+                classification=str(row["classification"]),
+                privacy_blocked=bool(row["privacy_blocked"]),
+                draft_id=str(row["draft_id"]) if row["draft_id"] else None,
+                created_at=str(row["created_at"]),
+            )
+
+    def list_inbox_triage(self, *, limit: int = 50) -> list[InboxTriageRecord]:
+        """List recent Agent Inbox triage rows ordered newest-first."""
+        if limit <= 0:
+            return []
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM inbox_triage ORDER BY rowid DESC LIMIT ?",
+                (min(200, int(limit)),),
+            ).fetchall()
+        return [
+            InboxTriageRecord(
+                triage_id=str(r["triage_id"]),
+                message_id=str(r["message_id"]),
+                sender=str(r["sender"]),
+                subject_redacted=str(r["subject_redacted"]),
+                classification=str(r["classification"]),
+                privacy_blocked=bool(r["privacy_blocked"]),
+                draft_id=str(r["draft_id"]) if r["draft_id"] else None,
+                created_at=str(r["created_at"]),
+            )
+            for r in rows
+        ]
