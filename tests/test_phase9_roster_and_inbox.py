@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import hmac
 import sqlite3
@@ -371,7 +372,7 @@ async def test_inbox_transports_privacy_isolation_red_send_and_webhook(
             classification="info",
             privacy_blocked=False,
         )
-    with sqlite3.connect(cfg.data_dir / "sushi.db") as conn:
+    with contextlib.closing(sqlite3.connect(cfg.data_dir / "sushi.db")) as conn:
         cnt = conn.execute("SELECT COUNT(*) FROM inbox_triage").fetchone()[0]
         assert cnt <= 200
 

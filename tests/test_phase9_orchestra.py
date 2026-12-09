@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import sqlite3
 import subprocess
@@ -299,6 +300,7 @@ async def test_scaffold_jails_paths_and_gates_new_vs_overwrite(tmp_path: Path) -
     await approver
     assert res_over.safety_tier == SafetyTier.RED
     assert "Updated summary" in (ws / "spec.md").read_text(encoding="utf-8")
+    store.close()
 
 
 @pytest.mark.asyncio
@@ -524,7 +526,7 @@ async def test_orchestra_state_machine_pause_resume_circuit_breaker_and_api(
     assert any(Path("spec.md") in r.target_paths for r in accept_reqs)
 
     # Verify zero raw PNG BLOBs stored in SQLite orchestra_runs / orchestra_steps
-    with sqlite3.connect(cfg.data_dir / "sushi.db") as raw_conn:
+    with contextlib.closing(sqlite3.connect(cfg.data_dir / "sushi.db")) as raw_conn:
         row = raw_conn.execute(
             "SELECT before_png_path, after_png_path FROM orchestra_runs WHERE run_id = ?",
             (completed.run_id,),

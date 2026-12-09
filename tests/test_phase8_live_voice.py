@@ -961,6 +961,7 @@ async def test_live_voice_genai_adapter_feed_text_goaway_cancellation_and_durati
 
     with monkeypatch.context() as mp:
         mp.setitem(sys.modules, "mss", SimpleNamespace(mss=lambda: _FakeMssCtx()))
+        mp.setattr("sushi.voice.live_session._get_foreground_window_title", lambda: "")
         mp.setattr("sushi.body.os_primitives.list_windows", lambda: [(1, "Test Window")])
         cap_bytes, cap_title = _default_screen_capture()
         assert cap_bytes[:2] == b"\xff\xd8"

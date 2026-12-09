@@ -363,26 +363,33 @@ def _encode_bounded_jpeg_image(img: Any) -> bytes:
         rgb.close()
 
 
+def _get_foreground_window_title() -> str:
+    """Return the active Win32 foreground window title, or empty string on other platforms."""
+    if sys.platform != "win32":
+        return ""
+    with contextlib.suppress(Exception):
+        import ctypes
+
+        u32 = ctypes.windll.user32
+        fg = u32.GetForegroundWindow()
+        if fg:
+            ln = int(u32.GetWindowTextLengthW(fg))
+            if ln > 0:
+                buf = ctypes.create_unicode_buffer(ln + 1)
+                u32.GetWindowTextW(fg, buf, ln + 1)
+                return buf.value.strip()
+    return ""
+
+
 def _select_screen_privacy_title() -> str:
     """Inspect foreground + all visible non-Sushi windows; prioritize any sensitive title."""
     from sushi.body.os_primitives import list_windows
 
     guard = PrivacyRouterGuard()
     candidates: list[str] = []
-    if sys.platform == "win32":
-        with contextlib.suppress(Exception):
-            import ctypes
-
-            u32 = ctypes.windll.user32
-            fg = u32.GetForegroundWindow()
-            if fg:
-                ln = int(u32.GetWindowTextLengthW(fg))
-                if ln > 0:
-                    buf = ctypes.create_unicode_buffer(ln + 1)
-                    u32.GetWindowTextW(fg, buf, ln + 1)
-                    fg_title = buf.value.strip()
-                    if fg_title:
-                        candidates.append(fg_title)
+    fg_title = _get_foreground_window_title()
+    if fg_title:
+        candidates.append(fg_title)
 
     with contextlib.suppress(Exception):
         for _hwnd, raw_title in list_windows():
