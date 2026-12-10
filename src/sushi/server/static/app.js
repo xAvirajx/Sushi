@@ -39,6 +39,10 @@ let activeOrchestraAttempt = 1;
 let activeOrchestraMaxAttempts = 3;
 let lastActiveOrchestraStage = "research";
 let activeInspectorTab = "orchestra";
+let activeOpsSubtab = "roster";
+let selectedInboxMessageId = "";
+let chordPendingG = false;
+let chordTimer = null;
 let liveVoiceWs = null;
 let liveVoiceActive = false;
 let liveVoiceMicActive = false;
@@ -3260,6 +3264,13 @@ function initCockpitShellControls() {
       clearBriefUnread();
     } else if (tabName === "orchestra") {
       clearOrchestraUnread();
+    } else if (tabName === "memory") {
+      hydrateMemoryOverview();
+      searchMemoryFts("");
+    } else if (tabName === "ops") {
+      activateOpsSubtab(activeOpsSubtab);
+    } else if (tabName === "system") {
+      hydrateSystemAudit();
     }
     if (inspectorTabsEl) {
       inspectorTabsEl.querySelectorAll(".inspector-tab").forEach((btn) => {
@@ -3287,6 +3298,9 @@ function initCockpitShellControls() {
       drawVoiceRmsFrame(true);
     }
     syncVoiceCanvasLoop();
+    if (voiceOverlayActive) {
+      renderVoiceNumbers();
+    }
   }
 
   function setMobileView(viewName) {
@@ -3529,19 +3543,42 @@ function initCockpitShellControls() {
     {
       id: "cmd-tab-memory",
       group: "Views",
-      label: "Inspector: Memory & Cap Meter",
-      shortcut: "",
+      label: "Open Memory Inspector (S10)",
+      shortcut: "G M",
       run: () => {
         activateInspectorTab("memory");
         setMobileView("inspector");
       },
     },
     {
-      id: "cmd-tab-ops",
+      id: "cmd-tab-roster",
       group: "Views",
-      label: "Inspector: Ops & Alerts",
-      shortcut: "",
+      label: "Open Roster (Teammates)",
+      shortcut: "G R",
       run: () => {
+        activeOpsSubtab = "roster";
+        activateInspectorTab("ops");
+        setMobileView("inspector");
+      },
+    },
+    {
+      id: "cmd-tab-inbox",
+      group: "Views",
+      label: "Open Agent Inbox",
+      shortcut: "G I",
+      run: () => {
+        activeOpsSubtab = "inbox";
+        activateInspectorTab("ops");
+        setMobileView("inspector");
+      },
+    },
+    {
+      id: "cmd-tab-cron",
+      group: "Views",
+      label: "Open Cron & Buffer",
+      shortcut: "G C",
+      run: () => {
+        activeOpsSubtab = "cron";
         activateInspectorTab("ops");
         setMobileView("inspector");
       },
@@ -3549,8 +3586,8 @@ function initCockpitShellControls() {
     {
       id: "cmd-tab-system",
       group: "Views",
-      label: "Inspector: System & Zone 1",
-      shortcut: "",
+      label: "Open System & Hooks Audit (S14)",
+      shortcut: "G S",
       run: () => {
         activateInspectorTab("system");
         setMobileView("inspector");
@@ -3783,17 +3820,959 @@ function initCockpitShellControls() {
       } else if (e.key === "Escape" && commandPalette && !commandPalette.classList.contains("hidden")) {
         e.preventDefault();
         closePalette();
+      } else if (!e.ctrlKey && !e.metaKey && !e.altKey) {
+        const activeTag =
+          document && document.activeElement
+            ? String(document.activeElement.tagName || "").toUpperCase()
+            : "";
+        const inField = activeTag === "INPUT" || activeTag === "TEXTAREA" || activeTag === "SELECT";
+        const palOpen = commandPalette && !commandPalette.classList.contains("hidden");
+        if (!inField && !palOpen) {
+          const k = String(e.key || "").toLowerCase();
+          if (chordPendingG) {
+            chordPendingG = false;
+            if (chordTimer !== null) {
+              clearTimeout(chordTimer);
+              chordTimer = null;
+            }
+            if (k === "o") {
+              activateInspectorTab("orchestra");
+              setMobileView("inspector");
+            } else if (k === "v") {
+              activateInspectorTab("voice");
+              setMobileView("inspector");
+            } else if (k === "b") {
+              activateInspectorTab("brief");
+              setMobileView("inspector");
+            } else if (k === "m") {
+              activateInspectorTab("memory");
+              setMobileView("inspector");
+            } else if (k === "r") {
+              activeOpsSubtab = "roster";
+              activateInspectorTab("ops");
+              setMobileView("inspector");
+            } else if (k === "i") {
+              activeOpsSubtab = "inbox";
+              activateInspectorTab("ops");
+              setMobileView("inspector");
+            } else if (k === "c") {
+              activeOpsSubtab = "cron";
+              activateInspectorTab("ops");
+              setMobileView("inspector");
+            } else if (k === "s") {
+              activateInspectorTab("system");
+              setMobileView("inspector");
+            }
+          } else if (k === "g") {
+            chordPendingG = true;
+            if (chordTimer !== null) clearTimeout(chordTimer);
+            chordTimer = setTimeout(() => {
+              chordPendingG = false;
+              chordTimer = null;
+            }, 1000);
+          }
+        }
       }
     });
   }
 
-  cockpitControlsApi = { setMobileView, activateInspectorTab };
+  cockpitControlsApi = {
+    setMobileView,
+    activateInspectorTab,
+    refreshVoiceNumbers: () => {
+      if (voiceOverlayActive) renderVoiceNumbers();
+    },
+  };
 }
 
 initCockpitShellControls();
 initOrchestraCockpit();
 initLiveVoiceDeck();
-initOrchestraCockpit();
+initMemoryControlCenter();
+initOpsControlCenter();
+initSystemAuditControlCenter();
+
+function makeProgressBar(pct, isOverflow) {
+  const bar = document.createElement("progress");
+  bar.max = 100;
+  const clamped = Math.max(0, Math.min(100, Number(pct) || 0));
+  bar.value = clamped;
+  bar.className = "cc-cap-meter";
+  if (isOverflow) {
+    bar.classList.add("is-overflow");
+  } else if (clamped >= 80) {
+    bar.classList.add("is-caution");
+  }
+  return bar;
+}
+
+function renderMemoryOverview(data) {
+  const listEl = document.getElementById("memory-tier3-list");
+  const notesBadge = document.getElementById("memory-notes-badge");
+  if (notesBadge && data) {
+    const cnt = Number.isFinite(Number(data.knowledge_notes_count))
+      ? Number(data.knowledge_notes_count)
+      : 0;
+    notesBadge.textContent = `NOTES: ${cnt}`;
+  }
+  if (!listEl) {
+    return;
+  }
+  listEl.textContent = "";
+  const files = data && Array.isArray(data.files) ? data.files : [];
+  if (files.length === 0) {
+    const empty = document.createElement("p");
+    empty.className = "pane-placeholder";
+    empty.textContent = "No Tier-3 Markdown memory files found.";
+    listEl.appendChild(empty);
+    return;
+  }
+  for (const f of files) {
+    const overflow = Boolean(f.overflow);
+    const pct = Number(f.utilization_pct || 0);
+    const card = document.createElement("article");
+    card.className = "cc-microfiche-card";
+    if (overflow) card.classList.add("is-overflow");
+    else if (pct >= 80) card.classList.add("is-caution");
+
+    const head = document.createElement("div");
+    head.className = "cc-microfiche-head";
+    const title = document.createElement("span");
+    title.className = "brief-card-badge";
+    title.textContent = `${String(f.name || "")}${f.read_only ? " · READ-ONLY" : ""}`;
+
+    const metrics = document.createElement("span");
+    metrics.className = "mono";
+    if (overflow) {
+      const sentinel = document.createElement("span");
+      sentinel.className = "cc-overflow-sentinel";
+      sentinel.textContent = `**** OVERFLOW (${f.chars}/${f.cap_chars} ch · ${f.lines}L)`;
+      metrics.appendChild(sentinel);
+    } else {
+      metrics.textContent = `${f.chars}/${f.cap_chars} ch (${pct.toFixed(1)}%) · ${f.lines}L`;
+    }
+    head.append(title, metrics);
+
+    const meter = makeProgressBar(pct, overflow);
+    const excerpt = document.createElement("pre");
+    excerpt.className = "brief-excerpt";
+    excerpt.textContent = String(f.excerpt || "(empty)");
+
+    card.append(head, meter, excerpt);
+    listEl.appendChild(card);
+  }
+}
+
+async function hydrateMemoryOverview() {
+  try {
+    const res = await fetch("/api/memory/overview", { credentials: "same-origin" });
+    if (!res.ok) return;
+    const data = await res.json();
+    renderMemoryOverview(data);
+  } catch {
+    // Non-fatal offline
+  }
+}
+
+function renderMemorySearchResults(data) {
+  const wrap = document.getElementById("memory-search-results");
+  if (!wrap) return;
+  wrap.textContent = "";
+  const hits = data && Array.isArray(data.hits) ? data.hits.slice(0, 50) : [];
+  if (hits.length === 0) {
+    const empty = document.createElement("p");
+    empty.className = "pane-placeholder";
+    empty.textContent = "No SQLite WAL/FTS5 matches.";
+    wrap.appendChild(empty);
+    return;
+  }
+  const table = document.createElement("table");
+  table.className = "cc-table";
+  const thead = document.createElement("thead");
+  const headRow = document.createElement("tr");
+  for (const col of ["Src", "Title", "Snippet"]) {
+    const th = document.createElement("th");
+    th.textContent = col;
+    headRow.appendChild(th);
+  }
+  thead.appendChild(headRow);
+  const tbody = document.createElement("tbody");
+  for (const h of hits) {
+    const tr = document.createElement("tr");
+    const tdSrc = document.createElement("td");
+    tdSrc.textContent = String(h.source || "");
+    const tdTitle = document.createElement("td");
+    tdTitle.textContent = String(h.title || "");
+    const tdSnip = document.createElement("td");
+    tdSnip.textContent = String(h.snippet || "");
+    tr.append(tdSrc, tdTitle, tdSnip);
+    tbody.appendChild(tr);
+  }
+  table.append(thead, tbody);
+  wrap.appendChild(table);
+}
+
+async function searchMemoryFts(query) {
+  try {
+    const qVal = encodeURIComponent(String(query || ""));
+    const res = await fetch(`/api/memory/search?q=${qVal}&limit=25`, {
+      credentials: "same-origin",
+    });
+    if (!res.ok) return;
+    const data = await res.json();
+    renderMemorySearchResults(data);
+  } catch {
+    // Non-fatal offline
+  }
+}
+
+function initMemoryControlCenter() {
+  const refreshBtn = document.getElementById("memory-refresh-btn");
+  const searchForm = document.getElementById("memory-search-form");
+  const searchInput = document.getElementById("memory-search-input");
+  const proposeToggle = document.getElementById("memory-propose-toggle-btn");
+  const proposeForm = document.getElementById("memory-propose-form");
+  const proposeTarget = document.getElementById("memory-propose-target");
+  const proposeReason = document.getElementById("memory-propose-reason");
+  const proposeContent = document.getElementById("memory-propose-content");
+  const proposeSubmit = document.getElementById("memory-propose-submit-btn");
+  const proposeStatus = document.getElementById("memory-propose-status");
+  const proposeError = document.getElementById("memory-propose-error");
+
+  if (refreshBtn) {
+    refreshBtn.addEventListener("click", () => {
+      hydrateMemoryOverview();
+      searchMemoryFts(searchInput ? searchInput.value : "");
+    });
+  }
+  if (searchForm) {
+    searchForm.addEventListener("submit", (e) => {
+      e.preventDefault();
+      searchMemoryFts(searchInput ? searchInput.value : "");
+    });
+  }
+  if (proposeToggle && proposeForm) {
+    proposeToggle.addEventListener("click", () => {
+      const opening = proposeForm.classList.contains("hidden");
+      proposeForm.classList.toggle("hidden", !opening);
+      proposeToggle.setAttribute("aria-expanded", opening ? "true" : "false");
+    });
+  }
+  if (proposeForm) {
+    proposeForm.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      if (proposeStatus) proposeStatus.classList.add("hidden");
+      if (proposeError) proposeError.classList.add("hidden");
+      const targetFile = proposeTarget ? String(proposeTarget.value || "MEMORY.md") : "MEMORY.md";
+      const reason = proposeReason ? String(proposeReason.value || "").trim() : "";
+      const content = proposeContent ? String(proposeContent.value || "") : "";
+      if (!reason || !content.trim()) {
+        return;
+      }
+      if (proposeSubmit) proposeSubmit.disabled = true;
+      try {
+        const res = await fetch("/api/memory/propose", {
+          method: "POST",
+          credentials: "same-origin",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ target_file: targetFile, content, reason }),
+        });
+        if (!res.ok) {
+          const err = await res.json().catch(() => ({ detail: `Proposal failed (${res.status})` }));
+          if (proposeError) {
+            proposeError.textContent = err.detail || "Memory proposal rejected";
+            proposeError.classList.remove("hidden");
+          }
+          return;
+        }
+        const data = await res.json();
+        if (data && data.approval) {
+          renderApprovalCard(data.approval);
+        } else {
+          hydratePendingApprovals();
+        }
+        if (proposeStatus) {
+          proposeStatus.textContent = `Queued Red approval (${data.request_id}) in Approvals Tray.`;
+          proposeStatus.classList.remove("hidden");
+        }
+        if (proposeReason) proposeReason.value = "";
+        if (proposeContent) proposeContent.value = "";
+      } catch {
+        if (proposeError) {
+          proposeError.textContent = "Network error submitting memory write proposal.";
+          proposeError.classList.remove("hidden");
+        }
+      } finally {
+        if (proposeSubmit) proposeSubmit.disabled = false;
+      }
+    });
+  }
+}
+
+function renderSystemAudit(data) {
+  if (!data || typeof data !== "object") return;
+
+  const postureEl = document.getElementById("system-security-posture");
+  if (postureEl && data.security_posture) {
+    postureEl.textContent = "";
+    const sp = data.security_posture;
+    const pills = [
+      [`SKILLS LOCK: ${sp.pinned_skills_count || 0} PINNED`, sp.skills_lock_present ? "is-nominal" : "is-alert"],
+      [`MEM WRITE APPROVAL: ${sp.memory_write_approval ? "LOCKED" : "OPEN"}`, sp.memory_write_approval ? "is-nominal" : "is-alert"],
+      [`SKILLS WRITE APPROVAL: ${sp.skills_write_approval ? "LOCKED" : "OPEN"}`, sp.skills_write_approval ? "is-nominal" : "is-alert"],
+      [`CSP: STRICT LOCAL`, "is-nominal"],
+      [`SHELL=FALSE`, "is-nominal"],
+    ];
+    for (const [label, cls] of pills) {
+      const badge = document.createElement("span");
+      badge.className = `voice-stat-badge ${cls}`;
+      badge.textContent = label;
+      postureEl.appendChild(badge);
+    }
+  }
+
+  const addonsEl = document.getElementById("system-addons-strip");
+  if (addonsEl && data.addons) {
+    addonsEl.textContent = "";
+    const ad = data.addons;
+    const sr = ad.split_rpc || {};
+    const wa = ad.whatsapp || {};
+    const wg = ad.webcam_gestures || {};
+    const badges = [
+      [
+        `SPLIT RPC: ${sr.enabled ? (sr.online ? "ONLINE" : "ENABLED") : "OFF"} · OUTBOX ${sr.outbox_count || 0}`,
+        sr.enabled ? "is-nominal" : "",
+      ],
+      [`WHATSAPP: ${wa.enabled ? String(wa.route || "ON").toUpperCase() : "OFF"}`, wa.enabled ? "is-nominal" : ""],
+      [
+        `GESTURES ${Math.round(Number(wg.max_duration_s || 180))}s: ${wg.active ? `${wg.active_remaining_s}s` : wg.enabled ? "STANDBY" : "OFF"}`,
+        wg.active ? "is-listening" : "",
+      ],
+    ];
+    for (const [label, cls] of badges) {
+      const span = document.createElement("span");
+      span.className = cls ? `voice-stat-badge ${cls}` : "voice-stat-badge";
+      span.textContent = label;
+      addonsEl.appendChild(span);
+    }
+  }
+
+  const agentsEl = document.getElementById("system-agents-ledger");
+  if (agentsEl && data.agents_md) {
+    agentsEl.textContent = "";
+    const am = data.agents_md;
+    const linePct = am.line_cap > 0 ? (am.line_count / am.line_cap) * 100 : 0;
+    const bytePct = am.byte_cap > 0 ? (am.byte_count / am.byte_cap) * 100 : 0;
+    const lineOverflow = am.line_count > am.line_cap;
+    const byteOverflow = am.byte_count > am.byte_cap;
+
+    const lineRow = document.createElement("div");
+    lineRow.className = "cc-meter-row";
+    const lineLabelRow = document.createElement("div");
+    lineLabelRow.className = "cc-meter-label-row";
+    const lLeft = document.createElement("span");
+    lLeft.textContent = "AGENTS.md LINES (60 cap)";
+    const lRight = document.createElement("span");
+    if (lineOverflow) {
+      lRight.className = "cc-overflow-sentinel";
+      lRight.textContent = `**** ${am.line_count} / ${am.line_cap}`;
+    } else {
+      lRight.textContent = `${am.line_count} / ${am.line_cap}`;
+    }
+    lineLabelRow.append(lLeft, lRight);
+    lineRow.append(lineLabelRow, makeProgressBar(linePct, lineOverflow));
+
+    const byteRow = document.createElement("div");
+    byteRow.className = "cc-meter-row";
+    const byteLabelRow = document.createElement("div");
+    byteLabelRow.className = "cc-meter-label-row";
+    const bLeft = document.createElement("span");
+    bLeft.textContent = "ANTIGRAVITY CEILING (24,000 B)";
+    const bRight = document.createElement("span");
+    if (byteOverflow) {
+      bRight.className = "cc-overflow-sentinel";
+      bRight.textContent = `**** ${am.byte_count} / ${am.byte_cap}`;
+    } else {
+      bRight.textContent = `${am.byte_count} / ${am.byte_cap} B`;
+    }
+    byteLabelRow.append(bLeft, bRight);
+    byteRow.append(byteLabelRow, makeProgressBar(bytePct, byteOverflow));
+
+    const pre = document.createElement("pre");
+    pre.className = "brief-excerpt";
+    pre.textContent = Array.isArray(am.lines) && am.lines.length > 0
+      ? am.lines.join("\n")
+      : "AGENTS.md not found.";
+
+    agentsEl.append(lineRow, byteRow, pre);
+  }
+
+  const hooksEl = document.getElementById("system-hooks-table");
+  if (hooksEl) {
+    hooksEl.textContent = "";
+    const hooks = Array.isArray(data.hooks) ? data.hooks : [];
+    if (hooks.length === 0) {
+      const p = document.createElement("p");
+      p.className = "pane-placeholder";
+      p.textContent = "No .agents/hooks.json entries.";
+      hooksEl.appendChild(p);
+    } else {
+      const table = document.createElement("table");
+      table.className = "cc-table";
+      const thead = document.createElement("thead");
+      const htr = document.createElement("tr");
+      for (const col of ["Event", "Matcher", "Hook"]) {
+        const th = document.createElement("th");
+        th.textContent = col;
+        htr.appendChild(th);
+      }
+      thead.appendChild(htr);
+      const tbody = document.createElement("tbody");
+      for (const hk of hooks) {
+        const tr = document.createElement("tr");
+        const cells = [
+          [hk.event, true],
+          [hk.matcher, false],
+          [hk.command, true],
+        ];
+        for (const [val, nowrap] of cells) {
+          const td = document.createElement("td");
+          if (nowrap) td.className = "cc-cell-nowrap";
+          td.textContent = String(val || "");
+          tr.appendChild(td);
+        }
+        tbody.appendChild(tr);
+      }
+      table.append(thead, tbody);
+      hooksEl.appendChild(table);
+    }
+  }
+
+  const oauthEl = document.getElementById("system-oauth-pills");
+  const mcpEl = document.getElementById("system-mcp-list");
+  const hub = data.mcp_hub || {};
+  if (oauthEl && hub.oauth_dpapi) {
+    oauthEl.textContent = "";
+    const od = hub.oauth_dpapi;
+    const pills = [
+      [`GOOGLE OAUTH CLIENT: ${od.google_oauth_client_configured ? "SET" : "UNSET"}`, od.google_oauth_client_configured ? "is-nominal" : ""],
+      [`GOOGLE OAUTH TOKEN: ${od.google_oauth_authenticated ? "AUTHED" : "NONE"}`, od.google_oauth_authenticated ? "is-nominal" : ""],
+      [`DPAPI KEYRING: ${od.dpapi_keyring_available ? "READY" : "MISSING"}`, od.dpapi_keyring_available ? "is-nominal" : ""],
+    ];
+    for (const [label, cls] of pills) {
+      const span = document.createElement("span");
+      span.className = cls ? `voice-stat-badge ${cls}` : "voice-stat-badge";
+      span.textContent = label;
+      oauthEl.appendChild(span);
+    }
+  }
+  if (mcpEl) {
+    mcpEl.textContent = "";
+    const srvs = Array.isArray(hub.servers) ? hub.servers : [];
+    if (srvs.length === 0) {
+      const p = document.createElement("p");
+      p.className = "pane-placeholder";
+      p.textContent = "No MCP Hub servers registered (0 MB idle).";
+      mcpEl.appendChild(p);
+    } else {
+      for (const srv of srvs) {
+        const card = document.createElement("article");
+        card.className = "cc-microfiche-card";
+        const head = document.createElement("div");
+        head.className = "cc-microfiche-head";
+        const nameEl = document.createElement("span");
+        nameEl.className = "brief-card-badge";
+        nameEl.textContent = `${String(srv.name || "")} (${String(srv.transport || "").toUpperCase()})`;
+        const stEl = document.createElement("span");
+        stEl.className = "mono";
+        stEl.textContent = `${srv.connected ? "CONNECTED" : "IDLE"} · ${srv.tool_count || 0} tools`;
+        head.append(nameEl, stEl);
+        const toolsP = document.createElement("p");
+        toolsP.className = "brief-card-body mono";
+        toolsP.textContent = Array.isArray(srv.tool_names) && srv.tool_names.length > 0
+          ? srv.tool_names.join(", ")
+          : "Deferred discovery on first call";
+        card.append(head, toolsP);
+        mcpEl.appendChild(card);
+      }
+    }
+  }
+}
+
+async function hydrateSystemAudit() {
+  try {
+    const res = await fetch("/api/system/audit", { credentials: "same-origin" });
+    if (!res.ok) return;
+    const data = await res.json();
+    renderSystemAudit(data);
+  } catch {
+    // Non-fatal offline
+  }
+}
+
+function initSystemAuditControlCenter() {
+  const refreshBtn = document.getElementById("system-audit-refresh-btn");
+  if (refreshBtn) {
+    refreshBtn.addEventListener("click", () => {
+      hydrateSystemAudit();
+    });
+  }
+}
+
+function activateOpsSubtab(subName) {
+  const allowed = ["roster", "inbox", "cron"];
+  const next = allowed.includes(subName) ? subName : "roster";
+  activeOpsSubtab = next;
+  const subtabsEl = document.getElementById("ops-subtabs");
+  if (subtabsEl) {
+    subtabsEl.querySelectorAll(".cc-subtab").forEach((btn) => {
+      const active = btn.dataset && btn.dataset.opsSub === next;
+      btn.classList.toggle("is-active", Boolean(active));
+      btn.setAttribute("aria-selected", active ? "true" : "false");
+    });
+  }
+  for (const name of allowed) {
+    const sec = document.getElementById(`ops-section-${name}`);
+    if (sec) {
+      sec.classList.toggle("hidden", name !== next);
+    }
+  }
+  if (next === "roster") {
+    hydrateRosterStatus();
+  } else if (next === "inbox") {
+    hydrateInboxMessages();
+  } else if (next === "cron") {
+    hydrateCronStatus();
+  }
+  if (voiceOverlayActive && cockpitControlsApi && typeof cockpitControlsApi.refreshVoiceNumbers === "function") {
+    cockpitControlsApi.refreshVoiceNumbers();
+  }
+}
+
+function renderRosterStatus(data) {
+  if (!data || typeof data !== "object") return;
+  const profileSelectEl = document.getElementById("roster-profile-select");
+  const roleEl = document.getElementById("roster-profile-role");
+  const profiles = Array.isArray(data.profiles) ? data.profiles : [];
+  if (profileSelectEl && roleEl && profiles.length > 0) {
+    const cur = String(profileSelectEl.value || "researcher");
+    const matched = profiles.find((p) => p.name === cur);
+    if (matched) {
+      roleEl.textContent = `${matched.role || ""} (${matched.read_only ? "READ-ONLY" : "WRITER"} · ${String(matched.model_tier || "").toUpperCase()})`;
+    }
+  }
+
+  const locksEl = document.getElementById("roster-locks-list");
+  if (locksEl) {
+    locksEl.textContent = "";
+    const locks = Array.isArray(data.active_locks) ? data.active_locks : [];
+    if (locks.length === 0) {
+      const p = document.createElement("p");
+      p.className = "pane-placeholder";
+      p.textContent = "No active directory write locks.";
+      locksEl.appendChild(p);
+    } else {
+      for (const lk of locks) {
+        const row = document.createElement("div");
+        row.className = "voice-stat-badge is-alert";
+        row.textContent = `LOCKED: ${String(lk.path || "")} (${String(lk.workspace || "")})`;
+        locksEl.appendChild(row);
+      }
+    }
+  }
+
+  const runsEl = document.getElementById("roster-recent-runs");
+  if (runsEl) {
+    runsEl.textContent = "";
+    const runs = Array.isArray(data.recent_runs) ? data.recent_runs : [];
+    if (runs.length === 0) {
+      const p = document.createElement("p");
+      p.className = "pane-placeholder";
+      p.textContent = "No recent roster runs.";
+      runsEl.appendChild(p);
+    } else {
+      const table = document.createElement("table");
+      table.className = "cc-table";
+      const thead = document.createElement("thead");
+      const htr = document.createElement("tr");
+      for (const col of ["Profile", "Tier", "Provider", "When"]) {
+        const th = document.createElement("th");
+        th.textContent = col;
+        htr.appendChild(th);
+      }
+      thead.appendChild(htr);
+      const tbody = document.createElement("tbody");
+      for (const r of runs) {
+        const tr = document.createElement("tr");
+        for (const v of [r.profile, r.model_tier, r.provider, r.created_at]) {
+          const td = document.createElement("td");
+          td.textContent = String(v || "");
+          tr.appendChild(td);
+        }
+        tbody.appendChild(tr);
+      }
+      table.append(thead, tbody);
+      runsEl.appendChild(table);
+    }
+  }
+}
+
+async function hydrateRosterStatus() {
+  try {
+    const res = await fetch("/api/roster/status", { credentials: "same-origin" });
+    if (!res.ok) return;
+    const data = await res.json();
+    renderRosterStatus(data);
+  } catch {
+    // Non-fatal offline
+  }
+}
+
+function renderInboxMessages(data) {
+  const statusBadge = document.getElementById("inbox-status-badge");
+  if (statusBadge && data) {
+    statusBadge.textContent = data.inbox_enabled
+      ? data.transport_configured
+        ? "INBOX: READY"
+        : "INBOX: UNCONFIGURED"
+      : "INBOX: OFF";
+    statusBadge.classList.toggle("is-nominal", Boolean(data.inbox_enabled && data.transport_configured));
+  }
+  const wrap = document.getElementById("inbox-messages-table");
+  if (!wrap) return;
+  wrap.textContent = "";
+  const msgs = data && Array.isArray(data.messages) ? data.messages : [];
+  if (msgs.length === 0) {
+    const p = document.createElement("p");
+    p.className = "pane-placeholder";
+    p.textContent = "No triaged Agent Inbox messages.";
+    wrap.appendChild(p);
+    return;
+  }
+  const table = document.createElement("table");
+  table.className = "cc-table";
+  const thead = document.createElement("thead");
+  const htr = document.createElement("tr");
+  for (const col of ["Class", "Sender", "Subject", "Status"]) {
+    const th = document.createElement("th");
+    th.textContent = col;
+    htr.appendChild(th);
+  }
+  thead.appendChild(htr);
+  const tbody = document.createElement("tbody");
+
+  const inspectorCard = document.getElementById("inbox-inspector-card");
+  const detailMeta = document.getElementById("inbox-detail-meta");
+  const draftPreview = document.getElementById("inbox-draft-preview");
+  const reqSendBtn = document.getElementById("inbox-request-send-btn");
+  const sendStatus = document.getElementById("inbox-send-status");
+  const sendError = document.getElementById("inbox-send-error");
+
+  for (const msg of msgs) {
+    const tr = document.createElement("tr");
+    tr.className = "cc-row-clickable";
+    if (msg.message_id === selectedInboxMessageId) {
+      tr.classList.add("is-selected");
+    }
+    for (const val of [msg.classification, msg.sender, msg.subject, msg.status]) {
+      const td = document.createElement("td");
+      td.textContent = String(val || "");
+      tr.appendChild(td);
+    }
+    tr.addEventListener("click", () => {
+      selectedInboxMessageId = String(msg.message_id || "");
+      tbody.querySelectorAll("tr").forEach((r) => r.classList.remove("is-selected"));
+      tr.classList.add("is-selected");
+      if (inspectorCard) inspectorCard.classList.remove("hidden");
+      if (detailMeta) detailMeta.textContent = `${msg.sender} · ${msg.status}`;
+      if (draftPreview) {
+        draftPreview.textContent = msg.draft_preview
+          ? String(msg.draft_preview)
+          : msg.privacy_blocked
+            ? "[PRIVACY BLOCKED — quarantined locally]"
+            : "(No reply draft staged for this message)";
+      }
+      if (reqSendBtn) {
+        reqSendBtn.disabled = !msg.draft_id || Boolean(msg.privacy_blocked);
+      }
+      if (sendStatus) sendStatus.classList.add("hidden");
+      if (sendError) sendError.classList.add("hidden");
+    });
+    tbody.appendChild(tr);
+  }
+  table.append(thead, tbody);
+  wrap.appendChild(table);
+}
+
+async function hydrateInboxMessages() {
+  try {
+    const res = await fetch("/api/inbox/messages", { credentials: "same-origin" });
+    if (!res.ok) return;
+    const data = await res.json();
+    renderInboxMessages(data);
+  } catch {
+    // Non-fatal offline
+  }
+}
+
+function renderCronStatus(data) {
+  if (!data || typeof data !== "object") return;
+  const winBadge = document.getElementById("cron-buffer-window-badge");
+  if (winBadge) {
+    winBadge.textContent = `BUFFER: ${Number(data.reply_buffer_minutes || 7)}m`;
+  }
+  const jobsWrap = document.getElementById("cron-jobs-table");
+  if (jobsWrap) {
+    jobsWrap.textContent = "";
+    const jobs = Array.isArray(data.jobs) ? data.jobs : [];
+    if (jobs.length === 0) {
+      const p = document.createElement("p");
+      p.className = "pane-placeholder";
+      p.textContent = "No personal cron jobs registered.";
+      jobsWrap.appendChild(p);
+    } else {
+      const table = document.createElement("table");
+      table.className = "cc-table";
+      const thead = document.createElement("thead");
+      const htr = document.createElement("tr");
+      for (const col of ["Job", "Schedule", "Next Run", "Status"]) {
+        const th = document.createElement("th");
+        th.textContent = col;
+        htr.appendChild(th);
+      }
+      thead.appendChild(htr);
+      const tbody = document.createElement("tbody");
+      for (const j of jobs) {
+        const tr = document.createElement("tr");
+        const cells = [
+          [j.name || j.job_id, false],
+          [j.schedule, true],
+          [j.next_run_at, false],
+          [j.last_status, true],
+        ];
+        for (const [val, nowrap] of cells) {
+          const td = document.createElement("td");
+          if (nowrap) td.className = "cc-cell-nowrap";
+          td.textContent = String(val || "");
+          tr.appendChild(td);
+        }
+        tbody.appendChild(tr);
+      }
+      table.append(thead, tbody);
+      jobsWrap.appendChild(table);
+    }
+  }
+
+  const bufList = document.getElementById("cron-reply-buffer-list");
+  if (bufList) {
+    bufList.textContent = "";
+    const items = Array.isArray(data.reply_buffer) ? data.reply_buffer : [];
+    if (items.length === 0) {
+      const p = document.createElement("p");
+      p.className = "pane-placeholder";
+      p.textContent = "7-minute reply buffer queue is empty.";
+      bufList.appendChild(p);
+    } else {
+      for (const item of items) {
+        const card = document.createElement("article");
+        card.className = "cc-buffer-card";
+        const head = document.createElement("div");
+        head.className = "brief-card-head";
+        const badge = document.createElement("span");
+        badge.className = "brief-card-badge";
+        badge.textContent = `BUFFERED · ${String(item.target || "")}`;
+        const sendsEl = document.createElement("span");
+        sendsEl.className = "brief-card-time";
+        sendsEl.textContent = `Sends at ${String(item.sends_at || "")}`;
+        head.append(badge, sendsEl);
+
+        const body = document.createElement("p");
+        body.className = "brief-card-body";
+        body.textContent = `${String(item.subject || "")}\n${String(item.preview || "")}`.trim();
+
+        const actions = document.createElement("div");
+        actions.className = "brief-actions";
+        const cancelBtn = document.createElement("button");
+        cancelBtn.type = "button";
+        cancelBtn.className = "brief-btn";
+        cancelBtn.textContent = "Cancel";
+        cancelBtn.addEventListener("click", async () => {
+          cancelBtn.disabled = true;
+          try {
+            const res = await fetch(
+              `/api/cron/reply-buffer/${encodeURIComponent(item.reply_id)}/cancel`,
+              { method: "POST", credentials: "same-origin" }
+            );
+            if (res.ok) {
+              card.remove();
+              hydrateCronStatus();
+              return;
+            }
+          } catch {
+            // Re-enable on transient error
+          }
+          cancelBtn.disabled = false;
+        });
+        actions.appendChild(cancelBtn);
+        card.append(head, body, actions);
+        bufList.appendChild(card);
+      }
+    }
+  }
+}
+
+async function hydrateCronStatus() {
+  try {
+    const res = await fetch("/api/cron/status", { credentials: "same-origin" });
+    if (!res.ok) return;
+    const data = await res.json();
+    renderCronStatus(data);
+  } catch {
+    // Non-fatal offline
+  }
+}
+
+function initOpsControlCenter() {
+  const subtabsEl = document.getElementById("ops-subtabs");
+  if (subtabsEl) {
+    subtabsEl.addEventListener("click", (e) => {
+      const btn = e.target && e.target.closest ? e.target.closest(".cc-subtab") : null;
+      if (btn && btn.dataset && btn.dataset.opsSub) {
+        activateOpsSubtab(btn.dataset.opsSub);
+      }
+    });
+  }
+
+  const rosterRefreshBtn = document.getElementById("roster-refresh-btn");
+  if (rosterRefreshBtn) {
+    rosterRefreshBtn.addEventListener("click", () => hydrateRosterStatus());
+  }
+  const rosterForm = document.getElementById("roster-form");
+  const rosterProfile = document.getElementById("roster-profile-select");
+  const rosterGoal = document.getElementById("roster-goal-input");
+  const rosterWorkspace = document.getElementById("roster-workspace-input");
+  const rosterTargets = document.getElementById("roster-targets-input");
+  const rosterLaunchBtn = document.getElementById("roster-launch-btn");
+  const rosterConflict = document.getElementById("roster-conflict-banner");
+  const rosterErr = document.getElementById("roster-error-banner");
+  const rosterResult = document.getElementById("roster-result-box");
+
+  if (rosterProfile) {
+    rosterProfile.addEventListener("change", () => hydrateRosterStatus());
+  }
+  if (rosterForm) {
+    rosterForm.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      if (rosterConflict) rosterConflict.classList.add("hidden");
+      if (rosterErr) rosterErr.classList.add("hidden");
+      const profile = rosterProfile ? String(rosterProfile.value || "researcher") : "researcher";
+      const goal = rosterGoal ? String(rosterGoal.value || "").trim() : "";
+      const workspaceRoot = rosterWorkspace ? String(rosterWorkspace.value || "").trim() : "";
+      const rawTargets = rosterTargets ? String(rosterTargets.value || "") : "";
+      const targetPaths = rawTargets
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean);
+      if (!goal || !workspaceRoot) return;
+      if (rosterLaunchBtn) rosterLaunchBtn.disabled = true;
+      try {
+        const res = await fetch("/api/roster/runs", {
+          method: "POST",
+          credentials: "same-origin",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            profile,
+            goal,
+            workspace_root: workspaceRoot,
+            target_paths: targetPaths,
+          }),
+        });
+        if (res.status === 409) {
+          const err = await res.json().catch(() => ({ detail: "Directory lock conflict." }));
+          if (rosterConflict) {
+            rosterConflict.textContent = `409 LOCK CONFLICT: ${err.detail || "Directory locked"}`;
+            rosterConflict.classList.remove("hidden");
+          }
+          return;
+        }
+        if (!res.ok) {
+          const err = await res.json().catch(() => ({ detail: `Run failed (${res.status})` }));
+          if (rosterErr) {
+            rosterErr.textContent = err.detail || "Roster run failed";
+            rosterErr.classList.remove("hidden");
+          }
+          return;
+        }
+        const data = await res.json();
+        if (rosterResult) {
+          rosterResult.textContent = `[${data.profile_name} · ${data.provider}/${data.model}]\n${data.output || ""}`;
+          rosterResult.classList.remove("hidden");
+        }
+        hydrateRosterStatus();
+      } catch {
+        if (rosterErr) {
+          rosterErr.textContent = "Network error dispatching roster run.";
+          rosterErr.classList.remove("hidden");
+        }
+      } finally {
+        if (rosterLaunchBtn) rosterLaunchBtn.disabled = false;
+      }
+    });
+  }
+
+  const inboxRefreshBtn = document.getElementById("inbox-refresh-btn");
+  if (inboxRefreshBtn) {
+    inboxRefreshBtn.addEventListener("click", () => hydrateInboxMessages());
+  }
+  const reqSendBtn = document.getElementById("inbox-request-send-btn");
+  if (reqSendBtn) {
+    reqSendBtn.addEventListener("click", async () => {
+      if (!selectedInboxMessageId) return;
+      const sendStatus = document.getElementById("inbox-send-status");
+      const sendError = document.getElementById("inbox-send-error");
+      if (sendStatus) sendStatus.classList.add("hidden");
+      if (sendError) sendError.classList.add("hidden");
+      reqSendBtn.disabled = true;
+      try {
+        const res = await fetch(
+          `/api/inbox/messages/${encodeURIComponent(selectedInboxMessageId)}/request-send`,
+          { method: "POST", credentials: "same-origin" }
+        );
+        if (!res.ok) {
+          const err = await res.json().catch(() => ({ detail: `Send request failed (${res.status})` }));
+          if (sendError) {
+            sendError.textContent = err.detail || "Could not request Red-tier send";
+            sendError.classList.remove("hidden");
+          }
+          reqSendBtn.disabled = false;
+          return;
+        }
+        const data = await res.json();
+        if (data && data.approval) {
+          renderApprovalCard(data.approval);
+        } else {
+          hydratePendingApprovals();
+        }
+        if (sendStatus) {
+          sendStatus.textContent = `Red-tier send approval (${data.request_id}) queued in Approvals Tray.`;
+          sendStatus.classList.remove("hidden");
+        }
+        hydrateInboxMessages();
+      } catch {
+        if (sendError) {
+          sendError.textContent = "Network error requesting Red-tier send.";
+          sendError.classList.remove("hidden");
+        }
+        reqSendBtn.disabled = false;
+      }
+    });
+  }
+
+  const cronRefreshBtn = document.getElementById("cron-refresh-btn");
+  if (cronRefreshBtn) {
+    cronRefreshBtn.addEventListener("click", () => hydrateCronStatus());
+  }
+}
 
 (async function boot() {
   try {

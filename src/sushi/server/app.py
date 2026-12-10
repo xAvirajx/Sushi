@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import hashlib
 import hmac
+import importlib.util
 import inspect
 import json
 import logging
@@ -27,12 +28,14 @@ if TYPE_CHECKING:
     from sushi.addons.webcam_gestures import WebcamGestureController
     from sushi.addons.whatsapp import WhatsAppService
     from sushi.inbox.service import InboxService
+    from sushi.roster.runner import RosterRunner
 
 import httpx
 import psutil
 from fastapi import (
     FastAPI,
     HTTPException,
+    Query,
     Request,
     Response,
     WebSocket,
@@ -83,7 +86,13 @@ from sushi.core.config import (
     SushiMode,
     validate_model_allowed,
 )
-from sushi.core.memory import ApprovalError, ApprovalRecord, MemoryStore
+from sushi.core.memory import (
+    MAX_MEMORY_MD_CHARS,
+    MAX_USER_MD_CHARS,
+    ApprovalError,
+    ApprovalRecord,
+    MemoryStore,
+)
 from sushi.core.privacy_guard import PrivacyBlockedError, PrivacyRouterGuard
 from sushi.core.redaction import (
     collect_configured_secrets,
@@ -411,6 +420,26 @@ class OrchestraResumePayload(BaseModel):
     critical: bool = False
 
 
+class MemoryProposePayload(BaseModel):
+    """JSON body for POST /api/memory/propose (strictly Red-tier approval gated)."""
+
+    target_file: Literal["USER.md", "MEMORY.md"]
+    content: str = Field(min_length=1, max_length=4000)
+    reason: str = Field(min_length=1, max_length=300)
+    session_id: str = Field(default="default", max_length=128)
+
+
+class RosterRunPayload(BaseModel):
+    """JSON body for POST /api/roster/runs."""
+
+    profile: Literal["researcher", "architect", "coder", "reviewer", "ops"]
+    goal: str = Field(min_length=1, max_length=4000)
+    workspace_root: str = Field(min_length=1, max_length=1024)
+    target_paths: list[str] = Field(default_factory=list, max_length=20)
+    session_id: str = Field(default="default", max_length=128)
+    max_steps: int = Field(default=4, ge=1, le=10)
+
+
 def _approval_to_event(
     record: ApprovalRecord, *, browser_approve_allowed: bool = True
 ) -> dict[str, Any]:
@@ -498,6 +527,7 @@ def create_app(
     verification_pipeline: VerificationPipeline | None = None,
     antigravity_bridge: AntigravityBridge | None = None,
     orchestra_engine: OrchestraEngine | None = None,
+    roster_runner: RosterRunner | None = None,
     inbox_service: InboxService | None = None,
     whatsapp_service: WhatsAppService | None = None,
     gesture_controller: WebcamGestureController | None = None,
@@ -659,6 +689,7 @@ def create_app(
         on_event=_broadcast,
     )
     orchestra_idempotency_cache: OrderedDict[str, dict[str, Any]] = OrderedDict()
+    active_roster_runner: RosterRunner | None = roster_runner
     active_proactive_monitor = ProactiveMonitor(
         config=config,
         pwa_emit_fn=_broadcast,
@@ -2057,6 +2088,587 @@ def create_app(
                 ) from exc
             raise
         return JSONResponse(state.model_dump())
+
+    def _get_roster_runner() -> RosterRunner:
+        nonlocal active_roster_runner
+        if active_roster_runner is None:
+            from sushi.roster.runner import RosterRunner
+
+            active_roster_runner = RosterRunner(
+                config=config,
+                memory=memory_store,
+                safety_gate=active_safety_gate,
+                router=llm_router,
+            )
+        return active_roster_runner
+
+    def _resolve_repo_doc(rel_path: str) -> Path | None:
+        for base in (
+            memory_store._root_dir,
+            config.config_dir.parent,
+            Path(__file__).resolve().parents[3],
+        ):
+            cand = base / rel_path
+            if cand.is_file():
+                return cand
+        return None
+
+    _SOUL_MD_CHAR_CAP = 1200
+    _ROSTER_DESCRIPTIONS: dict[str, str] = {
+        "researcher": "Read-only reconnaissance, memory search & deep research",
+        "architect": "Read-only system spec, ADR & execution planning",
+        "coder": "Scoped workspace writer for src, tests, scripts & docs",
+        "reviewer": "Isolated clean-context cross-model critic & visual QA",
+        "ops": "SafetyGate-governed local fast-path, CUA & trigger drafts",
+    }
+
+    @app.get("/api/memory/overview")
+    async def memory_overview(request: Request) -> JSONResponse:
+        _require_cookie_or_bearer_auth(request)
+        tier3_specs = (
+            ("SOUL.md", config.config_dir / "SOUL.md", _SOUL_MD_CHAR_CAP, True),
+            ("USER.md", config.data_dir / "USER.md", MAX_USER_MD_CHARS, False),
+            ("MEMORY.md", config.data_dir / "MEMORY.md", MAX_MEMORY_MD_CHARS, False),
+        )
+        files_payload: list[dict[str, Any]] = []
+        for name, file_path, cap_chars, read_only in tier3_specs:
+            raw_text = (
+                file_path.read_text(encoding="utf-8", errors="replace")
+                if file_path.is_file()
+                else ""
+            )
+            safe_text = redact_secrets(raw_text, config=config)
+            char_count = len(raw_text)
+            line_count = len(raw_text.splitlines()) if raw_text else 0
+            pct = round((char_count / cap_chars) * 100.0, 1) if cap_chars > 0 else 0.0
+            files_payload.append(
+                {
+                    "name": name,
+                    "chars": char_count,
+                    "lines": line_count,
+                    "cap_chars": cap_chars,
+                    "utilization_pct": pct,
+                    "overflow": char_count > cap_chars,
+                    "read_only": read_only,
+                    "excerpt": safe_text[:2500],
+                }
+            )
+        pending_mem = [
+            {
+                "request_id": rec.request_id,
+                "target_file": str(rec.details.get("target_file") or ""),
+                "summary": redact_secrets(rec.summary, config=config),
+                "expires_at": rec.expires_at,
+            }
+            for rec in memory_store.list_pending_approvals()
+            if rec.action == "tier3_markdown_write"
+        ]
+        return JSONResponse(
+            {
+                "files": files_payload,
+                "knowledge_notes_count": memory_store.count_knowledge_notes(),
+                "memory_write_approval": bool(config.memory_write_approval),
+                "pending_memory_proposals": pending_mem,
+            }
+        )
+
+    @app.get("/api/memory/search")
+    async def memory_search(
+        request: Request,
+        q: str = "",
+        limit: int = Query(default=20, ge=1, le=50),
+    ) -> JSONResponse:
+        _require_cookie_or_bearer_auth(request)
+        cleaned_q = q.strip()[:200]
+        hits: list[dict[str, Any]] = []
+        if not cleaned_q:
+            for obs in memory_store.list_recent_observations(limit=limit):
+                hits.append(
+                    {
+                        "source": "observation",
+                        "id": f"obs:{obs.obs_id}",
+                        "session_id": obs.session_id,
+                        "kind": obs.kind,
+                        "title": redact_secrets(obs.title[:160], config=config),
+                        "snippet": redact_secrets(obs.snippet[:200], config=config),
+                        "created_at": obs.created_at,
+                    }
+                )
+        else:
+            for obs in memory_store.search(cleaned_q, limit=limit):
+                hits.append(
+                    {
+                        "source": "observation",
+                        "id": f"obs:{obs.obs_id}",
+                        "session_id": obs.session_id,
+                        "kind": obs.kind,
+                        "title": redact_secrets(obs.title[:160], config=config),
+                        "snippet": redact_secrets(obs.snippet[:200], config=config),
+                        "created_at": obs.created_at,
+                    }
+                )
+            if len(hits) < limit:
+                for note in memory_store.recall_knowledge(cleaned_q, limit=limit - len(hits)):
+                    hits.append(
+                        {
+                            "source": "knowledge",
+                            "id": f"note:{note.note_id}",
+                            "session_id": "knowledge",
+                            "kind": note.topic,
+                            "title": redact_secrets(note.topic[:160], config=config),
+                            "snippet": redact_secrets(note.content[:200], config=config),
+                            "created_at": note.updated_at,
+                        }
+                    )
+            if len(hits) < limit:
+                for msg in memory_store.recall(cleaned_q, limit=limit - len(hits)):
+                    hits.append(
+                        {
+                            "source": "message",
+                            "id": f"msg:{msg.message_id}",
+                            "session_id": msg.session_id,
+                            "kind": msg.role,
+                            "title": f"{msg.session_id} / {msg.role}",
+                            "snippet": redact_secrets(msg.content[:200], config=config),
+                            "created_at": msg.created_at,
+                        }
+                    )
+        return JSONResponse({"query": cleaned_q, "limit": limit, "hits": hits[:limit]})
+
+    @app.post("/api/memory/propose", status_code=202)
+    async def memory_propose(request: Request) -> JSONResponse:
+        _require_cookie_or_bearer_auth(request)
+        if not config.memory_write_approval:
+            raise HTTPException(
+                status_code=403,
+                detail="memory.write_approval constitutional lock violated.",
+            )
+        payload = await _read_json_payload(request, MemoryProposePayload)
+        safe_reason = redact_secrets(payload.reason.strip(), config=config)
+        try:
+            rec = memory_store.propose_tier3_write(
+                session_id=payload.session_id.strip() or "default",
+                target_file=payload.target_file,
+                new_content=payload.content,
+                summary=f"Tier-3 write to {payload.target_file}: {safe_reason}",
+                ttl_seconds=config.approval_ttl_s,
+            )
+        except ApprovalError as exc:
+            raise HTTPException(
+                status_code=400, detail=redact_secrets(str(exc), config=config)
+            ) from exc
+        approval_ev = _approval_to_event(rec)
+        await _broadcast(approval_ev)
+        return JSONResponse(
+            {
+                "accepted": True,
+                "request_id": rec.request_id,
+                "status": rec.status,
+                "tier": rec.tier,
+                "action": rec.action,
+                "approval": approval_ev,
+            },
+            status_code=202,
+        )
+
+    @app.get("/api/roster/status")
+    async def roster_status(request: Request) -> JSONResponse:
+        _require_cookie_or_bearer_auth(request)
+        from sushi.roster.profiles import ROSTER_PROFILES
+
+        profiles_list = [
+            {
+                "name": prof.name,
+                "role": _ROSTER_DESCRIPTIONS.get(prof.name, ""),
+                "allowed_tools": list(prof.allowed_tools),
+                "model_tier": prof.model_tier.value,
+                "write_paths": list(prof.write_paths),
+                "read_only": prof.read_only,
+                "max_tokens": prof.max_tokens,
+                "clean_context": prof.clean_context,
+            }
+            for prof in ROSTER_PROFILES.values()
+        ]
+        active_locks: list[dict[str, str]] = []
+        if active_roster_runner is not None:
+            mgrs = list(active_roster_runner._lock_managers.values())
+            if active_roster_runner._lock_manager is not None:
+                mgrs.append(active_roster_runner._lock_manager)
+            for mgr in mgrs:
+                ws_str = str(mgr._workspace_root)
+                for held_rel in sorted(mgr._held.keys()):
+                    active_locks.append({"workspace": ws_str, "path": held_rel})
+        recent_runs = [
+            {
+                "id": ev["id"],
+                "profile": ev["actor"],
+                "session_id": str(ev["payload"].get("session_id") or "default"),
+                "model_tier": str(ev["payload"].get("model_tier") or ""),
+                "provider": str(ev["payload"].get("provider") or ""),
+                "model": str(ev["payload"].get("model") or ""),
+                "locked_paths": list(ev["payload"].get("locked_paths") or []),
+                "created_at": ev["created_at"],
+            }
+            for ev in memory_store.list_audit_events(event_type="roster_run", limit=20)
+        ]
+        return JSONResponse(
+            {
+                "profiles": profiles_list,
+                "active_locks": active_locks,
+                "recent_runs": recent_runs,
+            }
+        )
+
+    @app.post("/api/roster/runs")
+    async def roster_run_start(request: Request) -> JSONResponse:
+        _require_cookie_or_bearer_auth(request)
+        payload = await _read_json_payload(request, RosterRunPayload)
+        from sushi.bridge.models import BridgeSafetyError
+        from sushi.roster.profiles import (
+            RosterError,
+            RosterToolForbiddenError,
+            RosterWriteForbiddenError,
+            RosterWriteLockTimeoutError,
+        )
+        from sushi.roster.runner import RosterTask
+
+        runner = _get_roster_runner()
+        task = RosterTask(
+            profile_name=payload.profile,
+            goal=payload.goal.strip(),
+            workspace_root=Path(payload.workspace_root),
+            write_targets=tuple(Path(p) for p in payload.target_paths if p.strip()),
+            max_steps=payload.max_steps,
+            session_id=payload.session_id.strip() or "default",
+        )
+        try:
+            res = await runner.run_task(task)
+        except RosterWriteLockTimeoutError as exc:
+            raise HTTPException(
+                status_code=409, detail=redact_secrets(str(exc), config=config)
+            ) from exc
+        except (RosterWriteForbiddenError, RosterToolForbiddenError) as exc:
+            raise HTTPException(
+                status_code=403, detail=redact_secrets(str(exc), config=config)
+            ) from exc
+        except (RosterError, BridgeSafetyError, ValueError) as exc:
+            raise HTTPException(
+                status_code=400, detail=redact_secrets(str(exc), config=config)
+            ) from exc
+        return JSONResponse(
+            {
+                "ok": res.ok,
+                "profile_name": res.profile_name,
+                "model_tier": res.model_tier.value,
+                "provider": res.provider,
+                "model": res.model,
+                "output": redact_secrets(res.output, config=config),
+                "locked_paths": list(res.locked_paths),
+            }
+        )
+
+    @app.get("/api/inbox/messages")
+    async def inbox_messages(request: Request) -> JSONResponse:
+        _require_cookie_or_bearer_auth(request)
+        pending_send_msg_ids = {
+            str(rec.details.get("message_id") or "")
+            for rec in memory_store.list_pending_approvals()
+            if rec.action == "gmail_send" and rec.details.get("message_id")
+        }
+        queue_by_msg = {
+            item.source_msg_id: item for item in memory_store.list_trigger_queue()
+        }
+        messages_payload: list[dict[str, Any]] = []
+        for rec in memory_store.list_inbox_triage(limit=50):
+            if rec.privacy_blocked:
+                status = "privacy_blocked"
+            elif rec.message_id in pending_send_msg_ids:
+                status = "approval_pending"
+            elif rec.draft_id:
+                status = "draft_staged"
+            else:
+                status = "triaged"
+            q_item = queue_by_msg.get(rec.message_id)
+            if q_item is not None:
+                preview_raw = str(q_item.draft_payload.get("body") or "")
+                draft_preview = redact_secrets(preview_raw[:240], config=config)
+            elif rec.draft_id:
+                draft_preview = redact_secrets(
+                    f"Draft {rec.draft_id} staged — Re: {rec.subject_redacted[:120]}",
+                    config=config,
+                )
+            else:
+                draft_preview = ""
+            messages_payload.append(
+                {
+                    "triage_id": rec.triage_id,
+                    "message_id": rec.message_id,
+                    "sender": redact_secrets(rec.sender[:160], config=config),
+                    "subject": redact_secrets(rec.subject_redacted[:200], config=config),
+                    "classification": rec.classification,
+                    "received_at": rec.created_at,
+                    "draft_id": rec.draft_id,
+                    "draft_preview": draft_preview,
+                    "status": status,
+                    "privacy_blocked": rec.privacy_blocked,
+                }
+            )
+        return JSONResponse(
+            {
+                "inbox_enabled": bool(config.inbox_enabled),
+                "transport_configured": bool(
+                    active_inbox_service is not None and active_inbox_service.is_configured
+                ),
+                "messages": messages_payload,
+            }
+        )
+
+    @app.post("/api/inbox/messages/{message_id}/request-send", status_code=202)
+    async def inbox_request_send(message_id: str, request: Request) -> JSONResponse:
+        _require_cookie_or_bearer_auth(request)
+        target = next(
+            (
+                rec
+                for rec in memory_store.list_inbox_triage(limit=200)
+                if rec.message_id == message_id
+            ),
+            None,
+        )
+        if target is None or not target.draft_id:
+            raise HTTPException(
+                status_code=404,
+                detail="Inbox message or staged draft not found.",
+            )
+        if target.privacy_blocked:
+            raise HTTPException(
+                status_code=403,
+                detail="INBOX_PRIVACY_BLOCKED: Cannot send privacy-blocked message.",
+            )
+        safe_sender = redact_secrets(target.sender[:160], config=config)
+        safe_subj = redact_secrets(target.subject_redacted[:120], config=config)
+        rec = memory_store.create_pending_approval(
+            session_id="agent_inbox",
+            tier="red",
+            action="gmail_send",
+            summary=f"Send drafted reply ({target.draft_id}) to {safe_sender}: {safe_subj}",
+            details={
+                "message_id": target.message_id,
+                "draft_id": target.draft_id,
+                "to": safe_sender,
+                "subject": f"Re: {safe_subj}",
+                "source": "agent_inbox",
+                "tier_level": 0,
+            },
+            ttl_seconds=config.approval_ttl_s,
+        )
+        approval_ev = _approval_to_event(rec)
+        await _broadcast(approval_ev)
+        return JSONResponse(
+            {
+                "accepted": True,
+                "request_id": rec.request_id,
+                "status": rec.status,
+                "tier": rec.tier,
+                "message_id": target.message_id,
+                "draft_id": target.draft_id,
+                "approval": approval_ev,
+            },
+            status_code=202,
+        )
+
+    @app.get("/api/cron/status")
+    async def cron_status(request: Request) -> JSONResponse:
+        _require_cookie_or_bearer_auth(request)
+        jobs = [
+            {
+                "job_id": job.job_id,
+                "name": redact_secrets(job.name[:120], config=config),
+                "schedule": job.cron_expr,
+                "timezone": job.timezone,
+                "enabled": job.enabled,
+                "catch_up_missed": job.catch_up_missed,
+                "next_run_at": job.next_run_at,
+                "last_run_at": job.last_run_at,
+                "last_status": job.last_status or "scheduled",
+            }
+            for job in memory_store.list_cron_jobs()
+        ]
+        reply_buffer = [
+            {
+                "reply_id": item.item_id,
+                "source_msg_id": item.source_msg_id,
+                "rule_id": item.rule_id,
+                "target": redact_secrets(str(item.draft_payload.get("to") or ""), config=config),
+                "subject": redact_secrets(
+                    str(item.draft_payload.get("subject") or ""), config=config
+                )[:160],
+                "preview": redact_secrets(
+                    str(item.draft_payload.get("body") or ""), config=config
+                )[:240],
+                "sends_at": item.ready_at,
+                "status": item.status,
+                "created_at": item.created_at,
+            }
+            for item in memory_store.list_trigger_queue(status="buffered")
+        ]
+        return JSONResponse(
+            {
+                "cron_enabled": bool(config.cron_enabled),
+                "reply_buffer_minutes": int(config.reply_buffer_minutes),
+                "jobs": jobs,
+                "reply_buffer": reply_buffer,
+            }
+        )
+
+    @app.post("/api/cron/reply-buffer/{reply_id}/cancel")
+    async def cron_cancel_buffered_reply(reply_id: str, request: Request) -> JSONResponse:
+        _require_cookie_or_bearer_auth(request)
+        cancelled = active_local_triggers.cancel_buffered_reply(reply_id)
+        if not cancelled:
+            raise HTTPException(
+                status_code=404,
+                detail="Buffered reply not found or already finalized.",
+            )
+        return JSONResponse(
+            {"reply_id": reply_id, "cancelled": True, "status": "cancelled"}
+        )
+
+    @app.get("/api/system/audit")
+    async def system_audit(request: Request) -> JSONResponse:
+        _require_cookie_or_bearer_auth(request)
+        agents_path = _resolve_repo_doc("AGENTS.md")
+        agents_raw = (
+            agents_path.read_text(encoding="utf-8", errors="replace")
+            if agents_path is not None
+            else ""
+        )
+        agents_safe = redact_secrets(agents_raw, config=config)
+        agents_lines = agents_safe.splitlines()
+        agents_bytes = len(agents_raw.encode("utf-8"))
+        agents_payload = {
+            "present": agents_path is not None,
+            "lines": agents_lines[:120],
+            "line_count": len(agents_lines),
+            "line_cap": 60,
+            "byte_count": agents_bytes,
+            "byte_cap": 24_000,
+            "overflow": len(agents_lines) > 60 or agents_bytes > 24_000,
+        }
+
+        hooks_list: list[dict[str, str]] = []
+        hooks_path = _resolve_repo_doc(".agents/hooks.json")
+        if hooks_path is not None:
+            try:
+                hooks_doc = json.loads(hooks_path.read_text(encoding="utf-8", errors="replace"))
+            except (OSError, ValueError):
+                hooks_doc = {}
+            raw_hooks = hooks_doc.get("hooks", {}) if isinstance(hooks_doc, dict) else {}
+            if isinstance(raw_hooks, dict):
+                for ev_name, entries in raw_hooks.items():
+                    if not isinstance(entries, list):
+                        continue
+                    for entry in entries:
+                        if not isinstance(entry, dict):
+                            continue
+                        matcher = str(entry.get("matcher") or "*")
+                        for hk in entry.get("hooks", []) or []:
+                            if not isinstance(hk, dict):
+                                continue
+                            cmd_tokens = str(hk.get("command") or "").strip().split()
+                            cmd_base = Path(cmd_tokens[-1]).name if cmd_tokens else "unknown"
+                            hooks_list.append(
+                                {
+                                    "event": str(ev_name),
+                                    "matcher": matcher,
+                                    "command": cmd_base,
+                                }
+                            )
+
+        mcp_servers_payload: list[dict[str, Any]] = []
+        for spec in active_mcp_hub._registry.list_servers():
+            tools_map = active_mcp_hub._registry._tools.get(spec.name, {})
+            tool_names = sorted(tools_map.keys())[:40]
+            mcp_servers_payload.append(
+                {
+                    "name": spec.name,
+                    "transport": spec.transport,
+                    "enabled": spec.enabled,
+                    "connected": spec.name in active_mcp_hub._sessions,
+                    "tool_count": len(tools_map),
+                    "tool_names": tool_names,
+                }
+            )
+        try:
+            oauth_authed = bool(active_google_oauth.is_configured)
+        except Exception:
+            oauth_authed = False
+        mcp_hub_payload = {
+            "active_server_count": active_mcp_hub.active_server_count,
+            "servers": mcp_servers_payload,
+            "oauth_dpapi": {
+                "google_oauth_client_configured": bool(config.google_oauth_client_id.strip()),
+                "google_oauth_authenticated": oauth_authed,
+                "dpapi_keyring_available": importlib.util.find_spec("keyring") is not None,
+            },
+        }
+
+        gesture_ctrl = getattr(request.app.state, "gesture_controller", None)
+        gesture_active = bool(gesture_ctrl is not None and gesture_ctrl.is_active)
+        gesture_remaining_s = 0.0
+        if gesture_active and gesture_ctrl is not None:
+            started_ts = float(getattr(gesture_ctrl, "_last_activity_ts", 0.0) or 0.0)
+            max_dur = float(config.gestures_max_duration_s or 180.0)
+            if started_ts > 0.0:
+                elapsed = max(0.0, time.monotonic() - started_ts)
+                gesture_remaining_s = round(max(0.0, max_dur - elapsed), 1)
+            else:
+                gesture_remaining_s = round(max_dur, 1)
+
+        addons_payload = {
+            "split_rpc": {
+                "enabled": config.mode == SushiMode.SPLIT,
+                "online": bool(config.mode == SushiMode.SPLIT and config.split_body_url.strip()),
+                "outbox_count": len(memory_store.list_pending_split_outbox(limit=50)),
+            },
+            "whatsapp": {
+                "enabled": bool(config.whatsapp_enabled),
+                "route": config.whatsapp_route,
+            },
+            "webcam_gestures": {
+                "enabled": bool(config.gestures_enabled),
+                "active": gesture_active,
+                "active_remaining_s": gesture_remaining_s,
+                "max_duration_s": float(config.gestures_max_duration_s),
+            },
+        }
+
+        lock_path = _resolve_repo_doc("skills-lock.json")
+        pinned_skills_count = 0
+        if lock_path is not None:
+            try:
+                lock_doc = json.loads(lock_path.read_text(encoding="utf-8", errors="replace"))
+                if isinstance(lock_doc, dict) and isinstance(lock_doc.get("skills"), dict):
+                    pinned_skills_count = len(lock_doc["skills"])
+            except (OSError, ValueError):
+                pinned_skills_count = 0
+
+        security_posture = {
+            "skills_lock_present": lock_path is not None,
+            "pinned_skills_count": pinned_skills_count,
+            "skills_write_approval": bool(config.skills_write_approval),
+            "memory_write_approval": bool(config.memory_write_approval),
+            "strict_local_csp": True,
+            "shell_false_enforced": True,
+        }
+        return JSONResponse(
+            {
+                "agents_md": agents_payload,
+                "hooks": hooks_list,
+                "mcp_hub": mcp_hub_payload,
+                "addons": addons_payload,
+                "security_posture": security_posture,
+            }
+        )
 
     @app.post("/api/webhooks/local-trigger")
     async def local_trigger_webhook(request: Request) -> JSONResponse:

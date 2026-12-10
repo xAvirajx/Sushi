@@ -315,16 +315,150 @@
             </div>
           </section>
           <section id="pane-memory" class="inspector-pane hidden" role="tabpanel">
-            <h2 class="pane-heading">Memory &amp; Cap Meter</h2>
-            <p class="pane-placeholder">S08 SQLite/FTS5 facts, write-approval queue, and cap meter (Gate 4).</p>
+            <div class="cc-pane-head">
+              <h2 class="pane-heading">Memory &amp; Cap Meter (S10)</h2>
+              <div class="cc-head-actions">
+                <span id="memory-notes-badge" class="voice-stat-badge mono">NOTES: --</span>
+                <button id="memory-refresh-btn" type="button" class="op-action-btn">Refresh</button>
+              </div>
+            </div>
+
+            <div id="memory-tier3-list" class="cc-stack" aria-label="Tier-3 Markdown archival strips">
+              <p class="pane-placeholder">Loading SOUL.md, USER.md, and MEMORY.md...</p>
+            </div>
+
+            <div class="cc-section-bar">
+              <span class="field-label">Tier-3 Write Proposal (Red-Gated)</span>
+              <button id="memory-propose-toggle-btn" type="button" class="brief-btn" aria-expanded="false">Propose Memory Write</button>
+            </div>
+            <form id="memory-propose-form" class="orch-launch-form hidden">
+              <label for="memory-propose-target" class="field-label">Target File</label>
+              <select id="memory-propose-target" class="orch-input">
+                <option value="MEMORY.md">MEMORY.md (cap 2,200 chars)</option>
+                <option value="USER.md">USER.md (cap 1,375 chars)</option>
+              </select>
+              <label for="memory-propose-reason" class="field-label">Reason</label>
+              <input id="memory-propose-reason" type="text" class="orch-input" maxlength="300" placeholder="Why this curated memory should change..." required>
+              <label for="memory-propose-content" class="field-label">Proposed Markdown Content</label>
+              <textarea id="memory-propose-content" rows="4" class="orch-textarea" maxlength="4000" placeholder="Full replacement content for target file..." required></textarea>
+              <button id="memory-propose-submit-btn" type="submit" class="btn-primary">Queue Red Approval</button>
+              <p id="memory-propose-status" class="cc-status-text hidden" role="status"></p>
+              <p id="memory-propose-error" class="brief-error-text hidden" role="alert"></p>
+            </form>
+
+            <div class="cc-section-bar">
+              <span class="field-label">SQLite WAL + FTS5 Recall</span>
+            </div>
+            <form id="memory-search-form" class="orch-lookup-form">
+              <input id="memory-search-input" type="text" class="orch-input" placeholder="Search observations, notes, messages..." aria-label="Search FTS5 memory">
+              <button id="memory-search-btn" type="submit" class="brief-btn primary">Search</button>
+            </form>
+            <div id="memory-search-results" class="cc-table-wrap" aria-live="polite"></div>
           </section>
           <section id="pane-ops" class="inspector-pane hidden" role="tabpanel">
-            <h2 class="pane-heading">Ops, Alerts &amp; Triggers</h2>
-            <p class="pane-placeholder">S09–S11 Webhook triggers, Mailgun/WhatsApp relays, and urgent alerts (Gate 4).</p>
+            <div class="cc-pane-head">
+              <h2 class="pane-heading">Ops: Roster, Inbox &amp; Cron</h2>
+              <div id="ops-subtabs" class="cc-subtabs" role="tablist" aria-label="Ops sections">
+                <button type="button" class="cc-subtab is-active" role="tab" aria-selected="true" data-ops-sub="roster">Roster</button>
+                <button type="button" class="cc-subtab" role="tab" aria-selected="false" data-ops-sub="inbox">Inbox</button>
+                <button type="button" class="cc-subtab" role="tab" aria-selected="false" data-ops-sub="cron">Cron &amp; Buffer</button>
+              </div>
+            </div>
+
+            <div id="ops-section-roster" class="cc-stack">
+              <div class="cc-section-bar">
+                <span class="field-label">Multi-Bot Teammate Roster</span>
+                <button id="roster-refresh-btn" type="button" class="op-action-btn">Refresh</button>
+              </div>
+              <form id="roster-form" class="orch-launch-form">
+                <label for="roster-profile-select" class="field-label">Teammate Profile</label>
+                <select id="roster-profile-select" class="orch-input">
+                  <option value="researcher">researcher (FAST · read-only)</option>
+                  <option value="architect">architect (REASONING · read-only)</option>
+                  <option value="coder">coder (REASONING · scoped writer)</option>
+                  <option value="reviewer">reviewer (CRITIC · clean-context)</option>
+                  <option value="ops">ops (FAST · SafetyGate tools)</option>
+                </select>
+                <span id="roster-profile-role" class="voice-log-meta">Read-only reconnaissance, memory search &amp; deep research</span>
+                <label for="roster-goal-input" class="field-label">Goal</label>
+                <textarea id="roster-goal-input" rows="2" class="orch-textarea" placeholder="Bounded teammate objective..." required></textarea>
+                <label for="roster-workspace-input" class="field-label">Workspace Root</label>
+                <input id="roster-workspace-input" type="text" class="orch-input" placeholder="D:\Sushi V2" required>
+                <label for="roster-targets-input" class="field-label">Target Write Paths (optional, comma-separated)</label>
+                <input id="roster-targets-input" type="text" class="orch-input" placeholder="src/module.py, tests/test_module.py">
+                <button id="roster-launch-btn" type="submit" class="btn-primary">Launch Roster Run</button>
+              </form>
+              <div id="roster-conflict-banner" class="orch-banner hidden" role="alert"></div>
+              <p id="roster-error-banner" class="brief-error-text hidden" role="alert"></p>
+              <pre id="roster-result-box" class="brief-excerpt hidden"></pre>
+              <div class="cc-section-bar"><span class="field-label">Active Directory Locks</span></div>
+              <div id="roster-locks-list" class="cc-stack"></div>
+              <div class="cc-section-bar"><span class="field-label">Recent Roster Runs</span></div>
+              <div id="roster-recent-runs" class="cc-table-wrap"></div>
+            </div>
+
+            <div id="ops-section-inbox" class="cc-stack hidden">
+              <div class="cc-section-bar">
+                <span class="field-label">Dedicated Agent Inbox</span>
+                <div class="cc-head-actions">
+                  <span id="inbox-status-badge" class="voice-stat-badge mono">INBOX: --</span>
+                  <button id="inbox-refresh-btn" type="button" class="op-action-btn">Refresh</button>
+                </div>
+              </div>
+              <div id="inbox-messages-table" class="cc-table-wrap"></div>
+              <article id="inbox-inspector-card" class="brief-card tone-focus hidden">
+                <div class="brief-card-head">
+                  <span class="brief-card-badge">DRAFT INSPECTOR</span>
+                  <span id="inbox-detail-meta" class="brief-card-time"></span>
+                </div>
+                <pre id="inbox-draft-preview" class="brief-excerpt"></pre>
+                <div class="brief-actions">
+                  <button id="inbox-request-send-btn" type="button" class="brief-btn primary">Request Red-Tier Send</button>
+                </div>
+                <p id="inbox-send-status" class="cc-status-text hidden" role="status"></p>
+                <p id="inbox-send-error" class="brief-error-text hidden" role="alert"></p>
+              </article>
+            </div>
+
+            <div id="ops-section-cron" class="cc-stack hidden">
+              <div class="cc-section-bar">
+                <span class="field-label">Personal Cron Jobs</span>
+                <div class="cc-head-actions">
+                  <span id="cron-buffer-window-badge" class="voice-stat-badge mono">BUFFER: 7m</span>
+                  <button id="cron-refresh-btn" type="button" class="op-action-btn">Refresh</button>
+                </div>
+              </div>
+              <div id="cron-jobs-table" class="cc-table-wrap"></div>
+              <div class="cc-section-bar">
+                <span class="field-label">7-Minute Reply Buffer Queue</span>
+              </div>
+              <div id="cron-reply-buffer-list" class="cc-stack"></div>
+            </div>
           </section>
           <section id="pane-system" class="inspector-pane hidden" role="tabpanel">
-            <h2 class="pane-heading">System &amp; Zone 1 Presence</h2>
-            <p class="pane-placeholder">S12–S14 Watchdog RSS budget, pairing codes, and Chrome side-panel status (Gate 4).</p>
+            <div class="cc-pane-head">
+              <h2 class="pane-heading">System, Rules &amp; Audit (S14)</h2>
+              <button id="system-audit-refresh-btn" type="button" class="op-action-btn">Refresh Audit</button>
+            </div>
+
+            <div id="system-security-posture" class="cc-posture-strip" aria-label="Security posture"></div>
+            <div id="system-addons-strip" class="voice-status-strip" aria-label="Opt-in add-ons status"></div>
+
+            <div class="cc-section-bar">
+              <span class="field-label">AGENTS.md Rules Budget</span>
+            </div>
+            <div id="system-agents-ledger" class="cc-ledger-card"></div>
+
+            <div class="cc-section-bar">
+              <span class="field-label">Antigravity Hooks (.agents/hooks.json)</span>
+            </div>
+            <div id="system-hooks-table" class="cc-table-wrap"></div>
+
+            <div class="cc-section-bar">
+              <span class="field-label">MCP Hub &amp; OAuth / DPAPI</span>
+            </div>
+            <div id="system-oauth-pills" class="voice-status-strip"></div>
+            <div id="system-mcp-list" class="cc-stack"></div>
           </section>
         </div>
       </aside>

@@ -2160,6 +2160,55 @@ class MemoryStore:
                 row = self._conn.execute("SELECT COUNT(*) FROM audit_log").fetchone()
         return int(row[0]) if row is not None else 0
 
+    def list_audit_events(
+        self,
+        *,
+        event_type: str | None = None,
+        limit: int = 20,
+    ) -> list[dict[str, Any]]:
+        """Return bounded recent audit_log entries ordered newest-first."""
+        cap = max(1, min(100, int(limit)))
+        with self._lock:
+            if event_type is not None:
+                rows = self._conn.execute(
+                    """
+                    SELECT id, event_type, actor, payload_json, created_at
+                    FROM audit_log
+                    WHERE event_type = ?
+                    ORDER BY id DESC
+                    LIMIT ?
+                    """,
+                    (event_type, cap),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    """
+                    SELECT id, event_type, actor, payload_json, created_at
+                    FROM audit_log
+                    ORDER BY id DESC
+                    LIMIT ?
+                    """,
+                    (cap,),
+                ).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            try:
+                payload = json.loads(str(r["payload_json"]))
+                if not isinstance(payload, dict):
+                    payload = {}
+            except ValueError:
+                payload = {}
+            out.append(
+                {
+                    "id": int(r["id"]),
+                    "event_type": str(r["event_type"]),
+                    "actor": str(r["actor"]),
+                    "payload": payload,
+                    "created_at": str(r["created_at"]),
+                }
+            )
+        return out
+
     def record_urgent_call(
         self,
         *,
