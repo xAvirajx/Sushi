@@ -4,16 +4,26 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hmac
 import inspect
 import logging
 import re
+import secrets
+import threading
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlparse
 
 from sushi.body.os_primitives import APP_ALLOWLIST
+from sushi.presence.red_modal import (
+    CanonicalApprovalDescriptor,
+    build_canonical_approval_descriptor,
+    compute_approval_digest,
+    format_digest_prefix,
+)
 
 if TYPE_CHECKING:
     from sushi.body.consent_overlay import ConsentOverlayProtocol
@@ -386,6 +396,7 @@ class SafetyGate:
         on_toast: Callable[[str, SafetyTier], Awaitable[None] | None] | None = None,
         default_ttl_seconds: float = DEFAULT_DESKTOP_APPROVAL_TTL_S,
         red_modal: Any | None = None,
+        now_fn: Callable[[], datetime] | None = None,
     ) -> None:
         self._memory = memory
         self._on_approval_request = on_approval_request
@@ -393,13 +404,120 @@ class SafetyGate:
         self._on_toast = on_toast
         self._default_ttl_seconds = float(default_ttl_seconds)
         self._red_modal = red_modal
+        self._now_fn = (
+            now_fn
+            or getattr(memory, "_now", None)
+            or (lambda: datetime.now(UTC))
+        )
         self._pending_events: dict[str, tuple[asyncio.AbstractEventLoop, asyncio.Event]] = {}
         self._pending_tasks: dict[str, asyncio.Task[Any]] = {}
         self._resolved_records: dict[str, ApprovalRecord] = {}
         self._pending_created_waiters: set[asyncio.Event] = set()
+        self._descriptor_lock = threading.RLock()
+        self._pending_descriptors: dict[str, tuple[CanonicalApprovalDescriptor, str, str]] = {}
+        self._consumed_nonces: set[str] = set()
         self._user_control_active: bool = False
         self._last_user_control_event: UserControlEvent | None = None
         self._unsubscribe = self._memory.register_approval_listener(self._handle_approval_event)
+
+    @property
+    def consumed_nonces(self) -> frozenset[str]:
+        """Single-use approval nonces already verified and consumed at the sink."""
+        with self._descriptor_lock:
+            return frozenset(self._consumed_nonces)
+
+    def verify_and_consume_sink_approval(
+        self,
+        *,
+        request_id: str,
+        action: str,
+        resolved_args: dict[str, Any],
+        details: dict[str, Any],
+        session_id: str,
+        expires_at: str,
+        nonce: str,
+        expected_digest: str,
+        modal_digest: str = "",
+    ) -> str:
+        """Atomically verify canonical digest, non-expired TTL, and consume single-use nonce."""
+        with self._descriptor_lock:
+            entry = self._pending_descriptors.get(request_id)
+            if entry is None:
+                raise ApprovalDeniedError(
+                    f"Approval descriptor missing or already consumed for '{request_id}'."
+                )
+            _issued_desc, issued_digest, issued_nonce = entry
+            if not nonce or not hmac.compare_digest(nonce, issued_nonce):
+                raise ApprovalDeniedError("Approval nonce mismatch (fail-closed).")
+            if issued_nonce in self._consumed_nonces:
+                raise ApprovalDeniedError("Approval nonce replay rejected (fail-closed).")
+            if expected_digest and not hmac.compare_digest(expected_digest, issued_digest):
+                raise ApprovalDeniedError("Issued approval digest mismatch (fail-closed).")
+            if modal_digest and not hmac.compare_digest(modal_digest, issued_digest):
+                raise ApprovalDeniedError("Modal approval digest mismatch (fail-closed).")
+            if expires_at:
+                exp_dt = datetime.fromisoformat(expires_at)
+                if exp_dt.tzinfo is None:
+                    exp_dt = exp_dt.replace(tzinfo=UTC)
+                if exp_dt <= self._now_fn():
+                    raise ApprovalTimeoutError(
+                        f"Red-tier approval '{request_id}' expired at sink (fail-closed)."
+                    )
+            sink_desc = build_canonical_approval_descriptor(
+                request_id=request_id,
+                action=action,
+                resolved_args=resolved_args,
+                details=details,
+                session_id=session_id,
+                nonce=issued_nonce,
+                expires_at=expires_at,
+            )
+            sink_digest = compute_approval_digest(sink_desc)
+            if not hmac.compare_digest(sink_digest, issued_digest):
+                raise ApprovalDeniedError(
+                    "Sink-side canonical approval digest mismatch "
+                    "(post-approval argument tampering rejected fail-closed)."
+                )
+            self._consumed_nonces.add(issued_nonce)
+            self._pending_descriptors.pop(request_id, None)
+            return sink_digest
+
+    async def _execute_verified_red_action(
+        self,
+        *,
+        request: ExecutionRequest,
+        record: ApprovalRecord,
+        issued_digest: str,
+        nonce: str,
+        modal_digest: str,
+        reversible: bool,
+        executor: Callable[[], Awaitable[Any] | Any],
+    ) -> ExecutionResult:
+        verified_digest = self.verify_and_consume_sink_approval(
+            request_id=record.request_id,
+            action=request.tool_name,
+            resolved_args=request.args,
+            details=record.details,
+            session_id=request.session_id,
+            expires_at=record.expires_at,
+            nonce=nonce,
+            expected_digest=issued_digest,
+            modal_digest=modal_digest,
+        )
+        output = await self._invoke_executor(executor)
+        return ExecutionResult(
+            ok=True,
+            tier_level=request.tier_level,
+            safety_tier=SafetyTier.RED,
+            output=output,
+            evidence={
+                "tool_name": request.tool_name,
+                "request_id": record.request_id,
+                "status": record.status,
+                "reversible": reversible,
+                "approval_digest": verified_digest,
+            },
+        )
 
     @property
     def user_control_active(self) -> bool:
@@ -781,7 +899,7 @@ class SafetyGate:
                 },
             )
 
-        # Red Tier: persist pending_approvals row, push /ws card, suspend on asyncio.Event
+        # Red Tier: persist pending_approvals row, bind canonical descriptor, suspend on Event
         record = self._memory.create_pending_approval(
             session_id=request.session_id,
             tier="red",
@@ -795,6 +913,21 @@ class SafetyGate:
             },
             ttl_seconds=effective_ttl,
         )
+        nonce = secrets.token_hex(16)
+        descriptor = build_canonical_approval_descriptor(
+            request_id=record.request_id,
+            action=request.tool_name,
+            resolved_args=request.args,
+            details=record.details,
+            session_id=request.session_id,
+            nonce=nonce,
+            expires_at=record.expires_at,
+        )
+        issued_digest = compute_approval_digest(descriptor)
+        digest_prefix = format_digest_prefix(issued_digest)
+        with self._descriptor_lock:
+            self._pending_descriptors[record.request_id] = (descriptor, issued_digest, nonce)
+
         loop = asyncio.get_running_loop()
         wait_event = asyncio.Event()
         self._pending_events[record.request_id] = (loop, wait_event)
@@ -803,6 +936,7 @@ class SafetyGate:
             self._pending_tasks[record.request_id] = cur_task
         for waiter in list(self._pending_created_waiters):
             waiter.set()
+        modal_digest = ""
         try:
             card_payload: dict[str, Any] = {
                 "type": "approval_request",
@@ -813,6 +947,9 @@ class SafetyGate:
                 "summary": record.summary,
                 "details": record.details,
                 "expires_at": record.expires_at,
+                "approval_digest": issued_digest,
+                "digest_prefix": digest_prefix,
+                "nonce": nonce,
             }
             try:
                 await self._emit(self._on_approval_request, card_payload)
@@ -829,12 +966,20 @@ class SafetyGate:
                         wait_event.wait(),
                         name=f"safety-wait-{record.request_id}",
                     )
+                    modal_kwargs: dict[str, Any] = {
+                        "action": request.tool_name,
+                        "summary": summary,
+                        "timeout_s": effective_ttl,
+                    }
+                    if (
+                        "descriptor"
+                        in inspect.signature(self._red_modal.prompt_approval).parameters
+                    ):
+                        modal_kwargs["descriptor"] = descriptor
                     modal_task = asyncio.create_task(
                         self._red_modal.prompt_approval(
                             record.request_id,
-                            action=request.tool_name,
-                            summary=summary,
-                            timeout_s=effective_ttl,
+                            **modal_kwargs,
                         ),
                         name=f"safety-modal-{record.request_id}",
                     )
@@ -855,6 +1000,7 @@ class SafetyGate:
                         else:
                             modal_res = await modal_task
                             decision = str(getattr(modal_res, "decision", "deny")).lower()
+                            modal_digest = str(getattr(modal_res, "digest", "") or "")
                             if decision in ("approve", "deny"):
                                 with contextlib.suppress(Exception):
                                     resolved_rec = self.resolve_approval(
@@ -887,18 +1033,14 @@ class SafetyGate:
                         "(fail-closed)."
                     ) from exc
                 if expired_rec.status == "approved":
-                    output = await self._invoke_executor(executor)
-                    return ExecutionResult(
-                        ok=True,
-                        tier_level=request.tier_level,
-                        safety_tier=SafetyTier.RED,
-                        output=output,
-                        evidence={
-                            "tool_name": request.tool_name,
-                            "request_id": record.request_id,
-                            "status": expired_rec.status,
-                            "reversible": reversible,
-                        },
+                    return await self._execute_verified_red_action(
+                        request=request,
+                        record=expired_rec,
+                        issued_digest=issued_digest,
+                        nonce=nonce,
+                        modal_digest=modal_digest,
+                        reversible=reversible,
+                        executor=executor,
                     )
                 raise ApprovalDeniedError(
                     f"Red-tier action '{summary}' was denied (status={expired_rec.status})."
@@ -910,18 +1052,14 @@ class SafetyGate:
                     f"Red-tier action '{summary}' resolved without record (fail-closed)."
                 )
             if resolved.status == "approved":
-                output = await self._invoke_executor(executor)
-                return ExecutionResult(
-                    ok=True,
-                    tier_level=request.tier_level,
-                    safety_tier=SafetyTier.RED,
-                    output=output,
-                    evidence={
-                        "tool_name": request.tool_name,
-                        "request_id": record.request_id,
-                        "status": resolved.status,
-                        "reversible": reversible,
-                    },
+                return await self._execute_verified_red_action(
+                    request=request,
+                    record=resolved,
+                    issued_digest=issued_digest,
+                    nonce=nonce,
+                    modal_digest=modal_digest,
+                    reversible=reversible,
+                    executor=executor,
                 )
             if resolved.status == "expired":
                 raise ApprovalTimeoutError(
@@ -934,3 +1072,5 @@ class SafetyGate:
             self._pending_tasks.pop(record.request_id, None)
             self._pending_events.pop(record.request_id, None)
             self._resolved_records.pop(record.request_id, None)
+            with self._descriptor_lock:
+                self._pending_descriptors.pop(record.request_id, None)

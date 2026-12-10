@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import os
 import time
 from collections.abc import Awaitable, Callable, Sequence
 from typing import Any, Protocol
@@ -106,10 +107,14 @@ def build_windows_mcp_server_params(
         cleaned = item.strip()
         if cleaned and cleaned not in excluded:
             excluded.append(cleaned)
+    excluded_procs = os.environ.get("WINDOWS_MCP_EXCLUDE_PROCESSES", "").strip()
+    extra_env = (
+        {"WINDOWS_MCP_EXCLUDE_PROCESSES": excluded_procs} if excluded_procs else None
+    )
     return StdioServerParameters(
         command=command,
         args=["serve", "--transport", "stdio", "--exclude-tools", ",".join(excluded)],
-        env=scrub_child_env(),
+        env=scrub_child_env(extra_allowed=extra_env),
     )
 
 

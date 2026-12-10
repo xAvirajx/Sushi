@@ -13,7 +13,10 @@ from collections.abc import Callable, Sequence
 from ctypes import wintypes
 from dataclasses import dataclass
 from enum import StrEnum
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
+
+if TYPE_CHECKING:
+    from sushi.presence.deck_launcher import DeckLauncherProtocol
 
 logger = logging.getLogger(__name__)
 
@@ -599,6 +602,8 @@ class TrayController:
         on_action: Callable[[str], None] | None = None,
         on_click: Callable[[], None] | None = None,
         menu_items: Sequence[TrayMenuItem] = DEFAULT_TRAY_MENU,
+        deck_launcher: DeckLauncherProtocol | None = None,
+        pwa_url: str = "http://127.0.0.1:8090/",
     ) -> None:
         self._headless = headless or (not _IS_WIN and backend is None)
         self._backend: TrayBackendProtocol = backend or (
@@ -607,6 +612,8 @@ class TrayController:
         self._on_action = on_action
         self._on_click = on_click
         self._menu_items = tuple(menu_items)
+        self._deck_launcher = deck_launcher
+        self._pwa_url = pwa_url
         self._lock = threading.RLock()
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
@@ -634,7 +641,30 @@ class TrayController:
         base = f"Sushi — {state_val}"
         return f"{base}: {detail}"[:127] if detail else base
 
+    def _get_or_create_deck_launcher(self) -> DeckLauncherProtocol | None:
+        if self._deck_launcher is not None:
+            return self._deck_launcher
+        if self._headless:
+            return None
+        from sushi.presence.deck_launcher import DeckLauncher
+
+        self._deck_launcher = DeckLauncher()
+        return self._deck_launcher
+
     def _handle_command(self, action: str) -> None:
+        act = action.strip().lower()
+        if act == "open_pwa":
+            launcher = self._get_or_create_deck_launcher()
+            if launcher is not None:
+                try:
+                    launcher.launch_or_focus(self._pwa_url)
+                except Exception as exc:
+                    logger.warning("tray.open_pwa_launch_failed err=%s", exc)
+        elif act in ("quit", "exit_app") and self._deck_launcher is not None:
+            try:
+                self._deck_launcher.close_deck()
+            except Exception as exc:
+                logger.warning("tray.close_deck_failed err=%s", exc)
         if self._on_action is not None:
             try:
                 self._on_action(action)
@@ -739,7 +769,12 @@ class TrayController:
                 self._backend.show_balloon(handle, title, message)
 
     def stop(self) -> None:
-        """Deterministically delete tray icon (`NIM_DELETE`) and stop UI thread."""
+        """Deterministically delete tray icon (`NIM_DELETE`) and close Deck Job Object."""
+        if self._deck_launcher is not None:
+            try:
+                self._deck_launcher.close_deck()
+            except Exception as exc:
+                logger.warning("tray.stop_close_deck_failed err=%s", exc)
         with self._lock:
             self._stop_event.set()
             handle = self._handle

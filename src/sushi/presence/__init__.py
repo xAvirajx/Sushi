@@ -6,6 +6,13 @@ import importlib
 from typing import Any
 
 _EXPORTS: dict[str, tuple[str, str]] = {
+    "CanonicalApprovalDescriptor": (
+        "sushi.presence.red_modal",
+        "CanonicalApprovalDescriptor",
+    ),
+    "DeckLaunchResult": ("sushi.presence.deck_launcher", "DeckLaunchResult"),
+    "DeckLauncher": ("sushi.presence.deck_launcher", "DeckLauncher"),
+    "DeckLauncherProtocol": ("sushi.presence.deck_launcher", "DeckLauncherProtocol"),
     "DpiAndDllReport": ("sushi.presence.dpi_and_dll", "DpiAndDllReport"),
     "LoopbackIpcClient": ("sushi.presence.ipc_client", "LoopbackIpcClient"),
     "NativeRedModal": ("sushi.presence.red_modal", "NativeRedModal"),
@@ -14,9 +21,19 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "PresencePill": ("sushi.presence.pill", "PresencePill"),
     "PresencePillProtocol": ("sushi.presence.pill", "PresencePillProtocol"),
     "PresenceState": ("sushi.presence.tray", "PresenceState"),
+    "QuarantineDecisionController": (
+        "sushi.presence.red_modal",
+        "QuarantineDecisionController",
+    ),
     "RedModalResult": ("sushi.presence.red_modal", "RedModalResult"),
     "TrayController": ("sushi.presence.tray", "TrayController"),
     "TrayControllerProtocol": ("sushi.presence.tray", "TrayControllerProtocol"),
+    "build_canonical_approval_descriptor": (
+        "sushi.presence.red_modal",
+        "build_canonical_approval_descriptor",
+    ),
+    "compute_approval_digest": ("sushi.presence.red_modal", "compute_approval_digest"),
+    "format_digest_prefix": ("sushi.presence.red_modal", "format_digest_prefix"),
     "init_dpi_and_ort_dll_guard": ("sushi.presence.dpi_and_dll", "init_dpi_and_ort_dll_guard"),
     "validate_ort_dll_path": ("sushi.presence.dpi_and_dll", "validate_ort_dll_path"),
 }

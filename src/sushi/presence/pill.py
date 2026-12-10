@@ -48,15 +48,26 @@ _KEYEVENTF_KEYUP = 0x0002
 
 WM_DESTROY = 0x0002
 WM_CLOSE = 0x0010
+WM_PAINT = 0x000F
 WM_MOUSEACTIVATE = 0x0021
 WM_HOTKEY = 0x0312
 WM_DPICHANGED = 0x02E0
+WM_MOUSEMOVE = 0x0200
+WM_LBUTTONDOWN = 0x0201
 WM_LBUTTONUP = 0x0202
+WM_CAPTURECHANGED = 0x0215
 WM_KEYDOWN = 0x0100
 WM_APP_PILL_RENDER = 0x8011
 WM_APP_PILL_NOACTIVATE = 0x8012
 WM_APP_PILL_CLEAR_EDIT = 0x8013
 MA_NOACTIVATE = 3
+
+LWA_ALPHA = 0x00000002
+SRCCOPY = 0x00CC0020
+WDA_NONE = 0x00000000
+WDA_MONITOR = 0x00000001
+WDA_EXCLUDEFROMCAPTURE = 0x00000011
+_DRAG_THRESHOLD_PX = 3
 
 
 def _premultiply_bgra(img: Any) -> bytes:
@@ -76,14 +87,42 @@ ULW_ALPHA = 0x00000002
 AC_SRC_OVER = 0x00
 AC_SRC_ALPHA = 0x01
 
+_PILL_GROUND_RGBA: tuple[int, int, int, int] = (21, 18, 15, 255)      # #15120F Deep Espresso
+_PILL_BORDER_RGBA: tuple[int, int, int, int] = (136, 126, 114, 255)   # #887E72 Warm Taupe (2 px)
+_PILL_ACTIVE_RGBA: tuple[int, int, int, int] = (234, 177, 67, 255)    # #EAB143 Amber Ochre (3 px)
+_PILL_TEXT_RGBA: tuple[int, int, int, int] = (240, 233, 221, 255)     # #F0E9DD Warm Bone
+
 _STATE_DOT_RGB: dict[PresenceState, tuple[int, int, int]] = {
-    PresenceState.IDLE: (16, 185, 129),
-    PresenceState.LISTENING: (6, 182, 212),
-    PresenceState.THINKING: (245, 158, 11),
-    PresenceState.SPEAKING: (59, 130, 246),
-    PresenceState.APPROVAL_NEEDED: (239, 68, 68),
-    PresenceState.OFFLINE_ERROR: (107, 114, 128),
+    PresenceState.IDLE: (122, 201, 142),            # #7AC98E Sage Oxide
+    PresenceState.LISTENING: (255, 163, 140),       # #FFA38C Signal Vermilion
+    PresenceState.THINKING: (234, 177, 67),         # #EAB143 Amber Ochre
+    PresenceState.SPEAKING: (139, 194, 234),        # #8BC2EA Steel Slate
+    PresenceState.APPROVAL_NEEDED: (255, 163, 140), # #FFA38C Signal Vermilion
+    PresenceState.OFFLINE_ERROR: (194, 185, 172),   # #C2B9AC Stone Ash
 }
+
+
+def apply_window_capture_exclusion(u32: Any, hwnd: int) -> int:
+    """Enforce `WDA_EXCLUDEFROMCAPTURE` (0x11) with clean fallback to `WDA_MONITOR` (0x01)."""
+    wda_fn = getattr(u32, "SetWindowDisplayAffinity", None)
+    if not callable(wda_fn):
+        logger.warning("pill.set_window_display_affinity_unavailable hwnd=%s", hwnd)
+        return 0
+    if bool(wda_fn(hwnd, WDA_EXCLUDEFROMCAPTURE)):
+        return WDA_EXCLUDEFROMCAPTURE
+    logger.warning(
+        "pill.wda_exclude_from_capture_failed hwnd=%s affinity=0x%08x fallback=WDA_MONITOR",
+        hwnd,
+        WDA_EXCLUDEFROMCAPTURE,
+    )
+    if bool(wda_fn(hwnd, WDA_MONITOR)):
+        return WDA_MONITOR
+    logger.warning(
+        "pill.wda_monitor_fallback_failed hwnd=%s affinity=0x%08x",
+        hwnd,
+        WDA_MONITOR,
+    )
+    return 0
 
 
 class PresencePillProtocol(Protocol):
@@ -203,6 +242,17 @@ class _HeadlessPillBackend:
 _WNDPROC_TYPE = ctypes.WINFUNCTYPE(
     ctypes.c_ssize_t, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM
 )
+
+
+class _PAINTSTRUCT(ctypes.Structure):
+    _fields_ = [
+        ("hdc", wintypes.HDC),
+        ("fErase", wintypes.BOOL),
+        ("rcPaint", wintypes.RECT),
+        ("fRestore", wintypes.BOOL),
+        ("fIncUpdate", wintypes.BOOL),
+        ("rgbReserved", wintypes.BYTE * 32),
+    ]
 
 
 class _WNDCLASSEXW(ctypes.Structure):
@@ -334,7 +384,10 @@ class _Win32PillBackend:
         self._pumping_loop = False
         self._focus_sync_event = threading.Event()
         self._pending_render: dict[int, tuple[PresenceState, str, bool, float]] = {}
+        self._last_surface: dict[int, tuple[int, int, bytes]] = {}
+        self._drag_origin: dict[int, tuple[int, int, int, int, bool]] = {}
         self._noactivate = True
+        self._idle_redraw_hz = 0
         self._width = 240
         self._height = 44
         self._wndproc_ref: Any = None
@@ -389,6 +442,48 @@ class _Win32PillBackend:
         if hasattr(u32, "SendInput"):
             u32.SendInput.argtypes = [wintypes.UINT, ctypes.POINTER(_PillInput), ctypes.c_int]
             u32.SendInput.restype = wintypes.UINT
+        if hasattr(u32, "SetWindowDisplayAffinity"):
+            u32.SetWindowDisplayAffinity.argtypes = [wintypes.HWND, wintypes.DWORD]
+            u32.SetWindowDisplayAffinity.restype = wintypes.BOOL
+        if hasattr(u32, "GetCursorPos"):
+            u32.GetCursorPos.argtypes = [ctypes.POINTER(wintypes.POINT)]
+            u32.GetCursorPos.restype = wintypes.BOOL
+        if hasattr(u32, "GetWindowRect"):
+            u32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+            u32.GetWindowRect.restype = wintypes.BOOL
+        if hasattr(u32, "SetCapture"):
+            u32.SetCapture.argtypes = [wintypes.HWND]
+            u32.SetCapture.restype = wintypes.HWND
+        if hasattr(u32, "ReleaseCapture"):
+            u32.ReleaseCapture.argtypes = []
+            u32.ReleaseCapture.restype = wintypes.BOOL
+        if hasattr(u32, "SetLayeredWindowAttributes"):
+            u32.SetLayeredWindowAttributes.argtypes = [
+                wintypes.HWND,
+                wintypes.DWORD,
+                wintypes.BYTE,
+                wintypes.DWORD,
+            ]
+            u32.SetLayeredWindowAttributes.restype = wintypes.BOOL
+        if hasattr(u32, "BeginPaint"):
+            u32.BeginPaint.argtypes = [wintypes.HWND, ctypes.POINTER(_PAINTSTRUCT)]
+            u32.BeginPaint.restype = wintypes.HDC
+        if hasattr(u32, "EndPaint"):
+            u32.EndPaint.argtypes = [wintypes.HWND, ctypes.POINTER(_PAINTSTRUCT)]
+            u32.EndPaint.restype = wintypes.BOOL
+        if hasattr(g32, "BitBlt"):
+            g32.BitBlt.argtypes = [
+                wintypes.HDC,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                wintypes.HDC,
+                ctypes.c_int,
+                ctypes.c_int,
+                wintypes.DWORD,
+            ]
+            g32.BitBlt.restype = wintypes.BOOL
         u32.SetForegroundWindow.argtypes = [wintypes.HWND]
         u32.SetForegroundWindow.restype = wintypes.BOOL
         u32.SetFocus.argtypes = [wintypes.HWND]
@@ -443,6 +538,60 @@ class _Win32PillBackend:
         g32.DeleteObject.argtypes = [wintypes.HGDIOBJ]
         g32.DeleteObject.restype = wintypes.BOOL
 
+    @property
+    def idle_redraw_hz(self) -> int:
+        """Idle/offline redraw cadence (strictly 0 Hz for Broadwell-U GPU/CPU headroom)."""
+        return self._idle_redraw_hz
+
+    def _begin_non_modal_drag(self, hwnd: int) -> None:
+        get_cursor = getattr(self._u32, "GetCursorPos", None)
+        get_rect = getattr(self._u32, "GetWindowRect", None)
+        if not callable(get_cursor) or not callable(get_rect):
+            return
+        pt = wintypes.POINT()
+        rc = wintypes.RECT()
+        if not bool(get_cursor(ctypes.byref(pt))) or not bool(get_rect(hwnd, ctypes.byref(rc))):
+            return
+        self._drag_origin[hwnd] = (int(pt.x), int(pt.y), int(rc.left), int(rc.top), False)
+        set_capture = getattr(self._u32, "SetCapture", None)
+        if callable(set_capture):
+            set_capture(hwnd)
+
+    def _update_non_modal_drag(self, hwnd: int) -> None:
+        drag = self._drag_origin.get(hwnd)
+        if drag is None:
+            return
+        get_cursor = getattr(self._u32, "GetCursorPos", None)
+        if not callable(get_cursor):
+            return
+        pt = wintypes.POINT()
+        if not bool(get_cursor(ctypes.byref(pt))):
+            return
+        start_cx, start_cy, start_wx, start_wy, moved = drag
+        dx = int(pt.x) - start_cx
+        dy = int(pt.y) - start_cy
+        if dx != 0 or dy != 0:
+            moved = moved or abs(dx) >= _DRAG_THRESHOLD_PX or abs(dy) >= _DRAG_THRESHOLD_PX
+            self._drag_origin[hwnd] = (start_cx, start_cy, start_wx, start_wy, moved)
+            self._u32.SetWindowPos(
+                hwnd,
+                None,
+                start_wx + dx,
+                start_wy + dy,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER,
+            )
+
+    def _end_non_modal_drag(self, hwnd: int) -> bool:
+        drag = self._drag_origin.pop(hwnd, None)
+        if drag is None:
+            return False
+        release_capture = getattr(self._u32, "ReleaseCapture", None)
+        if callable(release_capture):
+            release_capture()
+        return drag[4]
+
     def create_pill_window(
         self,
         ex_style: int,
@@ -469,11 +618,25 @@ class _Win32PillBackend:
         def _wndproc(hwnd: int, msg: int, wparam: int, lparam: int) -> int:
             if msg == WM_MOUSEACTIVATE and self._noactivate:
                 return MA_NOACTIVATE
-            if msg == WM_LBUTTONUP and self._on_click is not None:
-                self._on_click()
+            if msg == WM_LBUTTONDOWN:
+                self._begin_non_modal_drag(hwnd)
+                return 0
+            if msg == WM_MOUSEMOVE:
+                self._update_non_modal_drag(hwnd)
+                return 0
+            if msg == WM_LBUTTONUP:
+                was_drag = self._end_non_modal_drag(hwnd)
+                if not was_drag and self._on_click is not None:
+                    self._on_click()
+                return 0
+            if msg == WM_CAPTURECHANGED:
+                self._end_non_modal_drag(hwnd)
                 return 0
             if msg == WM_HOTKEY and wparam == self._HOTKEY_ID and self._on_hotkey is not None:
                 self._on_hotkey()
+                return 0
+            if msg == WM_PAINT:
+                self._paint_cached_surface(hwnd)
                 return 0
             if msg == WM_DPICHANGED:
                 self._render_pill_ui(hwnd, PresenceState.IDLE, "DPI", False, 1.0)
@@ -525,6 +688,9 @@ class _Win32PillBackend:
             self._u32.UnregisterClassW(cls_name, hinst)
             raise RuntimeError("CreateWindowExW failed for PresencePill.")
         self._classes[hwnd] = cls_name
+        if self._uses_lwa_bitblt():
+            self._u32.SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA)
+        apply_window_capture_exclusion(self._u32, hwnd)
 
         edit_hwnd = int(
             self._u32.CreateWindowExW(
@@ -541,6 +707,53 @@ class _Win32PillBackend:
         self._u32.RegisterHotKey(hwnd, self._HOTKEY_ID, mods, vk)
         self._u32.ShowWindow(hwnd, SW_SHOWNOACTIVATE)
         return hwnd
+
+    def _uses_lwa_bitblt(self) -> bool:
+        return hasattr(self._u32, "SetLayeredWindowAttributes") and hasattr(self._g32, "BitBlt")
+
+    def _blit_premul_to_dc(self, hdc_dst: Any, w: int, h: int, premul: bytes) -> None:
+        bmi = _BITMAPINFO()
+        bmi.bmiHeader.biSize = ctypes.sizeof(_BITMAPINFOHEADER)
+        bmi.bmiHeader.biWidth = w
+        bmi.bmiHeader.biHeight = -h
+        bmi.bmiHeader.biPlanes = 1
+        bmi.bmiHeader.biBitCount = 32
+
+        hdc_mem = self._g32.CreateCompatibleDC(hdc_dst)
+        bits = ctypes.c_void_p()
+        hbmp = self._g32.CreateDIBSection(
+            hdc_mem, ctypes.byref(bmi), 0, ctypes.byref(bits), None, 0
+        )
+        old_obj = None
+        try:
+            if hbmp and bits.value:
+                ctypes.memmove(bits.value, premul, len(premul))
+                old_obj = self._g32.SelectObject(hdc_mem, hbmp)
+                self._g32.BitBlt(hdc_dst, 0, 0, w, h, hdc_mem, 0, 0, SRCCOPY)
+        finally:
+            if old_obj:
+                self._g32.SelectObject(hdc_mem, old_obj)
+            if hbmp:
+                self._g32.DeleteObject(hbmp)
+            self._g32.DeleteDC(hdc_mem)
+
+    def _paint_cached_surface(self, hwnd: int) -> None:
+        surf = self._last_surface.get(hwnd)
+        begin_fn = getattr(self._u32, "BeginPaint", None)
+        end_fn = getattr(self._u32, "EndPaint", None)
+        if surf is None or not callable(begin_fn) or not callable(end_fn) or not hasattr(
+            self._g32, "BitBlt"
+        ):
+            return
+        ps = _PAINTSTRUCT()
+        hdc = begin_fn(hwnd, ctypes.byref(ps))
+        if not hdc:
+            return
+        try:
+            w, h, premul = surf
+            self._blit_premul_to_dc(hdc, w, h, premul)
+        finally:
+            end_fn(hwnd, ctypes.byref(ps))
 
     def render_pill(
         self,
@@ -571,54 +784,77 @@ class _Win32PillBackend:
         h = max(32, int(round(self._height * dpi_scale)))
         img = Image.new("RGBA", (w, h), (0, 0, 0, 0))
         draw = ImageDraw.Draw(img)
-        dot_rgb = _STATE_DOT_RGB.get(state, (16, 185, 129))
-        draw.rounded_rectangle(
+        dot_rgb = _STATE_DOT_RGB.get(state, (122, 201, 142))
+        is_active = bool(input_visible or not self._noactivate)
+        border_rgba = _PILL_ACTIVE_RGBA if is_active else _PILL_BORDER_RGBA
+        border_width = 3 if is_active else 2
+        draw.rectangle(
             (0, 0, w - 1, h - 1),
-            radius=h // 2,
-            fill=(18, 22, 30, 232),
-            outline=(*dot_rgb, 210),
-            width=2,
+            fill=_PILL_GROUND_RGBA,
+            outline=border_rgba,
+            width=border_width,
         )
         draw.ellipse((12, h // 2 - 7, 26, h // 2 + 7), fill=(*dot_rgb, 255))
         if not input_visible:
             txt = (label or state.value.replace("_", " ").title())[:28]
-            draw.text((34, max(6, h // 2 - 7)), txt, fill=(241, 245, 249, 255))
+            draw.text((34, max(6, h // 2 - 7)), txt, fill=_PILL_TEXT_RGBA)
+        if state in (PresenceState.IDLE, PresenceState.OFFLINE_ERROR):
+            self._idle_redraw_hz = 0
 
-        # Pre-multiply RGB by alpha and swizzle to BGRA for UpdateLayeredWindow (AC_SRC_ALPHA)
+        # Pre-multiply RGB by alpha and swizzle to BGRA
         premul = _premultiply_bgra(img)
+        self._last_surface[hwnd] = (w, h, premul)
 
-        bmi = _BITMAPINFO()
-        bmi.bmiHeader.biSize = ctypes.sizeof(_BITMAPINFOHEADER)
-        bmi.bmiHeader.biWidth = w
-        bmi.bmiHeader.biHeight = -h
-        bmi.bmiHeader.biPlanes = 1
-        bmi.bmiHeader.biBitCount = 32
+        if self._uses_lwa_bitblt():
+            self._u32.SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                w,
+                h,
+                SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOZORDER,
+            )
+            hdc_win = self._u32.GetDC(hwnd)
+            try:
+                if hdc_win:
+                    self._blit_premul_to_dc(hdc_win, w, h, premul)
+            finally:
+                if hdc_win:
+                    self._u32.ReleaseDC(hwnd, hdc_win)
+        else:
+            bmi = _BITMAPINFO()
+            bmi.bmiHeader.biSize = ctypes.sizeof(_BITMAPINFOHEADER)
+            bmi.bmiHeader.biWidth = w
+            bmi.bmiHeader.biHeight = -h
+            bmi.bmiHeader.biPlanes = 1
+            bmi.bmiHeader.biBitCount = 32
 
-        hdc_screen = self._u32.GetDC(None)
-        hdc_mem = self._g32.CreateCompatibleDC(hdc_screen)
-        bits = ctypes.c_void_p()
-        hbmp = self._g32.CreateDIBSection(
-            hdc_mem, ctypes.byref(bmi), 0, ctypes.byref(bits), None, 0
-        )
-        old_obj = None
-        try:
-            if hbmp and bits.value:
-                ctypes.memmove(bits.value, premul, len(premul))
-                old_obj = self._g32.SelectObject(hdc_mem, hbmp)
-                sz = wintypes.SIZE(w, h)
-                src_pt = wintypes.POINT(0, 0)
-                blend = _BLENDFUNCTION(AC_SRC_OVER, 0, 255, AC_SRC_ALPHA)
-                self._u32.UpdateLayeredWindow(
-                    hwnd, hdc_screen, None, ctypes.byref(sz), hdc_mem, ctypes.byref(src_pt),
-                    0, ctypes.byref(blend), ULW_ALPHA,
-                )
-        finally:
-            if old_obj:
-                self._g32.SelectObject(hdc_mem, old_obj)
-            if hbmp:
-                self._g32.DeleteObject(hbmp)
-            self._g32.DeleteDC(hdc_mem)
-            self._u32.ReleaseDC(None, hdc_screen)
+            hdc_screen = self._u32.GetDC(None)
+            hdc_mem = self._g32.CreateCompatibleDC(hdc_screen)
+            bits = ctypes.c_void_p()
+            hbmp = self._g32.CreateDIBSection(
+                hdc_mem, ctypes.byref(bmi), 0, ctypes.byref(bits), None, 0
+            )
+            old_obj = None
+            try:
+                if hbmp and bits.value:
+                    ctypes.memmove(bits.value, premul, len(premul))
+                    old_obj = self._g32.SelectObject(hdc_mem, hbmp)
+                    sz = wintypes.SIZE(w, h)
+                    src_pt = wintypes.POINT(0, 0)
+                    blend = _BLENDFUNCTION(AC_SRC_OVER, 0, 255, AC_SRC_ALPHA)
+                    self._u32.UpdateLayeredWindow(
+                        hwnd, hdc_screen, None, ctypes.byref(sz), hdc_mem, ctypes.byref(src_pt),
+                        0, ctypes.byref(blend), ULW_ALPHA,
+                    )
+            finally:
+                if old_obj:
+                    self._g32.SelectObject(hdc_mem, old_obj)
+                if hbmp:
+                    self._g32.DeleteObject(hbmp)
+                self._g32.DeleteDC(hdc_mem)
+                self._u32.ReleaseDC(None, hdc_screen)
 
         edit_hwnd = self._edit_hwnds.get(hwnd)
         if edit_hwnd:
@@ -740,6 +976,8 @@ class _Win32PillBackend:
 
     def _cleanup_pill_handle(self, hwnd: int) -> None:
         self._edit_hwnds.pop(hwnd, None)
+        self._last_surface.pop(hwnd, None)
+        self._drag_origin.pop(hwnd, None)
         with self._lock:
             self._pending_render.pop(hwnd, None)
         cls_name = self._classes.pop(hwnd, None)

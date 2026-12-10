@@ -118,6 +118,7 @@ from sushi.orchestra import (
     OrchestraRequest,
     OrchestraScaffoldError,
 )
+from sushi.presence.deck_launcher import DeckLauncher, DeckLauncherProtocol
 from sushi.presence.dpi_and_dll import OrtShadowingError, init_dpi_and_ort_dll_guard
 from sushi.presence.pill import PresencePill, PresencePillProtocol
 from sushi.presence.red_modal import NativeRedModal
@@ -536,6 +537,7 @@ def create_app(
     tray_controller: TrayControllerProtocol | None = None,
     presence_pill: PresencePillProtocol | None = None,
     red_modal: NativeRedModal | None = None,
+    deck_launcher: DeckLauncherProtocol | None = None,
     on_quit: Callable[[], None] | None = None,
     clock: Callable[[], float] | None = None,
 ) -> FastAPI:
@@ -838,8 +840,16 @@ def create_app(
         elif act == "show_pairing_code":
             _issue_pairing_ticket(ttl_s=120.0)
         elif act == "open_pwa":
+            if active_deck_launcher is not None and tray_controller is not None:
+                try:
+                    active_deck_launcher.launch_or_focus(f"http://127.0.0.1:{config.port}/")
+                except Exception as exc:
+                    logger.warning("server.open_pwa_deck_failed err=%s", exc)
             active_tray.show_alert("Sushi PWA", f"Open http://127.0.0.1:{config.port}/")
         elif act in ("quit", "exit_app"):
+            if active_deck_launcher is not None:
+                with contextlib.suppress(Exception):
+                    active_deck_launcher.close_deck()
             active_pill.close()
             active_tray.stop()
             active_speech_reaper.kill_all_sync()
@@ -871,10 +881,15 @@ def create_app(
         on_submit=_handle_pill_submit,
         on_barge_in=_handle_pill_barge_in,
     )
+    active_deck_launcher: DeckLauncherProtocol | None = deck_launcher or (
+        DeckLauncher() if (not presence_headless and tray_controller is None) else None
+    )
     active_tray = tray_controller or TrayController(
         headless=presence_headless,
         on_action=_handle_tray_action,
         on_click=lambda: active_pill.show_state(PresenceState.IDLE, "Ready"),
+        deck_launcher=active_deck_launcher,
+        pwa_url=f"http://127.0.0.1:{config.port}/",
     )
     active_audio_bus: AudioBus = AudioBus(
         device=config.resolved_mic_device,
@@ -1238,6 +1253,10 @@ def create_app(
             await _run_cleanup_step("consent_overlay.close", active_consent_overlay.close)
             await _run_cleanup_step("presence_pill.close", active_pill.close)
             await _run_cleanup_step("tray_controller.stop", active_tray.stop)
+            if active_deck_launcher is not None:
+                await _run_cleanup_step(
+                    "deck_launcher.close_deck", active_deck_launcher.close_deck
+                )
             await _run_cleanup_step("antigravity_bridge.aclose", active_antigravity_bridge.aclose)
             if owns_cua_bridge:
                 await _run_cleanup_step(
