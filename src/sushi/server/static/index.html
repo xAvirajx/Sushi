@@ -48,6 +48,7 @@
         <div class="top-brand">
           <img src="/static/icon.svg" alt="" class="top-icon">
           <span class="top-title">SUSHI</span>
+          <span class="top-chassis-tag">COCKPIT · 8090</span>
           <span id="ws-status" class="status-pill connecting">Connecting</span>
         </div>
         <div class="top-actions">
@@ -62,6 +63,36 @@
           <button id="logout-btn" type="button" class="btn-ghost" title="Lock session">Lock</button>
         </div>
       </header>
+
+      <div class="cockpit-telemetry-grid" aria-label="Lucid Air Glass Cockpit telemetry">
+        <div class="cockpit-cell" id="cockpit-mission-cell">
+          <span class="cockpit-caption">MSN.01 · ELAPSED</span>
+          <span id="cockpit-mission-clock" class="cockpit-readout mono">00:00.0</span>
+        </div>
+        <div class="cockpit-cell" id="cockpit-pyramid-cell">
+          <span class="cockpit-caption">EXEC PYRAMID · T1–T4</span>
+          <div id="pyramid-step-bar" class="pyramid-step-bar" aria-label="4-tier execution pyramid">
+            <span class="pyramid-step step-1 is-active" data-tier="T1">T1</span>
+            <span class="pyramid-step step-2" data-tier="T2">T2</span>
+            <span class="pyramid-step step-3" data-tier="T3">T3</span>
+            <span class="pyramid-step step-4" data-tier="T4">T4</span>
+          </div>
+        </div>
+        <div class="cockpit-cell" id="cockpit-rec-cell">
+          <span class="cockpit-caption">TP-7 · REC / MODE</span>
+          <div class="tp7-rec-row">
+            <span id="tp7-rec-lamp" class="tp7-rec-lamp" aria-hidden="true"></span>
+            <span id="tp7-mode-badge" class="tp7-mode-badge">[CMD]</span>
+          </div>
+        </div>
+        <div class="cockpit-cell" id="cockpit-datum-cell">
+          <span class="cockpit-caption">SYS DATUM · RSS / WS</span>
+          <div class="cockpit-datum-row">
+            <span id="cockpit-rss-datum" class="cockpit-readout mono">--.- MB</span>
+            <span id="cockpit-link-datum" class="cockpit-subreadout mono">WAIT</span>
+          </div>
+        </div>
+      </div>
 
       <div id="live-transcript-strip" class="live-transcript-strip" aria-live="polite">
         <div id="transcript-committed" class="transcript-committed">STANDBY · Local voice &amp; action stream ready</div>
@@ -96,21 +127,49 @@
       <div id="approvals-tray" class="approvals-tray" tabindex="-1" aria-label="Pending Red-tier approvals" aria-live="polite"></div>
     </div>
 
+    <section id="hud-tile-grid" class="hud-tile-grid hidden" aria-label="Lean-Back Voice HUD quick tiles"></section>
+
     <div id="pilot-panel" class="pilot-panel">
       <section class="operations-deck" aria-label="Operations stream">
         <div class="stream-status-bar">
-          <span class="stream-status-label">OPERATIONS STREAM</span>
+          <div class="stream-bar-left">
+            <span class="panel-slot-tag">BLK.06</span>
+            <span class="stream-status-label">OPERATIONS STREAM</span>
+            <span id="stream-conductor-state" class="stream-conductor-state">● LIVE STREAM</span>
+          </div>
           <button id="stream-lock-badge" type="button" class="stream-lock-badge is-live" title="Click to snap to live stream tail">LIVE</button>
         </div>
         <div id="chat-feed" class="chat-feed" aria-live="polite">
-          <article class="msg assistant op-block intro-msg">
+          <article class="msg assistant op-block intro-msg" tabindex="0">
             <header class="op-block-head">
-              <span class="op-seq">#000</span>
-              <span class="op-role-badge">SYSTEM</span>
-              <span class="op-time">READY</span>
+              <div class="op-block-meta-left">
+                <span class="op-seq">#000</span>
+                <span class="op-role-badge">SYSTEM</span>
+                <span class="op-route-tag">LOCAL</span>
+                <span class="op-status-tag is-ok">OK</span>
+                <span class="op-latency-tag">0 ms</span>
+                <span class="op-time">READY</span>
+              </div>
+              <div class="op-block-actions">
+                <div class="houdini-flag-rail" aria-label="Block mechanical flags">
+                  <span class="houdini-flag-slot" data-flag="BYP" title="Bypass">B</span>
+                  <span class="houdini-flag-slot" data-flag="LCK" title="Locked">L</span>
+                  <span class="houdini-flag-slot" data-flag="CRT" title="Critic">C</span>
+                  <span class="houdini-flag-slot is-run" data-flag="RUN" title="Run">R</span>
+                </div>
+                <button type="button" class="op-action-btn op-peek-btn">Peek</button>
+              </div>
             </header>
             <div class="msg-body op-block-body">Connected locally. Ask anything, hold/tap the mic for Groq Whisper, or confirm Red-tier cards here.</div>
           </article>
+        </div>
+
+        <div id="composer-lock-rail" class="composer-lock-rail" role="toolbar" aria-label="Turn P-LOCK flags and Rhino quick commands">
+          <span class="lock-rail-label">P-LOCK</span>
+          <button id="p-lock-verify" type="button" class="p-lock-chip rhino-token-btn" aria-pressed="false" title="Lock Critic verification for next turn">[1] Verify</button>
+          <button id="p-lock-critical" type="button" class="p-lock-chip rhino-token-btn" aria-pressed="false" title="Lock Critical alert priority for next turn">[2] Critical</button>
+          <button id="p-lock-dryrun" type="button" class="p-lock-chip rhino-token-btn" aria-pressed="false" title="Prefix next turn as dry-run">[3] Dry-Run</button>
+          <button id="rhino-clear-btn" type="button" class="rhino-token-btn" title="Clear input and reset P-LOCK flags">[4] Clear</button>
         </div>
 
         <form id="composer-form" class="composer">
@@ -145,7 +204,10 @@
         </div>
         <div class="inspector-body">
           <section id="pane-orchestra" class="inspector-pane" role="tabpanel">
-            <h2 class="pane-heading">Orchestra DAG &amp; Runs</h2>
+            <div class="panel-index-header">
+              <span class="panel-slot-tag">ORC.05</span>
+              <h2 class="pane-heading">Orchestra DAG &amp; Runs</h2>
+            </div>
 
             <form id="orchestra-lookup-form" class="orch-lookup-form">
               <input id="orchestra-run-id-input" type="text" class="orch-input" placeholder="Load existing run ID..." aria-label="Orchestra run ID">
@@ -269,7 +331,10 @@
             </section>
           </section>
           <section id="pane-voice" class="inspector-pane hidden" role="tabpanel">
-            <h2 class="pane-heading">Live Voice DSP</h2>
+            <div class="panel-index-header">
+              <span class="panel-slot-tag">AUD.13</span>
+              <h2 class="pane-heading">Live Voice DSP</h2>
+            </div>
 
             <div class="voice-status-strip" aria-label="Presence and speech worker telemetry">
               <span id="presence-state-badge" class="voice-stat-badge">STATE: IDLE</span>
@@ -309,14 +374,20 @@
             <div id="voice-transcript-log" class="voice-transcript-log" aria-live="polite"></div>
           </section>
           <section id="pane-brief" class="inspector-pane hidden" role="tabpanel">
-            <h2 class="pane-heading">Morning Brief &amp; Proactive Alerts</h2>
+            <div class="panel-index-header">
+              <span class="panel-slot-tag">BRF.07</span>
+              <h2 class="pane-heading">Morning Brief &amp; Proactive Alerts</h2>
+            </div>
             <div id="brief-cards-list" class="brief-cards-list">
               <p class="pane-placeholder">S07 Morning brief cards, proactive debug/disk alerts, and urgent call status appear here.</p>
             </div>
           </section>
           <section id="pane-memory" class="inspector-pane hidden" role="tabpanel">
-            <div class="cc-pane-head">
-              <h2 class="pane-heading">Memory &amp; Cap Meter (S10)</h2>
+            <div class="cc-pane-head panel-index-header">
+              <div class="panel-title-group">
+                <span class="panel-slot-tag">MEM.10</span>
+                <h2 class="pane-heading">Memory &amp; Cap Meter (S10)</h2>
+              </div>
               <div class="cc-head-actions">
                 <span id="memory-notes-badge" class="voice-stat-badge mono">NOTES: --</span>
                 <button id="memory-refresh-btn" type="button" class="op-action-btn">Refresh</button>
@@ -356,8 +427,11 @@
             <div id="memory-search-results" class="cc-table-wrap" aria-live="polite"></div>
           </section>
           <section id="pane-ops" class="inspector-pane hidden" role="tabpanel">
-            <div class="cc-pane-head">
-              <h2 class="pane-heading">Ops: Roster, Inbox &amp; Cron</h2>
+            <div class="cc-pane-head panel-index-header">
+              <div class="panel-title-group">
+                <span class="panel-slot-tag">OPS.11</span>
+                <h2 class="pane-heading">Ops: Roster, Inbox &amp; Cron</h2>
+              </div>
               <div id="ops-subtabs" class="cc-subtabs" role="tablist" aria-label="Ops sections">
                 <button type="button" class="cc-subtab is-active" role="tab" aria-selected="true" data-ops-sub="roster">Roster</button>
                 <button type="button" class="cc-subtab" role="tab" aria-selected="false" data-ops-sub="inbox">Inbox</button>
@@ -436,8 +510,11 @@
             </div>
           </section>
           <section id="pane-system" class="inspector-pane hidden" role="tabpanel">
-            <div class="cc-pane-head">
-              <h2 class="pane-heading">System, Rules &amp; Audit (S14)</h2>
+            <div class="cc-pane-head panel-index-header">
+              <div class="panel-title-group">
+                <span class="panel-slot-tag">SYS.14</span>
+                <h2 class="pane-heading">System, Rules &amp; Audit (S14)</h2>
+              </div>
               <button id="system-audit-refresh-btn" type="button" class="op-action-btn">Refresh Audit</button>
             </div>
 
@@ -472,17 +549,35 @@
     <footer id="watchdog-strip" class="watchdog-strip" aria-label="Watchdog telemetry">
       <div class="telemetry-group">
         <span id="telemetry-rss" class="telemetry-item">RSS -- MB</span>
+        <canvas id="watchdog-rss-canvas" width="120" height="20" class="watchdog-rss-canvas" aria-label="Watchdog RSS sparkline"></canvas>
         <span id="telemetry-mode" class="telemetry-item">MODE: LOCAL</span>
         <span id="telemetry-tasks" class="telemetry-item">QUEUE: 0</span>
       </div>
       <div class="telemetry-group">
+        <span id="flag-clap" class="telemetry-flag">CLAP</span>
+        <span id="flag-vad" class="telemetry-flag">VAD</span>
+        <span id="flag-hinglish" class="telemetry-flag">HINGLISH</span>
         <span id="flag-ws" class="telemetry-flag">WS</span>
         <span id="flag-sse" class="telemetry-flag is-active">SSE</span>
         <span id="flag-safe" class="telemetry-flag is-active">SAFE-T3</span>
+        <span id="flag-ws-bin" class="telemetry-flag">WS-BIN</span>
         <span id="flag-csp" class="telemetry-flag is-active">CSP</span>
       </div>
     </footer>
   </section>
+
+  <div id="peek-overlay" class="peek-backdrop hidden" role="dialog" aria-modal="true" aria-label="Warp Block Inspector">
+    <div class="peek-dialog">
+      <header class="peek-header">
+        <div class="panel-title-group">
+          <span class="panel-slot-tag">PEEK</span>
+          <span id="peek-meta" class="peek-meta mono"></span>
+        </div>
+        <button id="peek-close-btn" type="button" class="op-action-btn">ESC CLOSE</button>
+      </header>
+      <pre id="peek-body" class="peek-body"></pre>
+    </div>
+  </div>
 
   <div id="command-palette" class="command-palette-backdrop hidden" role="dialog" aria-modal="true" aria-label="Command palette">
     <div class="command-palette-dialog">
@@ -498,8 +593,12 @@
       >
       <div id="palette-list" class="palette-list" role="listbox"></div>
       <div id="palette-footer" class="palette-footer">
-        <span>Enter Run · Esc Close</span>
-        <span>Ctrl+K</span>
+        <div class="palette-footer-actions">
+          <span class="palette-footer-hint"><kbd class="palette-keycap">↵</kbd> RUN</span>
+          <span class="palette-footer-hint"><kbd class="palette-keycap">TAB</kbd> SWITCH</span>
+          <span class="palette-footer-hint"><kbd class="palette-keycap">ESC</kbd> ABORT</span>
+        </div>
+        <span class="palette-footer-chord">Ctrl+K</span>
       </div>
     </div>
   </div>

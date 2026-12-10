@@ -10,12 +10,17 @@ const sleepBanner = document.getElementById("sleep-banner");
 const userControlBanner = document.getElementById("user-control-banner");
 const priorityAlertsStrip = document.getElementById("priority-alerts-strip");
 const streamLockBadge = document.getElementById("stream-lock-badge");
+const streamConductorState = document.getElementById("stream-conductor-state");
 const chatFeed = document.getElementById("chat-feed");
 const approvalsTray = document.getElementById("approvals-tray");
 const composerForm = document.getElementById("composer-form");
 const messageInput = document.getElementById("message-input");
 const profileSelect = document.getElementById("profile-select");
 const micBtn = document.getElementById("mic-btn");
+const pLockVerifyBtn = document.getElementById("p-lock-verify");
+const pLockCriticalBtn = document.getElementById("p-lock-critical");
+const pLockDryRunBtn = document.getElementById("p-lock-dryrun");
+const rhinoClearBtn = document.getElementById("rhino-clear-btn");
 
 let ws = null;
 let reconnectDelay = 1000;
@@ -30,6 +35,8 @@ const MAX_MOUNTED_BLOCKS = 30;
 let opBlockSeq = 0;
 const archivedBlocks = [];
 let streamAutoFollow = true;
+let pausedBufferedCount = 0;
+let pausedTimestamp = "";
 const pendingChunkDeltas = new Map();
 let chunkRafId = null;
 let briefUnreadCount = 0;
@@ -56,6 +63,15 @@ let liveVoiceAnalyser = null;
 let liveVoiceTimeDomainBuf = null;
 let voiceCanvasRafId = null;
 let voiceCanvasLastDrawMs = 0;
+const voiceRollingRms = new Array(64).fill(0);
+const rssSparkHistory = [];
+let missionClockTimerId = null;
+let missionStartMs = 0;
+let pLockVerify = false;
+let pLockCritical = false;
+let pLockDryRun = false;
+let peekOverlayOpen = false;
+let lastPeekReturnEl = null;
 let hinglishHoldTimer = null;
 let bargeCutFlashTimer = null;
 const MAX_VOICE_LOG_ENTRIES = 40;
@@ -123,6 +139,11 @@ function showLogin(errorText = "") {
   briefUnreadCount = 0;
   orchestraUnreadCount = 0;
   activeOrchestraRunId = "";
+  pausedBufferedCount = 0;
+  pausedTimestamp = "";
+  stopMissionClock(true);
+  resetPLockFlags();
+  closePeekOverlay();
   cleanupLiveVoiceResources();
   if (approvalsTray) {
     approvalsTray.textContent = "";
@@ -167,11 +188,27 @@ function setWsBadge(state, label) {
   wsStatus.className = `status-pill ${state}`;
   wsStatus.textContent = label;
   const flagWs = document.getElementById("flag-ws");
+  const flagWsBin = document.getElementById("flag-ws-bin");
   if (flagWs) {
+    flagWs.classList.toggle("is-active", state === "online");
+  }
+  if (flagWsBin) {
+    flagWsBin.classList.toggle("is-active", state === "online");
+  }
+  const linkDatum = document.getElementById("cockpit-link-datum");
+  if (linkDatum) {
+    linkDatum.classList.remove("is-offline", "is-caution");
     if (state === "online") {
-      flagWs.classList.add("is-active");
+      linkDatum.textContent = "WS OK";
+    } else if (state === "sleeping") {
+      linkDatum.textContent = "SLEEP";
+      linkDatum.classList.add("is-caution");
+    } else if (state === "offline") {
+      linkDatum.textContent = "OFFLINE";
+      linkDatum.classList.add("is-offline");
     } else {
-      flagWs.classList.remove("is-active");
+      linkDatum.textContent = "WAIT";
+      linkDatum.classList.add("is-caution");
     }
   }
 }
@@ -192,12 +229,97 @@ function setSleepMode(isSleeping, queuedCount = 0) {
   }
 }
 
+function drawWatchdogRssSparkline() {
+  const canvas = document.getElementById("watchdog-rss-canvas");
+  if (!canvas || typeof canvas.getContext !== "function") {
+    return;
+  }
+  const ctx = canvas.getContext("2d");
+  if (!ctx) {
+    return;
+  }
+  const w = Number(canvas.width) || 120;
+  const h = Number(canvas.height) || 20;
+  let bgCol = "#1F1B17";
+  let lineCol = "#7AC98E";
+  let refCol = "rgba(234, 177, 67, 0.55)";
+  if (typeof getComputedStyle === "function" && document.documentElement) {
+    try {
+      const cs = getComputedStyle(document.documentElement);
+      bgCol = cs.getPropertyValue("--bg-deck").trim() || bgCol;
+      lineCol = cs.getPropertyValue("--signal-nominal").trim() || lineCol;
+      refCol = cs.getPropertyValue("--signal-caution").trim() || refCol;
+    } catch {
+      // Use defaults
+    }
+  }
+  ctx.fillStyle = bgCol;
+  ctx.fillRect(0, 0, w, h);
+
+  // 384 MB target reference line against 500 MB watchdog cap
+  const refY = Math.floor(h - (384 / 500) * (h - 4) - 2) + 0.5;
+  ctx.save();
+  ctx.strokeStyle = refCol;
+  ctx.lineWidth = 1;
+  if (typeof ctx.setLineDash === "function") {
+    ctx.setLineDash([2, 2]);
+  }
+  ctx.beginPath();
+  ctx.moveTo(0, refY);
+  ctx.lineTo(w, refY);
+  ctx.stroke();
+  if (typeof ctx.setLineDash === "function") {
+    ctx.setLineDash([]);
+  }
+
+  if (rssSparkHistory.length > 0) {
+    const latest = rssSparkHistory[rssSparkHistory.length - 1];
+    const strokeCol = latest > 384 ? refCol : lineCol;
+    ctx.strokeStyle = strokeCol;
+    ctx.fillStyle = strokeCol;
+    ctx.lineWidth = 1.5;
+    const n = rssSparkHistory.length;
+    if (n === 1) {
+      const clamped = Math.max(0, Math.min(500, rssSparkHistory[0]));
+      const y = Math.round(h - 2 - (clamped / 500) * (h - 4));
+      ctx.beginPath();
+      ctx.moveTo(2, y);
+      ctx.lineTo(w - 2, y);
+      ctx.stroke();
+      ctx.fillRect(w - 6, y - 2, 4, 4);
+    } else {
+      ctx.beginPath();
+      for (let i = 0; i < n; i++) {
+        const x = Math.round((i / (n - 1)) * (w - 4)) + 2;
+        const clamped = Math.max(0, Math.min(500, rssSparkHistory[i]));
+        const y = Math.round(h - 2 - (clamped / 500) * (h - 4));
+        if (i === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      }
+      ctx.stroke();
+    }
+  }
+  ctx.restore();
+}
+
 function updateTelemetryStrip(data) {
   const rssEl = document.getElementById("telemetry-rss");
+  const cockpitRssEl = document.getElementById("cockpit-rss-datum");
   const modeEl = document.getElementById("telemetry-mode");
   const tasksEl = document.getElementById("telemetry-tasks");
-  if (rssEl && data && Number.isFinite(Number(data.rss_mb))) {
-    rssEl.textContent = `RSS ${Number(data.rss_mb).toFixed(1)} MB`;
+  if (data && Number.isFinite(Number(data.rss_mb))) {
+    const val = Number(data.rss_mb);
+    if (rssEl) {
+      rssEl.textContent = `RSS ${val.toFixed(1)} MB`;
+    }
+    if (cockpitRssEl) {
+      cockpitRssEl.textContent = `${val.toFixed(1)} MB`;
+    }
+    rssSparkHistory.push(val);
+    if (rssSparkHistory.length > 32) {
+      rssSparkHistory.shift();
+    }
+    drawWatchdogRssSparkline();
   }
   if (modeEl && data && data.mode) {
     modeEl.textContent = `MODE: ${String(data.mode).toUpperCase()}`;
@@ -235,6 +357,67 @@ function formatClockTime() {
   return `${hh}:${mm}:${ss}`;
 }
 
+function renderMissionClock(elapsedMs) {
+  const clockEl = document.getElementById("cockpit-mission-clock");
+  if (!clockEl) {
+    return;
+  }
+  const totalSec = Math.max(0, elapsedMs / 1000);
+  const mins = Math.floor(totalSec / 60);
+  const secs = Math.floor(totalSec % 60);
+  const tenths = Math.floor((totalSec * 10) % 10);
+  clockEl.textContent = `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}.${tenths}`;
+}
+
+function startMissionClock() {
+  if (missionClockTimerId !== null) {
+    return;
+  }
+  missionStartMs = Date.now();
+  renderMissionClock(0);
+  missionClockTimerId = setInterval(() => {
+    renderMissionClock(Date.now() - missionStartMs);
+  }, 100);
+}
+
+function stopMissionClock(resetZero = false) {
+  if (missionClockTimerId !== null) {
+    clearInterval(missionClockTimerId);
+    missionClockTimerId = null;
+  }
+  if (resetZero) {
+    renderMissionClock(0);
+  }
+}
+
+function syncPyramidTier(tierKey) {
+  const bar = document.getElementById("pyramid-step-bar");
+  if (!bar) {
+    return;
+  }
+  const target = String(tierKey || "T1").toUpperCase();
+  bar.querySelectorAll(".pyramid-step").forEach((step) => {
+    step.classList.toggle("is-active", String(step.dataset.tier || "").toUpperCase() === target);
+  });
+}
+
+function syncTp7RecordLamp() {
+  const lamp = document.getElementById("tp7-rec-lamp");
+  const badge = document.getElementById("tp7-mode-badge");
+  const isRec = Boolean(
+    liveVoiceActive ||
+      liveVoiceMicActive ||
+      (mediaRecorder && mediaRecorder.state === "recording")
+  );
+  if (lamp) {
+    lamp.classList.toggle("is-hot", isRec);
+  }
+  if (badge) {
+    badge.textContent = isRec ? "[DICT]" : "[CMD]";
+    badge.classList.toggle("is-dict", isRec);
+  }
+}
+
 function updateGlanceStrip(committedText, provisionalText, stageName) {
   const committedEl = document.getElementById("transcript-committed");
   const provisionalEl = document.getElementById("transcript-provisional");
@@ -245,9 +428,21 @@ function updateGlanceStrip(committedText, provisionalText, stageName) {
     provisionalEl.textContent = String(provisionalText);
   }
   if (stageName) {
+    const target = String(stageName).toUpperCase();
+    if (target === "PLAN") {
+      syncPyramidTier(profileSelect && profileSelect.value === "reasoning" ? "T2" : "T1");
+      startMissionClock();
+    } else if (target === "VERIFY") {
+      syncPyramidTier("T3");
+      startMissionClock();
+    } else if (target === "GATE" || target === "USER_CONTROL") {
+      syncPyramidTier("T4");
+    } else if (target === "IDLE") {
+      syncPyramidTier("T1");
+      stopMissionClock(false);
+    }
     const stageStrip = document.getElementById("stage-tracker-strip");
     if (stageStrip) {
-      const target = String(stageName).toUpperCase();
       let matched = false;
       stageStrip.querySelectorAll(".stage-pill").forEach((pill) => {
         if (pill.textContent.trim().toUpperCase() === target) {
@@ -272,8 +467,17 @@ function updateGlanceStrip(committedText, provisionalText, stageName) {
   }
 }
 
-function setStreamLockState(autoFollow) {
-  streamAutoFollow = Boolean(autoFollow);
+function renderTimeConductorBar() {
+  if (streamConductorState) {
+    if (streamAutoFollow) {
+      streamConductorState.textContent = "● LIVE STREAM";
+      streamConductorState.classList.remove("is-paused");
+    } else {
+      const ts = pausedTimestamp || formatClockTime();
+      streamConductorState.textContent = `■ INSPECT PAUSED @ ${ts} (+${pausedBufferedCount} buffered)`;
+      streamConductorState.classList.add("is-paused");
+    }
+  }
   if (!streamLockBadge) {
     return;
   }
@@ -282,10 +486,23 @@ function setStreamLockState(autoFollow) {
     streamLockBadge.classList.remove("is-paused");
     streamLockBadge.classList.add("is-live");
   } else {
-    streamLockBadge.textContent = "PAUSED-INSPECT";
+    streamLockBadge.textContent = "SNAP LIVE";
     streamLockBadge.classList.remove("is-live");
     streamLockBadge.classList.add("is-paused");
   }
+}
+
+function setStreamLockState(autoFollow) {
+  const next = Boolean(autoFollow);
+  if (!next && streamAutoFollow) {
+    pausedTimestamp = formatClockTime();
+    pausedBufferedCount = 0;
+  } else if (next) {
+    pausedBufferedCount = 0;
+    pausedTimestamp = "";
+  }
+  streamAutoFollow = next;
+  renderTimeConductorBar();
 }
 
 function scrollFeedToBottom() {
@@ -441,9 +658,78 @@ function copyTextSafe(text, btnEl) {
   }
 }
 
+function createHoudiniFlagRail(flags = {}) {
+  const rail = document.createElement("div");
+  rail.className = "houdini-flag-rail";
+  if (typeof rail.setAttribute === "function") {
+    rail.setAttribute("aria-label", "Block mechanical flags");
+  }
+  const defs = [
+    ["BYP", "B", Boolean(flags.bypass), "is-bypass", "Bypass"],
+    ["LCK", "L", Boolean(flags.locked), "is-locked", "Locked"],
+    ["CRT", "C", Boolean(flags.critic), "is-critic", "Critic"],
+    ["RUN", "R", Boolean(flags.run), "is-run", "Run"],
+  ];
+  for (const [key, glyph, isOn, activeCls, title] of defs) {
+    const slot = document.createElement("span");
+    slot.className = isOn ? `houdini-flag-slot ${activeCls}` : "houdini-flag-slot";
+    if (slot.dataset) {
+      slot.dataset.flag = key;
+    }
+    slot.title = title;
+    slot.textContent = glyph;
+    rail.appendChild(slot);
+  }
+  return rail;
+}
+
+function openPeekOverlay(wrapper) {
+  const overlay = document.getElementById("peek-overlay");
+  const metaEl = document.getElementById("peek-meta");
+  const bodyEl = document.getElementById("peek-body");
+  if (!overlay || !bodyEl || !wrapper) {
+    return;
+  }
+  lastPeekReturnEl = wrapper;
+  const seq = wrapper.querySelector(".op-seq");
+  const role = wrapper.querySelector(".op-role-badge");
+  const time = wrapper.querySelector(".op-time");
+  const blockBody = wrapper.querySelector(".op-block-body");
+  if (metaEl) {
+    const parts = [
+      seq ? seq.textContent : "",
+      role ? role.textContent : "",
+      time ? time.textContent : "",
+    ].filter(Boolean);
+    metaEl.textContent = parts.join(" · ");
+  }
+  bodyEl.textContent = blockBody ? blockBody.textContent : "";
+  overlay.classList.remove("hidden");
+  peekOverlayOpen = true;
+  const closeBtn = document.getElementById("peek-close-btn");
+  if (closeBtn && typeof closeBtn.focus === "function") {
+    closeBtn.focus();
+  }
+}
+
+function closePeekOverlay() {
+  peekOverlayOpen = false;
+  const overlay = document.getElementById("peek-overlay");
+  if (!overlay || overlay.classList.contains("hidden")) {
+    return;
+  }
+  overlay.classList.add("hidden");
+  if (lastPeekReturnEl && typeof lastPeekReturnEl.focus === "function") {
+    lastPeekReturnEl.focus();
+  }
+  lastPeekReturnEl = null;
+}
+
 function appendMessage(role, text, meta = role === "user" ? "You" : "Sushi", queued = false) {
+  const t0 = typeof performance !== "undefined" && typeof performance.now === "function" ? performance.now() : Date.now();
   const wrapper = document.createElement("article");
   wrapper.className = `msg ${role} op-block`;
+  wrapper.tabIndex = 0;
   const seqNum = ++opBlockSeq;
   const roleBadgeText = resolveBlockRoleBadge(role, meta, queued);
   if (roleBadgeText === "BODY") {
@@ -464,11 +750,24 @@ function appendMessage(role, text, meta = role === "user" ? "You" : "Sushi", que
   badgeEl.className = "op-role-badge";
   badgeEl.textContent = roleBadgeText;
 
+  const routeEl = document.createElement("span");
+  routeEl.className = "op-route-tag";
+  routeEl.textContent = role === "user" ? "INPUT" : role === "error" ? "FAULT" : "LOCAL";
+
+  const statusEl = document.createElement("span");
+  statusEl.className = role === "error" ? "op-status-tag is-err" : "op-status-tag is-ok";
+  statusEl.textContent = role === "error" ? "ERR" : queued ? "HOLD" : "OK";
+
+  const latEl = document.createElement("span");
+  latEl.className = "op-latency-tag";
+  const dt = Math.max(0, Math.round((typeof performance !== "undefined" && typeof performance.now === "function" ? performance.now() : Date.now()) - t0));
+  latEl.textContent = `${dt} ms`;
+
   const timeEl = document.createElement("span");
   timeEl.className = "op-time";
   timeEl.textContent = formatClockTime();
 
-  metaEl.append(seqEl, badgeEl, timeEl);
+  metaEl.append(seqEl, badgeEl, routeEl, statusEl, latEl, timeEl);
 
   if (queued) {
     const qBadge = document.createElement("span");
@@ -480,11 +779,24 @@ function appendMessage(role, text, meta = role === "user" ? "You" : "Sushi", que
   const actionsEl = document.createElement("div");
   actionsEl.className = "op-block-actions";
 
+  const houdiniRail = createHoudiniFlagRail({
+    bypass: roleBadgeText === "FAST_PATH",
+    locked: Boolean(queued),
+    critic: role === "error" || Boolean(pLockVerify),
+    run: role === "assistant",
+  });
+
   const bodyEl = document.createElement("div");
   bodyEl.className = "msg-body op-block-body";
 
   const toolsEl = document.createElement("div");
   toolsEl.className = "op-tools-list hidden";
+
+  const peekBtn = document.createElement("button");
+  peekBtn.type = "button";
+  peekBtn.className = "op-action-btn op-peek-btn";
+  peekBtn.textContent = "Peek";
+  peekBtn.addEventListener("click", () => openPeekOverlay(wrapper));
 
   const copyBtn = document.createElement("button");
   copyBtn.type = "button";
@@ -501,13 +813,23 @@ function appendMessage(role, text, meta = role === "user" ? "You" : "Sushi", que
     collapseBtn.textContent = collapsed ? "Expand" : "Collapse";
   });
 
-  actionsEl.append(copyBtn, collapseBtn);
+  actionsEl.append(houdiniRail, peekBtn, copyBtn, collapseBtn);
   head.append(metaEl, actionsEl);
 
   applyBlockTextAndTools(wrapper, bodyEl, toolsEl, text, wrapper.dataset.provider || "");
   wrapper.append(head, toolsEl, bodyEl);
+  wrapper.addEventListener("keydown", (e) => {
+    if (e.key === " " && document.activeElement === wrapper) {
+      e.preventDefault();
+      openPeekOverlay(wrapper);
+    }
+  });
   chatFeed.appendChild(wrapper);
   enforceBoundedFeedWindow();
+  if (!streamAutoFollow) {
+    pausedBufferedCount += 1;
+    renderTimeConductorBar();
+  }
   scrollFeedToBottom();
 
   if (role === "user" && text) {
@@ -1187,6 +1509,21 @@ function syncOrchestraStageTracker(stage, attempt, maxAttempts, runId) {
   if (statusBadge) {
     statusBadge.textContent = formatOrchestraStageLabel(normStage);
   }
+  const orchMetaEl = document.getElementById("orchestra-meta");
+  if (orchMetaEl) {
+    const oldRail = orchMetaEl.querySelector(".houdini-flag-rail");
+    if (oldRail) {
+      oldRail.remove();
+    }
+    orchMetaEl.appendChild(
+      createHoudiniFlagRail({
+        bypass: false,
+        locked: normStage === "awaiting_grill" || normStage === "circuit_open",
+        critic: normStage === "visual_qa" || normStage === "failed" || normStage === "circuit_open",
+        run: normStage === "research" || normStage === "scaffold" || normStage === "build" || normStage === "completed",
+      })
+    );
+  }
 
   const rail = document.getElementById("orchestra-stage-rail");
   if (rail) {
@@ -1696,6 +2033,7 @@ function downsampleFloat32ToInt16(float32Samples, inputSampleRate, targetRate = 
 
 function updateHinglishHoldTicks(litCount, holdMs = 650) {
   const ticksEl = document.getElementById("hinglish-hold-ticks");
+  const flagHinglish = document.getElementById("flag-hinglish");
   if (!ticksEl) {
     return;
   }
@@ -1708,10 +2046,16 @@ function updateHinglishHoldTicks(litCount, holdMs = 650) {
   ticks.forEach((tick, idx) => {
     tick.classList.toggle("is-lit", idx < clamped);
   });
+  if (flagHinglish) {
+    flagHinglish.classList.toggle("is-active", clamped > 0);
+  }
   if (clamped > 0 && holdMs > 0) {
     hinglishHoldTimer = setTimeout(() => {
       hinglishHoldTimer = null;
       ticks.forEach((tick) => tick.classList.remove("is-lit"));
+      if (flagHinglish) {
+        flagHinglish.classList.remove("is-active");
+      }
     }, holdMs);
   }
 }
@@ -1827,6 +2171,11 @@ function applyPresenceStatus(status) {
     muteBtn.setAttribute("aria-pressed", status.tts_muted ? "true" : "false");
   }
 
+  const flagVad = document.getElementById("flag-vad");
+  if (flagVad) {
+    flagVad.classList.toggle("is-active", Boolean(liveVoiceActive || liveVoiceMicActive));
+  }
+  syncTp7RecordLamp();
   syncVoiceCanvasLoop();
 }
 
@@ -1951,6 +2300,8 @@ function drawVoiceRmsFrame(isStaticResting = false) {
   let threshCol = "#EAB143";
   let waveCol = "#7AC98E";
   let meterCol = "#8BC2EA";
+  let traceInk = "#F0E9DD";
+  let labelInk = "#C2B9AC";
   if (typeof getComputedStyle === "function" && document.documentElement) {
     try {
       const cs = getComputedStyle(document.documentElement);
@@ -1959,6 +2310,8 @@ function drawVoiceRmsFrame(isStaticResting = false) {
       threshCol = cs.getPropertyValue("--signal-caution").trim() || threshCol;
       waveCol = cs.getPropertyValue("--signal-nominal").trim() || waveCol;
       meterCol = cs.getPropertyValue("--signal-focus").trim() || meterCol;
+      traceInk = cs.getPropertyValue("--ink-primary").trim() || traceInk;
+      labelInk = cs.getPropertyValue("--ink-meta").trim() || labelInk;
     } catch {
       // Use dark defaults
     }
@@ -1967,42 +2320,67 @@ function drawVoiceRmsFrame(isStaticResting = false) {
   ctx.fillStyle = bgCol;
   ctx.fillRect(0, 0, w, h);
 
-  // Tektronix 10x8 micro-grid graticule with +0.5 physical-pixel centering
+  const plotLeft = 36;
+  const plotRight = w - 14;
+  const plotW = Math.max(40, plotRight - plotLeft);
+  const midX = Math.floor(plotLeft + plotW / 2) + 0.5;
+  const midY = Math.floor(h / 2) + 0.5;
+
+  // Tektronix 10x8 micro-grid graticule with +0.5 physical-pixel centering & center-axis ticks
   ctx.save();
   ctx.strokeStyle = gridCol;
   ctx.lineWidth = 1;
   ctx.beginPath();
-  for (let gx = 1; gx < 10; gx++) {
-    const x = Math.floor((w * gx) / 10) + 0.5;
+  for (let gx = 0; gx <= 10; gx++) {
+    const x = Math.floor(plotLeft + (plotW * gx) / 10) + 0.5;
     ctx.moveTo(x, 0);
     ctx.lineTo(x, h);
+    ctx.moveTo(x, midY - 3);
+    ctx.lineTo(x, midY + 3);
   }
-  for (let gy = 1; gy < 8; gy++) {
+  for (let gy = 0; gy <= 8; gy++) {
     const y = Math.floor((h * gy) / 8) + 0.5;
-    ctx.moveTo(0, y);
-    ctx.lineTo(w, y);
+    ctx.moveTo(plotLeft, y);
+    ctx.lineTo(plotRight, y);
+    ctx.moveTo(midX - 3, y);
+    ctx.lineTo(midX + 3, y);
   }
   ctx.stroke();
 
-  // Crisp -55 dBFS whisper threshold line
   const threshY = Math.floor(h * 0.72) + 0.5;
+  // Calibrated left-edge dBFS markers
+  ctx.fillStyle = labelInk;
+  ctx.font = "9px monospace";
+  const dbMarks = [
+    ["0dB", 10],
+    ["-12", Math.round(h * 0.27)],
+    ["-24", Math.round(h * 0.43)],
+    ["-40", Math.round(h * 0.58)],
+    ["-55", Math.round(threshY + 3)],
+  ];
+  for (const [txt, yPos] of dbMarks) {
+    ctx.fillText(txt, 2, yPos);
+  }
+
+  // Crisp -55 dBFS whisper threshold line + right-edge TRIG tag
   ctx.strokeStyle = threshCol;
   if (typeof ctx.setLineDash === "function") {
     ctx.setLineDash([4, 4]);
   }
   ctx.beginPath();
-  ctx.moveTo(0, threshY);
-  ctx.lineTo(w, threshY);
+  ctx.moveTo(plotLeft, threshY);
+  ctx.lineTo(plotRight, threshY);
   ctx.stroke();
   if (typeof ctx.setLineDash === "function") {
     ctx.setLineDash([]);
   }
+  ctx.fillStyle = threshCol;
+  ctx.fillText("TRIG", Math.max(plotLeft + 4, plotRight - 28), Math.max(10, threshY - 3));
 
   // Compute waveform & RMS
   let rms = 0;
-  const midY = Math.floor(h / 2) + 0.5;
   ctx.strokeStyle = waveCol;
-  ctx.lineWidth = 1.5;
+  ctx.lineWidth = 1.25;
   ctx.beginPath();
 
   if (!isStaticResting && liveVoiceAnalyser && liveVoiceTimeDomainBuf) {
@@ -2010,40 +2388,59 @@ function drawVoiceRmsFrame(isStaticResting = false) {
       liveVoiceAnalyser.getFloatTimeDomainData(liveVoiceTimeDomainBuf);
       const len = liveVoiceTimeDomainBuf.length;
       let sumSq = 0;
-      const step = Math.max(1, Math.floor(len / w));
-      for (let px = 0; px < w - 12; px++) {
+      const step = Math.max(1, Math.floor(len / plotW));
+      for (let px = 0; px < plotW; px++) {
         const sample = liveVoiceTimeDomainBuf[Math.min(len - 1, px * step)] || 0;
         sumSq += sample * sample;
-        const y = midY + sample * (h * 0.42);
-        if (px === 0) ctx.moveTo(px, y);
-        else ctx.lineTo(px, y);
+        const y = midY + sample * (h * 0.36);
+        if (px === 0) ctx.moveTo(plotLeft + px, y);
+        else ctx.lineTo(plotLeft + px, y);
       }
-      rms = Math.sqrt(sumSq / Math.max(1, w - 12));
+      rms = Math.sqrt(sumSq / Math.max(1, plotW));
     }
   } else {
-    const amp = isStaticResting ? 0 : liveVoiceActive ? 6 : 0;
+    const amp = isStaticResting ? 0 : liveVoiceActive ? 5 : 0;
     const phase = Date.now() / 160;
-    for (let px = 0; px < w - 12; px += 4) {
+    for (let px = 0; px < plotW; px += 4) {
       const y = midY + (amp > 0 ? Math.sin(px * 0.08 + phase) * amp : 0);
-      if (px === 0) ctx.moveTo(px, y);
-      else ctx.lineTo(px, y);
+      if (px === 0) ctx.moveTo(plotLeft + px, y);
+      else ctx.lineTo(plotLeft + px, y);
     }
     rms = liveVoiceActive ? 0.002 : 0;
   }
   ctx.stroke();
 
-  // Right-edge RMS bar
+  // Single-stroke 2D 500 ms rolling amplitude polyline (64-sample ring buffer)
   const rmsDb = 20 * Math.log10(Math.max(rms, 1e-5));
   const normLevel = Math.max(0, Math.min(1, (rmsDb + 80) / 80));
+  voiceRollingRms.shift();
+  voiceRollingRms.push(normLevel);
+
+  ctx.strokeStyle = traceInk;
+  ctx.lineWidth = 1.75;
+  ctx.beginPath();
+  for (let i = 0; i < voiceRollingRms.length; i++) {
+    const rx = plotLeft + (i / (voiceRollingRms.length - 1)) * plotW;
+    const ry = h - 5 - voiceRollingRms[i] * (h - 12);
+    if (i === 0) ctx.moveTo(rx, ry);
+    else ctx.lineTo(rx, ry);
+  }
+  ctx.stroke();
+
+  // Right-edge RMS bar
   const barH = Math.round(normLevel * (h - 8));
   ctx.fillStyle = meterCol;
-  ctx.fillRect(w - 8, h - 4 - barH, 5, barH);
+  ctx.fillRect(w - 9, h - 4 - barH, 6, barH);
   ctx.restore();
 
   const whisperCue = document.getElementById("whisper-gain-cue");
+  const flagClap = document.getElementById("flag-clap");
+  const inWhisperBand = !isStaticResting && (liveVoiceActive || liveVoiceMicActive) && rmsDb < -55;
   if (whisperCue) {
-    const inWhisperBand = !isStaticResting && (liveVoiceActive || liveVoiceMicActive) && rmsDb < -55;
     whisperCue.classList.toggle("is-active", inWhisperBand);
+  }
+  if (flagClap) {
+    flagClap.classList.toggle("is-active", inWhisperBand);
   }
 }
 
@@ -2946,7 +3343,7 @@ logoutBtn.addEventListener("click", async () => {
   showLogin();
 });
 
-async function sendViaSseFallback(text, profile) {
+async function sendViaSseFallback(text, profile, flags = {}) {
   const idempotencyKey =
     typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
       ? crypto.randomUUID()
@@ -2960,6 +3357,8 @@ async function sendViaSseFallback(text, profile) {
       text,
       profile,
       idempotency_key: idempotencyKey,
+      verify: Boolean(flags.verify),
+      critical: Boolean(flags.critical),
     }),
   });
   if (res.status === 429) {
@@ -3051,13 +3450,39 @@ async function sendViaSseFallback(text, profile) {
   }
 }
 
+function syncPLockButtons() {
+  if (pLockVerifyBtn) {
+    pLockVerifyBtn.classList.toggle("is-locked", pLockVerify);
+    pLockVerifyBtn.setAttribute("aria-pressed", pLockVerify ? "true" : "false");
+  }
+  if (pLockCriticalBtn) {
+    pLockCriticalBtn.classList.toggle("is-locked", pLockCritical);
+    pLockCriticalBtn.setAttribute("aria-pressed", pLockCritical ? "true" : "false");
+  }
+  if (pLockDryRunBtn) {
+    pLockDryRunBtn.classList.toggle("is-locked", pLockDryRun);
+    pLockDryRunBtn.setAttribute("aria-pressed", pLockDryRun ? "true" : "false");
+  }
+}
+
+function resetPLockFlags() {
+  pLockVerify = false;
+  pLockCritical = false;
+  pLockDryRun = false;
+  syncPLockButtons();
+}
+
 composerForm.addEventListener("submit", async (e) => {
   e.preventDefault();
-  const text = messageInput.value.trim();
-  if (!text) {
+  const rawText = messageInput.value.trim();
+  if (!rawText) {
     return;
   }
+  const useVerify = pLockVerify;
+  const useCritical = pLockCritical;
+  const text = pLockDryRun && !rawText.startsWith("[DRY-RUN]") ? `[DRY-RUN] ${rawText}` : rawText;
   messageInput.value = "";
+  resetPLockFlags();
   if (ws && ws.readyState === WebSocket.OPEN && laptopOnline) {
     appendMessage("user", text);
     ws.send(
@@ -3066,12 +3491,14 @@ composerForm.addEventListener("submit", async (e) => {
         session_id: "default",
         text,
         profile: profileSelect.value,
+        verify: useVerify,
+        critical: useCritical,
       })
     );
     return;
   }
   try {
-    await sendViaSseFallback(text, profileSelect.value);
+    await sendViaSseFallback(text, profileSelect.value, { verify: useVerify, critical: useCritical });
     hydratePendingApprovals();
   } catch {
     appendMessage("error", "Unable to reach Sushi or edge relay.", "Network");
@@ -3116,6 +3543,7 @@ micBtn.addEventListener("click", async () => {
   if (mediaRecorder && mediaRecorder.state === "recording") {
     mediaRecorder.stop();
     micBtn.classList.remove("recording");
+    syncTp7RecordLamp();
     return;
   }
   const picked = pickSupportedMime();
@@ -3135,6 +3563,7 @@ micBtn.addEventListener("click", async () => {
       }
     });
     mediaRecorder.addEventListener("stop", async () => {
+      syncTp7RecordLamp();
       stream.getTracks().forEach((t) => t.stop());
       const actualMime = mediaRecorder.mimeType || picked.mime || "audio/mp4";
       const uploadName = picked.mime ? picked.filename : filenameForMime(actualMime);
@@ -3171,6 +3600,7 @@ micBtn.addEventListener("click", async () => {
     });
     mediaRecorder.start();
     micBtn.classList.add("recording");
+    syncTp7RecordLamp();
   } catch (err) {
     appendMessage("error", `Mic error: ${err.message || err}`, "Voice");
   }
@@ -3190,7 +3620,7 @@ function initCockpitShellControls() {
   const paletteList = document.getElementById("palette-list");
 
   const TAB_NAMES = ["orchestra", "voice", "brief", "memory", "ops", "system"];
-  const PALETTE_GROUPS = ["Actions", "Views", "Polarity & Posture", "System"];
+  const PALETTE_GROUPS = ["ACTIONS", "MISSIONS", "MEMORY", "SYSTEM"];
 
   function readStorage(key) {
     try {
@@ -3226,11 +3656,51 @@ function initCockpitShellControls() {
     if (activeInspectorTab === "voice") {
       drawVoiceRmsFrame(!liveVoiceActive && !liveVoiceMicActive);
     }
+    drawWatchdogRssSparkline();
   }
 
   function toggleTheme() {
     const cur = rootEl && rootEl.dataset ? rootEl.dataset.theme : "dark";
     applyTheme(cur === "light" ? "dark" : "light");
+  }
+
+  function renderHudTiles() {
+    const grid = document.getElementById("hud-tile-grid");
+    if (!grid) {
+      return;
+    }
+    grid.textContent = "";
+    const tiles = [
+      { num: "1", label: "Focus Stream", sub: "Desk input", tone: "", run: () => { applyRegister("desk"); setMobileView("stream"); if (messageInput) messageInput.focus(); } },
+      { num: "2", label: "Live Voice", sub: "Duplex 16kHz", tone: "is-nominal", run: () => { activateInspectorTab("voice"); toggleLiveVoice(); } },
+      { num: "3", label: "Barge-In Stop", sub: "Cut audio now", tone: "is-alert", run: () => triggerBargeIn() },
+      { num: "4", label: "Orchestra", sub: "5-stage DAG", tone: "", run: () => { applyRegister("desk"); activateInspectorTab("orchestra"); setMobileView("inspector"); } },
+      { num: "5", label: "Morning Brief", sub: "Alerts & brief", tone: "is-caution", run: () => { applyRegister("desk"); activateInspectorTab("brief"); setMobileView("inspector"); } },
+      { num: "6", label: "Memory S10", sub: "Tier-3 & FTS5", tone: "", run: () => { applyRegister("desk"); activateInspectorTab("memory"); setMobileView("inspector"); } },
+      { num: "7", label: "Ops Roster", sub: "Teammates", tone: "", run: () => { applyRegister("desk"); activeOpsSubtab = "roster"; activateInspectorTab("ops"); setMobileView("inspector"); } },
+      { num: "8", label: "Agent Inbox", sub: "Draft triage", tone: "", run: () => { applyRegister("desk"); activeOpsSubtab = "inbox"; activateInspectorTab("ops"); setMobileView("inspector"); } },
+      { num: "9", label: "Cron Buffer", sub: "7-min delay", tone: "", run: () => { applyRegister("desk"); activeOpsSubtab = "cron"; activateInspectorTab("ops"); setMobileView("inspector"); } },
+      { num: "10", label: "System S14", sub: "Hooks & audit", tone: "", run: () => { applyRegister("desk"); activateInspectorTab("system"); setMobileView("inspector"); } },
+      { num: "11", label: "Flip Polarity", sub: "Dark / Bone", tone: "is-caution", run: () => toggleTheme() },
+      { num: "12", label: "Exit HUD", sub: "2 ft Desk view", tone: "is-nominal", run: () => applyRegister("desk") },
+    ];
+    for (const t of tiles.slice(0, 12)) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = t.tone ? `hud-tile ${t.tone}` : "hud-tile";
+      const numEl = document.createElement("span");
+      numEl.className = "hud-tile-num";
+      numEl.textContent = t.num;
+      const lblEl = document.createElement("span");
+      lblEl.className = "hud-tile-label";
+      lblEl.textContent = t.label;
+      const subEl = document.createElement("span");
+      subEl.className = "hud-tile-sub";
+      subEl.textContent = t.sub;
+      btn.append(numEl, lblEl, subEl);
+      btn.addEventListener("click", t.run);
+      grid.appendChild(btn);
+    }
   }
 
   function applyRegister(register) {
@@ -3241,6 +3711,15 @@ function initCockpitShellControls() {
     if (hudToggleBtn) {
       hudToggleBtn.textContent = next === "hud" ? "HUD" : "DESK";
       hudToggleBtn.setAttribute("aria-pressed", next === "hud" ? "true" : "false");
+    }
+    const hudGrid = document.getElementById("hud-tile-grid");
+    if (hudGrid) {
+      if (next === "hud") {
+        renderHudTiles();
+        hudGrid.classList.remove("hidden");
+      } else {
+        hudGrid.classList.add("hidden");
+      }
     }
     if (voiceOverlayActive) {
       renderVoiceNumbers();
@@ -3448,8 +3927,9 @@ function initCockpitShellControls() {
   const paletteCommands = [
     {
       id: "cmd-focus-composer",
-      group: "Actions",
+      group: "ACTIONS",
       label: "Focus Message Composer",
+      alias: "compose",
       shortcut: "/",
       run: () => {
         setMobileView("stream");
@@ -3460,18 +3940,52 @@ function initCockpitShellControls() {
     },
     {
       id: "cmd-refresh-health",
-      group: "Actions",
+      group: "ACTIONS",
       label: "Refresh Relay & Watchdog Health",
+      alias: "health",
       shortcut: "",
       run: () => {
         checkRelayHealth();
       },
     },
     {
-      id: "cmd-launch-orchestra",
-      group: "Actions",
-      label: "Launch Orchestra Run",
+      id: "cmd-toggle-live-voice",
+      group: "ACTIONS",
+      label: "Toggle Live Voice",
+      alias: "voice",
+      shortcut: "G V",
+      run: () => {
+        activateInspectorTab("voice");
+        setMobileView("inspector");
+        toggleLiveVoice();
+      },
+    },
+    {
+      id: "cmd-barge-in",
+      group: "ACTIONS",
+      label: "Barge-In / Stop Audio",
+      alias: "stop",
       shortcut: "",
+      run: () => {
+        triggerBargeIn();
+      },
+    },
+    {
+      id: "cmd-toggle-screen-share",
+      group: "ACTIONS",
+      label: "Toggle 1 FPS Screen Share",
+      alias: "share",
+      shortcut: "",
+      run: () => {
+        toggleScreenShare();
+      },
+    },
+    {
+      id: "cmd-launch-orchestra",
+      group: "MISSIONS",
+      label: "Launch Orchestra Run",
+      alias: "orch",
+      shortcut: "G O",
       run: () => {
         activateInspectorTab("orchestra");
         setMobileView("inspector");
@@ -3482,39 +3996,11 @@ function initCockpitShellControls() {
       },
     },
     {
-      id: "cmd-toggle-live-voice",
-      group: "Actions",
-      label: "Toggle Live Voice",
-      shortcut: "",
-      run: () => {
-        activateInspectorTab("voice");
-        setMobileView("inspector");
-        toggleLiveVoice();
-      },
-    },
-    {
-      id: "cmd-barge-in",
-      group: "Actions",
-      label: "Barge-In / Stop Audio",
-      shortcut: "",
-      run: () => {
-        triggerBargeIn();
-      },
-    },
-    {
-      id: "cmd-toggle-screen-share",
-      group: "Actions",
-      label: "Toggle 1 FPS Screen Share",
-      shortcut: "",
-      run: () => {
-        toggleScreenShare();
-      },
-    },
-    {
       id: "cmd-tab-orchestra",
-      group: "Views",
+      group: "MISSIONS",
       label: "Inspector: Orchestra DAG",
-      shortcut: "",
+      alias: "dag",
+      shortcut: "G O",
       run: () => {
         activateInspectorTab("orchestra");
         setMobileView("inspector");
@@ -3522,9 +4008,10 @@ function initCockpitShellControls() {
     },
     {
       id: "cmd-tab-voice",
-      group: "Views",
+      group: "MISSIONS",
       label: "Inspector: Live Voice DSP",
-      shortcut: "",
+      alias: "dsp",
+      shortcut: "G V",
       run: () => {
         activateInspectorTab("voice");
         setMobileView("inspector");
@@ -3532,28 +4019,20 @@ function initCockpitShellControls() {
     },
     {
       id: "cmd-tab-brief",
-      group: "Views",
+      group: "MISSIONS",
       label: "Inspector: Morning Brief",
-      shortcut: "",
+      alias: "brief",
+      shortcut: "G B",
       run: () => {
         activateInspectorTab("brief");
         setMobileView("inspector");
       },
     },
     {
-      id: "cmd-tab-memory",
-      group: "Views",
-      label: "Open Memory Inspector (S10)",
-      shortcut: "G M",
-      run: () => {
-        activateInspectorTab("memory");
-        setMobileView("inspector");
-      },
-    },
-    {
       id: "cmd-tab-roster",
-      group: "Views",
+      group: "MISSIONS",
       label: "Open Roster (Teammates)",
+      alias: "roster",
       shortcut: "G R",
       run: () => {
         activeOpsSubtab = "roster";
@@ -3563,8 +4042,9 @@ function initCockpitShellControls() {
     },
     {
       id: "cmd-tab-inbox",
-      group: "Views",
+      group: "MISSIONS",
       label: "Open Agent Inbox",
+      alias: "inbox",
       shortcut: "G I",
       run: () => {
         activeOpsSubtab = "inbox";
@@ -3574,8 +4054,9 @@ function initCockpitShellControls() {
     },
     {
       id: "cmd-tab-cron",
-      group: "Views",
+      group: "MISSIONS",
       label: "Open Cron & Buffer",
+      alias: "cron",
       shortcut: "G C",
       run: () => {
         activeOpsSubtab = "cron";
@@ -3584,9 +4065,21 @@ function initCockpitShellControls() {
       },
     },
     {
+      id: "cmd-tab-memory",
+      group: "MEMORY",
+      label: "Open Memory Inspector (S10)",
+      alias: "memory",
+      shortcut: "G M",
+      run: () => {
+        activateInspectorTab("memory");
+        setMobileView("inspector");
+      },
+    },
+    {
       id: "cmd-tab-system",
-      group: "Views",
+      group: "SYSTEM",
       label: "Open System & Hooks Audit (S14)",
+      alias: "system",
       shortcut: "G S",
       run: () => {
         activateInspectorTab("system");
@@ -3595,29 +4088,33 @@ function initCockpitShellControls() {
     },
     {
       id: "cmd-toggle-theme",
-      group: "Polarity & Posture",
+      group: "SYSTEM",
       label: "Switch Polarity (Espresso Dark / Warm Bone Light)",
+      alias: "theme",
       shortcut: "Alt+T",
       run: () => toggleTheme(),
     },
     {
       id: "cmd-toggle-hud",
-      group: "Polarity & Posture",
+      group: "SYSTEM",
       label: "Toggle Lean-Back Voice HUD Register",
+      alias: "hud",
       shortcut: "Ctrl+Shift+H",
       run: () => toggleRegister(),
     },
     {
       id: "cmd-toggle-voice-nums",
-      group: "Polarity & Posture",
+      group: "SYSTEM",
       label: "Toggle Voice Numbers (1–25)",
+      alias: "nums",
       shortcut: "Alt+N",
       run: () => toggleVoiceNumbers(),
     },
     {
       id: "cmd-lock-session",
-      group: "System",
+      group: "SYSTEM",
       label: "Lock Sushi Session",
+      alias: "lock",
       shortcut: "",
       run: () => {
         if (logoutBtn && typeof logoutBtn.click === "function") {
@@ -3659,7 +4156,8 @@ function initCockpitShellControls() {
       (cmd) =>
         !q ||
         cmd.label.toLowerCase().includes(q) ||
-        cmd.group.toLowerCase().includes(q)
+        cmd.group.toLowerCase().includes(q) ||
+        (cmd.alias && cmd.alias.toLowerCase().includes(q))
     );
     paletteList.textContent = "";
     selectedIndex = 0;
@@ -3682,10 +4180,21 @@ function initCockpitShellControls() {
         btn.setAttribute("role", "option");
         const labelSpan = document.createElement("span");
         labelSpan.textContent = cmd.label;
-        const keySpan = document.createElement("span");
-        keySpan.className = "palette-shortcut";
-        keySpan.textContent = cmd.shortcut;
-        btn.append(labelSpan, keySpan);
+        const rightSpan = document.createElement("span");
+        rightSpan.className = "palette-item-right";
+        if (cmd.alias) {
+          const aliasSpan = document.createElement("span");
+          aliasSpan.className = "palette-voice-alias";
+          aliasSpan.textContent = `"${cmd.alias}"`;
+          rightSpan.appendChild(aliasSpan);
+        }
+        if (cmd.shortcut) {
+          const keySpan = document.createElement("kbd");
+          keySpan.className = "palette-keycap";
+          keySpan.textContent = cmd.shortcut;
+          rightSpan.appendChild(keySpan);
+        }
+        btn.append(labelSpan, rightSpan);
         btn.addEventListener("click", () => {
           closePalette();
           cmd.run();
@@ -3727,6 +4236,56 @@ function initCockpitShellControls() {
   }
   if (paletteOpenBtn) {
     paletteOpenBtn.addEventListener("click", openPalette);
+  }
+  if (pLockVerifyBtn) {
+    pLockVerifyBtn.addEventListener("click", () => {
+      pLockVerify = !pLockVerify;
+      syncPLockButtons();
+    });
+  }
+  if (pLockCriticalBtn) {
+    pLockCriticalBtn.addEventListener("click", () => {
+      pLockCritical = !pLockCritical;
+      syncPLockButtons();
+    });
+  }
+  if (pLockDryRunBtn) {
+    pLockDryRunBtn.addEventListener("click", () => {
+      pLockDryRun = !pLockDryRun;
+      syncPLockButtons();
+    });
+  }
+  if (rhinoClearBtn) {
+    rhinoClearBtn.addEventListener("click", () => {
+      if (messageInput) messageInput.value = "";
+      resetPLockFlags();
+      if (messageInput && typeof messageInput.focus === "function") {
+        messageInput.focus();
+      }
+    });
+  }
+  const peekOverlay = document.getElementById("peek-overlay");
+  const peekCloseBtn = document.getElementById("peek-close-btn");
+  if (peekCloseBtn) {
+    peekCloseBtn.addEventListener("click", closePeekOverlay);
+  }
+  if (peekOverlay) {
+    peekOverlay.addEventListener("click", (e) => {
+      if (e.target === peekOverlay) {
+        closePeekOverlay();
+      }
+    });
+  }
+  const introBlock = chatFeed && typeof chatFeed.querySelector === "function" ? chatFeed.querySelector(".intro-msg") : null;
+  const introPeekBtn = introBlock && typeof introBlock.querySelector === "function" ? introBlock.querySelector(".op-peek-btn") : null;
+  if (introPeekBtn && introBlock) {
+    introPeekBtn.addEventListener("click", () => openPeekOverlay(introBlock));
+    introBlock.addEventListener("keydown", (e) => {
+      if (e.key === " " && document.activeElement === introBlock) {
+        e.preventDefault();
+        openPeekOverlay(introBlock);
+      }
+    });
   }
   if (inspectorTabsEl) {
     inspectorTabsEl.addEventListener("click", (e) => {
@@ -3782,6 +4341,14 @@ function initCockpitShellControls() {
           closePalette();
           chosen.run();
         }
+      } else if (e.key === "Tab") {
+        e.preventDefault();
+        if (filteredCommands.length > 0) {
+          const curGroup = filteredCommands[selectedIndex] ? filteredCommands[selectedIndex].group : "";
+          const nextIdx = filteredCommands.findIndex((c, idx) => idx > selectedIndex && c.group !== curGroup);
+          selectedIndex = nextIdx >= 0 ? nextIdx : 0;
+          updatePaletteSelection();
+        }
       } else if (e.key === "Escape") {
         e.preventDefault();
         closePalette();
@@ -3817,6 +4384,12 @@ function initCockpitShellControls() {
       } else if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === "h") {
         e.preventDefault();
         toggleRegister();
+      } else if (e.key === "Escape" && peekOverlayOpen) {
+        e.preventDefault();
+        closePeekOverlay();
+      } else if (e.key === " " && peekOverlayOpen) {
+        e.preventDefault();
+        closePeekOverlay();
       } else if (e.key === "Escape" && commandPalette && !commandPalette.classList.contains("hidden")) {
         e.preventDefault();
         closePalette();
