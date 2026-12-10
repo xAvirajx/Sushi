@@ -2671,6 +2671,34 @@ select:focus {
   .cockpit-readout {
     font-size: 16px;
   }
+
+  .stream-lock-badge,
+  .op-action-btn,
+  .composer-lock-rail .rhino-token-btn,
+  .cc-subtab {
+    min-height: 44px;
+    min-width: 44px;
+  }
+
+  .op-block-actions {
+    flex-wrap: wrap;
+  }
+
+  .orch-check-label {
+    min-height: 44px;
+    min-width: 44px;
+  }
+
+  .orch-check-label input[type="checkbox"] {
+    min-width: 44px;
+    min-height: 44px;
+  }
+
+  #secret-input,
+  .cc-input,
+  .orch-input {
+    min-height: 44px;
+  }
 }
 
 @media (max-width: 520px) {
