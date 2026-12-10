@@ -1,9 +1,9 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en" data-theme="dark">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <meta name="color-scheme" content="dark">
+  <meta name="color-scheme" content="dark light">
   <title>Sushi Side-Panel</title>
   <link rel="stylesheet" href="sidepanel.css">
 </head>
@@ -12,27 +12,30 @@
     <header class="sp-header">
       <div class="sp-brand">
         <span id="status-dot" class="sp-dot offline" aria-hidden="true"></span>
-        <h1 class="sp-title">Sushi</h1>
-        <span id="conn-badge" class="sp-badge">Locked</span>
+        <h1 class="sp-title">SUSHI</h1>
+        <span id="conn-badge" class="sp-badge">LOCKED</span>
       </div>
       <div class="sp-header-actions">
+        <button id="theme-toggle-btn" type="button" class="sp-icon-btn" aria-pressed="false" title="Toggle Warm Bone Light / Espresso Dark (Alt+T)">
+          LIGHT
+        </button>
         <button id="live-btn" type="button" class="sp-pill-btn" aria-pressed="false" title="Toggle Gemini Live Voice">
-          Live Voice
+          LIVE VOICE
         </button>
         <button id="lock-btn" type="button" class="sp-icon-btn hidden" title="Disconnect & clear local secret">
-          Lock
+          LOCK
         </button>
       </div>
     </header>
 
     <section id="pair-view" class="sp-pair-card" aria-label="Loopback Pairing">
-      <h2 class="sp-section-heading">Pair with Desktop Sushi</h2>
+      <h2 class="sp-section-heading">PAIR WITH DESKTOP SUSHI</h2>
       <p class="sp-muted">
         Enter the 6-digit pairing code shown in the Windows Tray / Pill, or paste your local secret.
         Stored only in <code>chrome.storage.local</code>.
       </p>
       <form id="pair-form" class="sp-stack">
-        <label for="backend-url" class="sp-label">Local Endpoint</label>
+        <label for="backend-url" class="sp-label">LOCAL ENDPOINT</label>
         <input
           id="backend-url"
           type="url"
@@ -40,7 +43,7 @@
           autocomplete="off"
           required
         >
-        <label for="pair-code" class="sp-label">6-Digit Code or App Secret</label>
+        <label for="pair-code" class="sp-label">6-DIGIT CODE OR APP SECRET</label>
         <input
           id="pair-code"
           type="password"
@@ -48,7 +51,7 @@
           autocomplete="off"
           required
         >
-        <button id="pair-submit" type="submit" class="sp-btn-primary">Connect Locally</button>
+        <button id="pair-submit" type="submit" class="sp-btn-primary">CONNECT LOCALLY</button>
         <p id="pair-error" class="sp-error hidden" role="alert"></p>
       </form>
     </section>
@@ -68,10 +71,19 @@
 
       <div class="sp-context-bar">
         <button id="attach-tab-btn" type="button" class="sp-btn-secondary">
-          Attach Active Tab Context
+          ATTACH TAB
         </button>
         <span id="tab-context-status" class="sp-context-meta" aria-live="polite">No tab attached</span>
       </div>
+
+      <section id="voice-transcript-strip" class="sp-voice-strip hidden" aria-label="Live Voice Transcript" aria-live="polite">
+        <div class="sp-voice-head">
+          <span class="sp-voice-tag">VOICE</span>
+          <span id="voice-state-label" class="sp-voice-state">STANDBY</span>
+        </div>
+        <div id="voice-committed" class="sp-voice-line sp-voice-committed"></div>
+        <div id="voice-provisional" class="sp-voice-line sp-voice-provisional"></div>
+      </section>
 
       <section id="amber-countdown-tray" class="sp-cards-tray" aria-label="Amber countdown" aria-live="polite"></section>
       <section id="approvals-tray" class="sp-cards-tray" aria-label="Pending approvals and interventions" aria-live="polite"></section>
@@ -79,8 +91,8 @@
       <div id="chat-feed" class="sp-feed" aria-live="polite"></div>
 
       <div id="amber-actions" class="sp-amber-row hidden">
-        <button id="amber-scroll-btn" type="button" class="sp-btn-amber">Scroll Page (4s)</button>
-        <button id="barge-in-btn" type="button" class="sp-btn-secondary">Stop Audio</button>
+        <button id="amber-scroll-btn" type="button" class="sp-btn-amber">SCROLL PAGE (4S)</button>
+        <button id="barge-in-btn" type="button" class="sp-btn-secondary">STOP AUDIO</button>
       </div>
 
       <form id="chat-form" class="sp-composer">
@@ -90,7 +102,7 @@
           placeholder="Ask Sushi about this page or run a task..."
           aria-label="Message Sushi"
         ></textarea>
-        <button id="send-btn" type="submit" class="sp-btn-send">Send</button>
+        <button id="send-btn" type="submit" class="sp-btn-send">SEND</button>
       </form>
     </main>
   </div>

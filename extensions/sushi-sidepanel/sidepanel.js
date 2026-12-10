@@ -2,15 +2,19 @@
 (() => {
   "use strict";
 
-  const STORAGE_KEYS = ["sushiBackendUrl", "sushiAppSecret"];
+  const STORAGE_KEYS = ["sushiBackendUrl", "sushiAppSecret", "sushiTheme"];
+  const MAX_BUBBLES = 40;
   let backendUrl = "http://127.0.0.1:8090";
   let appSecret = "";
+  let currentTheme = "dark";
   let ws = null;
   let liveVoiceActive = false;
   let activeTier = "green";
   let activeTabState = { tabId: 0, origin: "", url: "" };
   let activeAmber = null; // { actionId, timerId, origin, url }
+  let bargeCutTimer = null;
   const assistantBubbles = new Map();
+  const redCardTimers = new Map();
 
   const pairView = document.getElementById("pair-view");
   const panelMain = document.getElementById("panel-main");
@@ -22,8 +26,13 @@
   const connBadge = document.getElementById("conn-badge");
   const lockBtn = document.getElementById("lock-btn");
   const liveBtn = document.getElementById("live-btn");
+  const themeToggleBtn = document.getElementById("theme-toggle-btn");
   const attachTabBtn = document.getElementById("attach-tab-btn");
   const tabContextStatus = document.getElementById("tab-context-status");
+  const voiceStrip = document.getElementById("voice-transcript-strip");
+  const voiceStateLabel = document.getElementById("voice-state-label");
+  const voiceCommitted = document.getElementById("voice-committed");
+  const voiceProvisional = document.getElementById("voice-provisional");
   const amberTray = document.getElementById("amber-countdown-tray");
   const approvalsTray = document.getElementById("approvals-tray");
   const chatFeed = document.getElementById("chat-feed");
@@ -33,6 +42,23 @@
   const amberScrollBtn = document.getElementById("amber-scroll-btn");
   const bargeInBtn = document.getElementById("barge-in-btn");
   const tierButtons = Array.from(document.querySelectorAll(".sp-tier-pill"));
+
+  function applyTheme(theme) {
+    currentTheme = theme === "light" ? "light" : "dark";
+    document.documentElement.setAttribute("data-theme", currentTheme);
+    if (themeToggleBtn) {
+      themeToggleBtn.textContent = currentTheme === "light" ? "DARK" : "LIGHT";
+      themeToggleBtn.setAttribute("aria-pressed", currentTheme === "light" ? "true" : "false");
+    }
+  }
+
+  function toggleTheme(persist) {
+    const next = currentTheme === "light" ? "dark" : "light";
+    applyTheme(next);
+    if (persist && chrome && chrome.storage && chrome.storage.local) {
+      chrome.storage.local.set({ sushiTheme: next });
+    }
+  }
 
   function setStatus(stateClass, badgeText) {
     statusDot.className = "sp-dot " + stateClass;
@@ -73,7 +99,37 @@
     return parsed.toString();
   }
 
-  const MAX_BUBBLES = 200;
+  function formatTimeStamp() {
+    const d = new Date();
+    const hh = String(d.getHours()).padStart(2, "0");
+    const mm = String(d.getMinutes()).padStart(2, "0");
+    const ss = String(d.getSeconds()).padStart(2, "0");
+    return hh + ":" + mm + ":" + ss;
+  }
+
+  function roleBadgeText(role) {
+    if (role === "user") return "USER";
+    if (role === "fast-path") return "FAST-PATH";
+    if (role === "tool") return "TOOL";
+    if (role === "error") return "ERROR";
+    return "SUSHI";
+  }
+
+  function enforceBlockCap() {
+    while (chatFeed.children.length > MAX_BUBBLES) {
+      const first = chatFeed.firstChild;
+      if (!first) break;
+      chatFeed.removeChild(first);
+    }
+    while (assistantBubbles.size > MAX_BUBBLES) {
+      const oldestKey = assistantBubbles.keys().next().value;
+      const oldestCard = assistantBubbles.get(oldestKey)?.parentElement;
+      assistantBubbles.delete(oldestKey);
+      if (oldestCard && oldestCard.parentElement === chatFeed) {
+        oldestCard.remove();
+      }
+    }
+  }
 
   function appendMessage(role, text, idKey) {
     if (idKey && assistantBubbles.has(idKey)) {
@@ -83,26 +139,34 @@
       return existing;
     }
     const card = document.createElement("div");
-    card.className = "sp-msg " + role;
-    const label = document.createElement("div");
-    label.className = "sp-msg-role";
-    label.textContent = role === "user" ? "You" : "Sushi";
+    card.className = "sp-block " + role;
+
+    const head = document.createElement("div");
+    head.className = "sp-block-head";
+
+    const roleTag = document.createElement("span");
+    roleTag.className = "sp-block-role";
+    roleTag.textContent = roleBadgeText(role);
+
+    const timeTag = document.createElement("span");
+    timeTag.className = "sp-block-time";
+    timeTag.textContent = formatTimeStamp();
+
+    head.appendChild(roleTag);
+    head.appendChild(timeTag);
+
     const body = document.createElement("div");
+    body.className = "sp-block-body";
     body.textContent = text;
-    card.appendChild(label);
+
+    card.appendChild(head);
     card.appendChild(body);
     chatFeed.appendChild(card);
+
     if (idKey) {
       assistantBubbles.set(idKey, body);
-      while (assistantBubbles.size > MAX_BUBBLES) {
-        const oldestKey = assistantBubbles.keys().next().value;
-        const oldestCard = assistantBubbles.get(oldestKey)?.parentElement;
-        assistantBubbles.delete(oldestKey);
-        if (oldestCard && oldestCard.parentElement === chatFeed) {
-          oldestCard.remove();
-        }
-      }
     }
+    enforceBlockCap();
     chatFeed.scrollTop = chatFeed.scrollHeight;
     return body;
   }
@@ -113,8 +177,38 @@
     }
   }
 
+  function clearRedCardTimers() {
+    for (const timerId of redCardTimers.values()) {
+      clearInterval(timerId);
+    }
+    redCardTimers.clear();
+  }
+
+  function removeRedCard(requestId) {
+    const key = String(requestId || "");
+    if (redCardTimers.has(key)) {
+      clearInterval(redCardTimers.get(key));
+      redCardTimers.delete(key);
+    }
+    const card = document.getElementById("red-" + key);
+    if (card) {
+      card.remove();
+    }
+  }
+
+  function extractDigestPrefix(ev) {
+    const raw =
+      ev.digest_prefix ||
+      ev.sha256 ||
+      (ev.details && (ev.details.digest_prefix || ev.details.sha256 || ev.details.hash)) ||
+      "";
+    const s = String(raw).trim();
+    return s ? s.slice(0, 4).toUpperCase() : "";
+  }
+
   function renderReadOnlyRedCard(ev) {
-    const cardId = "red-" + String(ev.request_id || "");
+    const reqKey = String(ev.request_id || "");
+    const cardId = "red-" + reqKey;
     if (document.getElementById(cardId)) {
       return;
     }
@@ -122,14 +216,64 @@
     card.id = cardId;
     card.className = "sp-card red";
 
+    const topHazard = document.createElement("div");
+    topHazard.className = "sp-hazard-strip";
+
+    const banner = document.createElement("div");
+    banner.className = "sp-red-banner";
+    banner.textContent = "TIER-3 RED — NATIVE WIN32 QUARANTINE ONLY";
+
+    const body = document.createElement("div");
+    body.className = "sp-card-body";
+
     const title = document.createElement("div");
     title.className = "sp-card-title";
-    title.textContent = "RED Approval Required: " + String(ev.action || "Action");
+    const digestPrefix = extractDigestPrefix(ev);
+    title.textContent =
+      "Action: " +
+      String(ev.action || "Action") +
+      (digestPrefix ? " [" + digestPrefix + "]" : "");
 
     const meta = document.createElement("div");
     meta.className = "sp-card-meta";
     meta.textContent =
-      String(ev.summary || "") + " — Awaiting Native Windows Approval (Read-Only in browser).";
+      String(ev.summary || "") +
+      " — Approval is isolated to Zone 1 Native Win32 Quarantine (read-only in browser).";
+
+    body.appendChild(title);
+    body.appendChild(meta);
+
+    if (ev.details && typeof ev.details === "object" && Object.keys(ev.details).length > 0) {
+      const detailsPre = document.createElement("pre");
+      detailsPre.className = "sp-card-details";
+      detailsPre.textContent = JSON.stringify(ev.details, null, 2);
+      body.appendChild(detailsPre);
+    }
+
+    const ttlEl = document.createElement("div");
+    ttlEl.className = "sp-card-ttl";
+    const expiresAt = Number(ev.expires_at || 0);
+    function updateTtlText() {
+      if (!expiresAt) {
+        ttlEl.textContent = "TTL: 120s fail-closed";
+        return;
+      }
+      const left = Math.max(0, Math.ceil(expiresAt - Date.now() / 1000));
+      ttlEl.textContent = left > 0 ? "Expires in " + left + "s" : "EXPIRED — FAIL-CLOSED";
+    }
+    updateTtlText();
+    if (expiresAt) {
+      const ttlTimer = setInterval(() => {
+        if (!document.getElementById(cardId)) {
+          clearInterval(ttlTimer);
+          redCardTimers.delete(reqKey);
+          return;
+        }
+        updateTtlText();
+      }, 1000);
+      redCardTimers.set(reqKey, ttlTimer);
+    }
+    body.appendChild(ttlEl);
 
     const actions = document.createElement("div");
     actions.className = "sp-card-actions";
@@ -153,9 +297,15 @@
     });
 
     actions.appendChild(denyBtn);
-    card.appendChild(title);
-    card.appendChild(meta);
-    card.appendChild(actions);
+    body.appendChild(actions);
+
+    const bottomHazard = document.createElement("div");
+    bottomHazard.className = "sp-hazard-strip";
+
+    card.appendChild(topHazard);
+    card.appendChild(banner);
+    card.appendChild(body);
+    card.appendChild(bottomHazard);
     approvalsTray.appendChild(card);
   }
 
@@ -218,6 +368,33 @@
     approvalsTray.appendChild(card);
   }
 
+  function renderPrivacyCard(ev) {
+    const card = document.createElement("div");
+    card.className = "sp-card privacy";
+
+    const title = document.createElement("div");
+    title.className = "sp-card-title";
+    title.textContent = "Privacy Guard: " + String(ev.reason || "Blocked outbound payload");
+
+    const meta = document.createElement("div");
+    meta.className = "sp-card-meta";
+    meta.textContent = String(ev.summary || "Sensitive pattern redacted or blocked locally.");
+
+    const actions = document.createElement("div");
+    actions.className = "sp-card-actions";
+    const dismissBtn = document.createElement("button");
+    dismissBtn.type = "button";
+    dismissBtn.className = "sp-btn-secondary";
+    dismissBtn.textContent = "Dismiss";
+    dismissBtn.addEventListener("click", () => card.remove());
+
+    actions.appendChild(dismissBtn);
+    card.appendChild(title);
+    card.appendChild(meta);
+    card.appendChild(actions);
+    approvalsTray.appendChild(card);
+  }
+
   function abortActiveAmber(reasonText) {
     if (!activeAmber) {
       return;
@@ -239,7 +416,8 @@
   function showAmberCountdown(actionId, summary, countdownSec, tabOrigin, tabUrl) {
     abortActiveAmber("");
     clearTray(amberTray);
-    let remaining = Math.max(1, Math.round(countdownSec || 4));
+    const totalSec = Math.max(1, Math.round(countdownSec || 4));
+    let remaining = totalSec;
 
     const card = document.createElement("div");
     card.className = "sp-card amber";
@@ -251,6 +429,11 @@
     const meta = document.createElement("div");
     meta.className = "sp-card-meta";
     meta.textContent = summary;
+
+    const progress = document.createElement("progress");
+    progress.className = "sp-progress";
+    progress.max = totalSec;
+    progress.value = remaining;
 
     const actions = document.createElement("div");
     actions.className = "sp-card-actions";
@@ -268,6 +451,7 @@
     actions.appendChild(cancelBtn);
     card.appendChild(title);
     card.appendChild(meta);
+    card.appendChild(progress);
     card.appendChild(actions);
     amberTray.appendChild(card);
 
@@ -280,9 +464,25 @@
         return;
       }
       title.textContent = "Amber Action (" + remaining + "s)";
+      progress.value = remaining;
     }, 1000);
 
     activeAmber = { actionId, timerId, origin: tabOrigin, url: tabUrl };
+  }
+
+  function triggerBargeCutFlash() {
+    if (!voiceStrip) return;
+    voiceStrip.classList.remove("hidden");
+    voiceStrip.classList.add("is-barge-cut");
+    if (voiceStateLabel) {
+      voiceStateLabel.textContent = "CUT";
+    }
+    if (bargeCutTimer) {
+      clearTimeout(bargeCutTimer);
+    }
+    bargeCutTimer = setTimeout(() => {
+      voiceStrip.classList.remove("is-barge-cut");
+    }, 150);
   }
 
   function connectWebSocket() {
@@ -296,11 +496,11 @@
         // ignore close error
       }
     }
-    setStatus("offline", "Connecting");
+    setStatus("offline", "CONNECTING");
     ws = new WebSocket(toWsUrl(backendUrl, "/ws"));
 
     ws.addEventListener("open", () => {
-      setStatus("offline", "Authenticating");
+      setStatus("offline", "AUTH");
       ws.send(JSON.stringify({ type: "auth", secret: appSecret }));
       ws.send(JSON.stringify({ type: "ping" }));
     });
@@ -316,7 +516,7 @@
         return;
       }
       if (msg.type === "auth_ok" || msg.type === "pong") {
-        setStatus("online", "Connected");
+        setStatus("online", "CONNECTED");
       } else if (msg.type === "assistant_chunk") {
         const key = String(msg.message_id || "stream");
         const prev = assistantBubbles.has(key) ? assistantBubbles.get(key).textContent : "";
@@ -327,10 +527,7 @@
       } else if (msg.type === "approval_request") {
         renderReadOnlyRedCard(msg);
       } else if (msg.type === "approval_resolved") {
-        const card = document.getElementById("red-" + String(msg.request_id || ""));
-        if (card) {
-          card.remove();
-        }
+        removeRedCard(msg.request_id);
       } else if (msg.type === "verification_escalated") {
         renderEscalationCard(msg);
       } else if (msg.type === "escalation_resolved") {
@@ -342,15 +539,46 @@
         liveVoiceActive = Boolean(msg.live_voice);
         liveBtn.setAttribute("aria-pressed", liveVoiceActive ? "true" : "false");
         const st = String(msg.state || "idle");
+        if (voiceStateLabel) {
+          voiceStateLabel.textContent = st.toUpperCase();
+        }
         if (st === "listening") {
-          setStatus("listening", "Listening");
+          setStatus("listening", "LISTENING");
         } else if (st === "speaking") {
-          setStatus("speaking", "Speaking");
+          setStatus("speaking", "SPEAKING");
         } else {
-          setStatus("online", "Connected");
+          setStatus("online", "CONNECTED");
         }
       } else if (msg.type === "live_voice_transcript" && msg.text) {
-        appendMessage(msg.role === "user" ? "user" : "assistant", String(msg.text));
+        if (voiceStrip) {
+          voiceStrip.classList.remove("hidden");
+        }
+        const isFinal = msg.is_final !== false;
+        if (isFinal && voiceCommitted) {
+          voiceCommitted.textContent = String(msg.text);
+          if (voiceProvisional) voiceProvisional.textContent = "";
+        } else if (voiceProvisional) {
+          voiceProvisional.textContent = String(msg.text);
+        }
+        if (isFinal) {
+          appendMessage(msg.role === "user" ? "user" : "assistant", String(msg.text));
+        }
+      } else if (msg.type === "live_voice_fallback") {
+        liveVoiceActive = false;
+        liveBtn.setAttribute("aria-pressed", "false");
+        if (voiceStateLabel) {
+          voiceStateLabel.textContent = "FALLBACK";
+        }
+        appendMessage("tool", "Live Voice fallback: " + String(msg.reason || "local mode"));
+      } else if (msg.type === "barge_in") {
+        triggerBargeCutFlash();
+      } else if (msg.type === "privacy_blocked") {
+        renderPrivacyCard(msg);
+      } else if (msg.type === "user_control_changed") {
+        appendMessage(
+          "tool",
+          "Control state: " + String(msg.control || msg.state || "updated")
+        );
       } else if (msg.type === "sidepanel_amber_countdown") {
         showAmberCountdown(
           String(msg.action_id || ""),
@@ -365,7 +593,7 @@
           activeAmber = null;
         }
         clearTray(amberTray);
-        appendMessage("assistant", "Amber action completed: " + String(msg.action || "action"));
+        appendMessage("fast-path", "Amber action completed: " + String(msg.action || "action"));
       } else if (msg.type === "sidepanel_amber_aborted") {
         if (activeAmber && activeAmber.actionId === String(msg.action_id || "")) {
           clearInterval(activeAmber.timerId);
@@ -373,12 +601,12 @@
         }
         clearTray(amberTray);
       } else if (msg.type === "error") {
-        appendMessage("assistant", "Error [" + String(msg.code || "ERR") + "]: " + String(msg.message || ""));
+        appendMessage("error", "Error [" + String(msg.code || "ERR") + "]: " + String(msg.message || ""));
       }
     });
 
     ws.addEventListener("close", () => {
-      setStatus("offline", "Disconnected");
+      setStatus("offline", "DISCONNECTED");
     });
   }
 
@@ -388,6 +616,27 @@
     lockBtn.classList.remove("hidden");
     connectWebSocket();
   }
+
+  if (themeToggleBtn) {
+    themeToggleBtn.addEventListener("click", (clickEv) => {
+      if (!clickEv.isTrusted) {
+        return;
+      }
+      toggleTheme(true);
+    });
+  }
+
+  document.addEventListener("keydown", (keyEv) => {
+    if (
+      keyEv.altKey &&
+      !keyEv.ctrlKey &&
+      !keyEv.metaKey &&
+      (keyEv.code === "KeyT" || String(keyEv.key || "").toLowerCase() === "t")
+    ) {
+      keyEv.preventDefault();
+      toggleTheme(true);
+    }
+  });
 
   pairForm.addEventListener("submit", async (submitEv) => {
     submitEv.preventDefault();
@@ -453,15 +702,16 @@
       clearInterval(activeAmber.timerId);
       activeAmber = null;
     }
+    clearRedCardTimers();
     assistantBubbles.clear();
     clearTray(chatFeed);
     clearTray(approvalsTray);
     clearTray(amberTray);
-    tabContextStatus.textContent = "No page attached";
+    tabContextStatus.textContent = "No tab attached";
     panelMain.classList.add("hidden");
     lockBtn.classList.add("hidden");
     pairView.classList.remove("hidden");
-    setStatus("offline", "Locked");
+    setStatus("offline", "LOCKED");
   });
 
   for (const pill of tierButtons) {
@@ -593,6 +843,7 @@
   });
 
   chrome.storage.local.get(STORAGE_KEYS, (stored) => {
+    applyTheme(stored && stored.sushiTheme ? String(stored.sushiTheme) : "dark");
     if (stored && stored.sushiBackendUrl && isValidLoopbackOrTailscale(stored.sushiBackendUrl)) {
       backendUrl = stored.sushiBackendUrl;
       backendUrlInput.value = backendUrl;
