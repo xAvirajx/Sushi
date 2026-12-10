@@ -29,11 +29,12 @@ def _make_hybrid_test_app(
     mode: SushiMode = SushiMode.HYBRID,
     relay_url: str = "https://sushi-relay.example.workers.dev",
     relay_secret: str = "relay-hmac-secret-123",
+    tailscale_hostname: str = "laptop.tailnet.ts.net",
     clock_box: list[float] | None = None,
 ) -> tuple[TestClient, MemoryStore]:
     cfg_dir = tmp_path / "config"
     data_dir = tmp_path / "data"
-    cfg_dir.mkdir(exist_ok=True)
+    cfg_dir.mkdir(parents=True, exist_ok=True)
     (cfg_dir / "SOUL.md").write_text("You are Sushi.", encoding="utf-8")
     (cfg_dir / "USER.md.template").write_text("Name: Tester", encoding="utf-8")
 
@@ -42,7 +43,7 @@ def _make_hybrid_test_app(
         app_secret="super-secret-pin-123",
         relay_url=relay_url if mode == SushiMode.HYBRID else "",
         relay_secret=relay_secret if mode == SushiMode.HYBRID else "",
-        tailscale_hostname="laptop.tailnet.ts.net" if mode == SushiMode.HYBRID else "",
+        tailscale_hostname=tailscale_hostname if mode == SushiMode.HYBRID else "",
         gemini_api_key="test-gemini",
         groq_api_key="test-groq",
         data_dir=data_dir,
@@ -467,4 +468,92 @@ def test_hybrid_allows_direct_true_loopback_with_app_secret_but_blocks_proxied_o
         )
     finally:
         memory.close()
+
+
+def test_hybrid_health_probe_from_cloudflare_proxy_ip_with_tunnel_host_succeeds(
+    tmp_path: Path,
+) -> None:
+    """Valid signed GET /api/health from Cloudflare proxy IP (172.69.176.x) returns 200."""
+    now = 1_700_000_000.0
+    relay_secret = "relay-hmac-secret-123"
+    cf_headers = {
+        "CF-Connecting-IP": "172.69.176.42",
+        "X-Forwarded-For": "172.69.176.42",
+        "X-Forwarded-Proto": "https",
+    }
+
+    # Case 1: Configured TAILSCALE_HOSTNAME + SUSHI_RELAY_URL (Tailscale Funnel topology)
+    client, memory = _make_hybrid_test_app(
+        tmp_path / "with_ts_host", relay_secret=relay_secret, clock_box=[now]
+    )
+    try:
+        cf_client = TestClient(
+            client.app,
+            base_url="https://laptop.tailnet.ts.net",
+            client=("172.69.176.42", 443),
+        )
+        signed_hdrs = sign_origin_headers(
+            relay_secret, "GET", "/api/health", b"", timestamp=int(now)
+        )
+        res = cf_client.get("/api/health", headers={**cf_headers, **signed_hdrs})
+        assert res.status_code == 200
+        body = res.json()
+        assert body["status"] == "ok"
+        assert body["mode"] == "hybrid"
+        assert body["laptop_online"] is True
+        assert body["hybrid_relay"] is True
+
+        # Direct Funnel probe without Origin Auth signature still fails closed (401)
+        unauth = cf_client.get("/api/health", headers=cf_headers)
+        assert unauth.status_code == 401
+
+        # Evil Origin header even with valid signature still fails closed (403)
+        evil_origin = cf_client.get(
+            "/api/health",
+            headers={**cf_headers, **signed_hdrs, "Origin": "https://evil.example"},
+        )
+        assert evil_origin.status_code == 403
+    finally:
+        memory.close()
+
+    # Case 2: Only SUSHI_MODE=hybrid + SUSHI_RELAY_SECRET configured (e.g., dynamic tunnel host)
+    client_min, memory_min = _make_hybrid_test_app(
+        tmp_path / "minimal_hybrid",
+        relay_url="",
+        relay_secret=relay_secret,
+        tailscale_hostname="",
+        clock_box=[now],
+    )
+    try:
+        tunnel_client = TestClient(
+            client_min.app,
+            base_url="https://sushi-origin.trycloudflare.com",
+            client=("172.69.176.99", 443),
+        )
+        signed_hdrs = sign_origin_headers(
+            relay_secret, "GET", "/api/health", b"", timestamp=int(now)
+        )
+        res_tunnel = tunnel_client.get("/api/health", headers={**cf_headers, **signed_hdrs})
+        assert res_tunnel.status_code == 200
+        assert res_tunnel.json()["status"] == "ok"
+
+        # Unsigned, stale, or wrong-secret probes to unknown tunnel Host fail closed (403)
+        assert tunnel_client.get("/api/health", headers=cf_headers).status_code == 403
+        stale_hdrs = sign_origin_headers(
+            relay_secret, "GET", "/api/health", b"", timestamp=int(now) - 61
+        )
+        assert (
+            tunnel_client.get("/api/health", headers={**cf_headers, **stale_hdrs}).status_code
+            == 403
+        )
+        wrong_hdrs = sign_origin_headers(
+            "wrong-secret", "GET", "/api/health", b"", timestamp=int(now)
+        )
+        assert (
+            tunnel_client.get("/api/health", headers={**cf_headers, **wrong_hdrs}).status_code
+            == 403
+        )
+    finally:
+        memory_min.close()
+
 

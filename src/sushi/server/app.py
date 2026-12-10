@@ -124,7 +124,13 @@ from sushi.presence.pill import PresencePill, PresencePillProtocol
 from sushi.presence.red_modal import NativeRedModal
 from sushi.presence.tray import PairingTicket, PresenceState, TrayController, TrayControllerProtocol
 from sushi.relay.client import RelayClient
-from sushi.relay.middleware import OriginAuthMiddleware, _is_direct_true_loopback
+from sushi.relay.middleware import (
+    ORIGIN_SIGNATURE_HEADER,
+    ORIGIN_TIMESTAMP_HEADER,
+    OriginAuthMiddleware,
+    _is_direct_true_loopback,
+    verify_origin_headers,
+)
 from sushi.relay.wake_drain import WakeDrainWorker
 from sushi.scheduler import (
     LocalTriggerEngine,
@@ -195,11 +201,15 @@ class SecurityHeadersAndCsrfMiddleware:
         allowed_extension_origins: tuple[str, ...] = (),
         allowed_ports: tuple[int, ...] = (),
         allow_tailscale_hosts: bool = False,
+        relay_secret: str = "",
+        clock: Callable[[], float] | None = None,
     ) -> None:
         self.app = app
         self.extra_allowed_hosts = extra_allowed_hosts
         self.allowed_ports = allowed_ports
         self.allow_tailscale_hosts = allow_tailscale_hosts
+        self._relay_secret = relay_secret
+        self._clock = clock or time.time
         ext_origins: list[str] = [
             o.strip().lower().rstrip("/") for o in allowed_extension_origins if o.strip()
         ]
@@ -235,6 +245,25 @@ class SecurityHeadersAndCsrfMiddleware:
             headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
             headers["Vary"] = "Origin"
 
+    def _is_signed_hybrid_probe(
+        self, scope: Scope, req: Request, *, method: str, path: str
+    ) -> bool:
+        """Allow empty-body GET/HEAD requests carrying a valid SUSHI_RELAY_SECRET HMAC."""
+        if not self._relay_secret or method not in {"GET", "HEAD"}:
+            return False
+        raw_qs = bytes(scope.get("query_string", b"")).decode("latin-1")
+        path_and_query = f"{path}?{raw_qs}" if raw_qs else path
+        ok, _reason = verify_origin_headers(
+            relay_secret=self._relay_secret,
+            method=method,
+            path_and_query=path_and_query,
+            body=b"",
+            timestamp_raw=req.headers.get(ORIGIN_TIMESTAMP_HEADER),
+            signature_raw=req.headers.get(ORIGIN_SIGNATURE_HEADER),
+            now=self._clock(),
+        )
+        return ok
+
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
             await self.app(scope, receive, send)
@@ -244,11 +273,14 @@ class SecurityHeadersAndCsrfMiddleware:
         method = str(scope.get("method", "GET")).upper()
         req = Request(scope)
 
-        if not is_allowed_host_header(
-            req,
-            extra_allowed_hosts=self.extra_allowed_hosts,
-            allowed_ports=self.allowed_ports or None,
-            allow_tailscale_hosts=self.allow_tailscale_hosts,
+        if not (
+            is_allowed_host_header(
+                req,
+                extra_allowed_hosts=self.extra_allowed_hosts,
+                allowed_ports=self.allowed_ports or None,
+                allow_tailscale_hosts=self.allow_tailscale_hosts,
+            )
+            or self._is_signed_hybrid_probe(scope, req, method=method, path=path)
         ):
             body = json.dumps({"detail": "Host header forbidden (anti-DNS-rebinding)."}).encode(
                 "utf-8"
@@ -1311,18 +1343,24 @@ def create_app(
     if config.mode == SushiMode.HYBRID and config.relay_url:
         parsed_relay = urlparse(config.relay_url)
         if parsed_relay.scheme and parsed_relay.netloc:
-            extra_hosts_list.append(f"{parsed_relay.scheme.lower()}://{parsed_relay.netloc.lower()}")
+            extra_hosts_list.append(
+                f"{parsed_relay.scheme.lower()}://{parsed_relay.netloc.lower()}"
+            )
         elif parsed_relay.netloc:
             extra_hosts_list.append(parsed_relay.netloc.lower())
+    candidate_tunnel_hosts: list[str] = []
+    if config.mode in {SushiMode.HYBRID, SushiMode.SPLIT}:
+        candidate_tunnel_hosts.append(config.tailscale_hostname)
     if config.mode == SushiMode.SPLIT:
-        for raw_split_host in (config.tailscale_hostname, config.split_body_url):
-            if not raw_split_host:
-                continue
-            parsed_sp = urlparse(
-                raw_split_host if "://" in raw_split_host else f"https://{raw_split_host}"
-            )
-            if parsed_sp.netloc:
-                extra_hosts_list.append(parsed_sp.netloc.lower())
+        candidate_tunnel_hosts.append(config.split_body_url)
+    if config.public_base_url:
+        candidate_tunnel_hosts.append(config.public_base_url)
+    for raw_host in candidate_tunnel_hosts:
+        if not raw_host:
+            continue
+        parsed_host = urlparse(raw_host if "://" in raw_host else f"https://{raw_host}")
+        if parsed_host.netloc:
+            extra_hosts_list.append(parsed_host.netloc.lower())
     extra_ws_hosts: tuple[str, ...] = tuple(dict.fromkeys(extra_hosts_list))
     app.state.active_sockets = active_sockets
     app.state.socket_locks = socket_locks
@@ -1348,6 +1386,8 @@ def create_app(
         allowed_extension_origins=config.allowed_extension_origins,
         allowed_ports=(config.port,),
         allow_tailscale_hosts=(config.mode == SushiMode.SPLIT),
+        relay_secret=config.relay_secret if config.mode == SushiMode.HYBRID else "",
+        clock=clock,
     )
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
