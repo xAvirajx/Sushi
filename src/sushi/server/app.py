@@ -64,6 +64,7 @@ from sushi.body.desktop_tools import (
 from sushi.body.fast_path import FastPathError, FastPathRouter, OSHandlers
 from sushi.body.proactive_monitor import ProactiveMonitor
 from sushi.body.safety import ExecutionRequest, SafetyError, SafetyGate, SafetyTier
+from sushi.body.spotify_fast import SpotifyFastController
 from sushi.body.user_control import UserControlEvent, UserControlMonitor
 from sushi.body.vision_grounding import VisionGroundingEngine
 from sushi.body.watchdog import process_tree_rss_mb
@@ -603,6 +604,7 @@ def create_app(
     active_sockets: set[WebSocket] = set()
     socket_locks: dict[WebSocket, asyncio.Lock] = {}
     all_ws_tasks: set[asyncio.Task[None]] = set()
+    active_turn_tasks: dict[str, asyncio.Task[None]] = {}
     process = psutil.Process()
 
     async def _send_ws_json(sock: WebSocket, payload: dict[str, Any]) -> None:
@@ -640,12 +642,21 @@ def create_app(
         active_safety_gate._on_approval_request = _broadcast
     if active_safety_gate._on_approval_resolved is None:
         active_safety_gate._on_approval_resolved = _broadcast_approval_resolved
+    active_spotify_controller = SpotifyFastController(
+        tier=config.spotify_tier,
+        client_id=config.spotify_client_id,
+        client_secret=config.spotify_client_secret,
+        refresh_token=config.spotify_refresh_token,
+    )
     active_os_handlers = os_handlers or OSHandlers(
-        workspace_dir=Path(config.data_dir) / "workspace"
+        workspace_dir=Path(config.data_dir) / "workspace",
+        spotify_play_fn=active_spotify_controller.play_text,
+        media_control_fn=active_spotify_controller.control,
     )
     fast_path_router = fast_path or FastPathRouter(
         safety_gate=active_safety_gate,
         handlers=active_os_handlers,
+        spotify_controller=active_spotify_controller,
     )
     active_consent_overlay = Win32ConsentOverlay(headless=(sys.platform != "win32"))
 
@@ -665,6 +676,7 @@ def create_app(
         memory=memory_store,
         on_takeover=_on_physical_user_control,
     )
+    active_spotify_controller.attach_user_control_monitor(active_user_control_monitor)
     active_windows_mcp_adapter = WindowsMcpAdapter(config=config)
     active_cua_bridge = cua_bridge or CuaMcpBridge(
         config=config,
@@ -835,14 +847,92 @@ def create_app(
                 lambda: asyncio.create_task(coro_factory(), name="sushi-presence-cb")
             )
 
+    async def _abort_active_turn(turn_id: str | None = None) -> bool:
+        aborted = False
+        if turn_id:
+            t = active_turn_tasks.get(turn_id)
+            if t is not None and not t.done():
+                t.cancel()
+                aborted = True
+        else:
+            for tid, t in reversed(list(active_turn_tasks.items())):
+                if not t.done():
+                    t.cancel()
+                    aborted = True
+                    logger.info("turn.abort_requested turn_id=%s", tid)
+                    break
+            for ev in list(sidepanel_amber_aborts.values()):
+                ev.set()
+                aborted = True
+        if aborted:
+            _mirror_turn_presence("ERROR", "Cancelled")
+        return aborted
+
+    def _mirror_turn_presence(stage: str, label: str) -> None:
+        try:
+            if stage in {"ROUTING", "THINKING", "ACTING", "VERIFYING"}:
+                active_pill.show_state(PresenceState.THINKING, label[:36])
+                active_tray.set_state(PresenceState.THINKING, label[:36])
+            elif stage == "DONE":
+                active_pill.show_state(PresenceState.IDLE, "Ready")
+                active_tray.set_state(PresenceState.IDLE, "Ready")
+            elif stage == "ERROR":
+                low = label.lower()
+                if "abort" in low or "cancel" in low:
+                    active_pill.show_state(PresenceState.IDLE, "Ready")
+                    active_tray.set_state(PresenceState.IDLE, "Ready")
+                else:
+                    active_pill.show_state(PresenceState.OFFLINE_ERROR, label[:24] or "Error")
+                    active_tray.set_state(PresenceState.OFFLINE_ERROR, label[:24] or "Error")
+        except Exception as exc:
+            logger.debug("presence.mirror_failed stage=%s err=%s", stage, exc)
+
+    async def _run_pill_turn(cleaned_text: str) -> None:
+        tid = str(uuid.uuid4())
+        cur_task = asyncio.current_task()
+        if cur_task is not None:
+            active_turn_tasks[tid] = cur_task
+        try:
+            async for ev in _stream_chat_turn(
+                session_id="pill",
+                text=cleaned_text,
+                profile=TaskProfile.FAST,
+                turn_id=tid,
+            ):
+                await _broadcast(ev)
+        except asyncio.CancelledError:
+            logger.info("pill.turn_cancelled turn_id=%s", tid)
+            _mirror_turn_presence("ERROR", "Cancelled")
+            await _broadcast(
+                {
+                    "type": "turn_stage",
+                    "turn_id": tid,
+                    "stage": "ERROR",
+                    "label": "Cancelled by user",
+                    "tier": "T1",
+                    "provider": "local",
+                    "elapsed_ms": 0,
+                }
+            )
+        finally:
+            active_turn_tasks.pop(tid, None)
+
     def _handle_pill_submit(raw_text: str) -> None:
         cleaned = raw_text.strip()
         if not cleaned:
             return
-        _schedule_on_loop(lambda: fast_path_router.handle(cleaned, session_id="pill"))
+        _schedule_on_loop(lambda: _run_pill_turn(cleaned))
 
     def _handle_pill_barge_in() -> None:
         _schedule_on_loop(lambda: _handle_live_control("barge_in"))
+
+    def _handle_pill_stop() -> None:
+        async def _stop_all() -> None:
+            await _abort_active_turn(None)
+            if presence_flags.get("live_voice_active"):
+                await _handle_live_control("barge_in")
+
+        _schedule_on_loop(_stop_all)
 
     def _handle_tray_action(action: str) -> None:
         act = action.strip().lower()
@@ -872,12 +962,12 @@ def create_app(
         elif act == "show_pairing_code":
             _issue_pairing_ticket(ttl_s=120.0)
         elif act == "open_pwa":
-            if active_deck_launcher is not None and tray_controller is not None:
+            if active_deck_launcher is not None and active_tray is not None:
                 try:
                     active_deck_launcher.launch_or_focus(f"http://127.0.0.1:{config.port}/")
                 except Exception as exc:
                     logger.warning("server.open_pwa_deck_failed err=%s", exc)
-            active_tray.show_alert("Sushi PWA", f"Open http://127.0.0.1:{config.port}/")
+            active_tray.show_alert("Sushi Workbench", f"Open http://127.0.0.1:{config.port}/")
         elif act in ("quit", "exit_app"):
             if active_deck_launcher is not None:
                 with contextlib.suppress(Exception):
@@ -912,6 +1002,7 @@ def create_app(
         hotkey=config.pill_hotkey,
         on_submit=_handle_pill_submit,
         on_barge_in=_handle_pill_barge_in,
+        on_stop=_handle_pill_stop,
     )
     active_deck_launcher: DeckLauncherProtocol | None = deck_launcher or (
         DeckLauncher() if (not presence_headless and tray_controller is None) else None
@@ -1296,6 +1387,9 @@ def create_app(
                     lambda: active_cua_bridge.reap_idle(force=True),
                 )
             await _run_cleanup_step("fast_path.timers.aclose", fast_path_router.timers.aclose)
+            await _run_cleanup_step(
+                "spotify_controller.aclose", active_spotify_controller.aclose
+            )
             await _run_cleanup_step("escalation_waiter.close", active_escalation_waiter.close)
             if owns_safety_gate:
                 await _run_cleanup_step("safety_gate.close", active_safety_gate.close)
@@ -1332,6 +1426,9 @@ def create_app(
     app.state.skill_loader = active_skill_loader
     app.state.tray_controller = active_tray
     app.state.presence_pill = active_pill
+    app.state.handle_pill_submit = _handle_pill_submit
+    app.state.handle_pill_stop = _handle_pill_stop
+    app.state.abort_active_turn = _abort_active_turn
     app.state.red_modal = active_red_modal
     app.state.live_session = active_live_session
     app.state.speech_reaper = active_speech_reaper
@@ -1428,8 +1525,38 @@ def create_app(
         profile: TaskProfile,
         verify: bool = False,
         critical: bool = False,
+        turn_id: str | None = None,
     ) -> AsyncIterator[dict[str, Any]]:
-        message_id = str(uuid.uuid4())
+        message_id = turn_id or str(uuid.uuid4())
+        started_mono = time.monotonic()
+
+        def _stage_ev(
+            stage: Literal["ROUTING", "THINKING", "ACTING", "VERIFYING", "DONE", "ERROR"],
+            label: str,
+            *,
+            tier: str = "T1",
+            provider: str = "local",
+        ) -> dict[str, Any]:
+            _mirror_turn_presence(stage, label)
+            return {
+                "type": "turn_stage",
+                "turn_id": message_id,
+                "stage": stage,
+                "label": label,
+                "tier": tier,
+                "provider": provider,
+                "elapsed_ms": max(0, int(round((time.monotonic() - started_mono) * 1000.0))),
+            }
+
+        def _thought_ev(trace_text: str) -> dict[str, Any]:
+            return {
+                "type": "thinking_delta",
+                "turn_id": message_id,
+                "text": trace_text,
+            }
+
+        yield _stage_ev("ROUTING", "Routing...", tier="T0", provider="router")
+
         try:
             fp_res = await fast_path_router.handle(text, session_id=session_id)
         except SafetyError as exc:
@@ -1441,8 +1568,9 @@ def create_app(
                 "type": "error",
                 "code": exc.error_code.lower(),
                 "message": safe_msg,
-                "details": {"message_id": message_id},
+                "details": {"message_id": message_id, "turn_id": message_id},
             }
+            yield _stage_ev("ERROR", safe_msg[:60], tier="T0", provider="fast_path")
             return
         except FastPathError as exc:
             memory_store.add_message(session_id, "user", text)
@@ -1452,25 +1580,30 @@ def create_app(
                 "type": "error",
                 "code": exc.error_code.lower(),
                 "message": safe_msg,
-                "details": {"message_id": message_id},
+                "details": {"message_id": message_id, "turn_id": message_id},
             }
+            yield _stage_ev("ERROR", safe_msg[:60], tier="T0", provider="fast_path")
             return
 
         if fp_res.matched:
             memory_store.add_message(session_id, "user", text)
             memory_store.add_message(session_id, "assistant", fp_res.reply)
+            yield _thought_ev(f"Fast-path matched ({fp_res.intent or 'local'}).")
             yield {
                 "type": "assistant_chunk",
+                "turn_id": message_id,
                 "message_id": message_id,
                 "delta": fp_res.reply,
                 "provider": "fast_path",
             }
             yield {
                 "type": "assistant_done",
+                "turn_id": message_id,
                 "message_id": message_id,
                 "full_text": fp_res.reply,
                 "provider": "fast_path",
             }
+            yield _stage_ev("DONE", "Done", tier="T0", provider="fast_path")
             return
 
         has_private_tier = bool(
@@ -1494,6 +1627,7 @@ def create_app(
                     "redacted_preview": pre_scan.redacted_text,
                     "actions": ["retry_redacted", "cancel"],
                 }
+                yield _stage_ev("ERROR", "Privacy guard blocked", tier="T1", provider="privacy")
                 return
 
         memory_store.add_message(session_id, "user", text)
@@ -1532,6 +1666,11 @@ def create_app(
                 else:
                     loop_messages.append(skill_msg)
         desktop_intent = is_desktop_action_intent(text)
+        turn_tier = (
+            "T3"
+            if critical
+            else ("T2" if (desktop_intent or profile == TaskProfile.REASONING) else "T1")
+        )
         tool_history: list[ToolCallOutcome] = []
         retried_anti_hallucination = False
         streamed_live_to_client = False
@@ -1539,10 +1678,26 @@ def create_app(
         last_provider = "unknown"
         last_model = ""
 
+        yield _stage_ev(
+            "THINKING",
+            f"Thinking ({profile.value})...",
+            tier=turn_tier,
+            provider="router",
+        )
+
         try:
             for _iteration in range(MAX_TOOL_ITERATIONS):
                 parts: list[str] = []
                 sniff_chunks: list[tuple[str, str]] = []
+                if desktop_intent and not verify and _iteration == 0:
+                    yield _thought_ev("Planning desktop action...")
+                    yield {
+                        "type": "assistant_chunk",
+                        "turn_id": message_id,
+                        "message_id": message_id,
+                        "delta": "• Planning desktop action...\n",
+                        "provider": "body",
+                    }
                 can_stream_live = (
                     not verify
                     and not desktop_intent
@@ -1550,17 +1705,31 @@ def create_app(
                     and not retried_anti_hallucination
                 )
                 streaming_live = False
+                announced_provider: str | None = None
 
                 if not verify:
                     async for chunk in llm_router.stream(loop_messages, profile=profile):
-                        parts.append(chunk.delta)
+                        if chunk.provider and chunk.provider != announced_provider:
+                            announced_provider = chunk.provider
+                            yield _stage_ev(
+                                "THINKING",
+                                f"Thinking ({chunk.provider})...",
+                                tier=turn_tier,
+                                provider=chunk.model or chunk.provider,
+                            )
+                        thought_chunk = getattr(chunk, "thinking_delta", "")
+                        if thought_chunk:
+                            yield _thought_ev(thought_chunk)
+                        if chunk.delta:
+                            parts.append(chunk.delta)
                         last_provider = chunk.provider
                         last_model = chunk.model
-                        if not can_stream_live:
+                        if not can_stream_live or not chunk.delta:
                             continue
                         if streaming_live:
                             yield {
                                 "type": "assistant_chunk",
+                                "turn_id": message_id,
                                 "message_id": message_id,
                                 "delta": chunk.delta,
                                 "provider": chunk.provider,
@@ -1578,6 +1747,7 @@ def create_app(
                             for delta_s, prov_s in sniff_chunks:
                                 yield {
                                     "type": "assistant_chunk",
+                                    "turn_id": message_id,
                                     "message_id": message_id,
                                     "delta": delta_s,
                                     "provider": prov_s,
@@ -1588,6 +1758,12 @@ def create_app(
                     parts.append(initial.text)
                     last_provider = initial.provider
                     last_model = initial.model
+                    yield _stage_ev(
+                        "THINKING",
+                        f"Thinking ({last_provider})...",
+                        tier=turn_tier,
+                        provider=last_model or last_provider,
+                    )
 
                 turn_text = "".join(parts)
                 if streaming_live:
@@ -1620,9 +1796,18 @@ def create_app(
                                 )
                             )
                             break
+                        tool_tier = "T3" if t_name in {"delete_file", "run_shell"} else "T2"
+                        yield _stage_ev(
+                            "ACTING",
+                            f"Acting: {t_name}",
+                            tier=tool_tier,
+                            provider=t_name,
+                        )
+                        yield _thought_ev(f"Running {t_name}...")
                         if not verify:
                             yield {
                                 "type": "assistant_chunk",
+                                "turn_id": message_id,
                                 "message_id": message_id,
                                 "delta": f"• Running {t_name}...\n",
                                 "provider": "body",
@@ -1645,9 +1830,17 @@ def create_app(
                                 "type": "error",
                                 "code": exc.error_code.lower(),
                                 "message": safe_msg,
-                                "details": {"message_id": message_id, "tool": t_name},
+                                "details": {
+                                    "message_id": message_id,
+                                    "turn_id": message_id,
+                                    "tool": t_name,
+                                },
                             }
+                            yield _stage_ev("ERROR", safe_msg[:60], tier="T3", provider=t_name)
                             return
+                        yield _thought_ev(
+                            f"{t_name}: {'ok' if outcome.ok else (outcome.error_code or 'failed')}"
+                        )
                         tool_history.append(outcome)
                         batch_outcomes.append(outcome)
 
@@ -1660,6 +1853,9 @@ def create_app(
                 if desktop_intent and not tool_history:
                     if not retried_anti_hallucination:
                         retried_anti_hallucination = True
+                        yield _thought_ev(
+                            "No OS tool invoked yet; requesting structured tool call..."
+                        )
                         loop_messages.append(ChatMessage(role="assistant", content=turn_text))
                         loop_messages.append(
                             ChatMessage(
@@ -1694,6 +1890,7 @@ def create_app(
                 "redacted_preview": exc.redacted_preview,
                 "actions": ["retry_redacted", "cancel"],
             }
+            yield _stage_ev("ERROR", "Privacy guard blocked", tier=turn_tier, provider="privacy")
             return
         except (RouterExhaustedError, MidStreamError, BannedModelError) as exc:
             safe_err = redact_secrets(str(exc), config=config)
@@ -1702,14 +1899,18 @@ def create_app(
                 "type": "error",
                 "code": "llm_error",
                 "message": safe_err,
-                "details": {"message_id": message_id},
+                "details": {"message_id": message_id, "turn_id": message_id},
             }
+            yield _stage_ev(
+                "ERROR", safe_err[:60], tier=turn_tier, provider=last_model or last_provider
+            )
             return
 
         if not verify:
             if not streamed_live_to_client and full_text:
                 yield {
                     "type": "assistant_chunk",
+                    "turn_id": message_id,
                     "message_id": message_id,
                     "delta": full_text,
                     "provider": last_provider,
@@ -1717,6 +1918,7 @@ def create_app(
             elif tool_history and full_text:
                 yield {
                     "type": "assistant_chunk",
+                    "turn_id": message_id,
                     "message_id": message_id,
                     "delta": f"\n{full_text}",
                     "provider": last_provider,
@@ -1724,12 +1926,26 @@ def create_app(
             memory_store.add_message(session_id, "assistant", full_text)
             yield {
                 "type": "assistant_done",
+                "turn_id": message_id,
                 "message_id": message_id,
                 "full_text": full_text,
                 "provider": last_provider,
             }
+            yield _stage_ev(
+                "DONE",
+                "Complete",
+                tier=turn_tier,
+                provider=last_model or last_provider,
+            )
             return
 
+        yield _stage_ev(
+            "VERIFYING",
+            "Verifying outcome...",
+            tier="T3" if critical else "T2",
+            provider=last_model or last_provider,
+        )
+        yield _thought_ev("Running verification pipeline...")
         latest_reply = full_text
 
         async def _verify_action(attempt: int, feedback: AttemptFeedback | None) -> AttemptOutcome:
@@ -1817,27 +2033,42 @@ def create_app(
                 "message": err_msg,
                 "details": {
                     "message_id": message_id,
+                    "turn_id": message_id,
                     "task_id": spec.task_id,
                     "status": v_res.status.value,
                     "attempts_used": v_res.attempts_used,
                     "audit_id": v_res.audit_id,
                 },
             }
+            yield _stage_ev(
+                "ERROR",
+                err_msg[:60],
+                tier="T3" if critical else "T2",
+                provider=last_model or last_provider,
+            )
             return
 
         memory_store.add_message(session_id, "assistant", latest_reply)
         yield {
             "type": "assistant_chunk",
+            "turn_id": message_id,
             "message_id": message_id,
             "delta": latest_reply,
             "provider": last_provider,
         }
         yield {
             "type": "assistant_done",
+            "turn_id": message_id,
             "message_id": message_id,
             "full_text": latest_reply,
             "provider": last_provider,
         }
+        yield _stage_ev(
+            "DONE",
+            "Verified",
+            tier="T3" if critical else "T2",
+            provider=last_model or last_provider,
+        )
 
     @app.get("/")
     async def pwa_index() -> FileResponse:
@@ -3646,6 +3877,12 @@ def create_app(
         text = str(payload.get("text", "")).strip()
         return JSONResponse({"text": text})
 
+    @app.post("/api/turns/{turn_id}/abort")
+    async def abort_turn_http(turn_id: str, request: Request) -> JSONResponse:
+        _require_cookie_or_bearer_auth(request)
+        aborted = await _abort_active_turn(turn_id)
+        return JSONResponse({"turn_id": turn_id, "aborted": aborted})
+
     @app.post("/api/chat")
     async def chat_sse(request: Request) -> StreamingResponse:
         _require_cookie_auth(request)
@@ -3655,46 +3892,63 @@ def create_app(
             raise HTTPException(status_code=400, detail="Message text cannot be empty.")
         session_id = payload.session_id.strip() or "default"
         profile = _parse_profile(payload.profile)
+        turn_id = str(uuid.uuid4())
 
         async def event_stream() -> AsyncIterator[str]:
-            async for ev in _stream_chat_turn(
-                session_id=session_id,
-                text=text,
-                profile=profile,
-                verify=payload.verify,
-                critical=payload.critical,
-            ):
-                ev_type = ev["type"]
-                if ev_type == "assistant_chunk":
-                    data = {
-                        "message_id": ev["message_id"],
-                        "delta": ev["delta"],
-                        "provider": ev["provider"],
-                    }
-                    yield f"event: chunk\ndata: {json.dumps(data)}\n\n"
-                elif ev_type == "assistant_done":
-                    data = {
-                        "message_id": ev["message_id"],
-                        "full_text": ev["full_text"],
-                        "provider": ev["provider"],
-                        "queued": False,
-                    }
-                    yield f"event: done\ndata: {json.dumps(data)}\n\n"
-                elif ev_type == "privacy_blocked":
-                    data = {
-                        "session_id": ev["session_id"],
-                        "categories": ev["categories"],
-                        "redacted_preview": ev["redacted_preview"],
-                        "actions": ev["actions"],
-                    }
-                    yield f"event: privacy_blocked\ndata: {json.dumps(data)}\n\n"
-                elif ev_type == "error":
-                    data = {
-                        "code": ev["code"],
-                        "message": ev["message"],
-                        "details": ev.get("details", {}),
-                    }
-                    yield f"event: error\ndata: {json.dumps(data)}\n\n"
+            cur_task = asyncio.current_task()
+            if cur_task is not None:
+                active_turn_tasks[turn_id] = cur_task
+            try:
+                async for ev in _stream_chat_turn(
+                    session_id=session_id,
+                    text=text,
+                    profile=profile,
+                    verify=payload.verify,
+                    critical=payload.critical,
+                    turn_id=turn_id,
+                ):
+                    ev_type = ev["type"]
+                    if ev_type == "turn_stage":
+                        yield f"event: turn_stage\ndata: {json.dumps(ev)}\n\n"
+                    elif ev_type == "thinking_delta":
+                        yield f"event: thinking_delta\ndata: {json.dumps(ev)}\n\n"
+                    elif ev_type == "assistant_chunk":
+                        data = {
+                            "turn_id": ev.get("turn_id", turn_id),
+                            "message_id": ev["message_id"],
+                            "delta": ev["delta"],
+                            "provider": ev["provider"],
+                        }
+                        yield f"event: chunk\ndata: {json.dumps(data)}\n\n"
+                    elif ev_type == "assistant_done":
+                        data = {
+                            "turn_id": ev.get("turn_id", turn_id),
+                            "message_id": ev["message_id"],
+                            "full_text": ev["full_text"],
+                            "provider": ev["provider"],
+                            "queued": False,
+                        }
+                        yield f"event: done\ndata: {json.dumps(data)}\n\n"
+                    elif ev_type == "privacy_blocked":
+                        data = {
+                            "session_id": ev["session_id"],
+                            "categories": ev["categories"],
+                            "redacted_preview": ev["redacted_preview"],
+                            "actions": ev["actions"],
+                        }
+                        yield f"event: privacy_blocked\ndata: {json.dumps(data)}\n\n"
+                    elif ev_type == "error":
+                        data = {
+                            "code": ev["code"],
+                            "message": ev["message"],
+                            "details": ev.get("details", {}),
+                        }
+                        yield f"event: error\ndata: {json.dumps(data)}\n\n"
+            except asyncio.CancelledError:
+                _mirror_turn_presence("ERROR", "Cancelled")
+                raise
+            finally:
+                active_turn_tasks.pop(turn_id, None)
 
         return StreamingResponse(event_stream(), media_type="text/event-stream")
 
@@ -3901,7 +4155,12 @@ def create_app(
                 *,
                 verify: bool = False,
                 critical: bool = False,
+                turn_id: str | None = None,
             ) -> None:
+                tid = turn_id or str(uuid.uuid4())
+                cur_task = asyncio.current_task()
+                if cur_task is not None:
+                    active_turn_tasks[tid] = cur_task
                 try:
                     async for ev in _stream_chat_turn(
                         session_id=sid,
@@ -3909,6 +4168,7 @@ def create_app(
                         profile=prof,
                         verify=verify,
                         critical=critical,
+                        turn_id=tid,
                     ):
                         if websocket in active_sockets:
                             try:
@@ -3922,6 +4182,21 @@ def create_app(
                             "approval_timeout_fail_closed",
                         }:
                             await _broadcast(ev)
+                except asyncio.CancelledError:
+                    logger.info("ws.turn_cancelled turn_id=%s session_id=%s", tid, sid)
+                    _mirror_turn_presence("ERROR", "Cancelled")
+                    cancel_ev: dict[str, Any] = {
+                        "type": "turn_stage",
+                        "turn_id": tid,
+                        "stage": "ERROR",
+                        "label": "Cancelled by user",
+                        "tier": "T1",
+                        "provider": "local",
+                        "elapsed_ms": 0,
+                    }
+                    if websocket in active_sockets:
+                        with contextlib.suppress(WebSocketDisconnect, RuntimeError):
+                            await _send_ws_json(websocket, cancel_ev)
                 except WebSocketDisconnect:
                     logger.debug("ws.turn_disconnected session_id=%s", sid)
                 except Exception:
@@ -3930,13 +4205,15 @@ def create_app(
                         "type": "error",
                         "code": "turn_execution_error",
                         "message": "Internal turn execution error.",
-                        "details": {"session_id": sid},
+                        "details": {"session_id": sid, "turn_id": tid},
                     }
                     if websocket in active_sockets:
                         with contextlib.suppress(WebSocketDisconnect, RuntimeError):
                             await _send_ws_json(websocket, err_payload)
                     else:
                         await _broadcast(err_payload)
+                finally:
+                    active_turn_tasks.pop(tid, None)
 
             while True:
                 raw_text = await websocket.receive_text()
@@ -4019,6 +4296,11 @@ def create_app(
                         ev.set()
                     continue
 
+                if msg_type == "turn_abort":
+                    abort_tid = str(msg.get("turn_id") or "").strip() or None
+                    await _abort_active_turn(abort_tid)
+                    continue
+
                 if msg_type == "escalation_response":
                     ticket_id = str(msg.get("ticket_id", ""))
                     decision = str(msg.get("decision", "")).strip().lower()
@@ -4059,6 +4341,7 @@ def create_app(
                     session_id = str(msg.get("session_id") or "default")
                     text = str(msg.get("text") or "").strip()
                     raw_profile = str(msg.get("profile") or "fast")
+                    req_turn_id = str(msg.get("turn_id") or "").strip() or str(uuid.uuid4())
                     if not text:
                         await _send_ws_json(
                             websocket,
@@ -4081,8 +4364,10 @@ def create_app(
                             profile,
                             verify=verify_flag,
                             critical=critical_flag,
+                            turn_id=req_turn_id,
                         )
                     )
+                    active_turn_tasks[req_turn_id] = turn_task
                     ws_tasks.add(turn_task)
                     all_ws_tasks.add(turn_task)
                     turn_task.add_done_callback(ws_tasks.discard)

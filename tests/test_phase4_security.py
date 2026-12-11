@@ -454,7 +454,10 @@ def test_app_http_and_ws_errors_scrub_groq_stt_and_llm_secrets(tmp_path: Path) -
 
             with client.websocket_connect("/ws", headers={"Origin": "http://testserver"}) as ws:
                 ws.send_json({"type": "user_message", "session_id": "s1", "text": "hello"})
-                ev = ws.receive_json()
+                while True:
+                    ev = ws.receive_json()
+                    if ev.get("type") not in {"turn_stage", "thinking_delta"}:
+                        break
                 assert ev["type"] == "error"
                 assert "AIzaSyServerTestKey8888" not in json.dumps(ev)
                 assert "gsk_serverSttKey888888" not in json.dumps(ev)

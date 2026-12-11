@@ -13,18 +13,55 @@ if TYPE_CHECKING:
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
 
-def _run_server(cfg: SushiConfig, *, host: str, port: int) -> int:
+def _run_server(
+    cfg: SushiConfig,
+    *,
+    host: str,
+    port: int,
+    open_app: bool = False,
+    isolated: bool = False,
+) -> int:
     """Launch the FastAPI/Uvicorn PWA backend."""
     import importlib
+    import socket
+    import sys
+    import threading
+    import time
 
     import uvicorn
 
+    from sushi.presence.deck_launcher import DeckLauncher
+
     server_mod = importlib.import_module("sushi.server.app")
-    app = server_mod.create_app(cfg)
+    launcher = (
+        DeckLauncher(force_isolated=isolated)
+        if (open_app or isolated or (cfg.tray_enabled and sys.platform == "win32"))
+        else None
+    )
+    app = server_mod.create_app(cfg, deck_launcher=launcher)
     server = uvicorn.Server(
         uvicorn.Config(app, host=host, port=port, log_level=cfg.log_level.lower())
     )
     app.state.uvicorn_server = server
+
+    if open_app and launcher is not None:
+        connect_host = "127.0.0.1" if host in ("0.0.0.0", "::", "") else host
+        target_url = f"http://{connect_host}:{port}/"
+
+        def _open_when_ready() -> None:
+            deadline = time.monotonic() + 15.0
+            while time.monotonic() < deadline:
+                try:
+                    with socket.create_connection((connect_host, port), timeout=0.25):
+                        launcher.launch_or_focus(target_url)
+                        return
+                except OSError:
+                    time.sleep(0.15)
+
+        threading.Thread(
+            target=_open_when_ready, name="sushi-open-app", daemon=True
+        ).start()
+
     server.run()
     return 0
 
@@ -79,6 +116,16 @@ def _build_parser() -> argparse.ArgumentParser:
         dest="tray_override",
         action="store_false",
         help="Disable the native Windows system tray & floating status pill.",
+    )
+    start_parser.add_argument(
+        "--open-app",
+        action="store_true",
+        help="Automatically open the standalone chromeless Workbench window on startup.",
+    )
+    start_parser.add_argument(
+        "--isolated",
+        action="store_true",
+        help="Force isolated Path B Deck profile + Win32 Job Object regardless of free RAM.",
     )
 
     status_parser = subparsers.add_parser(
@@ -294,6 +341,16 @@ def main(argv: Sequence[str] | None = None) -> int:
             parser.error(
                 f"Refusing non-loopback bind host '{host}' without --allow-lan "
                 "(ADR-004 requires loopback 127.0.0.1 behind a TLS tunnel)."
+            )
+        open_app = bool(getattr(args, "open_app", False))
+        isolated = bool(getattr(args, "isolated", False))
+        if open_app or isolated:
+            return _run_server(
+                cfg,
+                host=host,
+                port=port,
+                open_app=open_app,
+                isolated=isolated,
             )
         return _run_server(cfg, host=host, port=port)
 

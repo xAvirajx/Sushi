@@ -277,6 +277,12 @@ def test_websocket_query_secret_rejected_and_streaming_plus_red_cards_work(
             ws.send_json({"type": "ping"})
             assert ws.receive_json() == {"type": "pong"}
 
+            def _recv_ev() -> dict[str, object]:
+                while True:
+                    ev = ws.receive_json()
+                    if ev.get("type") not in {"turn_stage", "thinking_delta"}:
+                        return dict(ev)
+
             # Stream chat message
             ws.send_json(
                 {
@@ -286,13 +292,17 @@ def test_websocket_query_secret_rejected_and_streaming_plus_red_cards_work(
                     "profile": "fast",
                 }
             )
-            chunk1 = ws.receive_json()
-            chunk2 = ws.receive_json()
-            done = ws.receive_json()
+            chunk1 = _recv_ev()
+            chunk2 = _recv_ev()
+            done = _recv_ev()
             assert chunk1["type"] == "assistant_chunk"
             assert chunk2["type"] == "assistant_chunk"
             assert done["type"] == "assistant_done"
             assert done["full_text"] == "Hi there!"
+            while True:
+                tail = ws.receive_json()
+                if tail.get("type") == "turn_stage" and tail.get("stage") == "DONE":
+                    break
 
             # Resolve Red card via WS
             ws.send_json(
@@ -515,8 +525,10 @@ def test_server_broadcasts_expired_red_card_and_cancels_timers_on_shutdown(
             ws.send_json(
                 {"type": "user_message", "session_id": "t1", "text": "set timer for 30 seconds"}
             )
-            _ = ws.receive_json()  # assistant_chunk
-            _ = ws.receive_json()  # assistant_done
+            while True:
+                ev = ws.receive_json()
+                if ev.get("type") == "turn_stage" and ev.get("stage") == "DONE":
+                    break
             assert app.state.fast_path.timers.active_count == 1
 
             portal = client.portal
@@ -588,11 +600,17 @@ def test_ws_delete_file_red_approval_card_deny_then_approve_and_pwa_contract(
             assert "/api/approvals/" in app_js
 
             with client.websocket_connect("/ws", headers={"Origin": "http://testserver"}) as ws:
+                def _recv_non_progress() -> dict[str, object]:
+                    while True:
+                        ev = ws.receive_json()
+                        if ev.get("type") not in {"turn_stage", "thinking_delta"}:
+                            return dict(ev)
+
                 # 1. Request delete -> Red card arrives IMMEDIATELY; Deny keeps file
                 ws.send_json(
                     {"type": "user_message", "session_id": "del1", "text": "delete notes/todo.txt"}
                 )
-                req1 = ws.receive_json()
+                req1 = _recv_non_progress()
                 assert req1["type"] == "approval_request"
                 assert req1["tier"] == "red"
                 assert req1["action"] == "delete_file"
@@ -605,8 +623,8 @@ def test_ws_delete_file_red_approval_card_deny_then_approve_and_pwa_contract(
                         "decision": "deny",
                     }
                 )
-                ev_a = ws.receive_json()
-                ev_b = ws.receive_json()
+                ev_a = _recv_non_progress()
+                ev_b = _recv_non_progress()
                 types = {ev_a["type"]: ev_a, ev_b["type"]: ev_b}
                 assert "approval_resolved" in types
                 assert types["approval_resolved"]["status"] == "denied"
@@ -618,7 +636,7 @@ def test_ws_delete_file_red_approval_card_deny_then_approve_and_pwa_contract(
                 ws.send_json(
                     {"type": "user_message", "session_id": "del1", "text": "delete notes/todo.txt"}
                 )
-                req2 = ws.receive_json()
+                req2 = _recv_non_progress()
                 assert req2["type"] == "approval_request"
                 ws.send_json(
                     {
@@ -628,9 +646,9 @@ def test_ws_delete_file_red_approval_card_deny_then_approve_and_pwa_contract(
                     }
                 )
                 seen: list[dict[str, object]] = [
-                    ws.receive_json(),
-                    ws.receive_json(),
-                    ws.receive_json(),
+                    _recv_non_progress(),
+                    _recv_non_progress(),
+                    _recv_non_progress(),
                 ]
                 by_type = {str(m["type"]): m for m in seen}
                 assert by_type["approval_resolved"]["status"] == "approved"
@@ -642,7 +660,7 @@ def test_ws_delete_file_red_approval_card_deny_then_approve_and_pwa_contract(
                 ws.send_json(
                     {"type": "user_message", "session_id": "del1", "text": "delete ../outside.txt"}
                 )
-                req3 = ws.receive_json()
+                req3 = _recv_non_progress()
                 assert req3["type"] == "approval_request"
                 ws.send_json(
                     {
@@ -651,8 +669,8 @@ def test_ws_delete_file_red_approval_card_deny_then_approve_and_pwa_contract(
                         "decision": "approve",
                     }
                 )
-                ev3_a = ws.receive_json()
-                ev3_b = ws.receive_json()
+                ev3_a = _recv_non_progress()
+                ev3_b = _recv_non_progress()
                 types3 = {ev3_a["type"]: ev3_a, ev3_b["type"]: ev3_b}
                 assert types3["approval_resolved"]["status"] == "approved"
                 assert types3["error"]["code"] == "fastpath_execution_error"
@@ -668,7 +686,7 @@ def test_ws_delete_file_red_approval_card_deny_then_approve_and_pwa_contract(
                         "text": "please delete workspace file draft.txt",
                     }
                 )
-                req4 = ws.receive_json()
+                req4 = _recv_non_progress()
                 assert req4["type"] == "approval_request"
                 assert req4["tier"] == "red"
                 assert req4["action"] == "delete_file"
@@ -680,9 +698,9 @@ def test_ws_delete_file_red_approval_card_deny_then_approve_and_pwa_contract(
                     }
                 )
                 seen4: list[dict[str, object]] = [
-                    ws.receive_json(),
-                    ws.receive_json(),
-                    ws.receive_json(),
+                    _recv_non_progress(),
+                    _recv_non_progress(),
+                    _recv_non_progress(),
                 ]
                 by_type4 = {str(m["type"]): m for m in seen4}
                 assert by_type4["approval_resolved"]["status"] == "approved"
@@ -717,14 +735,20 @@ def test_ws_turn_execution_error_redacts_internal_exception_details(
             ):
                 exc_box[0] = exc
                 ws.send_json({"type": "user_message", "session_id": "err1", "text": "hello there"})
-                msg = ws.receive_json()
+                while True:
+                    msg = ws.receive_json()
+                    if msg.get("type") not in {"turn_stage", "thinking_delta"}:
+                        break
                 assert msg["type"] == "error"
                 assert msg["code"] == "turn_execution_error"
                 assert "C:\\secret\\sushi.db" not in msg["message"]
                 assert "D:\\private\\tokens.json" not in msg["message"]
                 assert "sqlite3" not in msg["message"].lower()
                 ws.send_json({"type": "ping"})
-                pong = ws.receive_json()
+                while True:
+                    pong = ws.receive_json()
+                    if pong.get("type") not in {"turn_stage", "thinking_delta"}:
+                        break
                 assert pong == {"type": "pong"}
     finally:
         memory.close()

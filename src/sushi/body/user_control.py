@@ -1,4 +1,4 @@
-"""Non-Admin physical USER_CONTROL takeover monitor (active-only 40 ms polling, 0% idle)."""
+"""Non-Admin USER_CONTROL monitor (WH_KEYBOARD_LL/WH_MOUSE_LL + polling fallback)."""
 
 from __future__ import annotations
 
@@ -9,14 +9,28 @@ import inspect
 import logging
 import math
 import sys
+import threading
+import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from contextlib import asynccontextmanager, contextmanager
 from ctypes import wintypes
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from sushi.body.safety import SafetyError
+from sushi.presence.red_modal import (
+    KBDLLHOOKSTRUCT,
+    LLKHF_INJECTED,
+    LLKHF_LOWER_IL_INJECTED,
+    LLMHF_INJECTED,
+    LLMHF_LOWER_IL_INJECTED,
+    MSLLHOOKSTRUCT,
+    WH_KEYBOARD_LL,
+    WH_MOUSE_LL,
+    is_injected_keyboard_event,
+    is_injected_mouse_event,
+)
 
 if TYPE_CHECKING:
     from sushi.core.memory import MemoryStore
@@ -27,8 +41,46 @@ _IS_WIN = sys.platform == "win32"
 VK_ESCAPE = 0x1B
 DEFAULT_POLL_INTERVAL_S = 0.04
 DEFAULT_CURSOR_DEADZONE_PX = 15.0
+DEFAULT_POST_SYNTHETIC_GRACE_S = 0.08
+
+WM_QUIT = 0x0012
+WM_KEYDOWN = 0x0100
+WM_SYSKEYDOWN = 0x0104
+WM_MOUSEMOVE = 0x0200
+WM_LBUTTONDOWN = 0x0201
+WM_RBUTTONDOWN = 0x0204
+WM_MBUTTONDOWN = 0x0207
+WM_MOUSEWHEEL = 0x020A
+WM_XBUTTONDOWN = 0x020B
+
+_PHYSICAL_MOUSE_BUTTON_MSGS = frozenset(
+    {WM_LBUTTONDOWN, WM_RBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEWHEEL, WM_XBUTTONDOWN}
+)
+
+_HOOKPROC_FACTORY: Any = getattr(ctypes, "WINFUNCTYPE", ctypes.CFUNCTYPE)
+_HOOKPROC_TYPE = _HOOKPROC_FACTORY(
+    ctypes.c_ssize_t, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM
+)
 
 UserControlReason = Literal["escape_key", "cursor_divergence", "keyboard_input", "pwa_takeover"]
+
+__all__ = [
+    "DEFAULT_CURSOR_DEADZONE_PX",
+    "DEFAULT_POLL_INTERVAL_S",
+    "DEFAULT_POST_SYNTHETIC_GRACE_S",
+    "KBDLLHOOKSTRUCT",
+    "LLKHF_INJECTED",
+    "LLKHF_LOWER_IL_INJECTED",
+    "LLMHF_INJECTED",
+    "LLMHF_LOWER_IL_INJECTED",
+    "MSLLHOOKSTRUCT",
+    "UserControlEvent",
+    "UserControlInterruptError",
+    "UserControlMonitor",
+    "UserControlReason",
+    "WH_KEYBOARD_LL",
+    "WH_MOUSE_LL",
+]
 
 
 class _LASTINPUTINFO(ctypes.Structure):
@@ -69,6 +121,63 @@ def _default_get_async_key_state(vk: int) -> int:
     return int(u32.GetAsyncKeyState(vk)) & 0xFFFF
 
 
+def _configure_hook_apis(u32: Any, k32: Any) -> None:
+    """Bind 64-bit argtypes/restypes on real ctypes Win32 DLLs once."""
+    if not isinstance(u32, ctypes.CDLL):
+        return
+    if hasattr(u32, "SetWindowsHookExW"):
+        u32.SetWindowsHookExW.argtypes = [
+            ctypes.c_int,
+            _HOOKPROC_TYPE,
+            wintypes.HINSTANCE,
+            wintypes.DWORD,
+        ]
+        u32.SetWindowsHookExW.restype = wintypes.HANDLE
+    if hasattr(u32, "UnhookWindowsHookEx"):
+        u32.UnhookWindowsHookEx.argtypes = [wintypes.HANDLE]
+        u32.UnhookWindowsHookEx.restype = wintypes.BOOL
+    if hasattr(u32, "CallNextHookEx"):
+        u32.CallNextHookEx.argtypes = [
+            wintypes.HANDLE,
+            ctypes.c_int,
+            wintypes.WPARAM,
+            wintypes.LPARAM,
+        ]
+        u32.CallNextHookEx.restype = ctypes.c_ssize_t
+    if hasattr(u32, "GetMessageW"):
+        u32.GetMessageW.argtypes = [
+            ctypes.POINTER(wintypes.MSG),
+            wintypes.HWND,
+            wintypes.UINT,
+            wintypes.UINT,
+        ]
+        u32.GetMessageW.restype = ctypes.c_int
+    if hasattr(u32, "PeekMessageW"):
+        u32.PeekMessageW.argtypes = [
+            ctypes.POINTER(wintypes.MSG),
+            wintypes.HWND,
+            wintypes.UINT,
+            wintypes.UINT,
+            wintypes.UINT,
+        ]
+        u32.PeekMessageW.restype = wintypes.BOOL
+    if hasattr(u32, "PostThreadMessageW"):
+        u32.PostThreadMessageW.argtypes = [
+            wintypes.DWORD,
+            wintypes.UINT,
+            wintypes.WPARAM,
+            wintypes.LPARAM,
+        ]
+        u32.PostThreadMessageW.restype = wintypes.BOOL
+    if isinstance(k32, ctypes.CDLL):
+        if hasattr(k32, "GetCurrentThreadId"):
+            k32.GetCurrentThreadId.argtypes = []
+            k32.GetCurrentThreadId.restype = wintypes.DWORD
+        if hasattr(k32, "GetModuleHandleW"):
+            k32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
+            k32.GetModuleHandleW.restype = wintypes.HMODULE
+
+
 @dataclass(frozen=True, slots=True)
 class UserControlEvent:
     """Structured telemetry emitted when the human physically reclaims desktop control."""
@@ -92,86 +201,137 @@ class UserControlInterruptError(SafetyError):
 
 
 class UserControlMonitor:
-    """Active-only 40 ms poll of GetLastInputInfo, GetCursorPos, and active VK_ESCAPE (0x8000)."""
+    """Active-only physical USER_CONTROL monitor using LL Win32 hooks with polling fallback."""
 
     def __init__(
         self,
         *,
         poll_interval_s: float = DEFAULT_POLL_INTERVAL_S,
         cursor_deadzone_px: float = DEFAULT_CURSOR_DEADZONE_PX,
+        post_synthetic_grace_s: float = DEFAULT_POST_SYNTHETIC_GRACE_S,
         get_cursor_pos_fn: Callable[[], tuple[int, int]] | None = None,
         get_last_input_ms_fn: Callable[[], int] | None = None,
         get_async_key_state_fn: Callable[[int], int] | None = None,
         memory: MemoryStore | None = None,
         on_takeover: Callable[[UserControlEvent], Awaitable[None] | None] | None = None,
         now_fn: Callable[[], datetime] | None = None,
+        mono_clock_fn: Callable[[], float] | None = None,
+        enable_ll_hooks: bool | None = None,
+        win32_user32: Any | None = None,
+        win32_kernel32: Any | None = None,
     ) -> None:
         self._poll_interval_s = max(0.005, float(poll_interval_s))
         self._deadzone_px = max(1.0, float(cursor_deadzone_px))
+        self._post_synthetic_grace_s = max(0.0, float(post_synthetic_grace_s))
+        self._has_injected_poll_fns = any(
+            fn is not None
+            for fn in (get_cursor_pos_fn, get_last_input_ms_fn, get_async_key_state_fn)
+        )
         self._get_cursor_pos = get_cursor_pos_fn or _default_get_cursor_pos
         self._get_last_input_ms = get_last_input_ms_fn or _default_get_last_input_ms
         self._get_async_key_state = get_async_key_state_fn or _default_get_async_key_state
         self._memory = memory
         self._on_takeover = on_takeover
         self._now = now_fn or (lambda: datetime.now(UTC))
+        self._mono_clock = mono_clock_fn or time.monotonic
 
+        if enable_ll_hooks is None:
+            self._use_ll_hooks = _IS_WIN and not self._has_injected_poll_fns
+        else:
+            self._use_ll_hooks = bool(enable_ll_hooks)
+
+        self._user32_override = win32_user32
+        self._kernel32_override = win32_kernel32
+
+        self._state_lock = threading.Lock()
         self._poll_task: asyncio.Task[None] | None = None
+        self._trip_tasks: set[asyncio.Task[None]] = set()
+        self._loop: asyncio.AbstractEventLoop | None = None
         self._abort_event: asyncio.Event | None = None
         self._triggered_event: UserControlEvent | None = None
         self._expected_cursor: tuple[int, int] = (0, 0)
         self._last_cursor: tuple[int, int] = (0, 0)
         self._baseline_input_ms: int = 0
         self._synthetic_depth: int = 0
+        self._post_synthetic_grace_until: float = 0.0
+        self._monitoring_active: bool = False
         self._task_id: str = ""
+
+        self._hook_thread: threading.Thread | None = None
+        self._hook_thread_id: int = 0
+        self._hooks_active: bool = False
+        self._kbd_hook_ref: Any = None
+        self._mouse_hook_ref: Any = None
 
     @property
     def is_monitoring(self) -> bool:
-        """Return True strictly while active polling task is running."""
-        return self._poll_task is not None and not self._poll_task.done()
+        """Return True strictly while active monitoring is running."""
+        poll_running = self._poll_task is not None and not self._poll_task.done()
+        with self._state_lock:
+            return poll_running or self._monitoring_active
 
     @property
     def triggered_event(self) -> UserControlEvent | None:
         """Return the takeover event captured during the latest/active watch window."""
-        return self._triggered_event
+        with self._state_lock:
+            return self._triggered_event
 
     def set_expected_cursor(self, x: int, y: int) -> None:
         """Update expected cursor coordinates after an intentional Sushi pointer move."""
-        self._expected_cursor = (int(x), int(y))
+        with self._state_lock:
+            self._expected_cursor = (int(x), int(y))
 
     @contextmanager
     def suppress_synthetic_input(
         self, *, next_cursor: tuple[int, int] | None = None
     ) -> Iterator[None]:
-        """Temporarily suppress input-timestamp/cursor checks during Sushi's own SendInput."""
-        self._synthetic_depth += 1
+        """Temporarily suppress polling timestamp/cursor checks during Sushi's own SendInput."""
+        with self._state_lock:
+            self._synthetic_depth += 1
         try:
             yield
         finally:
-            self._synthetic_depth = max(0, self._synthetic_depth - 1)
-            if next_cursor is not None:
-                self._expected_cursor = (int(next_cursor[0]), int(next_cursor[1]))
-            else:
-                self._expected_cursor = self._get_cursor_pos()
-            self._last_cursor = self._expected_cursor
-            self._baseline_input_ms = self._get_last_input_ms()
+            cur_pos = (
+                (int(next_cursor[0]), int(next_cursor[1]))
+                if next_cursor is not None
+                else self._get_cursor_pos()
+            )
+            baseline_ms = self._get_last_input_ms()
+            grace_until = self._mono_clock() + self._post_synthetic_grace_s
+            with self._state_lock:
+                self._synthetic_depth = max(0, self._synthetic_depth - 1)
+                self._expected_cursor = cur_pos
+                self._last_cursor = cur_pos
+                self._baseline_input_ms = baseline_ms
+                self._post_synthetic_grace_until = grace_until
 
-    async def _trip(self, reason: UserControlReason, *, delta_px: float = 0.0) -> None:
-        if self._triggered_event is not None:
-            return
-        event = UserControlEvent(
-            reason=reason,
-            delta_px=round(delta_px, 2),
-            timestamp=self._now().isoformat(),
-        )
-        self._triggered_event = event
-        if self._abort_event is not None:
-            self._abort_event.set()
+    def _record_trip_sync(
+        self, reason: UserControlReason, *, delta_px: float = 0.0
+    ) -> UserControlEvent | None:
+        with self._state_lock:
+            if self._triggered_event is not None:
+                return None
+            event = UserControlEvent(
+                reason=reason,
+                delta_px=round(delta_px, 2),
+                timestamp=self._now().isoformat(),
+            )
+            self._triggered_event = event
+            abort_ev = self._abort_event
+            task_id = self._task_id
+        if abort_ev is not None:
+            abort_ev.set()
         logger.warning(
             "USER_CONTROL_TAKEOVER reason=%s delta_px=%.2f task_id=%s",
             event.reason,
             event.delta_px,
-            self._task_id,
+            task_id,
         )
+        return event
+
+    async def _finalize_trip(self, event: UserControlEvent) -> None:
+        with self._state_lock:
+            task_id = self._task_id
         if self._memory is not None:
             self._memory.log_audit(
                 "USER_CONTROL_TAKEOVER",
@@ -179,7 +339,7 @@ class UserControlMonitor:
                 {
                     "reason": event.reason,
                     "delta_px": event.delta_px,
-                    "task_id": self._task_id,
+                    "task_id": task_id,
                     "timestamp": event.timestamp,
                 },
             )
@@ -191,41 +351,225 @@ class UserControlMonitor:
             except Exception as exc:
                 logger.warning("user_control.on_takeover_failed err=%s", exc)
 
+    async def _trip(self, reason: UserControlReason, *, delta_px: float = 0.0) -> None:
+        event = self._record_trip_sync(reason, delta_px=delta_px)
+        if event is None:
+            return
+        await self._finalize_trip(event)
+
+    def _on_loop_hook_trip(self, reason: UserControlReason, delta_px: float) -> None:
+        event = self._record_trip_sync(reason, delta_px=delta_px)
+        if event is None:
+            return
+        task = asyncio.create_task(self._finalize_trip(event))
+        self._trip_tasks.add(task)
+        task.add_done_callback(self._trip_tasks.discard)
+
+    def _schedule_hook_trip(self, reason: UserControlReason, delta_px: float) -> None:
+        loop = self._loop
+        if loop is None or loop.is_closed():
+            return
+        with contextlib.suppress(RuntimeError):
+            loop.call_soon_threadsafe(self._on_loop_hook_trip, reason, delta_px)
+
+    def process_ll_keyboard_event(self, *, vk_code: int, flags: int, wparam: int) -> bool:
+        """Inspect a WH_KEYBOARD_LL event; strictly ignore injected (`LLKHF_INJECTED`) events."""
+        if is_injected_keyboard_event(flags):
+            return False
+        if wparam not in (WM_KEYDOWN, WM_SYSKEYDOWN):
+            return False
+        with self._state_lock:
+            if not self._monitoring_active or self._triggered_event is not None:
+                return False
+        reason: UserControlReason = "escape_key" if int(vk_code) == VK_ESCAPE else "keyboard_input"
+        self._schedule_hook_trip(reason, 0.0)
+        return True
+
+    def process_ll_mouse_event(self, *, x: int, y: int, flags: int, wparam: int) -> bool:
+        """Inspect a WH_MOUSE_LL event; strictly ignore injected (`LLMHF_INJECTED`) events."""
+        ix, iy = int(x), int(y)
+        if is_injected_mouse_event(flags):
+            with self._state_lock:
+                self._expected_cursor = (ix, iy)
+                self._last_cursor = (ix, iy)
+            return False
+        with self._state_lock:
+            if not self._monitoring_active or self._triggered_event is not None:
+                return False
+            exp_x, exp_y = self._expected_cursor
+        delta_px = math.hypot(ix - exp_x, iy - exp_y)
+        if wparam == WM_MOUSEMOVE:
+            if delta_px <= self._deadzone_px:
+                return False
+            self._schedule_hook_trip("cursor_divergence", delta_px)
+            return True
+        if wparam in _PHYSICAL_MOUSE_BUTTON_MSGS:
+            self._schedule_hook_trip("cursor_divergence", delta_px)
+            return True
+        return False
+
+    def _start_ll_hooks(self) -> bool:
+        if not self._use_ll_hooks:
+            return False
+        u32 = self._user32_override or (ctypes.windll.user32 if _IS_WIN else None)
+        k32 = self._kernel32_override or (ctypes.windll.kernel32 if _IS_WIN else None)
+        if u32 is None or k32 is None:
+            return False
+        _configure_hook_apis(u32, k32)
+        if not hasattr(u32, "SetWindowsHookExW") or not hasattr(u32, "GetMessageW"):
+            return False
+
+        ready = threading.Event()
+        installed_ok = [False]
+
+        def _pump_thread() -> None:
+            tid = int(k32.GetCurrentThreadId()) if hasattr(k32, "GetCurrentThreadId") else 0
+            with self._state_lock:
+                self._hook_thread_id = tid
+
+            hhk_kbd: Any = None
+            hhk_mouse: Any = None
+            try:
+                if hasattr(u32, "PeekMessageW"):
+                    init_msg = wintypes.MSG()
+                    u32.PeekMessageW(ctypes.byref(init_msg), None, 0, 0, 0)
+
+                hmod = k32.GetModuleHandleW(None) if hasattr(k32, "GetModuleHandleW") else None
+
+                def _kbd_cb(ncode: int, wparam: int, lparam: int) -> int:
+                    if ncode >= 0 and lparam:
+                        kbd = ctypes.cast(lparam, ctypes.POINTER(KBDLLHOOKSTRUCT)).contents
+                        self.process_ll_keyboard_event(
+                            vk_code=int(kbd.vkCode),
+                            flags=int(kbd.flags),
+                            wparam=int(wparam),
+                        )
+                    return int(u32.CallNextHookEx(hhk_kbd, ncode, wparam, lparam))
+
+                def _mouse_cb(ncode: int, wparam: int, lparam: int) -> int:
+                    if ncode >= 0 and lparam:
+                        ms = ctypes.cast(lparam, ctypes.POINTER(MSLLHOOKSTRUCT)).contents
+                        self.process_ll_mouse_event(
+                            x=int(ms.pt.x),
+                            y=int(ms.pt.y),
+                            flags=int(ms.flags),
+                            wparam=int(wparam),
+                        )
+                    return int(u32.CallNextHookEx(hhk_mouse, ncode, wparam, lparam))
+
+                self._kbd_hook_ref = _HOOKPROC_TYPE(_kbd_cb)
+                self._mouse_hook_ref = _HOOKPROC_TYPE(_mouse_cb)
+                hhk_kbd = u32.SetWindowsHookExW(WH_KEYBOARD_LL, self._kbd_hook_ref, hmod, 0)
+                hhk_mouse = u32.SetWindowsHookExW(WH_MOUSE_LL, self._mouse_hook_ref, hmod, 0)
+                installed_ok[0] = bool(hhk_kbd and hhk_mouse)
+                with self._state_lock:
+                    self._hooks_active = installed_ok[0]
+                ready.set()
+
+                if not installed_ok[0]:
+                    return
+
+                msg = wintypes.MSG()
+                while True:
+                    with self._state_lock:
+                        if not self._monitoring_active:
+                            break
+                    res = int(u32.GetMessageW(ctypes.byref(msg), None, 0, 0))
+                    if res <= 0:
+                        break
+            except Exception as exc:
+                logger.warning("user_control.ll_hook_pump_failed err=%s", exc)
+                ready.set()
+            finally:
+                if hhk_kbd and hasattr(u32, "UnhookWindowsHookEx"):
+                    with contextlib.suppress(Exception):
+                        u32.UnhookWindowsHookEx(hhk_kbd)
+                if hhk_mouse and hasattr(u32, "UnhookWindowsHookEx"):
+                    with contextlib.suppress(Exception):
+                        u32.UnhookWindowsHookEx(hhk_mouse)
+                with self._state_lock:
+                    self._hooks_active = False
+                    self._hook_thread_id = 0
+                self._kbd_hook_ref = None
+                self._mouse_hook_ref = None
+
+        thread = threading.Thread(
+            target=_pump_thread,
+            name="sushi-user-control-hooks",
+            daemon=True,
+        )
+        self._hook_thread = thread
+        thread.start()
+        ready.wait(timeout=0.5)
+        return installed_ok[0]
+
+    def _post_hook_quit(self) -> threading.Thread | None:
+        with self._state_lock:
+            tid = self._hook_thread_id
+            thread = self._hook_thread
+            self._hook_thread = None
+        if tid:
+            u32 = self._user32_override or (ctypes.windll.user32 if _IS_WIN else None)
+            if u32 is not None and hasattr(u32, "PostThreadMessageW"):
+                with contextlib.suppress(Exception):
+                    u32.PostThreadMessageW(tid, WM_QUIT, 0, 0)
+        return thread
+
     async def poll_once(self) -> UserControlEvent | None:
-        """Run one non-admin Win32 input check (`0x8000` active Esc, cursor delta, input time)."""
-        if self._triggered_event is not None:
-            return self._triggered_event
+        """Run one polling check (`0x8000` active Esc, cursor, input time) when hooks absent."""
+        with self._state_lock:
+            if self._triggered_event is not None:
+                return self._triggered_event
+            hooks_active = self._hooks_active
+
+        if hooks_active:
+            return None
 
         # Only treat Esc as pressed when high bit 0x8000 is set; ignore sticky 0x0001 bit!
         key_state = int(self._get_async_key_state(VK_ESCAPE))
         if key_state & 0x8000:
             await self._trip("escape_key", delta_px=0.0)
-            return self._triggered_event
+            return self.triggered_event
 
-        if self._synthetic_depth == 0:
-            cur_pos = self._get_cursor_pos()
+        cur_pos = self._get_cursor_pos()
+        cur_input_ms = int(self._get_last_input_ms())
+        now_mono = self._mono_clock()
+
+        with self._state_lock:
+            if self._synthetic_depth > 0 or now_mono < self._post_synthetic_grace_until:
+                self._last_cursor = cur_pos
+                self._baseline_input_ms = cur_input_ms
+                return None
+
             cur_x, cur_y = cur_pos
             exp_x, exp_y = self._expected_cursor
             delta_px = math.hypot(cur_x - exp_x, cur_y - exp_y)
             if delta_px > self._deadzone_px:
-                await self._trip("cursor_divergence", delta_px=delta_px)
-                return self._triggered_event
-
-            cur_input_ms = int(self._get_last_input_ms())
-            if cur_input_ms != self._baseline_input_ms:
+                trip_reason: UserControlReason | None = "cursor_divergence"
+                trip_delta = delta_px
+            elif cur_input_ms != self._baseline_input_ms:
                 if cur_pos != self._last_cursor:
                     self._last_cursor = cur_pos
                     self._baseline_input_ms = cur_input_ms
+                    trip_reason = None
+                    trip_delta = 0.0
                 else:
-                    await self._trip("keyboard_input", delta_px=0.0)
-                    return self._triggered_event
+                    trip_reason = "keyboard_input"
+                    trip_delta = 0.0
+            else:
+                trip_reason = None
+                trip_delta = 0.0
+
+        if trip_reason is not None:
+            await self._trip(trip_reason, delta_px=trip_delta)
+            return self.triggered_event
 
         return None
 
     async def _poll_loop(self) -> None:
-        while self._triggered_event is None:
+        while self.triggered_event is None:
             await self.poll_once()
-            if self._triggered_event is not None:
+            if self.triggered_event is not None:
                 break
             await asyncio.sleep(self._poll_interval_s)
 
@@ -235,25 +579,46 @@ class UserControlMonitor:
         abort_event: asyncio.Event | None = None,
         task_id: str = "",
     ) -> asyncio.Event:
-        """Start active-only polling and return the abort `asyncio.Event`."""
-        self._triggered_event = None
-        self._task_id = task_id
-        self._abort_event = abort_event or asyncio.Event()
-        self._expected_cursor = self._get_cursor_pos()
-        self._last_cursor = self._expected_cursor
-        self._baseline_input_ms = self._get_last_input_ms()
-        if self._poll_task is None or self._poll_task.done():
+        """Start active-only hook/polling monitoring and return the abort `asyncio.Event`."""
+        try:
+            self._loop = asyncio.get_running_loop()
+        except RuntimeError:
+            self._loop = None
+
+        cur_pos = self._get_cursor_pos()
+        baseline_ms = self._get_last_input_ms()
+        ev = abort_event or asyncio.Event()
+        with self._state_lock:
+            self._triggered_event = None
+            self._task_id = task_id
+            self._abort_event = ev
+            self._expected_cursor = cur_pos
+            self._last_cursor = cur_pos
+            self._baseline_input_ms = baseline_ms
+            self._post_synthetic_grace_until = 0.0
+            self._monitoring_active = True
+
+        hooks_ok = self._start_ll_hooks()
+        if not hooks_ok and (self._poll_task is None or self._poll_task.done()):
             self._poll_task = asyncio.create_task(self._poll_loop())
-        return self._abort_event
+        return ev
 
     async def stop(self) -> None:
-        """Stop polling immediately and await cancellation so zero tasks leak."""
+        """Stop hooks and polling immediately and await cleanup so zero tasks/threads leak."""
+        with self._state_lock:
+            self._monitoring_active = False
+        thread = self._post_hook_quit()
         task = self._poll_task
         self._poll_task = None
         if task is not None and not task.done():
             task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await task
+        if thread is not None and thread.is_alive():
+            await asyncio.to_thread(thread.join, 0.5)
+        if self._trip_tasks:
+            pending = list(self._trip_tasks)
+            await asyncio.gather(*pending, return_exceptions=True)
 
     @asynccontextmanager
     async def watch(
@@ -262,7 +627,7 @@ class UserControlMonitor:
         abort_event: asyncio.Event | None = None,
         task_id: str = "",
     ) -> AsyncIterator[asyncio.Event]:
-        """Async context manager guaranteeing polling runs ONLY inside active GUI scope."""
+        """Async context manager guaranteeing monitoring runs ONLY inside active GUI scope."""
         ev = self.start(abort_event=abort_event, task_id=task_id)
         try:
             yield ev

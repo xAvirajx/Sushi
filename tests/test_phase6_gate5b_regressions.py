@@ -370,7 +370,12 @@ def test_p6_c3_red_tier_retry_hint_blocked_fencing_and_collector_reports(
                     }
                 )
                 # Approve the RED delete_file approval card
-                red_ev = ws.receive_json()
+                red_ev: dict[str, Any] = {}
+                for _ in range(15):
+                    ev = ws.receive_json()
+                    if ev.get("type") == "approval_request":
+                        red_ev = ev
+                        break
                 assert red_ev["type"] == "approval_request"
                 ws.send_json(
                     {

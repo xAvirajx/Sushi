@@ -91,6 +91,8 @@ _PILL_GROUND_RGBA: tuple[int, int, int, int] = (21, 18, 15, 255)      # #15120F 
 _PILL_BORDER_RGBA: tuple[int, int, int, int] = (136, 126, 114, 255)   # #887E72 Warm Taupe (2 px)
 _PILL_ACTIVE_RGBA: tuple[int, int, int, int] = (234, 177, 67, 255)    # #EAB143 Amber Ochre (3 px)
 _PILL_TEXT_RGBA: tuple[int, int, int, int] = (240, 233, 221, 255)     # #F0E9DD Warm Bone
+_PILL_STOP_BG_RGBA: tuple[int, int, int, int] = (42, 37, 31, 255)     # #2A251F Warm Charcoal
+_PILL_STOP_BORDER_RGBA: tuple[int, int, int, int] = (255, 163, 140, 255)  # #FFA38C Signal Vermilion
 
 _STATE_DOT_RGB: dict[PresenceState, tuple[int, int, int]] = {
     PresenceState.IDLE: (122, 201, 142),            # #7AC98E Sage Oxide
@@ -188,6 +190,10 @@ class _HeadlessPillBackend:
         self.state = PresenceState.IDLE
         self.label = ""
         self.edit_text = ""
+        self._on_stop: Callable[[], None] | None = None
+
+    def set_on_stop(self, on_stop: Callable[[], None] | None) -> None:
+        self._on_stop = on_stop
 
     def create_pill_window(
         self,
@@ -385,16 +391,41 @@ class _Win32PillBackend:
         self._focus_sync_event = threading.Event()
         self._pending_render: dict[int, tuple[PresenceState, str, bool, float]] = {}
         self._last_surface: dict[int, tuple[int, int, bytes]] = {}
+        self._stop_rects: dict[int, tuple[int, int, int, int]] = {}
         self._drag_origin: dict[int, tuple[int, int, int, int, bool]] = {}
         self._noactivate = True
         self._idle_redraw_hz = 0
-        self._width = 240
-        self._height = 44
+        self._width = 180
+        self._height = 28
         self._wndproc_ref: Any = None
         self._on_submit: Callable[[str], None] | None = None
         self._on_click: Callable[[], None] | None = None
         self._on_escape: Callable[[], None] | None = None
         self._on_hotkey: Callable[[], None] | None = None
+        self._on_stop: Callable[[], None] | None = None
+
+    def set_on_stop(self, on_stop: Callable[[], None] | None) -> None:
+        """Register callback invoked when the inline `[STOP]` button is clicked."""
+        self._on_stop = on_stop
+
+    def get_stop_rect(self, hwnd: int) -> tuple[int, int, int, int] | None:
+        """Return active inline `[STOP]` hit-test rectangle `(x1, y1, x2, y2)` or None."""
+        return self._stop_rects.get(hwnd)
+
+    def hit_test_stop(self, hwnd: int, x: int, y: int) -> bool:
+        """Return True when client coordinate `(x, y)` lies inside the inline `[STOP]` button."""
+        rect = self._stop_rects.get(hwnd)
+        if rect is None:
+            return False
+        x1, y1, x2, y2 = rect
+        return x1 <= x <= x2 and y1 <= y <= y2
+
+    def _trigger_stop_if_hit(self, hwnd: int, x: int, y: int) -> bool:
+        if self.hit_test_stop(hwnd, x, y):
+            if self._on_stop is not None:
+                self._on_stop()
+            return True
+        return False
 
     def _bind_types(self) -> None:
         u32, g32, k32 = self._u32, self._g32, self._k32
@@ -626,8 +657,13 @@ class _Win32PillBackend:
                 return 0
             if msg == WM_LBUTTONUP:
                 was_drag = self._end_non_modal_drag(hwnd)
-                if not was_drag and self._on_click is not None:
-                    self._on_click()
+                if not was_drag:
+                    lx = ctypes.c_short(lparam & 0xFFFF).value
+                    ly = ctypes.c_short((lparam >> 16) & 0xFFFF).value
+                    if self._trigger_stop_if_hit(hwnd, lx, ly):
+                        return 0
+                    if self._on_click is not None:
+                        self._on_click()
                 return 0
             if msg == WM_CAPTURECHANGED:
                 self._end_non_modal_drag(hwnd)
@@ -780,12 +816,32 @@ class _Win32PillBackend:
     ) -> None:
         from PIL import Image, ImageDraw
 
-        w = max(120, int(round(self._width * dpi_scale)))
-        h = max(32, int(round(self._height * dpi_scale)))
+        w_base = max(120, int(round(self._width * dpi_scale)))
+        h_base = max(24, int(round(self._height * dpi_scale)))
+        active_stage = (not input_visible) and state in (
+            PresenceState.THINKING,
+            PresenceState.LISTENING,
+            PresenceState.SPEAKING,
+            PresenceState.APPROVAL_NEEDED,
+        )
+        txt = (label or state.value.replace("_", " ").title())[:34]
+        if input_visible:
+            w = max(w_base, int(round(260 * dpi_scale)))
+            h = max(h_base, int(round(40 * dpi_scale)))
+        elif active_stage:
+            est_w = int(round((102 + len(txt) * 7) * dpi_scale))
+            w = max(
+                w_base,
+                min(int(round(380 * dpi_scale)), max(int(round(280 * dpi_scale)), est_w)),
+            )
+            h = max(h_base, int(round(36 * dpi_scale)))
+        else:
+            w, h = w_base, h_base
+
         img = Image.new("RGBA", (w, h), (0, 0, 0, 0))
         draw = ImageDraw.Draw(img)
         dot_rgb = _STATE_DOT_RGB.get(state, (122, 201, 142))
-        is_active = bool(input_visible or not self._noactivate)
+        is_active = bool(input_visible or not self._noactivate or active_stage)
         border_rgba = _PILL_ACTIVE_RGBA if is_active else _PILL_BORDER_RGBA
         border_width = 3 if is_active else 2
         draw.rectangle(
@@ -794,10 +850,39 @@ class _Win32PillBackend:
             outline=border_rgba,
             width=border_width,
         )
-        draw.ellipse((12, h // 2 - 7, 26, h // 2 + 7), fill=(*dot_rgb, 255))
-        if not input_visible:
-            txt = (label or state.value.replace("_", " ").title())[:28]
-            draw.text((34, max(6, h // 2 - 7)), txt, fill=_PILL_TEXT_RGBA)
+        dot_r = 5 if h <= 30 else 7
+        dot_left = 10 if h <= 30 else 12
+        draw.ellipse(
+            (dot_left, h // 2 - dot_r, dot_left + dot_r * 2, h // 2 + dot_r),
+            fill=(*dot_rgb, 255),
+        )
+        text_x = dot_left + dot_r * 2 + 6
+        if active_stage:
+            stop_w = max(44, int(round(48 * dpi_scale)))
+            stop_pad = max(5, int(round(6 * dpi_scale)))
+            sx1 = w - stop_w - stop_pad
+            sy1 = stop_pad
+            sx2 = w - stop_pad
+            sy2 = h - stop_pad
+            max_chars = max(8, (sx1 - text_x - 8) // 6)
+            draw.text((text_x, max(4, h // 2 - 6)), txt[:max_chars], fill=_PILL_TEXT_RGBA)
+            draw.rectangle(
+                (sx1, sy1, sx2, sy2),
+                fill=_PILL_STOP_BG_RGBA,
+                outline=_PILL_STOP_BORDER_RGBA,
+                width=1,
+            )
+            draw.text(
+                (sx1 + 9, max(4, (sy1 + sy2) // 2 - 6)),
+                "STOP",
+                fill=_PILL_STOP_BORDER_RGBA,
+            )
+            self._stop_rects[hwnd] = (sx1, sy1, sx2, sy2)
+        else:
+            self._stop_rects.pop(hwnd, None)
+            if not input_visible:
+                max_chars = max(8, (w - text_x - 8) // 6)
+                draw.text((text_x, max(4, h // 2 - 6)), txt[:max_chars], fill=_PILL_TEXT_RGBA)
         if state in (PresenceState.IDLE, PresenceState.OFFLINE_ERROR):
             self._idle_redraw_hz = 0
 
@@ -858,6 +943,16 @@ class _Win32PillBackend:
 
         edit_hwnd = self._edit_hwnds.get(hwnd)
         if edit_hwnd:
+            if input_visible:
+                self._u32.SetWindowPos(
+                    edit_hwnd,
+                    None,
+                    38,
+                    8,
+                    max(60, w - 52),
+                    max(20, h - 16),
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                )
             self._u32.ShowWindow(edit_hwnd, SW_SHOW if input_visible else SW_HIDE)
 
     def set_noactivate(self, hwnd: int, noactivate: bool) -> None:
@@ -977,6 +1072,7 @@ class _Win32PillBackend:
     def _cleanup_pill_handle(self, hwnd: int) -> None:
         self._edit_hwnds.pop(hwnd, None)
         self._last_surface.pop(hwnd, None)
+        self._stop_rects.pop(hwnd, None)
         self._drag_origin.pop(hwnd, None)
         with self._lock:
             self._pending_render.pop(hwnd, None)
@@ -1010,10 +1106,11 @@ class PresencePill:
         headless: bool = False,
         backend: PillBackendProtocol | None = None,
         hotkey: str = "ctrl+alt+s",
-        width: int = 260,
-        height: int = 44,
+        width: int = 180,
+        height: int = 28,
         on_submit: Callable[[str], None] | None = None,
         on_barge_in: Callable[[], None] | None = None,
+        on_stop: Callable[[], None] | None = None,
     ) -> None:
         self._headless = headless or (not _IS_WIN and backend is None)
         self._backend: PillBackendProtocol = backend or (
@@ -1024,6 +1121,7 @@ class PresencePill:
         self._height = height
         self._on_submit_cb = on_submit
         self._on_barge_in = on_barge_in
+        self._on_stop_cb = on_stop
 
         self._lock = threading.RLock()
         self._stop_event = threading.Event()
@@ -1046,6 +1144,9 @@ class PresencePill:
             def _worker() -> None:
                 hwnd = 0
                 try:
+                    set_stop_fn = getattr(self._backend, "set_on_stop", None)
+                    if callable(set_stop_fn):
+                        set_stop_fn(self._handle_stop)
                     hwnd = self._backend.create_pill_window(
                         PILL_EX_STYLE_IDLE,
                         self._width,
@@ -1103,6 +1204,12 @@ class PresencePill:
         """True while pill UI thread is alive."""
         with self._lock:
             return self._thread is not None and self._thread.is_alive()
+
+    def _handle_stop(self) -> None:
+        if self._on_stop_cb is not None:
+            self._on_stop_cb()
+        elif self._on_barge_in is not None:
+            self._on_barge_in()
 
     def _handle_click(self) -> None:
         with self._lock:

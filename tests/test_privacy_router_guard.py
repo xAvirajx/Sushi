@@ -276,7 +276,10 @@ def test_server_ws_privacy_blocked_and_redacted_retry(tmp_path: Path) -> None:
                 "profile": "fast",
             }
         )
-        ev = ws.receive_json()
+        while True:
+            ev = ws.receive_json()
+            if ev.get("type") not in {"turn_stage", "thinking_delta"}:
+                break
         assert ev["type"] == "privacy_blocked"
         assert "indian_pan" in ev["categories"]
         assert "ABCDE1234F" not in ev["redacted_preview"]

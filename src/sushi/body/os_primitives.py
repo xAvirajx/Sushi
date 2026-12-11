@@ -66,6 +66,11 @@ _KEY_VKS: dict[str, int] = {
     "up": 0x26,
     "right": 0x27,
     "down": 0x28,
+    "media_next": 0xB0,
+    "media_prev": 0xB1,
+    "media_previous": 0xB1,
+    "media_stop": 0xB2,
+    "media_play_pause": 0xB3,
     **{f"f{i}": 0x6F + i for i in range(1, 13)},
 }
 

@@ -178,8 +178,10 @@ def test_lifespan_shutdown_leaves_zero_leaked_tasks_locks_or_waiters(tmp_path: P
                     ws.send_json(
                         {"type": "user_message", "session_id": f"s{idx}", "text": "time now"}
                     )
-                    _ = ws.receive_json()
-                    _ = ws.receive_json()
+                    for _ in range(10):
+                        ev = ws.receive_json()
+                        if ev.get("type") == "turn_stage" and ev.get("stage") == "DONE":
+                            break
 
             assert len(app.state.active_sockets) == 0
             assert len(app.state.socket_locks) == 0
@@ -344,8 +346,10 @@ def test_lifespan_shutdown_isolates_cleanup_errors_and_cancels_timers(
                     ws.send_json(
                         {"type": "user_message", "session_id": "tm", "text": "set timer for 30s"}
                     )
-                    _ = ws.receive_json()
-                    _ = ws.receive_json()
+                    for _ in range(10):
+                        ev = ws.receive_json()
+                        if ev.get("type") == "turn_stage" and ev.get("stage") == "DONE":
+                            break
                     assert app.state.fast_path.timers.active_count == 1
         except RuntimeError:
             pass

@@ -26,7 +26,7 @@ logger = logging.getLogger(__name__)
 
 _IS_WIN = sys.platform == "win32"
 
-LOW_MEMORY_THRESHOLD_MB = 600
+LOW_MEMORY_THRESHOLD_MB = 450
 CREATE_SUSPENDED = 0x00000004
 JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
 JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS = 9
@@ -321,6 +321,7 @@ class DeckLauncher:
         *,
         deck_profile_dir: Path | None = None,
         low_memory_threshold_mb: float = float(LOW_MEMORY_THRESHOLD_MB),
+        force_isolated: bool = False,
         free_ram_mb_fn: Callable[[], float] | None = None,
         browser_finder_fn: Callable[[], str | None] | None = None,
         is_browser_running_fn: Callable[[], bool] | None = None,
@@ -332,6 +333,7 @@ class DeckLauncher:
         default_dir = Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "Sushi" / "DeckProfile"
         self._deck_profile_dir = deck_profile_dir or default_dir
         self._threshold_mb = float(low_memory_threshold_mb)
+        self._force_isolated = bool(force_isolated)
         self._kernel32 = kernel32
         self._free_ram_mb_fn = free_ram_mb_fn or (lambda: query_free_ram_mb(self._active_k32()))
         self._browser_finder_fn = browser_finder_fn or find_deck_browser
@@ -452,7 +454,7 @@ class DeckLauncher:
             raise
 
     def launch_or_focus(self, url: str) -> DeckLaunchResult:
-        """Launch or focus the Sushi Cockpit using Path B (>=600 MB) or Path A (<600 MB)."""
+        """Launch or focus Sushi using Path B (>=450 MB / isolated) or chromeless Path A."""
         parsed = urlparse(url)
         if parsed.scheme not in {"http", "https"} or not parsed.netloc:
             raise ValueError(f"Invalid DeckLauncher URL: {url!r}")
@@ -488,23 +490,47 @@ class DeckLauncher:
                     cdp_only_policy=cdp_only,
                 )
 
-            if free_ram_mb >= self._threshold_mb:
+            if self._force_isolated or free_ram_mb >= self._threshold_mb:
                 args = self.build_isolated_args(browser_exe, url)
                 try:
                     pid, h_job, h_proc, h_thread = self._spawn_path_b_job(browser_exe, args)
                 except (OSError, RuntimeError) as exc:
                     logger.warning(
-                        "deck_launcher.path_b_spawn_failed fallback=default_browser err=%s",
+                        "deck_launcher.path_b_spawn_failed fallback=chromeless_app err=%s",
                         exc,
                     )
-                    self._fallback_open_fn(url)
-                    return DeckLaunchResult(
-                        mode="fallback_browser",
-                        url=url,
-                        free_ram_mb=free_ram_mb,
-                        executable=browser_exe,
-                        args=tuple(args),
-                    )
+                    excluded = enforce_660_process_exclusions(self._env)
+                    shared_args = self.build_shared_args(browser_exe, url)
+                    try:
+                        child_env = scrub_child_env(
+                            self._env,
+                            extra_allowed={
+                                "WINDOWS_MCP_EXCLUDE_PROCESSES": self._env.get(
+                                    "WINDOWS_MCP_EXCLUDE_PROCESSES", ""
+                                )
+                            },
+                        )
+                        proc = subprocess.Popen(shared_args, shell=False, env=child_env)
+                        return DeckLaunchResult(
+                            mode="path_a_shared",
+                            url=url,
+                            free_ram_mb=free_ram_mb,
+                            executable=browser_exe,
+                            args=tuple(shared_args),
+                            pid=int(getattr(proc, "pid", 0) or 0),
+                            excluded_processes=excluded,
+                            cdp_only_policy=True,
+                        )
+                    except OSError:
+                        self._fallback_open_fn(url)
+                        return DeckLaunchResult(
+                            mode="fallback_browser",
+                            url=url,
+                            free_ram_mb=free_ram_mb,
+                            executable=browser_exe,
+                            args=tuple(args),
+                            excluded_processes=excluded,
+                        )
                 self._pid = pid
                 self._job_handle = h_job
                 self._process_handle = h_proc
@@ -519,7 +545,7 @@ class DeckLauncher:
                     job_handle=h_job,
                 )
 
-            # Low-memory policy (< 600 MB): enforce #660 exclusions & CDP-only browser policy
+            # Low-memory policy (< 450 MB): enforce #660 exclusions & chromeless --app= window
             excluded = enforce_660_process_exclusions(self._env)
             user_running = bool(self._is_browser_running_fn())
             logger.warning(
@@ -530,16 +556,16 @@ class DeckLauncher:
                 user_running,
                 ",".join(excluded),
             )
-            if user_running:
-                shared_args = self.build_shared_args(browser_exe, url)
-                child_env = scrub_child_env(
-                    self._env,
-                    extra_allowed={
-                        "WINDOWS_MCP_EXCLUDE_PROCESSES": self._env.get(
-                            "WINDOWS_MCP_EXCLUDE_PROCESSES", ""
-                        )
-                    },
-                )
+            shared_args = self.build_shared_args(browser_exe, url)
+            child_env = scrub_child_env(
+                self._env,
+                extra_allowed={
+                    "WINDOWS_MCP_EXCLUDE_PROCESSES": self._env.get(
+                        "WINDOWS_MCP_EXCLUDE_PROCESSES", ""
+                    )
+                },
+            )
+            try:
                 proc = subprocess.Popen(
                     shared_args,
                     shell=False,
@@ -555,16 +581,17 @@ class DeckLauncher:
                     excluded_processes=excluded,
                     cdp_only_policy=True,
                 )
-
-            self._fallback_open_fn(url)
-            return DeckLaunchResult(
-                mode="fallback_browser",
-                url=url,
-                free_ram_mb=free_ram_mb,
-                executable=browser_exe,
-                excluded_processes=excluded,
-                cdp_only_policy=True,
-            )
+            except OSError as exc:
+                logger.warning("deck_launcher.path_a_spawn_failed err=%s", exc)
+                self._fallback_open_fn(url)
+                return DeckLaunchResult(
+                    mode="fallback_browser",
+                    url=url,
+                    free_ram_mb=free_ram_mb,
+                    executable=browser_exe,
+                    excluded_processes=excluded,
+                    cdp_only_policy=True,
+                )
 
     def close_deck(self) -> None:
         """Close the Win32 Job Object (terminating Chromium tree) and free handles."""

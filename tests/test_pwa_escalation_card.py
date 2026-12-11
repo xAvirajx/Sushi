@@ -194,9 +194,15 @@ def test_pwa_escalation_http_auth_csrf_ws_flow_and_static_assets(tmp_path: Path)
                         "verify": True,
                     }
                 )
-                ev_failed = ws.receive_json()
+                def _recv_non_progress() -> dict[str, object]:
+                    while True:
+                        ev = ws.receive_json()
+                        if ev.get("type") not in {"turn_stage", "thinking_delta"}:
+                            return dict(ev)
+
+                ev_failed = _recv_non_progress()
                 assert ev_failed["type"] == "verification_failed"
-                ev1 = ws.receive_json()
+                ev1 = _recv_non_progress()
                 assert ev1["type"] == "verification_escalated"
                 assert ev1["actions"] == ["retry_hint", "take_over", "abort"]
 
@@ -213,12 +219,12 @@ def test_pwa_escalation_http_auth_csrf_ws_flow_and_static_assets(tmp_path: Path)
                         "hint": "Click File -> Save",
                     }
                 )
-                resolved1 = ws.receive_json()
+                resolved1 = _recv_non_progress()
                 assert resolved1["type"] == "escalation_resolved"
                 assert resolved1["decision"] == "retry_hint"
-                chunk1 = ws.receive_json()
+                chunk1 = _recv_non_progress()
                 assert chunk1["type"] == "assistant_chunk"
-                done1 = ws.receive_json()
+                done1 = _recv_non_progress()
                 assert done1["type"] == "assistant_done"
 
                 # Second verified turn -> circuit opens -> resolve via HTTP POST with take_over
@@ -231,9 +237,9 @@ def test_pwa_escalation_http_auth_csrf_ws_flow_and_static_assets(tmp_path: Path)
                     }
                 )
                 # Verify session completes; take_over is exercised below via client.portal.
-                chunk2 = ws.receive_json()
+                chunk2 = _recv_non_progress()
                 assert chunk2["type"] == "assistant_chunk"
-                done2 = ws.receive_json()
+                done2 = _recv_non_progress()
                 assert done2["type"] == "assistant_done"
 
             # Direct waiter HTTP POST take_over test using client.portal (cleanly outside WS lock)

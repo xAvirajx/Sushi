@@ -60,6 +60,8 @@ _CONFIG_SECRET_ATTRS: tuple[str, ...] = (
     "whatsapp_verify_token",
     "mailgun_api_key",
     "mailgun_webhook_signing_key",
+    "spotify_client_secret",
+    "spotify_refresh_token",
 )
 
 _NTFY_URL_RE = re.compile(

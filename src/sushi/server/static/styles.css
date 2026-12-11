@@ -1820,8 +1820,119 @@ select:focus {
 }
 
 .op-block.is-collapsed .op-block-body,
-.op-block.is-collapsed .op-tools-list {
+.op-block.is-collapsed .op-tools-list,
+.op-block.is-collapsed .thinking-strip {
   display: none;
+}
+
+.thinking-strip {
+  display: flex;
+  flex-direction: column;
+  gap: 0.3rem;
+  padding: 0.35rem 0.55rem;
+  border: var(--stroke-t1) solid var(--border-subtle);
+  border-left: var(--stroke-t2) solid var(--signal-caution);
+  border-radius: 0px;
+  background: var(--bg-canvas);
+  font-family: var(--font-mono);
+  font-size: var(--text-meta);
+}
+
+.thinking-strip.is-done {
+  border-left-color: var(--signal-nominal);
+}
+
+.thinking-strip.is-error {
+  border-left-color: var(--signal-alert);
+}
+
+.thinking-strip-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+}
+
+.thinking-strip-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+  min-width: 0;
+}
+
+.thinking-strip-actions {
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+}
+
+.thinking-stage-pill {
+  padding: 0.06rem 0.36rem;
+  border: var(--stroke-t1) solid var(--signal-caution);
+  border-radius: 0px;
+  background: var(--caution-tint);
+  color: var(--signal-caution);
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.thinking-strip.is-done .thinking-stage-pill {
+  border-color: var(--signal-nominal);
+  background: var(--nominal-tint);
+  color: var(--signal-nominal);
+}
+
+.thinking-strip.is-error .thinking-stage-pill {
+  border-color: var(--signal-alert);
+  background: var(--alert-tint);
+  color: var(--signal-alert);
+}
+
+.thinking-tier-badge {
+  color: var(--ink-meta);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.thinking-timer {
+  color: var(--ink-primary);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.thinking-summary {
+  color: var(--ink-secondary);
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}
+
+.thinking-stop-btn {
+  border-color: var(--signal-alert);
+  color: var(--signal-alert);
+}
+
+.thinking-trace-log {
+  display: flex;
+  flex-direction: column;
+  gap: 0.18rem;
+  padding-top: 0.25rem;
+  border-top: var(--stroke-t1) solid var(--border-subtle);
+  color: var(--ink-secondary);
+  font-size: 12px;
+  line-height: 1.35;
+  max-height: 140px;
+  overflow-y: auto;
+}
+
+.thinking-strip.is-collapsed .thinking-trace-log {
+  display: none;
+}
+
+.thinking-trace-line {
+  white-space: pre-wrap;
+  word-break: break-word;
 }
 
 .op-tools-list {

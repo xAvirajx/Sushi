@@ -305,6 +305,12 @@ class SushiConfig:
     gestures_fps: float = 9.0
     gestures_max_duration_s: float = 180.0
 
+    # Tier-0 Instant Spotify Playback (AUTO = supports both Free & Premium)
+    spotify_tier: str = "auto"
+    spotify_client_id: str = ""
+    spotify_client_secret: str = ""
+    spotify_refresh_token: str = ""
+
     @property
     def local_webhook_secret(self) -> str:
         """Alias for `local_trigger_secret` (`SUSHI_LOCAL_WEBHOOK_SECRET`)."""
@@ -602,6 +608,10 @@ class SushiConfig:
             or not (0.0 < self.gestures_max_duration_s <= 180.0)
         ):
             raise ConfigError("SUSHI_GESTURES_MAX_DURATION_S must be in (0.0, 180.0].")
+        if self.spotify_tier.strip().lower() not in {"auto", "free", "premium"}:
+            raise ConfigError(
+                f"Invalid SPOTIFY_TIER='{self.spotify_tier}'. Expected one of: auto, free, premium."
+            )
 
 
 def load_config(
@@ -928,6 +938,14 @@ def load_config(
         gestures_max_duration_s=_parse_float(
             get("SUSHI_GESTURES_MAX_DURATION_S", "180.0"),
             field_name="SUSHI_GESTURES_MAX_DURATION_S",
+        ),
+        spotify_tier=get_alias("SPOTIFY_TIER", "SUSHI_SPOTIFY_TIER", "auto").lower(),
+        spotify_client_id=get_alias("SPOTIFY_CLIENT_ID", "SUSHI_SPOTIFY_CLIENT_ID", ""),
+        spotify_client_secret=get_alias(
+            "SPOTIFY_CLIENT_SECRET", "SUSHI_SPOTIFY_CLIENT_SECRET", ""
+        ),
+        spotify_refresh_token=get_alias(
+            "SPOTIFY_REFRESH_TOKEN", "SUSHI_SPOTIFY_REFRESH_TOKEN", ""
         ),
     )
     cfg.validate()

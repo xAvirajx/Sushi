@@ -343,8 +343,14 @@ async def test_fast_path_bypasses_verification_and_p99_stays_under_50ms(
                 ws.send_json(
                     {"type": "user_message", "session_id": "s1", "text": "time now"}
                 )
-                chunk = ws.receive_json()
-                done = ws.receive_json()
+                frames: list[dict[str, Any]] = []
+                for _ in range(10):
+                    ev = ws.receive_json()
+                    if ev.get("type") not in {"turn_stage", "thinking_delta"}:
+                        frames.append(ev)
+                    if ev.get("type") == "turn_stage" and ev.get("stage") == "DONE":
+                        break
+                chunk, done = frames[0], frames[1]
                 assert chunk["provider"] == "fast_path"
                 assert done["type"] == "assistant_done"
                 assert llm_calls == []

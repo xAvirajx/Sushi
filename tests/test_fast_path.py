@@ -219,8 +219,14 @@ def test_stream_chat_turn_uses_fast_path_before_llm(tmp_path: Path) -> None:
         assert client.post("/api/auth/login", json={"secret": "test-secret-xyz"}).status_code == 200
         with client.websocket_connect("/ws", headers={"Origin": "http://testserver"}) as ws:
             ws.send_json({"type": "user_message", "session_id": "fp1", "text": "time now"})
-            chunk = ws.receive_json()
-            done = ws.receive_json()
+            frames: list[dict[str, Any]] = []
+            for _ in range(10):
+                ev = ws.receive_json()
+                if ev.get("type") not in {"turn_stage", "thinking_delta"}:
+                    frames.append(ev)
+                if ev.get("type") == "turn_stage" and ev.get("stage") == "DONE":
+                    break
+            chunk, done = frames[0], frames[1]
             assert chunk["type"] == "assistant_chunk"
             assert chunk["provider"] == "fast_path"
             assert "9:05 AM" in chunk["delta"]

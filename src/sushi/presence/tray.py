@@ -92,7 +92,7 @@ class TrayMenuItem:
 
 
 DEFAULT_TRAY_MENU: tuple[TrayMenuItem, ...] = (
-    TrayMenuItem("open_pwa", "Open Sushi PWA"),
+    TrayMenuItem("open_pwa", "Open Workbench"),
     TrayMenuItem("type_ask", "Type / Ask (Pill)"),
     TrayMenuItem("toggle_wake", "Toggle Voice Wake"),
     TrayMenuItem("toggle_live", "Toggle Live Voice"),

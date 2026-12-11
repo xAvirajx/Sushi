@@ -155,7 +155,7 @@ def test_compound_desktop_command_executes_os_and_cua_tools_and_focuses_window(
                 }
             )
             events: list[dict[str, Any]] = []
-            for _ in range(15):
+            for _ in range(50):
                 ev = ws.receive_json()
                 events.append(ev)
                 if ev["type"] in {"assistant_done", "error"}:
@@ -203,7 +203,7 @@ def test_anti_hallucination_blocks_plain_text_claim_without_tool_execution(
                 }
             )
             events: list[dict[str, Any]] = []
-            for _ in range(10):
+            for _ in range(30):
                 ev = ws.receive_json()
                 events.append(ev)
                 if ev["type"] in {"assistant_done", "error"}:
@@ -252,7 +252,7 @@ def test_honest_failure_reporting_when_cua_tool_fails(tmp_path: Path) -> None:
                 }
             )
             events: list[dict[str, Any]] = []
-            for _ in range(10):
+            for _ in range(30):
                 ev = ws.receive_json()
                 events.append(ev)
                 if ev["type"] in {"assistant_done", "error"}:
@@ -288,7 +288,7 @@ def test_compound_red_tier_tool_call_enforces_safety_gate_approval(tmp_path: Pat
                 }
             )
             card: dict[str, Any] | None = None
-            for _ in range(5):
+            for _ in range(20):
                 ev = ws.receive_json()
                 if ev["type"] == "approval_request":
                     card = ev
@@ -303,7 +303,7 @@ def test_compound_red_tier_tool_call_enforces_safety_gate_approval(tmp_path: Pat
                 }
             )
             events: list[dict[str, Any]] = []
-            for _ in range(5):
+            for _ in range(15):
                 ev = ws.receive_json()
                 events.append(ev)
                 if ev["type"] in {"error", "assistant_done"}:

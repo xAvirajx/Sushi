@@ -25,8 +25,14 @@ from sushi.core.redaction import redact_secrets
 logger = logging.getLogger(__name__)
 
 COOLDOWN_SECONDS = 60.0
+FAST_TTFB_TIMEOUT_SECONDS = 6.0
+REASONING_TTFB_TIMEOUT_SECONDS = 12.0
+FAST_TOTAL_STREAM_TIMEOUT_SECONDS = 25.0
+REASONING_TOTAL_STREAM_TIMEOUT_SECONDS = 45.0
 FAST_TIMEOUT_SECONDS = 20.0
 REASONING_TIMEOUT_SECONDS = 45.0
+FAST_RETRY_BACKOFF_MIN_S = 0.08
+FAST_RETRY_BACKOFF_MAX_S = 0.28
 ERGO_INPUT_USD_PER_1K = 0.001
 ERGO_OUTPUT_USD_PER_1K = 0.004
 _DATA_IMAGE_URI_RE = re.compile(r"data:image/[a-z0-9.+-]+;base64,", re.IGNORECASE)
@@ -221,11 +227,12 @@ class RouterResponse:
 
 @dataclass(frozen=True, slots=True)
 class StreamChunk:
-    """Single streamed text delta."""
+    """Single streamed text (and optional thinking) delta."""
 
     delta: str
     provider: str
     model: str
+    thinking_delta: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -258,6 +265,41 @@ def _profile_timeout(profile: TaskProfile) -> float:
     return REASONING_TIMEOUT_SECONDS if profile == TaskProfile.REASONING else FAST_TIMEOUT_SECONDS
 
 
+def _profile_ttfb_timeout(profile: TaskProfile) -> float:
+    return (
+        REASONING_TTFB_TIMEOUT_SECONDS
+        if profile == TaskProfile.REASONING
+        else FAST_TTFB_TIMEOUT_SECONDS
+    )
+
+
+def _profile_stream_total_timeout(profile: TaskProfile) -> float:
+    return (
+        REASONING_TOTAL_STREAM_TIMEOUT_SECONDS
+        if profile == TaskProfile.REASONING
+        else FAST_TOTAL_STREAM_TIMEOUT_SECONDS
+    )
+
+
+def _build_complete_timeout(profile: TaskProfile) -> httpx.Timeout:
+    if profile == TaskProfile.REASONING:
+        return httpx.Timeout(
+            REASONING_TIMEOUT_SECONDS,
+            connect=REASONING_TTFB_TIMEOUT_SECONDS,
+            read=REASONING_TIMEOUT_SECONDS,
+            write=REASONING_TTFB_TIMEOUT_SECONDS,
+            pool=REASONING_TTFB_TIMEOUT_SECONDS,
+        )
+    ttfb = FAST_TTFB_TIMEOUT_SECONDS
+    return httpx.Timeout(FAST_TIMEOUT_SECONDS, connect=ttfb, read=ttfb, write=ttfb, pool=ttfb)
+
+
+def _build_stream_timeout(profile: TaskProfile) -> httpx.Timeout:
+    ttfb = _profile_ttfb_timeout(profile)
+    total = _profile_stream_total_timeout(profile)
+    return httpx.Timeout(total, connect=ttfb, read=ttfb, write=ttfb, pool=ttfb)
+
+
 def _openai_endpoint(provider: str) -> str:
     endpoints = {
         "groq": "https://api.groq.com/openai/v1/chat/completions",
@@ -283,7 +325,7 @@ def _extract_gemini_text(payload: dict[str, Any]) -> str:
     texts = [
         p["text"]
         for p in parts
-        if isinstance(p, dict) and isinstance(p.get("text"), str)
+        if isinstance(p, dict) and isinstance(p.get("text"), str) and not p.get("thought")
     ]
     return "".join(texts)
 
@@ -300,7 +342,8 @@ def _extract_openai_text(payload: dict[str, Any]) -> str:
     return content
 
 
-def _extract_sse_delta(provider: str, data: dict[str, Any]) -> str:
+def _extract_sse_deltas(provider: str, data: dict[str, Any]) -> tuple[str, str]:
+    """Extract `(text_delta, thinking_delta)` from an SSE JSON payload."""
     if provider == "gemini":
         candidates = data.get("candidates")
         if (
@@ -308,29 +351,45 @@ def _extract_sse_delta(provider: str, data: dict[str, Any]) -> str:
             or not candidates
             or not isinstance(candidates[0], dict)
         ):
-            return ""
+            return "", ""
         content = candidates[0].get("content")
         parts = content.get("parts") if isinstance(content, dict) else None
         if not isinstance(parts, list):
-            return ""
-        return "".join(
-            p["text"]
-            for p in parts
-            if isinstance(p, dict) and isinstance(p.get("text"), str)
-        )
+            return "", ""
+        text_parts: list[str] = []
+        thought_parts: list[str] = []
+        for p in parts:
+            if not isinstance(p, dict) or not isinstance(p.get("text"), str):
+                continue
+            if p.get("thought") is True:
+                thought_parts.append(p["text"])
+            else:
+                text_parts.append(p["text"])
+        return "".join(text_parts), "".join(thought_parts)
     if provider == "cloudflare":
         response_val = data.get("response")
-        return response_val if isinstance(response_val, str) else ""
+        return (response_val if isinstance(response_val, str) else ""), ""
     choices = data.get("choices")
     if (
         not isinstance(choices, list)
         or not choices
         or not isinstance(choices[0], dict)
     ):
-        return ""
+        return "", ""
     delta = choices[0].get("delta")
-    content = delta.get("content") if isinstance(delta, dict) else None
-    return content if isinstance(content, str) else ""
+    if not isinstance(delta, dict):
+        return "", ""
+    content = delta.get("content")
+    text_val = content if isinstance(content, str) else ""
+    reasoning = delta.get("reasoning_content")
+    if not isinstance(reasoning, str):
+        reasoning = delta.get("reasoning")
+    thought_val = reasoning if isinstance(reasoning, str) else ""
+    return text_val, thought_val
+
+
+def _extract_sse_delta(provider: str, data: dict[str, Any]) -> str:
+    return _extract_sse_deltas(provider, data)[0]
 
 
 def _build_gemini_body(messages: Sequence[ChatMessage]) -> dict[str, Any]:
@@ -520,6 +579,7 @@ class LLMRouter:
         requires_vision: bool = False,
         requires_audio: bool = False,
         messages: Sequence[ChatMessage] = (),
+        skip_cooldowns: bool = True,
     ) -> list[_Candidate]:
         cfg = self._config
         excluded_provs = {p.strip().lower() for p in (exclude_providers or ()) if p.strip()}
@@ -545,6 +605,8 @@ class LLMRouter:
             key, extra = self._credentials_for(prov_val)
             if not key or _is_excluded(prov_val, model_val):
                 return []
+            if skip_cooldowns and self._is_in_cooldown(prov_val, model_val):
+                return []
             return [_Candidate(provider=prov_val, model=model_val, api_key=key, extra=extra)]
 
         if model_override is not None:
@@ -553,6 +615,8 @@ class LLMRouter:
             validate_model_allowed(model_override, provider=prov_val)
             key, extra = self._credentials_for(prov_val)
             if not key or _is_excluded(prov_val, model_override):
+                return []
+            if skip_cooldowns and self._is_in_cooldown(prov_val, model_override):
                 return []
             return [_Candidate(provider=prov_val, model=model_override, api_key=key, extra=extra)]
 
@@ -591,6 +655,8 @@ class LLMRouter:
         for provider, model in raw_chain:
             validate_model_allowed(model, provider=provider)
             if _is_excluded(provider, model):
+                continue
+            if skip_cooldowns and self._is_in_cooldown(provider, model):
                 continue
             key, extra = self._credentials_for(provider)
             if key:
@@ -687,6 +753,7 @@ class LLMRouter:
         requires_vision: bool = False,
         requires_audio: bool = False,
         messages: Sequence[ChatMessage] = (),
+        skip_cooldowns: bool = True,
     ) -> list[_Candidate]:
         cfg = self._config
         if cfg.privacy_guard_enabled and messages:
@@ -736,10 +803,26 @@ class LLMRouter:
                         continue
                     key, extra = self._credentials_for(prov)
                     if key:
+                        if skip_cooldowns and self._is_in_cooldown(prov, model_val):
+                            continue
                         private_candidates.append(
                             _Candidate(provider=prov, model=model_val, api_key=key, extra=extra)
                         )
                 if not private_candidates:
+                    if skip_cooldowns:
+                        all_private = self._select_candidates_with_privacy(
+                            profile,
+                            model_override=model_override,
+                            provider_override=provider_override,
+                            exclude_providers=exclude_providers,
+                            exclude_models=exclude_models,
+                            requires_vision=requires_vision,
+                            requires_audio=requires_audio,
+                            messages=messages,
+                            skip_cooldowns=False,
+                        )
+                        if all_private:
+                            return []
                     raise PrivacyBlockedError(
                         categories=scan.categories,
                         redacted_preview=scan.redacted_text,
@@ -755,7 +838,47 @@ class LLMRouter:
             requires_vision=requires_vision,
             requires_audio=requires_audio,
             messages=messages,
+            skip_cooldowns=skip_cooldowns,
         )
+
+    def _partition_active_candidates(
+        self,
+        profile: TaskProfile,
+        *,
+        model_override: str | None = None,
+        provider_override: str | None = None,
+        exclude_providers: Collection[str] | None = None,
+        exclude_models: Collection[str] | None = None,
+        requires_vision: bool = False,
+        requires_audio: bool = False,
+        messages: Sequence[ChatMessage] = (),
+    ) -> tuple[list[_Candidate], list[ProviderFailure]]:
+        all_candidates = self._select_candidates_with_privacy(
+            profile,
+            model_override=model_override,
+            provider_override=provider_override,
+            exclude_providers=exclude_providers,
+            exclude_models=exclude_models,
+            requires_vision=requires_vision,
+            requires_audio=requires_audio,
+            messages=messages,
+            skip_cooldowns=False,
+        )
+        active: list[_Candidate] = []
+        skipped_failures: list[ProviderFailure] = []
+        for candidate in all_candidates:
+            if self._is_in_cooldown(candidate.provider, candidate.model):
+                skipped_failures.append(
+                    ProviderFailure(
+                        provider=candidate.provider,
+                        model=candidate.model,
+                        status_code=429,
+                        reason="Skipped during active 60s provider health cooldown",
+                    )
+                )
+            else:
+                active.append(candidate)
+        return active, skipped_failures
 
     def _build_request(
         self,
@@ -890,7 +1013,7 @@ class LLMRouter:
         candidate: _Candidate,
         messages: Sequence[ChatMessage],
         *,
-        timeout: float,
+        timeout: float | httpx.Timeout,
         temperature: float,
         max_tokens: int | None,
     ) -> str:
@@ -965,7 +1088,7 @@ class LLMRouter:
         needs_vision, needs_audio = _detect_modalities(
             messages, requires_vision=requires_vision, requires_audio=requires_audio
         )
-        candidates = self._select_candidates_with_privacy(
+        candidates, failures = self._partition_active_candidates(
             profile,
             model_override=model_override,
             provider_override=provider_override,
@@ -975,21 +1098,10 @@ class LLMRouter:
             requires_audio=needs_audio,
             messages=messages,
         )
-        timeout = _profile_timeout(profile)
-        failures: list[ProviderFailure] = []
+        timeout = _build_complete_timeout(profile)
 
-        for candidate in candidates:
-            if self._is_in_cooldown(candidate.provider, candidate.model):
-                failures.append(
-                    ProviderFailure(
-                        provider=candidate.provider,
-                        model=candidate.model,
-                        status_code=429,
-                        reason="Skipped during active 60s 429 cooldown",
-                    )
-                )
-                continue
-
+        for idx, candidate in enumerate(candidates):
+            has_fallback = idx < len(candidates) - 1
             reserved_budget: float | None = None
             if candidate.provider == "bedrock":
                 reserved_budget = self._reserve_bedrock_budget(messages, max_tokens)
@@ -1005,7 +1117,8 @@ class LLMRouter:
                     continue
 
             try:
-                for attempt in range(2):
+                max_attempts = 1 if has_fallback else 2
+                for attempt in range(max_attempts):
                     started = self._clock()
                     try:
                         text = await self._call_once(
@@ -1023,8 +1136,9 @@ class LLMRouter:
                             latency_ms=latency_ms,
                         )
                     except _CandidateAttemptError as err:
-                        if err.rate_limited:
+                        if err.rate_limited or err.retryable_transient:
                             self._mark_cooldown(candidate.provider, candidate.model)
+                        if err.rate_limited:
                             logger.warning(
                                 "router.rate_limited provider=%s model=%s",
                                 candidate.provider,
@@ -1039,8 +1153,10 @@ class LLMRouter:
                                 )
                             )
                             break
-                        if err.retryable_transient and attempt == 0:
-                            jitter = random.uniform(0.75, 1.25)
+                        if err.retryable_transient and attempt == 0 and not has_fallback:
+                            jitter = random.uniform(
+                                FAST_RETRY_BACKOFF_MIN_S, FAST_RETRY_BACKOFF_MAX_S
+                            )
                             await self._sleep(jitter)
                             continue
                         logger.warning(
@@ -1095,7 +1211,7 @@ class LLMRouter:
         needs_vision, needs_audio = _detect_modalities(
             messages, requires_vision=requires_vision, requires_audio=requires_audio
         )
-        candidates = self._select_candidates_with_privacy(
+        candidates, failures = self._partition_active_candidates(
             profile,
             model_override=model_override,
             provider_override=provider_override,
@@ -1103,21 +1219,11 @@ class LLMRouter:
             requires_audio=needs_audio,
             messages=messages,
         )
-        timeout = _profile_timeout(profile)
-        failures: list[ProviderFailure] = []
+        timeout = _build_stream_timeout(profile)
+        total_stream_timeout = _profile_stream_total_timeout(profile)
 
-        for candidate in candidates:
-            if self._is_in_cooldown(candidate.provider, candidate.model):
-                failures.append(
-                    ProviderFailure(
-                        provider=candidate.provider,
-                        model=candidate.model,
-                        status_code=429,
-                        reason="Skipped during active 60s 429 cooldown",
-                    )
-                )
-                continue
-
+        for idx, candidate in enumerate(candidates):
+            has_fallback = idx < len(candidates) - 1
             reserved_budget: float | None = None
             if candidate.provider == "bedrock":
                 reserved_budget = self._reserve_bedrock_budget(messages, max_tokens)
@@ -1141,7 +1247,8 @@ class LLMRouter:
             )
 
             try:
-                for attempt in range(2):
+                max_attempts = 1 if has_fallback else 2
+                for attempt in range(max_attempts):
                     emitted_any = False
                     saw_http_200 = False
                     aborted_after_200 = False
@@ -1149,38 +1256,43 @@ class LLMRouter:
                     reported_usage: Any = None
                     usage_recorded = False
                     try:
-                        async with self._client.stream(
-                            "POST", url, headers=headers, json=body, timeout=timeout
-                        ) as response:
-                            if response.status_code >= 400:
-                                await response.aread()
-                                raise self._classify_http_error(response)
-                            saw_http_200 = True
+                        async with asyncio.timeout(total_stream_timeout):
+                            async with self._client.stream(
+                                "POST", url, headers=headers, json=body, timeout=timeout
+                            ) as response:
+                                if response.status_code >= 400:
+                                    await response.aread()
+                                    raise self._classify_http_error(response)
+                                saw_http_200 = True
 
-                            async for line in response.aiter_lines():
-                                stripped = line.strip()
-                                if not stripped or not stripped.startswith("data:"):
-                                    continue
-                                raw_data = stripped[5:].strip()
-                                if raw_data == "[DONE]":
-                                    break
-                                try:
-                                    parsed = json.loads(raw_data)
-                                except ValueError:
-                                    continue
-                                if not isinstance(parsed, dict):
-                                    continue
-                                if isinstance(parsed.get("usage"), dict):
-                                    reported_usage = parsed["usage"]
-                                delta = _extract_sse_delta(candidate.provider, parsed)
-                                if delta:
-                                    emitted_any = True
-                                    streamed_chars += len(delta)
-                                    yield StreamChunk(
-                                        delta=delta,
-                                        provider=candidate.provider,
-                                        model=candidate.model,
+                                async for line in response.aiter_lines():
+                                    stripped = line.strip()
+                                    if not stripped or not stripped.startswith("data:"):
+                                        continue
+                                    raw_data = stripped[5:].strip()
+                                    if raw_data == "[DONE]":
+                                        break
+                                    try:
+                                        parsed = json.loads(raw_data)
+                                    except ValueError:
+                                        continue
+                                    if not isinstance(parsed, dict):
+                                        continue
+                                    if isinstance(parsed.get("usage"), dict):
+                                        reported_usage = parsed["usage"]
+                                    delta, thought_delta = _extract_sse_deltas(
+                                        candidate.provider, parsed
                                     )
+                                    if delta or thought_delta:
+                                        if delta:
+                                            emitted_any = True
+                                            streamed_chars += len(delta)
+                                        yield StreamChunk(
+                                            delta=delta,
+                                            provider=candidate.provider,
+                                            model=candidate.model,
+                                            thinking_delta=thought_delta,
+                                        )
                         if emitted_any:
                             if candidate.provider == "bedrock":
                                 in_tok, out_tok = _extract_bedrock_tokens(
@@ -1193,8 +1305,9 @@ class LLMRouter:
                             status_code=200, reason="Stream ended with zero tokens"
                         )
                     except _CandidateAttemptError as err:
-                        if err.rate_limited:
+                        if err.rate_limited or err.retryable_transient:
                             self._mark_cooldown(candidate.provider, candidate.model)
+                        if err.rate_limited:
                             failures.append(
                                 ProviderFailure(
                                     provider=candidate.provider,
@@ -1204,8 +1317,10 @@ class LLMRouter:
                                 )
                             )
                             break
-                        if err.retryable_transient and attempt == 0:
-                            await self._sleep(random.uniform(0.75, 1.25))
+                        if err.retryable_transient and attempt == 0 and not has_fallback:
+                            await self._sleep(
+                                random.uniform(FAST_RETRY_BACKOFF_MIN_S, FAST_RETRY_BACKOFF_MAX_S)
+                            )
                             continue
                         failures.append(
                             ProviderFailure(
@@ -1216,7 +1331,7 @@ class LLMRouter:
                             )
                         )
                         break
-                    except (httpx.TimeoutException, httpx.TransportError) as exc:
+                    except (TimeoutError, httpx.TimeoutException, httpx.TransportError) as exc:
                         reason = redact_secrets(
                             f"{type(exc).__name__}: {exc}",
                             config=self._config,
@@ -1226,8 +1341,11 @@ class LLMRouter:
                             raise MidStreamError(
                                 candidate.provider, candidate.model, reason
                             ) from exc
-                        if attempt == 0:
-                            await self._sleep(random.uniform(0.75, 1.25))
+                        self._mark_cooldown(candidate.provider, candidate.model)
+                        if attempt == 0 and not has_fallback:
+                            await self._sleep(
+                                random.uniform(FAST_RETRY_BACKOFF_MIN_S, FAST_RETRY_BACKOFF_MAX_S)
+                            )
                             continue
                         failures.append(
                             ProviderFailure(

@@ -99,8 +99,8 @@ async def test_429_triggers_immediate_failover_and_60s_cooldown() -> None:
     assert "generativelanguage.googleapis.com" in calls[0]
 
 
-async def test_5xx_performs_one_jittered_retry_before_failover() -> None:
-    """Transient 5xx performs exactly 1 retry before failing over to next provider."""
+async def test_5xx_fails_fast_with_fallback_and_uses_fast_backoff_when_solo() -> None:
+    """5xx fails straight to healthy fallback; solo provider uses <=0.3s fast-lane backoff."""
     gemini_attempts = 0
     sleeps: list[float] = []
 
@@ -121,11 +121,35 @@ async def test_5xx_performs_one_jittered_retry_before_failover() -> None:
     client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
     router = LLMRouter(_make_config(), client=client, sleep_fn=fake_sleep)
 
-    res = await router.complete([ChatMessage(role="user", content="Test retry")])
-    assert gemini_attempts == 2
-    assert len(sleeps) == 1
-    assert 0.5 <= sleeps[0] <= 1.5
+    res = await router.complete([ChatMessage(role="user", content="Test fast failover")])
+    assert gemini_attempts == 1
+    assert sleeps == []
     assert res.provider == "groq"
+
+    # Solo provider (no fallback available) retries once with <= 0.3s backoff
+    solo_attempts = 0
+    sleeps.clear()
+
+    async def solo_handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal solo_attempts
+        solo_attempts += 1
+        if solo_attempts == 1:
+            return httpx.Response(503, text="Transient glitch")
+        return httpx.Response(
+            200,
+            json={"candidates": [{"content": {"parts": [{"text": "Recovered solo"}]}}]},
+        )
+
+    solo_router = LLMRouter(
+        SushiConfig(gemini_api_key="test-gemini-key"),
+        client=httpx.AsyncClient(transport=httpx.MockTransport(solo_handler)),
+        sleep_fn=fake_sleep,
+    )
+    res_solo = await solo_router.complete([ChatMessage(role="user", content="Solo retry")])
+    assert res_solo.text == "Recovered solo"
+    assert solo_attempts == 2
+    assert len(sleeps) == 1
+    assert 0.05 <= sleeps[0] <= 0.3
 
 
 async def test_critic_profile_excludes_gemini_family() -> None:

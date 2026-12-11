@@ -825,7 +825,7 @@ def test_slice3_deck_launcher_ram_probe_and_path_b_job_object(
     """DeckLauncher probes GlobalMemoryStatusEx and isolates Path B via suspended Job Object."""
     import sushi.presence.deck_launcher as dl_mod
 
-    assert dl_mod.LOW_MEMORY_THRESHOLD_MB == 600
+    assert dl_mod.LOW_MEMORY_THRESHOLD_MB == 450
     assert dl_mod.CREATE_SUSPENDED == 0x00000004
     assert dl_mod.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE == 0x00002000
 

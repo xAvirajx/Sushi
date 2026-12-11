@@ -28,6 +28,7 @@ from sushi.body.os_primitives import (
     set_mute,
 )
 from sushi.body.safety import ExecutionRequest, SafetyGate, SafetyTier
+from sushi.body.spotify_fast import SpotifyFastController
 
 logger = logging.getLogger(__name__)
 
@@ -136,6 +137,47 @@ _WORKSPACE_SCOPE_FILLER_RE = re.compile(
     re.IGNORECASE,
 )
 _COMPOUND_AND_RE = re.compile(r"\band\b", re.IGNORECASE)
+_PLAY_ON_SPOTIFY_RE = re.compile(
+    r"^play\s+(.+?)\s+(?:on|in)\s+spotify$", re.IGNORECASE
+)
+_PLAY_SONG_SUFFIX_RE = re.compile(
+    r"^play\s+(.+?)\s+(?:song|track)$", re.IGNORECASE
+)
+_PLAY_GENERAL_RE = re.compile(r"^play\s+(.+)$", re.IGNORECASE)
+_PLAY_LEADING_LABEL_RE = re.compile(r"^(?:the\s+)?(?:song|track)\s+(.+)$", re.IGNORECASE)
+_NON_MEDIA_PLAY_RE = re.compile(
+    r"^(?:a\s+)?(?:game|chess|checkers|poker|tetris|snake|minecraft|valorant|fortnite|"
+    r"fifa|cricket|football|soccer|basketball|tennis|guitar|piano|drums|violin|role|"
+    r"part|around|with|dead|dumb|fair|safe|hooky)\b"
+    r"|\b(?:game|chess|tic\s+tac\s+toe|in\s+python|in\s+javascript|in\s+java|"
+    r"in\s+c\+\+|with\s+me|with\s+friends|on\s+board)\b"
+    r"|\band\s+(?:open|launch|close|delete|run|focus|lock|mute|set|write|explain)\b",
+    re.IGNORECASE,
+)
+_MEDIA_PAUSE_RE = re.compile(
+    r"^(?:pause(?:\s+(?:the\s+)?(?:music|song|track|playback|spotify|media))?|"
+    r"stop\s+(?:the\s+)?(?:music|song|track|playback|spotify|media))$",
+    re.IGNORECASE,
+)
+_MEDIA_RESUME_RE = re.compile(
+    r"^(?:(?:resume|unpause)(?:\s+(?:the\s+)?(?:music|song|track|playback|spotify|media))?|"
+    r"play\s+(?:the\s+)?(?:music|spotify))$",
+    re.IGNORECASE,
+)
+_MEDIA_NEXT_RE = re.compile(
+    r"^(?:next|skip)(?:\s+(?:the|this))?\s+(?:track|song|music)$",
+    re.IGNORECASE,
+)
+_MEDIA_PREV_RE = re.compile(
+    r"^(?:prev|previous|last)(?:\s+(?:the|this))?\s+(?:track|song|music)$",
+    re.IGNORECASE,
+)
+_MEDIA_CONTROL_SPECS: tuple[tuple[re.Pattern[str], str, str, str], ...] = (
+    (_MEDIA_PAUSE_RE, "pause", "media_pause", "Pause media playback"),
+    (_MEDIA_RESUME_RE, "resume", "media_resume", "Resume media playback"),
+    (_MEDIA_NEXT_RE, "next", "media_next", "Skip to next track"),
+    (_MEDIA_PREV_RE, "previous", "media_previous", "Go to previous track"),
+)
 
 
 class FastPathError(RuntimeError):
@@ -184,6 +226,8 @@ class OSHandlers:
     workspace_dir: Path = Path("data/workspace")
     delete_file_fn: Callable[[str], str] | None = None
     run_shell_fn: Callable[[str, str], str] | None = None
+    spotify_play_fn: Callable[[str], Awaitable[str] | str] | None = None
+    media_control_fn: Callable[[str], Awaitable[str] | str] | None = None
 
 
 class TimerManager:
@@ -277,6 +321,31 @@ def normalize_fast_path_text(raw_text: str) -> str:
     return text
 
 
+def _extract_spotify_query(normalized: str) -> str | None:
+    """Extract a clean song query from Tier-0 play commands while rejecting non-media text."""
+    candidate: str | None = None
+    explicit_spotify = False
+    if m := _PLAY_ON_SPOTIFY_RE.fullmatch(normalized):
+        candidate = m.group(1).strip()
+        explicit_spotify = True
+    elif (m := _PLAY_SONG_SUFFIX_RE.fullmatch(normalized)) or (
+        m := _PLAY_GENERAL_RE.fullmatch(normalized)
+    ):
+        candidate = m.group(1).strip()
+
+    if not candidate:
+        return None
+    if not explicit_spotify and candidate.lower() in {"music", "spotify", "song", "track"}:
+        return None
+    if _NON_MEDIA_PLAY_RE.search(candidate):
+        return None
+    if label_m := _PLAY_LEADING_LABEL_RE.fullmatch(candidate):
+        stripped = label_m.group(1).strip()
+        if stripped:
+            candidate = stripped
+    return candidate or None
+
+
 def _format_number(val: float) -> str:
     return str(int(val)) if val.is_integer() else f"{val:.6g}"
 
@@ -290,10 +359,17 @@ class FastPathRouter:
         safety_gate: SafetyGate,
         handlers: OSHandlers | None = None,
         timers: TimerManager | None = None,
+        spotify_controller: SpotifyFastController | None = None,
     ) -> None:
         self._gate = safety_gate
         self._handlers = handlers or OSHandlers()
         self.timers = timers or TimerManager()
+        self._default_spotify: SpotifyFastController | None = spotify_controller
+
+    def _get_spotify_controller(self) -> SpotifyFastController:
+        if self._default_spotify is None:
+            self._default_spotify = SpotifyFastController()
+        return self._default_spotify
 
     def _result(
         self,
@@ -506,6 +582,64 @@ class FastPathRouter:
                 tier=tier,
                 reply=f"Cancelled {count} timer(s).",
                 data={"cancelled": count},
+                start_ns=start_ns,
+            )
+
+        # --- Yellow Reversible Media & Local System Intents (Audit-Logged + Non-Blocking Toast) ---
+        for pattern, action, intent_name, summary in _MEDIA_CONTROL_SPECS:
+            if pattern.fullmatch(normalized):
+                ctrl_fn = (
+                    self._handlers.media_control_fn
+                    or self._get_spotify_controller().control
+                )
+
+                def _exec_media_ctrl(
+                    fn: Callable[[str], Awaitable[str] | str] = ctrl_fn,
+                    act: str = action,
+                ) -> Awaitable[str] | str:
+                    return fn(act)
+
+                tier, msg = await self._run_gated(
+                    tool_name=intent_name,
+                    args={"action": action},
+                    session_id=session_id,
+                    summary=summary,
+                    fn=_exec_media_ctrl,
+                )
+                return self._result(
+                    matched=True,
+                    intent=intent_name,
+                    tier=tier,
+                    reply=str(msg),
+                    start_ns=start_ns,
+                )
+
+        spotify_query = _extract_spotify_query(normalized)
+        if spotify_query is not None:
+            play_fn = (
+                self._handlers.spotify_play_fn
+                or self._get_spotify_controller().play_text
+            )
+
+            def _exec_spotify_play(
+                fn: Callable[[str], Awaitable[str] | str] = play_fn,
+                q: str = spotify_query,
+            ) -> Awaitable[str] | str:
+                return fn(q)
+
+            tier, msg = await self._run_gated(
+                tool_name="spotify_play",
+                args={"query": spotify_query},
+                session_id=session_id,
+                summary=f"Play '{spotify_query}' on Spotify",
+                fn=_exec_spotify_play,
+            )
+            return self._result(
+                matched=True,
+                intent="spotify_play",
+                tier=tier,
+                reply=str(msg),
+                data={"query": spotify_query},
                 start_ns=start_ns,
             )
 

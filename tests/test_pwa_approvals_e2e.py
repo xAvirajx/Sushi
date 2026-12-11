@@ -87,7 +87,10 @@ def test_red_card_deny_approve_reconnect_replay_and_duplicate_idempotency(
                 ws1.send_json(
                     {"type": "user_message", "session_id": "s4", "text": "delete notes/draft.txt"}
                 )
-                req = ws1.receive_json()
+                while True:
+                    req = ws1.receive_json()
+                    if req.get("type") not in {"turn_stage", "thinking_delta"}:
+                        break
                 assert req["type"] == "approval_request"
                 assert req["tier"] == "red"
                 assert req["action"] == "delete_file"
@@ -125,8 +128,12 @@ def test_red_card_deny_approve_reconnect_replay_and_duplicate_idempotency(
                 assert target.is_file()
 
                 # Drain the two approval_resolved broadcasts emitted by HTTP POSTs above
-                ev_res1 = ws2.receive_json()
-                ev_res2 = ws2.receive_json()
+                resolved_evs: list[dict[str, object]] = []
+                while len(resolved_evs) < 2:
+                    ev = ws2.receive_json()
+                    if ev.get("type") == "approval_resolved":
+                        resolved_evs.append(ev)
+                ev_res1, ev_res2 = resolved_evs[0], resolved_evs[1]
                 assert ev_res1["type"] == "approval_resolved"
                 assert ev_res2["type"] == "approval_resolved"
 
@@ -134,7 +141,10 @@ def test_red_card_deny_approve_reconnect_replay_and_duplicate_idempotency(
                 ws2.send_json(
                     {"type": "user_message", "session_id": "s4", "text": "delete notes/draft.txt"}
                 )
-                req2 = ws2.receive_json()
+                while True:
+                    req2 = ws2.receive_json()
+                    if req2.get("type") not in {"turn_stage", "thinking_delta"}:
+                        break
                 assert req2["type"] == "approval_request"
                 ws2.send_json(
                     {
@@ -143,7 +153,11 @@ def test_red_card_deny_approve_reconnect_replay_and_duplicate_idempotency(
                         "decision": "approve",
                     }
                 )
-                frames = [ws2.receive_json(), ws2.receive_json(), ws2.receive_json()]
+                frames: list[dict[str, object]] = []
+                while len(frames) < 3:
+                    ev = ws2.receive_json()
+                    if ev.get("type") not in {"turn_stage", "thinking_delta"}:
+                        frames.append(ev)
                 by_type = {str(f["type"]): f for f in frames}
                 assert by_type["approval_resolved"]["status"] == "approved"
                 assert by_type["assistant_done"]["provider"] == "fast_path"
@@ -173,11 +187,18 @@ def test_red_card_ttl_expiry_fails_closed_via_config_ttl(tmp_path: Path) -> None
                         "text": "delete notes/expire_keep.txt",
                     }
                 )
-                req = ws.receive_json()
+                while True:
+                    req = ws.receive_json()
+                    if req.get("type") not in {"turn_stage", "thinking_delta"}:
+                        break
                 assert req["type"] == "approval_request"
 
                 # Wait out 0.15s TTL without responding -> server must emit expired + error
-                seen: list[dict[str, object]] = [ws.receive_json(), ws.receive_json()]
+                seen: list[dict[str, object]] = []
+                while len(seen) < 2:
+                    ev = ws.receive_json()
+                    if ev.get("type") not in {"turn_stage", "thinking_delta"}:
+                        seen.append(ev)
                 by_type = {str(m["type"]): m for m in seen}
                 assert by_type["approval_resolved"]["status"] == "expired"
                 assert by_type["error"]["code"] == "approval_timeout_fail_closed"
@@ -279,7 +300,10 @@ def test_ws_disconnect_before_approve_executes_jailed_action(tmp_path: Path) -> 
                         "text": "delete notes/draft.txt",
                     }
                 )
-                req = ws1.receive_json()
+                while True:
+                    req = ws1.receive_json()
+                    if req.get("type") not in {"turn_stage", "thinking_delta"}:
+                        break
                 assert req["type"] == "approval_request"
                 assert target.is_file()
 
@@ -307,6 +331,8 @@ def test_ws_disconnect_before_approve_executes_jailed_action(tmp_path: Path) -> 
                             frame = ws2.receive_json()
                         except Exception:
                             break
+                        if frame.get("type") in {"turn_stage", "thinking_delta"}:
+                            continue
                         seen.append(frame)
                         if frame.get("type") == "assistant_done":
                             done_ev.set()

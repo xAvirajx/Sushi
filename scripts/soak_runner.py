@@ -353,6 +353,12 @@ async def _run_soak_tick(
         if pong.get("type") != "pong":
             raise RuntimeError(f"Expected pong, got {pong}")
 
+        async def _recv_non_progress() -> dict[str, Any]:
+            while True:
+                frame: dict[str, Any] = json.loads(await asyncio.wait_for(ws.recv(), timeout=5.0))
+                if frame.get("type") not in {"turn_stage", "thinking_delta"}:
+                    return frame
+
         await ws.send(
             json.dumps(
                 {
@@ -362,8 +368,8 @@ async def _run_soak_tick(
                 }
             )
         )
-        chunk = json.loads(await asyncio.wait_for(ws.recv(), timeout=5.0))
-        done = json.loads(await asyncio.wait_for(ws.recv(), timeout=5.0))
+        chunk = await _recv_non_progress()
+        done = await _recv_non_progress()
         if chunk.get("provider") != "fast_path" or done.get("type") != "assistant_done":
             raise RuntimeError(f"Unexpected fast-path soak frames: {chunk} / {done}")
 
@@ -378,7 +384,7 @@ async def _run_soak_tick(
                     }
                 )
             )
-            card = json.loads(await asyncio.wait_for(ws.recv(), timeout=5.0))
+            card = await _recv_non_progress()
             if card.get("type") != "approval_request":
                 raise RuntimeError(f"Expected approval_request in soak, got {card}")
             deny_live = await http_client.post(

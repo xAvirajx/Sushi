@@ -28,6 +28,7 @@ let laptopOnline = true;
 let mediaRecorder = null;
 let audioChunks = [];
 const streamingBubbles = new Map();
+const turnTraces = new Map();
 const approvalTimers = new Map();
 const pendingApprovalTimeouts = new Map();
 
@@ -792,6 +793,9 @@ function appendMessage(role, text, meta = role === "user" ? "You" : "Sushi", que
   const toolsEl = document.createElement("div");
   toolsEl.className = "op-tools-list hidden";
 
+  const thinkingSlot = document.createElement("div");
+  thinkingSlot.className = "op-thinking-slot hidden";
+
   const peekBtn = document.createElement("button");
   peekBtn.type = "button";
   peekBtn.className = "op-action-btn op-peek-btn";
@@ -817,7 +821,7 @@ function appendMessage(role, text, meta = role === "user" ? "You" : "Sushi", que
   head.append(metaEl, actionsEl);
 
   applyBlockTextAndTools(wrapper, bodyEl, toolsEl, text, wrapper.dataset.provider || "");
-  wrapper.append(head, toolsEl, bodyEl);
+  wrapper.append(head, thinkingSlot, toolsEl, bodyEl);
   wrapper.addEventListener("keydown", (e) => {
     if (e.key === " " && document.activeElement === wrapper) {
       e.preventDefault();
@@ -838,7 +842,211 @@ function appendMessage(role, text, meta = role === "user" ? "You" : "Sushi", que
     updateGlanceStrip(`SUSHI (${roleBadgeText}): ${String(text).slice(0, 120)}`, "Turn complete", "IDLE");
   }
 
-  return { wrapper, metaEl, bodyEl, toolsEl, badgeEl };
+  return { wrapper, metaEl, bodyEl, toolsEl, badgeEl, thinkingSlot };
+}
+
+function getOrCreateTurnTrace(turnId, providerHint = "router") {
+  const key = String(turnId || "");
+  if (!key) {
+    return null;
+  }
+  let trace = turnTraces.get(key);
+  if (trace) {
+    return trace;
+  }
+  let item = streamingBubbles.get(key);
+  if (!item) {
+    const created = appendMessage("assistant", "", `Sushi (${providerHint || "router"})`);
+    item = {
+      wrapper: created.wrapper,
+      bodyEl: created.bodyEl,
+      toolsEl: created.toolsEl,
+      thinkingSlot: created.thinkingSlot,
+      provider: providerHint || "",
+      rawText: "",
+    };
+    streamingBubbles.set(key, item);
+  }
+  const slot = item.thinkingSlot || item.wrapper.querySelector(".op-thinking-slot");
+  if (!slot) {
+    return null;
+  }
+  slot.classList.remove("hidden");
+
+  const strip = document.createElement("section");
+  strip.className = "thinking-strip";
+  strip.dataset.turnId = key;
+
+  const stripHead = document.createElement("div");
+  stripHead.className = "thinking-strip-head";
+
+  const meta = document.createElement("div");
+  meta.className = "thinking-strip-meta";
+
+  const stagePill = document.createElement("span");
+  stagePill.className = "thinking-stage-pill";
+  stagePill.textContent = "ROUTING";
+
+  const tierBadge = document.createElement("span");
+  tierBadge.className = "thinking-tier-badge";
+  tierBadge.textContent = "T0";
+
+  const timerEl = document.createElement("span");
+  timerEl.className = "thinking-timer";
+  timerEl.textContent = "0.0s";
+
+  const summaryEl = document.createElement("span");
+  summaryEl.className = "thinking-summary";
+  summaryEl.textContent = "Routing...";
+
+  meta.append(stagePill, tierBadge, timerEl, summaryEl);
+
+  const actions = document.createElement("div");
+  actions.className = "thinking-strip-actions";
+
+  const stopBtn = document.createElement("button");
+  stopBtn.type = "button";
+  stopBtn.className = "op-action-btn thinking-stop-btn";
+  stopBtn.textContent = "Stop";
+  stopBtn.addEventListener("click", async () => {
+    stopBtn.disabled = true;
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ type: "turn_abort", turn_id: key }));
+      return;
+    }
+    try {
+      await fetch(`/api/turns/${encodeURIComponent(key)}/abort`, {
+        method: "POST",
+        credentials: "same-origin",
+      });
+    } catch {
+      // Ignore abort network error if already closed
+    }
+  });
+
+  const toggleBtn = document.createElement("button");
+  toggleBtn.type = "button";
+  toggleBtn.className = "op-action-btn thinking-toggle-btn";
+  toggleBtn.textContent = "Collapse";
+  toggleBtn.addEventListener("click", () => {
+    const collapsed = strip.classList.toggle("is-collapsed");
+    toggleBtn.textContent = collapsed ? "Expand" : "Collapse";
+  });
+
+  actions.append(stopBtn, toggleBtn);
+  stripHead.append(meta, actions);
+
+  const logEl = document.createElement("div");
+  logEl.className = "thinking-trace-log";
+
+  strip.append(stripHead, logEl);
+  slot.textContent = "";
+  slot.appendChild(strip);
+
+  const startedAt = Date.now();
+  const timerId = setInterval(() => {
+    const sec = Math.max(0, (Date.now() - startedAt) / 1000);
+    timerEl.textContent = `${sec.toFixed(1)}s`;
+  }, 200);
+
+  trace = {
+    turnId: key,
+    strip,
+    stagePill,
+    tierBadge,
+    timerEl,
+    summaryEl,
+    stopBtn,
+    toggleBtn,
+    logEl,
+    startedAt,
+    timerId,
+    steps: 0,
+    tier: "T0",
+    provider: providerHint || "router",
+    finished: false,
+  };
+  turnTraces.set(key, trace);
+  return trace;
+}
+
+function stopTraceTimer(trace) {
+  if (trace && trace.timerId !== null) {
+    clearInterval(trace.timerId);
+    trace.timerId = null;
+  }
+}
+
+function handleTurnStageEvent(ev) {
+  const turnId = String(ev.turn_id || "");
+  const trace = getOrCreateTurnTrace(turnId, String(ev.provider || "router"));
+  if (!trace) {
+    return;
+  }
+  const stage = String(ev.stage || "THINKING").toUpperCase();
+  const label = String(ev.label || stage);
+  const tier = String(ev.tier || trace.tier || "T1");
+  const provider = String(ev.provider || trace.provider || "local");
+  const elapsedMs = Number(ev.elapsed_ms);
+  const elapsedSec = Number.isFinite(elapsedMs)
+    ? Math.max(0, elapsedMs / 1000)
+    : Math.max(0, (Date.now() - trace.startedAt) / 1000);
+
+  trace.tier = tier;
+  trace.provider = provider;
+  trace.stagePill.textContent = stage;
+  trace.tierBadge.textContent = `${tier} · ${provider}`;
+  trace.timerEl.textContent = `${elapsedSec.toFixed(1)}s`;
+
+  if (stage === "DONE" || stage === "ERROR") {
+    trace.finished = true;
+    stopTraceTimer(trace);
+    trace.stopBtn.classList.add("hidden");
+    trace.strip.classList.toggle("is-done", stage === "DONE");
+    trace.strip.classList.toggle("is-error", stage === "ERROR");
+    trace.strip.classList.add("is-collapsed");
+    trace.toggleBtn.textContent = "Expand";
+    const stepText = `${trace.steps} step${trace.steps === 1 ? "" : "s"}`;
+    if (stage === "DONE") {
+      trace.summaryEl.textContent = `Thought & acted in ${elapsedSec.toFixed(1)}s · ${tier} · ${stepText}`;
+      updateGlanceStrip(null, "Turn complete", "IDLE");
+    } else {
+      trace.summaryEl.textContent = `${label} (${elapsedSec.toFixed(1)}s · ${tier})`;
+      updateGlanceStrip(null, label, "ERROR");
+    }
+    if (turnTraces.size > MAX_MOUNTED_BLOCKS) {
+      for (const [oldId, oldTrace] of turnTraces.entries()) {
+        if (oldTrace.finished && oldId !== turnId) {
+          turnTraces.delete(oldId);
+        }
+        if (turnTraces.size <= MAX_MOUNTED_BLOCKS) {
+          break;
+        }
+      }
+    }
+    return;
+  }
+
+  trace.summaryEl.textContent = label;
+  updateGlanceStrip(null, label, stage);
+}
+
+function handleThinkingDeltaEvent(ev) {
+  const turnId = String(ev.turn_id || "");
+  const text = String(ev.text || "");
+  if (!text) {
+    return;
+  }
+  const trace = getOrCreateTurnTrace(turnId);
+  if (!trace) {
+    return;
+  }
+  trace.steps += 1;
+  const line = document.createElement("div");
+  line.className = "thinking-trace-line";
+  line.textContent = text;
+  trace.logEl.appendChild(line);
+  trace.logEl.scrollTop = trace.logEl.scrollHeight;
 }
 
 function flushChunkQueue() {
@@ -854,6 +1062,7 @@ function flushChunkQueue() {
         wrapper: created.wrapper,
         bodyEl: created.bodyEl,
         toolsEl: created.toolsEl,
+        thinkingSlot: created.thinkingSlot,
         provider: entry.provider || "",
         rawText: "",
       };
@@ -3145,6 +3354,9 @@ function connectWebSocket() {
 
   ws.addEventListener("close", (event) => {
     clearPendingApprovalSubmits();
+    for (const trace of turnTraces.values()) {
+      stopTraceTimer(trace);
+    }
     if (laptopOnline) {
       setWsBadge("offline", "Disconnected");
     }
@@ -3179,6 +3391,10 @@ function connectWebSocket() {
       } else {
         setSleepMode(false, 0);
       }
+    } else if (data.type === "turn_stage") {
+      handleTurnStageEvent(data);
+    } else if (data.type === "thinking_delta") {
+      handleThinkingDeltaEvent(data);
     } else if (data.type === "assistant_chunk") {
       enqueueAssistantChunk(data.message_id, data.delta, data.provider);
     } else if (data.type === "assistant_done") {
@@ -3403,6 +3619,10 @@ async function sendViaSseFallback(text, profile, flags = {}) {
         badge.textContent = "Queued for laptop wake";
         userBubble.metaEl.appendChild(badge);
       }
+    } else if (eventName === "turn_stage") {
+      handleTurnStageEvent(parsed);
+    } else if (eventName === "thinking_delta") {
+      handleThinkingDeltaEvent(parsed);
     } else if (eventName === "chunk") {
       if (!assistantEl) {
         assistantEl = appendMessage(
@@ -3484,10 +3704,15 @@ composerForm.addEventListener("submit", async (e) => {
   messageInput.value = "";
   resetPLockFlags();
   if (ws && ws.readyState === WebSocket.OPEN && laptopOnline) {
+    const turnId =
+      typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+        ? crypto.randomUUID()
+        : `${Date.now()}-${Math.random().toString(16).slice(2)}`;
     appendMessage("user", text);
     ws.send(
       JSON.stringify({
         type: "user_message",
+        turn_id: turnId,
         session_id: "default",
         text,
         profile: profileSelect.value,
