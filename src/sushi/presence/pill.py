@@ -375,6 +375,7 @@ class _Win32PillBackend:
 
     _CLASS_NAME = "SushiPresencePillWindow"
     _HOTKEY_ID = 7701
+    _CIRCLE_HOTKEY_ID = 7702
 
     def __init__(self) -> None:
         if not _IS_WIN:
@@ -392,6 +393,7 @@ class _Win32PillBackend:
         self._pending_render: dict[int, tuple[PresenceState, str, bool, float]] = {}
         self._last_surface: dict[int, tuple[int, int, bytes]] = {}
         self._stop_rects: dict[int, tuple[int, int, int, int]] = {}
+        self._circle_rects: dict[int, tuple[int, int, int, int]] = {}
         self._drag_origin: dict[int, tuple[int, int, int, int, bool]] = {}
         self._noactivate = True
         self._idle_redraw_hz = 0
@@ -403,14 +405,30 @@ class _Win32PillBackend:
         self._on_escape: Callable[[], None] | None = None
         self._on_hotkey: Callable[[], None] | None = None
         self._on_stop: Callable[[], None] | None = None
+        self._on_circle: Callable[[], None] | None = None
+        self._circle_hotkey: str = "ctrl+alt+c"
 
     def set_on_stop(self, on_stop: Callable[[], None] | None) -> None:
         """Register callback invoked when the inline `[STOP]` button is clicked."""
         self._on_stop = on_stop
 
+    def set_on_circle(
+        self,
+        on_circle: Callable[[], None] | None,
+        *,
+        hotkey: str = "ctrl+alt+c",
+    ) -> None:
+        """Register callback and global hotkey for the inline `[Circle]` trigger."""
+        self._on_circle = on_circle
+        self._circle_hotkey = hotkey
+
     def get_stop_rect(self, hwnd: int) -> tuple[int, int, int, int] | None:
         """Return active inline `[STOP]` hit-test rectangle `(x1, y1, x2, y2)` or None."""
         return self._stop_rects.get(hwnd)
+
+    def get_circle_rect(self, hwnd: int) -> tuple[int, int, int, int] | None:
+        """Return active inline `[Circle]` hit-test rectangle `(x1, y1, x2, y2)` or None."""
+        return self._circle_rects.get(hwnd)
 
     def hit_test_stop(self, hwnd: int, x: int, y: int) -> bool:
         """Return True when client coordinate `(x, y)` lies inside the inline `[STOP]` button."""
@@ -420,10 +438,25 @@ class _Win32PillBackend:
         x1, y1, x2, y2 = rect
         return x1 <= x <= x2 and y1 <= y <= y2
 
+    def hit_test_circle(self, hwnd: int, x: int, y: int) -> bool:
+        """Return True when client coordinate `(x, y)` lies inside the inline `[Circle]` button."""
+        rect = self._circle_rects.get(hwnd)
+        if rect is None:
+            return False
+        x1, y1, x2, y2 = rect
+        return x1 <= x <= x2 and y1 <= y <= y2
+
     def _trigger_stop_if_hit(self, hwnd: int, x: int, y: int) -> bool:
         if self.hit_test_stop(hwnd, x, y):
             if self._on_stop is not None:
                 self._on_stop()
+            return True
+        return False
+
+    def _trigger_circle_if_hit(self, hwnd: int, x: int, y: int) -> bool:
+        if self.hit_test_circle(hwnd, x, y):
+            if self._on_circle is not None:
+                self._on_circle()
             return True
         return False
 
@@ -662,6 +695,8 @@ class _Win32PillBackend:
                     ly = ctypes.c_short((lparam >> 16) & 0xFFFF).value
                     if self._trigger_stop_if_hit(hwnd, lx, ly):
                         return 0
+                    if self._trigger_circle_if_hit(hwnd, lx, ly):
+                        return 0
                     if self._on_click is not None:
                         self._on_click()
                 return 0
@@ -670,6 +705,13 @@ class _Win32PillBackend:
                 return 0
             if msg == WM_HOTKEY and wparam == self._HOTKEY_ID and self._on_hotkey is not None:
                 self._on_hotkey()
+                return 0
+            if (
+                msg == WM_HOTKEY
+                and wparam == self._CIRCLE_HOTKEY_ID
+                and self._on_circle is not None
+            ):
+                self._on_circle()
                 return 0
             if msg == WM_PAINT:
                 self._paint_cached_surface(hwnd)
@@ -741,6 +783,9 @@ class _Win32PillBackend:
 
         mods, vk = _parse_hotkey(hotkey)
         self._u32.RegisterHotKey(hwnd, self._HOTKEY_ID, mods, vk)
+        if self._on_circle is not None and self._circle_hotkey.strip():
+            c_mods, c_vk = _parse_hotkey(self._circle_hotkey)
+            self._u32.RegisterHotKey(hwnd, self._CIRCLE_HOTKEY_ID, c_mods, c_vk)
         self._u32.ShowWindow(hwnd, SW_SHOWNOACTIVATE)
         return hwnd
 
@@ -836,7 +881,8 @@ class _Win32PillBackend:
             )
             h = max(h_base, int(round(36 * dpi_scale)))
         else:
-            w, h = w_base, h_base
+            w = max(w_base, int(round(220 * dpi_scale))) if self._on_circle is not None else w_base
+            h = h_base
 
         img = Image.new("RGBA", (w, h), (0, 0, 0, 0))
         draw = ImageDraw.Draw(img)
@@ -878,11 +924,35 @@ class _Win32PillBackend:
                 fill=_PILL_STOP_BORDER_RGBA,
             )
             self._stop_rects[hwnd] = (sx1, sy1, sx2, sy2)
+            self._circle_rects.pop(hwnd, None)
         else:
             self._stop_rects.pop(hwnd, None)
-            if not input_visible:
-                max_chars = max(8, (w - text_x - 8) // 6)
+            if not input_visible and self._on_circle is not None:
+                cw = max(48, int(round(52 * dpi_scale)))
+                cpad = max(4, int(round(4 * dpi_scale)))
+                cx1 = w - cw - cpad
+                cy1 = cpad
+                cx2 = w - cpad
+                cy2 = h - cpad
+                max_chars = max(6, (cx1 - text_x - 6) // 6)
                 draw.text((text_x, max(4, h // 2 - 6)), txt[:max_chars], fill=_PILL_TEXT_RGBA)
+                draw.rectangle(
+                    (cx1, cy1, cx2, cy2),
+                    fill=_PILL_STOP_BG_RGBA,
+                    outline=_PILL_ACTIVE_RGBA,
+                    width=1,
+                )
+                draw.text(
+                    (cx1 + 7, max(4, (cy1 + cy2) // 2 - 6)),
+                    "Circle",
+                    fill=_PILL_ACTIVE_RGBA,
+                )
+                self._circle_rects[hwnd] = (cx1, cy1, cx2, cy2)
+            else:
+                self._circle_rects.pop(hwnd, None)
+                if not input_visible:
+                    max_chars = max(8, (w - text_x - 8) // 6)
+                    draw.text((text_x, max(4, h // 2 - 6)), txt[:max_chars], fill=_PILL_TEXT_RGBA)
         if state in (PresenceState.IDLE, PresenceState.OFFLINE_ERROR):
             self._idle_redraw_hz = 0
 
@@ -1073,6 +1143,7 @@ class _Win32PillBackend:
         self._edit_hwnds.pop(hwnd, None)
         self._last_surface.pop(hwnd, None)
         self._stop_rects.pop(hwnd, None)
+        self._circle_rects.pop(hwnd, None)
         self._drag_origin.pop(hwnd, None)
         with self._lock:
             self._pending_render.pop(hwnd, None)
@@ -1080,6 +1151,8 @@ class _Win32PillBackend:
         if cls_name:
             with contextlib.suppress(Exception):
                 self._u32.UnregisterHotKey(hwnd, self._HOTKEY_ID)
+            with contextlib.suppress(Exception):
+                self._u32.UnregisterHotKey(hwnd, self._CIRCLE_HOTKEY_ID)
             with contextlib.suppress(Exception):
                 self._u32.UnregisterClassW(cls_name, self._k32.GetModuleHandleW(None))
 
@@ -1092,6 +1165,8 @@ class _Win32PillBackend:
         if hwnd and hwnd in self._classes:
             with contextlib.suppress(Exception):
                 self._u32.UnregisterHotKey(hwnd, self._HOTKEY_ID)
+            with contextlib.suppress(Exception):
+                self._u32.UnregisterHotKey(hwnd, self._CIRCLE_HOTKEY_ID)
             with contextlib.suppress(Exception):
                 self._u32.DestroyWindow(hwnd)
         self._cleanup_pill_handle(hwnd)
@@ -1106,22 +1181,26 @@ class PresencePill:
         headless: bool = False,
         backend: PillBackendProtocol | None = None,
         hotkey: str = "ctrl+alt+s",
+        circle_hotkey: str = "ctrl+alt+c",
         width: int = 180,
         height: int = 28,
         on_submit: Callable[[str], None] | None = None,
         on_barge_in: Callable[[], None] | None = None,
         on_stop: Callable[[], None] | None = None,
+        on_circle: Callable[[], None] | None = None,
     ) -> None:
         self._headless = headless or (not _IS_WIN and backend is None)
         self._backend: PillBackendProtocol = backend or (
             _HeadlessPillBackend() if self._headless else _Win32PillBackend()
         )
         self._hotkey = hotkey
+        self._circle_hotkey = circle_hotkey
         self._width = width
         self._height = height
         self._on_submit_cb = on_submit
         self._on_barge_in = on_barge_in
         self._on_stop_cb = on_stop
+        self._on_circle_cb = on_circle
 
         self._lock = threading.RLock()
         self._stop_event = threading.Event()
@@ -1149,6 +1228,9 @@ class PresencePill:
                     set_stop_fn = getattr(self._backend, "set_on_stop", None)
                     if callable(set_stop_fn):
                         set_stop_fn(self._handle_stop)
+                    set_circle_fn = getattr(self._backend, "set_on_circle", None)
+                    if callable(set_circle_fn):
+                        set_circle_fn(self._handle_circle, hotkey=self._circle_hotkey)
                     hwnd = self._backend.create_pill_window(
                         PILL_EX_STYLE_IDLE,
                         self._width,
@@ -1212,6 +1294,14 @@ class PresencePill:
             self._on_stop_cb()
         elif self._on_barge_in is not None:
             self._on_barge_in()
+
+    def _handle_circle(self) -> None:
+        if self._on_circle_cb is not None:
+            self._on_circle_cb()
+
+    def trigger_circle(self) -> None:
+        """Programmatically invoke the Pill's Circle-to-Search trigger."""
+        self._handle_circle()
 
     def _handle_click(self) -> None:
         with self._lock:

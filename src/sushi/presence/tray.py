@@ -94,6 +94,7 @@ class TrayMenuItem:
 DEFAULT_TRAY_MENU: tuple[TrayMenuItem, ...] = (
     TrayMenuItem("open_pwa", "Open Workbench"),
     TrayMenuItem("type_ask", "Type / Ask (Pill)"),
+    TrayMenuItem("circle_search", "Circle to Search (Ctrl+Alt+C)"),
     TrayMenuItem("toggle_wake", "Toggle Voice Wake"),
     TrayMenuItem("toggle_live", "Toggle Live Voice"),
     TrayMenuItem("toggle_screen_share", "Screen Share (1 FPS)"),

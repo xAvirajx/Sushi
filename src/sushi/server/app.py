@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
 import hashlib
 import hmac
@@ -13,10 +14,11 @@ import logging
 import re
 import secrets
 import sys
+import threading
 import time
 import uuid
 from collections import OrderedDict, deque
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Sequence
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -110,6 +112,7 @@ from sushi.core.redaction import (
 )
 from sushi.core.router import (
     ChatMessage,
+    ImagePart,
     LLMRouter,
     MidStreamError,
     RouterExhaustedError,
@@ -126,6 +129,10 @@ from sushi.orchestra import (
     OrchestraNotFoundError,
     OrchestraRequest,
     OrchestraScaffoldError,
+)
+from sushi.presence.circle_search import (
+    CircleCaptureResult,
+    CircleToSearchController,
 )
 from sushi.presence.deck_launcher import DeckLauncher, DeckLauncherProtocol
 from sushi.presence.dpi_and_dll import OrtShadowingError, init_dpi_and_ort_dll_guard
@@ -583,6 +590,7 @@ def create_app(
     tts_engine: Any | None = None,
     tray_controller: TrayControllerProtocol | None = None,
     presence_pill: PresencePillProtocol | None = None,
+    circle_controller: CircleToSearchController | None = None,
     red_modal: NativeRedModal | None = None,
     deck_launcher: DeckLauncherProtocol | None = None,
     on_quit: Callable[[], None] | None = None,
@@ -972,6 +980,68 @@ def create_app(
             return
         _schedule_on_loop(lambda: _run_pill_turn(cleaned))
 
+    async def _run_circle_turn(result: CircleCaptureResult) -> None:
+        tid = str(uuid.uuid4())
+        cur_task = asyncio.current_task()
+        if cur_task is not None:
+            active_turn_tasks[tid] = cur_task
+        mime: Literal["image/png", "image/jpeg"] = (
+            "image/jpeg" if result.mime_type == "image/jpeg" else "image/png"
+        )
+        img_part = ImagePart(
+            mime_type=mime,
+            data_b64=base64.b64encode(result.image_bytes).decode("ascii"),
+            detail="high",
+        )
+        try:
+            async for ev in _stream_chat_turn(
+                session_id="pill",
+                text=result.prompt,
+                profile=TaskProfile.FAST,
+                turn_id=tid,
+                images=(img_part,),
+            ):
+                await _broadcast(ev)
+        except asyncio.CancelledError:
+            logger.info("circle_search.turn_cancelled turn_id=%s", tid)
+            _mirror_turn_presence("ERROR", "Cancelled")
+        finally:
+            active_turn_tasks.pop(tid, None)
+
+    def _on_circle_query(result: CircleCaptureResult) -> None:
+        _schedule_on_loop(lambda: _run_circle_turn(result))
+
+    def _on_circle_privacy_blocked(message: str) -> None:
+        _mirror_turn_presence("ERROR", "Privacy blocked")
+        _schedule_on_loop(
+            lambda: _broadcast(
+                {
+                    "type": "error",
+                    "code": "VISION_PRIVACY_BLOCKED",
+                    "message": message,
+                    "details": {"source": "circle_search"},
+                }
+            )
+        )
+
+    active_circle_controller = circle_controller or CircleToSearchController(
+        headless=presence_headless,
+        privacy_guard=active_privacy_guard,
+        on_query=_on_circle_query,
+        on_privacy_blocked=_on_circle_privacy_blocked,
+    )
+
+    def _trigger_circle_search() -> None:
+        def _worker() -> None:
+            with contextlib.suppress(Exception):
+                active_circle_controller.trigger()
+
+        threading.Thread(
+            target=_worker,
+            name="sushi-circle-search",
+            daemon=True,
+        ).start()
+
     def _handle_pill_barge_in() -> None:
         _schedule_on_loop(lambda: _handle_live_control("barge_in"))
 
@@ -1009,6 +1079,8 @@ def create_app(
             _schedule_on_loop(lambda: _handle_live_control("barge_in"))
         elif act == "type_ask":
             active_pill.focus()
+        elif act == "circle_search":
+            _trigger_circle_search()
         elif act == "show_pairing_code":
             _issue_pairing_ticket(ttl_s=120.0)
         elif act == "open_pwa":
@@ -1050,9 +1122,11 @@ def create_app(
     active_pill = presence_pill or PresencePill(
         headless=presence_headless,
         hotkey=config.pill_hotkey,
+        circle_hotkey="ctrl+alt+c",
         on_submit=_handle_pill_submit,
         on_barge_in=_handle_pill_barge_in,
         on_stop=_handle_pill_stop,
+        on_circle=_trigger_circle_search,
     )
     active_deck_launcher: DeckLauncherProtocol | None = deck_launcher or (
         DeckLauncher() if (not presence_headless and tray_controller is None) else None
@@ -1532,6 +1606,7 @@ def create_app(
     app.state.skill_loader = active_skill_loader
     app.state.tray_controller = active_tray
     app.state.presence_pill = active_pill
+    app.state.circle_controller = active_circle_controller
     app.state.handle_pill_submit = _handle_pill_submit
     app.state.handle_pill_stop = _handle_pill_stop
     app.state.abort_active_turn = _abort_active_turn
@@ -1657,6 +1732,7 @@ def create_app(
         verify: bool = False,
         critical: bool = False,
         turn_id: str | None = None,
+        images: Sequence[ImagePart] | None = None,
     ) -> AsyncIterator[dict[str, Any]]:
         message_id = turn_id or str(uuid.uuid4())
         started_mono = time.monotonic()
@@ -1688,33 +1764,36 @@ def create_app(
 
         yield _stage_ev("ROUTING", "Routing...", tier="T0", provider="router")
 
-        try:
-            fp_res = await fast_path_router.handle(text, session_id=session_id)
-        except SafetyError as exc:
-            memory_store.add_message(session_id, "user", text)
-            safe_msg = redact_secrets(exc.message, config=config)
-            logger.warning("chat.safety_blocked code=%s err=%s", exc.error_code, safe_msg)
-            memory_store.add_message(session_id, "assistant", safe_msg)
-            yield {
-                "type": "error",
-                "code": exc.error_code.lower(),
-                "message": safe_msg,
-                "details": {"message_id": message_id, "turn_id": message_id},
-            }
-            yield _stage_ev("ERROR", safe_msg[:60], tier="T0", provider="fast_path")
-            return
-        except FastPathError as exc:
-            memory_store.add_message(session_id, "user", text)
-            safe_msg = redact_secrets(exc.message, config=config)
-            logger.warning("chat.fast_path_error err=%s", safe_msg)
-            yield {
-                "type": "error",
-                "code": exc.error_code.lower(),
-                "message": safe_msg,
-                "details": {"message_id": message_id, "turn_id": message_id},
-            }
-            yield _stage_ev("ERROR", safe_msg[:60], tier="T0", provider="fast_path")
-            return
+        if images:
+            fp_res = None
+        else:
+            try:
+                fp_res = await fast_path_router.handle(text, session_id=session_id)
+            except SafetyError as exc:
+                memory_store.add_message(session_id, "user", text)
+                safe_msg = redact_secrets(exc.message, config=config)
+                logger.warning("chat.safety_blocked code=%s err=%s", exc.error_code, safe_msg)
+                memory_store.add_message(session_id, "assistant", safe_msg)
+                yield {
+                    "type": "error",
+                    "code": exc.error_code.lower(),
+                    "message": safe_msg,
+                    "details": {"message_id": message_id, "turn_id": message_id},
+                }
+                yield _stage_ev("ERROR", safe_msg[:60], tier="T0", provider="fast_path")
+                return
+            except FastPathError as exc:
+                memory_store.add_message(session_id, "user", text)
+                safe_msg = redact_secrets(exc.message, config=config)
+                logger.warning("chat.fast_path_error err=%s", safe_msg)
+                yield {
+                    "type": "error",
+                    "code": exc.error_code.lower(),
+                    "message": safe_msg,
+                    "details": {"message_id": message_id, "turn_id": message_id},
+                }
+                yield _stage_ev("ERROR", safe_msg[:60], tier="T0", provider="fast_path")
+                return
 
         active_style = load_style_profile(config)
 
@@ -1760,7 +1839,7 @@ def create_app(
             yield _stage_ev("DONE", "Brief ready", tier="T0", provider="ramble_to_brief")
             return
 
-        if fp_res.matched:
+        if fp_res is not None and fp_res.matched:
             memory_store.add_message(session_id, "user", text)
             memory_store.add_message(session_id, "assistant", fp_res.reply)
             active_memory_extractor.enqueue_turn(
@@ -1839,6 +1918,26 @@ def create_app(
             tool_declarations=DESKTOP_TOOL_DECLARATIONS,
         )
         loop_messages = list(prompt_messages)
+        if images:
+            attached_tuple = tuple(images)
+            if loop_messages and loop_messages[-1].role == "user":
+                last_msg = loop_messages[-1]
+                loop_messages[-1] = ChatMessage(
+                    role=last_msg.role,
+                    content=last_msg.content,
+                    has_image=True,
+                    has_audio=last_msg.has_audio,
+                    images=attached_tuple,
+                )
+            else:
+                loop_messages.append(
+                    ChatMessage(
+                        role="user",
+                        content=text,
+                        has_image=True,
+                        images=attached_tuple,
+                    )
+                )
         attached_dom = sidepanel_contexts.pop(session_id, None)
         if attached_dom:
             dom_msg = ChatMessage(
@@ -3878,6 +3977,8 @@ def create_app(
             status = _current_presence_status()
             status["mic_test"] = probe
             return JSONResponse(status)
+        elif action == "circle_search":
+            _trigger_circle_search()
         elif action == "stop_speaking":
             active_tts_engine.barge_in(reason="pill_stop")
             if active_live_session is not None and (
