@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
+import logging
 import sys
 from collections.abc import Iterator
 from pathlib import Path
@@ -11,8 +12,11 @@ from typing import Any
 
 import numpy as np
 
+logger = logging.getLogger(__name__)
+
 _PIPER_CACHE: dict[str, Any] = {}
 _KOKORO_CACHE: dict[tuple[str, str], Any] = {}
+_PHONON_CACHE: dict[tuple[str, str], Any] = {}
 
 
 def _resolve_piper_model(voice_name: str, models_dir: Path) -> Path:
@@ -86,6 +90,58 @@ def _synth_kokoro(text: str, voice_name: str, models_dir: Path) -> tuple[list[by
     return [pcm_i16.tobytes()], int(sample_rate)
 
 
+def _get_cached_phonon(models_dir: Path, quant: str = "q8_0") -> Any:
+    import ptts
+
+    key = (str(models_dir), quant)
+    tts = _PHONON_CACHE.get(key)
+    if tts is None:
+        tts = ptts.TTS(lang="en", quant=quant)
+        custom_npz = models_dir / "sushi_custom_voice.npz"
+        custom_json = models_dir / "sushi_custom_voice.json"
+        if custom_npz.is_file() and getattr(tts, "supports_voice_cloning", False):
+            data = np.load(custom_npz)
+            emb = data["embedding"]
+            null_emb = data.get("null_embedding") if hasattr(data, "get") else None
+            tts.add_voice_from_embedding("sushi_custom", emb, null_embedding=null_emb)
+        elif custom_json.is_file():
+            try:
+                meta = json.loads(custom_json.read_text(encoding="utf-8"))
+                cat_path = str(meta.get("voice_catalog_path") or "").strip()
+                if cat_path and Path(cat_path).is_file() and hasattr(tts, "add_voice_catalog"):
+                    tts.add_voice_catalog(cat_path)
+            except Exception as exc:
+                logger.debug("tts_worker.custom_voice_meta_ignored err=%s", exc)
+        _PHONON_CACHE[key] = tts
+    return tts
+
+
+def _iter_phonon_chunks(
+    text: str, voice_name: str, models_dir: Path, *, quant: str = "q8_0"
+) -> Iterator[tuple[bytes, int]]:
+    try:
+        tts = _get_cached_phonon(models_dir, quant=quant)
+        sr = int(getattr(tts, "sample_rate", 24_000))
+        voices = list(getattr(tts, "voices", ()) or ())
+        selected_voice: str | None = None
+        if voice_name and voice_name in voices:
+            selected_voice = voice_name
+        elif "sushi_custom" in voices:
+            selected_voice = "sushi_custom"
+        elif voices:
+            selected_voice = voices[0]
+        with tts.stream(text, voice=selected_voice) as stream_it:
+            for chunk in stream_it:
+                arr = np.asarray(chunk, dtype=np.float32).reshape(-1)
+                if arr.size == 0:
+                    continue
+                pcm_i16 = np.clip(arr * 32767.0, -32768, 32767).astype(np.int16)
+                yield pcm_i16.tobytes(), sr
+    except Exception:
+        # Instant offline fallback to Piper if Phonon model/runtime fails
+        yield from _iter_piper_chunks(text, "en_US-lessac-low", models_dir)
+
+
 def _synthesize_request_lines(req: dict[str, Any]) -> list[dict[str, Any]]:
     """Build JSON response payloads for one TTS request without loading models for empty text."""
     text = str(req.get("text") or "").strip()
@@ -93,11 +149,22 @@ def _synthesize_request_lines(req: dict[str, Any]) -> list[dict[str, Any]]:
         return []
     backend = str(req.get("backend") or "piper").strip().lower()
     voice_name = str(req.get("voice") or "en_US-lessac-low").strip()
+    quant = str(req.get("quant") or "q8_0").strip()
     models_dir = Path(str(req.get("models_dir") or "data/models"))
     out: list[dict[str, Any]] = []
     if backend == "kokoro":
         chunks, sr = _synth_kokoro(text, voice_name, models_dir)
         for chunk in chunks:
+            out.append(
+                {
+                    "ok": True,
+                    "chunk_b64": base64.b64encode(chunk).decode("ascii"),
+                    "sample_rate": sr,
+                    "done": False,
+                }
+            )
+    elif backend == "phonon":
+        for chunk, sr in _iter_phonon_chunks(text, voice_name, models_dir, quant=quant):
             out.append(
                 {
                     "ok": True,
@@ -134,10 +201,25 @@ def main() -> int:
                 continue
             backend = str(req.get("backend") or "piper").strip().lower()
             voice_name = str(req.get("voice") or "en_US-lessac-low").strip()
+            quant = str(req.get("quant") or "q8_0").strip()
             models_dir = Path(str(req.get("models_dir") or "data/models"))
             if backend == "kokoro":
                 chunks, sr = _synth_kokoro(text, voice_name, models_dir)
                 for chunk in chunks:
+                    sys.stdout.write(
+                        json.dumps(
+                            {
+                                "ok": True,
+                                "chunk_b64": base64.b64encode(chunk).decode("ascii"),
+                                "sample_rate": sr,
+                                "done": False,
+                            }
+                        )
+                        + "\n"
+                    )
+                    sys.stdout.flush()
+            elif backend == "phonon":
+                for chunk, sr in _iter_phonon_chunks(text, voice_name, models_dir, quant=quant):
                     sys.stdout.write(
                         json.dumps(
                             {

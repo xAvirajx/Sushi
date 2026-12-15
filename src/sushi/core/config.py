@@ -210,8 +210,8 @@ class SushiConfig:
     wispr_hotkey: str = "ctrl+win+space"
     handy_path: str = ""
     mic_device: str = ""
-    clap_peak_min: float = 0.12
-    clap_rms_ratio: float = 14.0
+    clap_peak_min: float = 0.08
+    clap_rms_ratio: float = 5.0
     clap_max_duration_ms: float = 140.0
     clap_min_gap_ms: float = 150.0
     clap_max_gap_ms: float = 750.0
@@ -273,6 +273,13 @@ class SushiConfig:
     speech_idle_ttl_s: float = 75.0
     tts_backend: str = "piper"
     piper_voice: str = "en_US-lessac-low"
+    phonon_quant: str = "q8_0"
+    phonon_voice: str = "default"
+    tts_cloud_provider: str = ""
+    tts_cloud_api_key: str = ""
+    tts_voice_id: str = ""
+    speak_text_replies: bool = True
+    style_profile_path: str = ""
     live_model: str = "gemini-3.8-live"
     live_duplex: bool = False
     live_screen_fps: float = 1.0
@@ -538,10 +545,16 @@ class SushiConfig:
             raise ConfigError("SUSHI_WAKEWORD_COOLDOWN_S must be >= 0.0.")
         if not math.isfinite(self.speech_idle_ttl_s) or self.speech_idle_ttl_s <= 0.0:
             raise ConfigError("SUSHI_SPEECH_IDLE_TTL_S must be a finite positive number.")
-        if self.tts_backend.strip().lower() not in {"piper", "kokoro"}:
+        if self.tts_backend.strip().lower() not in {"phonon", "piper", "cloud_clone", "kokoro"}:
             raise ConfigError(
                 f"Invalid SUSHI_TTS_BACKEND='{self.tts_backend}'. "
-                "Expected one of: piper, kokoro."
+                "Expected one of: phonon, piper, cloud_clone, kokoro."
+            )
+        cloud_providers = {"", "fish", "cartesia", "elevenlabs", "gradium"}
+        if self.tts_cloud_provider.strip().lower() not in cloud_providers:
+            raise ConfigError(
+                f"Invalid SUSHI_TTS_CLOUD_PROVIDER='{self.tts_cloud_provider}'. "
+                "Expected one of: fish, cartesia, elevenlabs, gradium."
             )
         if not self.piper_voice.strip():
             raise ConfigError("SUSHI_PIPER_VOICE cannot be empty.")
@@ -742,11 +755,11 @@ def load_config(
         handy_path=get("SUSHI_HANDY_PATH", ""),
         mic_device=get("SUSHI_MIC_DEVICE", ""),
         clap_peak_min=_parse_float(
-            get("SUSHI_CLAP_PEAK_MIN", "0.12"),
+            get("SUSHI_CLAP_PEAK_MIN", "0.08"),
             field_name="SUSHI_CLAP_PEAK_MIN",
         ),
         clap_rms_ratio=_parse_float(
-            get("SUSHI_CLAP_RMS_RATIO", "14.0"),
+            get("SUSHI_CLAP_RMS_RATIO", "5.0"),
             field_name="SUSHI_CLAP_RMS_RATIO",
         ),
         clap_max_duration_ms=_parse_float(
@@ -882,6 +895,16 @@ def load_config(
         ),
         tts_backend=get("SUSHI_TTS_BACKEND", "piper").lower(),
         piper_voice=get("SUSHI_PIPER_VOICE", "en_US-lessac-low"),
+        phonon_quant=get("SUSHI_PHONON_QUANT", "q8_0"),
+        phonon_voice=get("SUSHI_PHONON_VOICE", "default"),
+        tts_cloud_provider=get("SUSHI_TTS_CLOUD_PROVIDER", "").lower(),
+        tts_cloud_api_key=get("SUSHI_TTS_CLOUD_API_KEY", ""),
+        tts_voice_id=get("SUSHI_VOICE_ID", ""),
+        speak_text_replies=_parse_bool(
+            get("SUSHI_SPEAK_TEXT_REPLIES", "true"),
+            field_name="SUSHI_SPEAK_TEXT_REPLIES",
+        ),
+        style_profile_path=get("SUSHI_STYLE_PROFILE_PATH", ""),
         live_model=get("SUSHI_LIVE_MODEL", "gemini-3.8-live"),
         live_duplex=_parse_bool(
             get("SUSHI_LIVE_DUPLEX", "false"),

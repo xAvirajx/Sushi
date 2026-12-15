@@ -1129,6 +1129,8 @@ class PresencePill:
         self._hwnd: int | None = None
         self._state = PresenceState.IDLE
         self._label = "Ready"
+        self._mode_badge = ""
+        self._tts_muted = False
         self._input_visible = False
         self._submitted_event = threading.Event()
         self._submitted_text = ""
@@ -1228,6 +1230,27 @@ class PresencePill:
     def _handle_hotkey(self) -> None:
         self.focus()
 
+    @property
+    def voice_badge_text(self) -> str:
+        """Formatted mode and TTS status badge string for UI/Pill parity."""
+        tts_tag = "[MUTED]" if self._tts_muted else "[TTS ON]"
+        if self._mode_badge:
+            return f"{self._mode_badge} {tts_tag}"
+        return tts_tag
+
+    def set_voice_badges(self, mode_badge: str = "", *, tts_muted: bool = False) -> None:
+        """Update Pill voice mode (`[ONE-SHOT]` / `[LIVE JARVIS]`) and TTS badge."""
+        with self._lock:
+            self._mode_badge = mode_badge.strip()
+            self._tts_muted = bool(tts_muted)
+            st = self._state
+            lbl = self._label
+            input_vis = self._input_visible
+            hwnd = self._hwnd
+        if hwnd and not input_vis:
+            combined = f"{self._mode_badge} {lbl}".strip() if self._mode_badge else lbl
+            self._backend.render_pill(hwnd, st, combined, False, 1.0)
+
     def show_state(self, state: PresenceState, label: str = "") -> None:
         """Render live status on the pill without ever stealing window focus."""
         hwnd = self._ensure_started()
@@ -1235,9 +1258,11 @@ class PresencePill:
             self._state = state
             self._label = label or state.value.replace("_", " ").title()
             lbl = self._label
+            mode_badge = self._mode_badge
             input_vis = self._input_visible
         if hwnd:
-            self._backend.render_pill(hwnd, state, lbl, input_vis, 1.0)
+            display = f"{mode_badge} {lbl}".strip() if (mode_badge and not input_vis) else lbl
+            self._backend.render_pill(hwnd, state, display, input_vis, 1.0)
 
     def focus(self) -> None:
         """Explicitly clear `WS_EX_NOACTIVATE` and focus the native `EDIT` bar."""

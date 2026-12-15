@@ -325,7 +325,7 @@ class AudioBus:
         pcm_bytes = arr_i16.tobytes()
         self._publish_to_subscribers(pcm_bytes)
 
-        if self._mode in (AudioBusMode.MUTED, AudioBusMode.GEMINI_LIVE):
+        if self._mode == AudioBusMode.MUTED:
             return
 
         clap_ev = self._detector.process_block(arr_i16)

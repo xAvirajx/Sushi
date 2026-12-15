@@ -49,8 +49,8 @@ SAMPLE_RATE = 16_000
 BLOCK_SAMPLES = 512
 CONTEXT_SAMPLES = 64
 
-CLAP_PEAK_MIN = 0.12
-CLAP_RMS_RATIO = 14.0
+CLAP_PEAK_MIN = 0.08
+CLAP_RMS_RATIO = 5.0
 CLAP_DIAGNOSTIC_PEAK_FLOOR = 0.10
 CLAP_MAX_DURATION_MS = 140.0
 CLAP_MIN_GAP_MS = 150.0
@@ -58,7 +58,10 @@ CLAP_MAX_GAP_MS = 750.0
 CLAP_COOLDOWN_S = 2.0
 
 VAD_THRESHOLD = 0.5
-VAD_END_SILENCE_MS = 700.0
+VAD_WHISPER_THRESHOLD = 0.30
+VAD_END_SILENCE_MS = 650.0
+VAD_FAST_EXIT_SILENCE_MS = 250.0
+VAD_SHORT_COMMAND_MAX_S = 1.0
 VAD_MAX_SPEECH_S = 20.0
 VAD_PRE_SPEECH_WAIT_S = 4.0
 DEFAULT_SILERO_MODEL_PATH = Path("data/models/silero_vad.onnx")
@@ -446,22 +449,44 @@ class SileroVadGate:
         model_path: Path | str = DEFAULT_SILERO_MODEL_PATH,
         session: OrtSessionProtocol | None = None,
         sample_rate: int = SAMPLE_RATE,
-        threshold: float = VAD_THRESHOLD,
+        threshold: float | None = None,
         end_silence_ms: float = VAD_END_SILENCE_MS,
+        fast_exit_silence_ms: float = VAD_FAST_EXIT_SILENCE_MS,
+        short_command_max_s: float = VAD_SHORT_COMMAND_MAX_S,
+        adaptive_endpointing: bool = True,
+        vad_mode: str = "cut_at_pauses",
         max_speech_s: float = VAD_MAX_SPEECH_S,
         max_wait_s: float = VAD_PRE_SPEECH_WAIT_S,
     ) -> None:
         self._sample_rate = sample_rate
-        self._threshold = threshold
+        self._vad_mode = vad_mode.strip().lower() or "cut_at_pauses"
+        if threshold is not None:
+            self._threshold = float(threshold)
+        elif self._vad_mode == "cut_at_pauses":
+            self._threshold = VAD_WHISPER_THRESHOLD
+        else:
+            self._threshold = VAD_THRESHOLD
         self._end_silence_blocks = max(
             1, round((end_silence_ms / 1000.0) * sample_rate / BLOCK_SAMPLES)
         )
+        self._fast_exit_silence_blocks = max(
+            1, round((fast_exit_silence_ms / 1000.0) * sample_rate / BLOCK_SAMPLES)
+        )
+        self._short_command_max_blocks = max(
+            1, round(short_command_max_s * sample_rate / BLOCK_SAMPLES)
+        )
+        self._adaptive_endpointing = bool(adaptive_endpointing)
         self._max_speech_blocks = max(1, round(max_speech_s * sample_rate / BLOCK_SAMPLES))
         self._max_speech_samples = max(1, round(max_speech_s * sample_rate))
         self._max_wait_blocks = max(1, round(max_wait_s * sample_rate / BLOCK_SAMPLES))
         self._session = session or _create_ort_session(Path(model_path))
         self._state = np.zeros((2, 1, 128), dtype=np.float32)
         self._context = np.zeros((1, CONTEXT_SAMPLES), dtype=np.float32)
+
+    @property
+    def vad_mode(self) -> str:
+        """Active Silero segmentation mode (`cut_at_pauses` or `standard`)."""
+        return self._vad_mode
 
     def reset(self) -> None:
         """Reset recurrent VAD state and 64-sample context window."""
@@ -494,7 +519,7 @@ class SileroVadGate:
     def capture_speech(
         self, chunks: Iterable[np.ndarray], *, max_wait_s: float | None = None
     ) -> bytes | None:
-        """Segment speech from `chunks` until `700 ms` silence, `20s` cap, or onset timeout."""
+        """Segment speech from `chunks` in cut-at-pauses mode with adaptive endpointing."""
         self.reset()
         wait_cap = (
             self._max_wait_blocks
@@ -503,10 +528,11 @@ class SileroVadGate:
         )
         speech_started = False
         waited_blocks = 0
+        speech_blocks = 0
         silence_blocks = 0
         captured: list[np.ndarray] = []
         captured_samples = 0
-        pre_roll: deque[np.ndarray] = deque(maxlen=2)
+        pre_roll: deque[np.ndarray] = deque(maxlen=4)
 
         for raw_chunk in chunks:
             arr_i16 = _to_int16(raw_chunk)
@@ -517,6 +543,7 @@ class SileroVadGate:
                     speech_started = True
                     captured.extend(pre_roll)
                     captured_samples = sum(int(c.size) for c in captured)
+                    speech_blocks = 1
                     silence_blocks = 0
                 else:
                     waited_blocks += 1
@@ -527,14 +554,19 @@ class SileroVadGate:
             captured.append(arr_i16)
             captured_samples += int(arr_i16.size)
             if prob >= self._threshold:
+                speech_blocks += 1
                 silence_blocks = 0
             else:
                 silence_blocks += 1
 
+            silence_limit = self._end_silence_blocks
             if (
-                captured_samples >= self._max_speech_samples
-                or silence_blocks >= self._end_silence_blocks
+                self._adaptive_endpointing
+                and speech_blocks <= self._short_command_max_blocks
             ):
+                silence_limit = min(self._end_silence_blocks, self._fast_exit_silence_blocks)
+
+            if captured_samples >= self._max_speech_samples or silence_blocks >= silence_limit:
                 break
 
         if not captured:
@@ -858,6 +890,96 @@ def run_mic_diagnostic(
     print(f"  SUSHI_CLAP_PEAK_MIN={rec_peak_min:.3f}")
     print(f"  SUSHI_CLAP_RMS_RATIO={rec_rms_ratio:.1f}")
     return 0
+
+
+def run_mic_probe(
+    *,
+    duration_s: float = 0.75,
+    device: int | str | None = None,
+    peak_min: float | None = None,
+    rms_ratio: float | None = None,
+) -> dict[str, Any]:
+    """Run a quick non-interactive microphone probe returning live device & RMS/SNR JSON."""
+    eff_peak = peak_min if peak_min is not None else CLAP_PEAK_MIN
+    eff_ratio = rms_ratio if rms_ratio is not None else CLAP_RMS_RATIO
+    try:
+        native_rate, selected_dev, dev_name, _def_sr, channels = select_input_stream_params_ex(
+            SAMPLE_RATE, device=device
+        )
+    except AudioDeviceUnavailableError as exc:
+        return {
+            "ok": False,
+            "error": str(exc),
+            "device_name": "unavailable",
+            "native_rate": 0,
+            "channels": 0,
+            "rms": 0.0,
+            "peak": 0.0,
+            "noise_floor": 1e-4,
+            "snr_ratio": 0.0,
+            "clap_peak_min": eff_peak,
+            "clap_rms_ratio": eff_ratio,
+            "recommended_peak_min": eff_peak,
+            "recommended_rms_ratio": eff_ratio,
+        }
+
+    detector = DoubleClapDetector(peak_min=eff_peak, rms_ratio=eff_ratio)
+    peaks: list[float] = []
+    rms_vals: list[float] = []
+    floors: list[float] = []
+    candidates = 0
+    wakes = 0
+    try:
+        for blk in iter_microphone_blocks(
+            max_seconds=max(0.15, float(duration_s)),
+            device=selected_dev,
+            max_reconnects=0,
+        ):
+            tel = detector.process_block_with_telemetry(blk)
+            peaks.append(tel.peak)
+            rms_vals.append(tel.rms)
+            floors.append(tel.noise_floor)
+            if tel.candidate:
+                candidates += 1
+            if tel.wake_event is not None:
+                wakes += 1
+    except AudioDeviceUnavailableError as exc:
+        return {
+            "ok": False,
+            "error": str(exc),
+            "device_name": dev_name,
+            "native_rate": native_rate,
+            "channels": channels,
+            "rms": 0.0,
+            "peak": 0.0,
+            "noise_floor": 1e-4,
+            "snr_ratio": 0.0,
+            "clap_peak_min": eff_peak,
+            "clap_rms_ratio": eff_ratio,
+            "recommended_peak_min": eff_peak,
+            "recommended_rms_ratio": eff_ratio,
+        }
+
+    max_peak = max(peaks) if peaks else 0.0
+    avg_rms = (sum(rms_vals) / len(rms_vals)) if rms_vals else 0.0
+    floor = max(float(np.median(floors)) if floors else 1e-4, 1e-4)
+    snr = round(max_peak / floor, 2)
+    return {
+        "ok": True,
+        "device_name": dev_name,
+        "native_rate": native_rate,
+        "channels": channels,
+        "rms": round(avg_rms, 5),
+        "peak": round(max_peak, 5),
+        "noise_floor": round(floor, 5),
+        "snr_ratio": snr,
+        "clap_candidates": candidates,
+        "double_clap_wakes": wakes,
+        "clap_peak_min": eff_peak,
+        "clap_rms_ratio": eff_ratio,
+        "recommended_peak_min": eff_peak,
+        "recommended_rms_ratio": eff_ratio,
+    }
 
 
 class VoiceWakeWorker:

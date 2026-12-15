@@ -2555,6 +2555,20 @@ select:focus {
   gap: 0.35rem;
 }
 
+.voice-setup-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  padding: 0.45rem 0.55rem;
+  border: var(--stroke-t1) solid var(--border-structural);
+  background: var(--bg-panel);
+}
+
+.voice-mic-test-readout {
+  font-size: 11px;
+  color: var(--ink-meta);
+}
+
 .voice-stat-badge {
   padding: 0.14rem 0.45rem;
   border-radius: 2px;

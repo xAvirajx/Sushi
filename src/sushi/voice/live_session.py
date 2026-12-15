@@ -33,8 +33,16 @@ from sushi.presence.pill import PresencePillProtocol
 from sushi.presence.red_modal import NativeRedModal
 from sushi.presence.tray import PresenceState, TrayControllerProtocol
 from sushi.voice.audio_bus import AudioBus, AudioBusMode, BargeInEvent
-from sushi.voice.clap_vad import BLOCK_SAMPLES, SAMPLE_RATE, SileroVadGate, _to_float32, _to_int16
+from sushi.voice.clap_vad import (
+    BLOCK_SAMPLES,
+    SAMPLE_RATE,
+    SileroVadGate,
+    _to_float32,
+    _to_int16,
+    pcm_to_wav_bytes,
+)
 from sushi.voice.reaper import IdleModelReaper
+from sushi.voice.voice_mode import parse_voice_mode_command
 
 if TYPE_CHECKING:
     from sushi.voice.stt_engine import OfflineSttEngineProtocol
@@ -519,6 +527,9 @@ class LiveVoiceSession:
 
         self._running = False
         self._in_offline_fallback = False
+        self._offline_duplex_running = False
+        self._offline_duplex_task: asyncio.Task[None] | None = None
+        self._offline_tts_cancel: asyncio.Event | None = None
         self._private_mode = False
         self._screen_share_enabled = False
         self._is_speaking = False
@@ -540,8 +551,18 @@ class LiveVoiceSession:
 
     @property
     def is_running(self) -> bool:
-        """True while the Live voice session is active."""
+        """True while the Gemini Live WebSocket session is active."""
         return self._running
+
+    @property
+    def is_offline_duplex_active(self) -> bool:
+        """True while local VAD->STT->LLM->TTS duplex fallback loop is active."""
+        return self._offline_duplex_running
+
+    @property
+    def is_duplex_active(self) -> bool:
+        """True while either Gemini Live or offline duplex fallback is running."""
+        return self._running or self._offline_duplex_running
 
     @property
     def in_offline_fallback(self) -> bool:
@@ -773,6 +794,139 @@ class LiveVoiceSession:
                 "mode": "local_whisper_piper",
             }
         )
+        if self._offline_stt is not None and not self._offline_duplex_running:
+            self._offline_duplex_running = True
+            self._offline_duplex_task = asyncio.create_task(
+                self._offline_duplex_loop(), name="sushi-offline-live-duplex"
+            )
+            await asyncio.sleep(0)
+
+    async def _offline_duplex_loop(self) -> None:
+        """Continuous local VAD -> STT -> LLM -> TTS duplex fallback loop with barge-in."""
+        speech_blocks: list[np.ndarray] = []
+        in_speech = False
+        speech_count = 0
+        silence_count = 0
+        vad_thresh = float(getattr(self._vad_gate, "_threshold", 0.30))
+        end_blocks = int(getattr(self._vad_gate, "_end_silence_blocks", 20))
+        fast_blocks = int(getattr(self._vad_gate, "_fast_exit_silence_blocks", 8))
+        short_max = int(getattr(self._vad_gate, "_short_command_max_blocks", 31))
+        speak_task: asyncio.Task[None] | None = None
+
+        async def _speak_reply(reply_text: str) -> None:
+            if self._offline_tts is None or not reply_text:
+                return
+            cancel_ev = asyncio.Event()
+            self._offline_tts_cancel = cancel_ev
+            self._is_speaking = True
+            self._sync_presence(PresenceState.SPEAKING, "[LIVE JARVIS]")
+            try:
+                await self._offline_tts.speak(reply_text, cancel_event=cancel_ev)
+            finally:
+                self._is_speaking = False
+                if self._offline_tts_cancel is cancel_ev:
+                    self._offline_tts_cancel = None
+                if self._offline_duplex_running:
+                    self._sync_presence(PresenceState.LISTENING, "[LIVE JARVIS]")
+
+        try:
+            async for chunk in self._audio_bus.subscribe_mic("offline_live_duplex"):
+                if not self._offline_duplex_running:
+                    break
+                arr = np.frombuffer(chunk, dtype=np.int16)
+                if not arr.size:
+                    continue
+                prob = (
+                    self._vad_gate.step_prob(arr)
+                    if self._vad_gate is not None
+                    else (
+                        0.8
+                        if float(np.sqrt(np.mean(_to_float32(arr) ** 2))) >= 0.02
+                        else 0.0
+                    )
+                )
+                is_speech = prob >= vad_thresh
+                if is_speech and self._is_speaking:
+                    await self.interrupt(reason="vad_speech")
+                if not in_speech:
+                    if is_speech:
+                        in_speech = True
+                        speech_blocks = [arr.copy()]
+                        speech_count = 1
+                        silence_count = 0
+                    continue
+
+                speech_blocks.append(arr.copy())
+                if is_speech:
+                    speech_count += 1
+                    silence_count = 0
+                else:
+                    silence_count += 1
+
+                limit = (
+                    min(end_blocks, fast_blocks)
+                    if speech_count <= short_max
+                    else end_blocks
+                )
+                if silence_count >= limit or len(speech_blocks) >= 625:
+                    wav_bytes = pcm_to_wav_bytes(
+                        np.concatenate(speech_blocks), sample_rate=SAMPLE_RATE
+                    )
+                    in_speech = False
+                    speech_blocks = []
+                    speech_count = 0
+                    silence_count = 0
+                    if self._offline_stt is None:
+                        continue
+                    text = await self._offline_stt.transcribe(wav_bytes, language="en")
+                    if not text.strip():
+                        continue
+                    cmd = parse_voice_mode_command(text)
+                    await self._emit(
+                        {
+                            "type": "live_voice_transcript",
+                            "role": "user",
+                            "text": text,
+                            "final": True,
+                            "offline": True,
+                        }
+                    )
+                    if cmd == "exit_live":
+                        self._offline_duplex_running = False
+                        break
+                    if cmd == "barge_in":
+                        await self.interrupt(reason="vad_speech")
+                        continue
+                    if speak_task is not None and not speak_task.done():
+                        await self.interrupt(reason="vad_speech")
+                        speak_task.cancel()
+                        with contextlib.suppress(asyncio.CancelledError, Exception):
+                            await speak_task
+                    reply = (
+                        await self._offline_reply_fn(text)
+                        if self._offline_reply_fn is not None
+                        else f"Offline echo: {text}"
+                    )
+                    await self._emit(
+                        {
+                            "type": "live_voice_transcript",
+                            "role": "assistant",
+                            "text": reply,
+                            "final": True,
+                            "offline": True,
+                        }
+                    )
+                    speak_task = asyncio.create_task(
+                        _speak_reply(reply), name="sushi-offline-tts-turn"
+                    )
+        except asyncio.CancelledError:
+            raise
+        finally:
+            if speak_task is not None and not speak_task.done():
+                speak_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await speak_task
+            self._offline_duplex_running = False
 
     async def run_offline_fallback_turn(
         self, wav_bytes: bytes, *, language: str = "en"
@@ -946,9 +1100,11 @@ class LiveVoiceSession:
         if reason != "vad_speech" and self._transport is not None and self._running:
             with contextlib.suppress(Exception):
                 await self._transport.send_realtime_input(activity_start={})
+        if self._offline_tts_cancel is not None:
+            self._offline_tts_cancel.set()
         if self._offline_tts is not None:
             with contextlib.suppress(Exception):
-                self._offline_tts.barge_in(reason=reason)
+                self._offline_tts.barge_in(reason=reason, cancel_event=self._offline_tts_cancel)
         self._is_speaking = False
         self._sync_presence(PresenceState.LISTENING, "Listening")
         await self._emit(
@@ -1372,14 +1528,31 @@ class LiveVoiceSession:
 
     async def stop(self) -> None:
         """Cleanly stop Live session, flush audio, and restore AudioBus to PASSIVE_WAKE."""
-        if not self._running and self._transport is None and not self._in_offline_fallback:
+        if (
+            not self._running
+            and not self._offline_duplex_running
+            and self._transport is None
+            and not self._in_offline_fallback
+        ):
             return
         self._running = False
+        self._offline_duplex_running = False
+        self._in_offline_fallback = False
         self._screen_share_enabled = False
         self._is_speaking = False
         self._play_cancel.set()
+        if self._offline_tts_cancel is not None:
+            self._offline_tts_cancel.set()
         self._clear_output_buffer()
         self._out_notify.set()
+
+        if self._offline_duplex_task is not None:
+            dt = self._offline_duplex_task
+            self._offline_duplex_task = None
+            if not dt.done() and dt is not asyncio.current_task():
+                dt.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await dt
 
         for _cid, task in list(self._tool_tasks.items()):
             if not task.done():

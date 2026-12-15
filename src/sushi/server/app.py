@@ -572,6 +572,7 @@ def create_app(
     gesture_controller: WebcamGestureController | None = None,
     split_dispatcher: SplitRpcDispatcher | None = None,
     wake_worker: Any | None = None,
+    tts_engine: Any | None = None,
     tray_controller: TrayControllerProtocol | None = None,
     presence_pill: PresencePillProtocol | None = None,
     red_modal: NativeRedModal | None = None,
@@ -817,9 +818,17 @@ def create_app(
         )
 
     from sushi.voice.audio_bus import AudioBus, AudioBusMode, _HeadlessOutputBackend
-    from sushi.voice.clap_vad import DoubleClapDetector, SileroVadGate, VoiceWakeWorker
+    from sushi.voice.clap_vad import (
+        DoubleClapDetector,
+        SileroVadGate,
+        VoiceWakeWorker,
+        select_input_stream_params_ex,
+    )
     from sushi.voice.reaper import IdleModelReaper
     from sushi.voice.stt_engine import OfflineSttEngine
+    from sushi.voice.style_and_ramble import is_long_ramble, load_style_profile, ramble_to_brief
+    from sushi.voice.tts_engine import LocalTtsEngine, SentenceChunker
+    from sushi.voice.voice_mode import VoiceMode, VoiceModeController
     from sushi.voice.wakeword import WakeWordEngine
 
     active_wake_worker = wake_worker
@@ -831,7 +840,10 @@ def create_app(
     shared_vad_gate: SileroVadGate | None = None
     if silero_model_path.is_file():
         with contextlib.suppress(Exception):
-            shared_vad_gate = SileroVadGate(model_path=silero_model_path)
+            shared_vad_gate = SileroVadGate(
+                model_path=silero_model_path,
+                vad_mode="cut_at_pauses",
+            )
     active_wake_engine = (
         WakeWordEngine(
             model_path=Path(config.wakeword_model),
@@ -873,6 +885,7 @@ def create_app(
                 ev.set()
                 aborted = True
         if aborted:
+            active_tts_engine.barge_in(reason="pill_stop")
             _mirror_turn_presence("ERROR", "Cancelled")
         return aborted
 
@@ -936,6 +949,7 @@ def create_app(
 
     def _handle_pill_stop() -> None:
         async def _stop_all() -> None:
+            active_tts_engine.barge_in(reason="pill_stop")
             await _abort_active_turn(None)
             if presence_flags.get("live_voice_active"):
                 await _handle_live_control("barge_in")
@@ -1022,6 +1036,17 @@ def create_app(
         deck_launcher=active_deck_launcher,
         pwa_url=f"http://127.0.0.1:{config.port}/",
     )
+    def _on_bus_double_clap(_ev: Any) -> None:
+        tts_q = getattr(active_tts_engine, "_queue", None)
+        if active_audio_bus.output_queued_bytes > 0 or (
+            tts_q is not None and not tts_q.empty()
+        ):
+            active_tts_engine.barge_in(reason="double_clap")
+        if active_live_session is not None and (
+            active_live_session.is_running or active_live_session.is_offline_duplex_active
+        ):
+            _schedule_on_loop(lambda: active_live_session.interrupt(reason="double_clap"))
+
     active_audio_bus: AudioBus = AudioBus(
         device=config.resolved_mic_device,
         detector=DoubleClapDetector(
@@ -1035,16 +1060,39 @@ def create_app(
         vad_gate=shared_vad_gate,
         wake_engine=active_wake_engine,
         output_backend=_HeadlessOutputBackend() if presence_headless else None,
+        on_double_clap=_on_bus_double_clap,
     )
+    active_tts_engine = tts_engine or LocalTtsEngine(
+        config=config,
+        reaper=active_speech_reaper,
+        audio_bus=active_audio_bus,
+    )
+    detected_mic_device = "default"
+    with contextlib.suppress(Exception):
+        _sr, _dev, detected_mic_device, _def_sr, _ch = select_input_stream_params_ex(
+            device=config.resolved_mic_device
+        )
+    hey_loaded = bool(active_wake_engine is not None and active_wake_engine.is_model_loaded)
     presence_flags: dict[str, Any] = {
         "wake_enabled": bool(config.wake_enabled),
-        "hey_sushi_loaded": bool(
-            active_wake_engine is not None and active_wake_engine.is_model_loaded
-        )
-        or Path(config.wakeword_model).is_file(),
+        "double_clap_armed": bool(config.wake_enabled),
+        "hey_sushi_loaded": hey_loaded,
+        "hey_sushi_status": "LOADED" if hey_loaded else "MISSING",
+        "silero_vad_loaded": shared_vad_gate is not None,
+        "silero_vad_mode": (
+            shared_vad_gate.vad_mode if shared_vad_gate is not None else "unavailable"
+        ),
+        "mic_device": detected_mic_device,
+        "clap_peak_min": float(config.clap_peak_min),
+        "clap_rms_ratio": float(config.clap_rms_ratio),
+        "voice_mode": "idle",
+        "voice_badge": "[IDLE]",
+        "tts_badge": "[TTS ON]",
         "live_voice_active": False,
         "screen_share_active": False,
         "tts_muted": False,
+        "speak_text_replies": bool(config.speak_text_replies),
+        "tts_backend": str(config.tts_backend),
         "active_speech_worker": "none",
         "private_mode": False,
     }
@@ -1096,6 +1144,7 @@ def create_app(
                 privacy_guard=active_privacy_guard,
                 vad_gate=shared_vad_gate,
                 offline_stt=active_offline_stt,
+                offline_tts=active_tts_engine,
                 on_event=_handle_live_event,
             )
             app.state.live_session = active_live_session
@@ -1123,29 +1172,44 @@ def create_app(
         act = action.strip().lower()
         sess = active_live_session or getattr(app.state, "live_session", None)
         if act == "start":
+            if voice_mode_controller.mode == VoiceMode.ONE_SHOT:
+                await voice_mode_controller.cancel_one_shot(reason="mode_switch")
             sess = await _get_or_start_live_session()
+            presence_flags["voice_mode"] = VoiceMode.LIVE_DUPLEX.value
+            presence_flags["voice_badge"] = "[LIVE JARVIS]"
+            _sync_voice_mode_badges(VoiceMode.LIVE_DUPLEX, "[LIVE JARVIS]")
             payload: dict[str, Any] = {
                 "type": "presence_state",
                 "state": PresenceState.LISTENING.value,
                 "detail": "Live Voice",
-                "live_voice": not sess.in_offline_fallback,
+                "voice_mode": VoiceMode.LIVE_DUPLEX.value,
+                "voice_badge": "[LIVE JARVIS]",
+                "tts_muted": bool(presence_flags["tts_muted"]),
+                "tts_badge": "[MUTED]" if presence_flags["tts_muted"] else "[TTS ON]",
+                "live_voice": not sess.in_offline_fallback or sess.is_offline_duplex_active,
                 "screen_share": sess.screen_share_enabled,
             }
             await _broadcast(payload)
             return payload
         if act == "stop":
             await _stop_live_session()
+            await voice_mode_controller.sync_idle()
             payload = {
                 "type": "presence_state",
                 "state": PresenceState.IDLE.value,
                 "detail": "Ready",
+                "voice_mode": VoiceMode.IDLE.value,
+                "voice_badge": "[IDLE]",
+                "tts_muted": bool(presence_flags["tts_muted"]),
+                "tts_badge": "[MUTED]" if presence_flags["tts_muted"] else "[TTS ON]",
                 "live_voice": False,
                 "screen_share": False,
             }
             await _broadcast(payload)
             return payload
         if act == "barge_in":
-            if sess is not None and sess.is_running:
+            active_tts_engine.barge_in(reason="pill_stop")
+            if sess is not None and (sess.is_running or sess.is_offline_duplex_active):
                 ev = await sess.interrupt(reason="pill_stop")
                 return {
                     "type": "barge_in",
@@ -1254,6 +1318,7 @@ def create_app(
         fastapi_app.state.red_modal = active_red_modal
         fastapi_app.state.speech_reaper = active_speech_reaper
         fastapi_app.state.audio_bus = active_audio_bus
+        fastapi_app.state.tts_engine = active_tts_engine
         fastapi_app.state.wake_engine = active_wake_engine
         fastapi_app.state.orchestra_engine = active_orchestra_engine
         fastapi_app.state.inbox_service = active_inbox_service
@@ -1367,6 +1432,7 @@ def create_app(
             await _run_cleanup_step("google_oauth.aclose", active_google_oauth.aclose)
             await _run_cleanup_step("mcp_hub.aclose", active_mcp_hub.aclose)
             await _run_cleanup_step("live_session.stop", _stop_live_session)
+            await _run_cleanup_step("tts_engine.unload", active_tts_engine.unload)
             await _run_cleanup_step("audio_bus.stop", active_audio_bus.stop)
             await _run_cleanup_step("speech_reaper.kill_all", active_speech_reaper.kill_all)
             if active_wake_worker is not None:
@@ -1441,6 +1507,7 @@ def create_app(
     app.state.live_session = active_live_session
     app.state.speech_reaper = active_speech_reaper
     app.state.audio_bus = active_audio_bus
+    app.state.tts_engine = active_tts_engine
     app.state.wake_engine = active_wake_engine
     app.state.presence_flags = presence_flags
     app.state.sidepanel_contexts = sidepanel_contexts
@@ -1617,9 +1684,54 @@ def create_app(
             yield _stage_ev("ERROR", safe_msg[:60], tier="T0", provider="fast_path")
             return
 
+        active_style = load_style_profile(config)
+
+        def _should_speak_turn(sid: str) -> bool:
+            if presence_flags["tts_muted"]:
+                return False
+            if sid in {"voice", "pill"}:
+                return True
+            return bool(presence_flags["speak_text_replies"])
+
+        async def _speak_sentence(sentence: str) -> None:
+            filtered = active_style.filter_for_tts(sentence)
+            if filtered:
+                await active_tts_engine.enqueue_speak(filtered)
+
+        async def _speak_full_text(reply_text: str) -> None:
+            if not _should_speak_turn(session_id) or not reply_text.strip():
+                return
+            chunker = SentenceChunker()
+            for sentence in [*chunker.feed(reply_text), *chunker.flush()]:
+                await _speak_sentence(sentence)
+
+        if session_id == "voice" and is_long_ramble(text):
+            brief = ramble_to_brief(text)
+            memory_store.add_message(session_id, "user", text)
+            memory_store.add_message(session_id, "assistant", brief.markdown)
+            await _speak_full_text(brief.tts_summary)
+            yield _thought_ev("Structured long voice ramble into action brief.")
+            yield {
+                "type": "assistant_chunk",
+                "turn_id": message_id,
+                "message_id": message_id,
+                "delta": brief.markdown,
+                "provider": "ramble_to_brief",
+            }
+            yield {
+                "type": "assistant_done",
+                "turn_id": message_id,
+                "message_id": message_id,
+                "full_text": brief.markdown,
+                "provider": "ramble_to_brief",
+            }
+            yield _stage_ev("DONE", "Brief ready", tier="T0", provider="ramble_to_brief")
+            return
+
         if fp_res.matched:
             memory_store.add_message(session_id, "user", text)
             memory_store.add_message(session_id, "assistant", fp_res.reply)
+            await _speak_full_text(fp_res.reply)
             yield _thought_ev(f"Fast-path matched ({fp_res.intent or 'local'}).")
             yield {
                 "type": "assistant_chunk",
@@ -1664,10 +1776,14 @@ def create_app(
 
         memory_store.add_message(session_id, "user", text)
 
+        dyn_state: dict[str, Any] = {"mode": config.mode.value}
+        style_inst = active_style.prompt_instruction()
+        if style_inst:
+            dyn_state["style_profile"] = style_inst
         prompt_messages = memory_store.build_prompt_context(
             session_id=session_id,
             query=text,
-            dynamic_state={"mode": config.mode.value},
+            dynamic_state=dyn_state,
             tool_declarations=DESKTOP_TOOL_DECLARATIONS,
         )
         loop_messages = list(prompt_messages)
@@ -1738,6 +1854,7 @@ def create_app(
                 )
                 streaming_live = False
                 announced_provider: str | None = None
+                tts_chunker = SentenceChunker() if _should_speak_turn(session_id) else None
 
                 if not verify:
                     async for chunk in llm_router.stream(loop_messages, profile=profile):
@@ -1759,6 +1876,9 @@ def create_app(
                         if not can_stream_live or not chunk.delta:
                             continue
                         if streaming_live:
+                            if tts_chunker is not None and not presence_flags["tts_muted"]:
+                                for sentence in tts_chunker.feed(chunk.delta):
+                                    await _speak_sentence(sentence)
                             yield {
                                 "type": "assistant_chunk",
                                 "turn_id": message_id,
@@ -1777,6 +1897,9 @@ def create_app(
                             streaming_live = True
                             streamed_live_to_client = True
                             for delta_s, prov_s in sniff_chunks:
+                                if tts_chunker is not None and not presence_flags["tts_muted"]:
+                                    for sentence in tts_chunker.feed(delta_s):
+                                        await _speak_sentence(sentence)
                                 yield {
                                     "type": "assistant_chunk",
                                     "turn_id": message_id,
@@ -1799,6 +1922,9 @@ def create_app(
 
                 turn_text = "".join(parts)
                 if streaming_live:
+                    if tts_chunker is not None and not presence_flags["tts_muted"]:
+                        for sentence in tts_chunker.flush():
+                            await _speak_sentence(sentence)
                     full_text = turn_text
                     break
 
@@ -1956,6 +2082,8 @@ def create_app(
                     "provider": last_provider,
                 }
             memory_store.add_message(session_id, "assistant", full_text)
+            if not streamed_live_to_client or (tool_history and full_text):
+                await _speak_full_text(full_text)
             yield {
                 "type": "assistant_done",
                 "turn_id": message_id,
@@ -2081,6 +2209,7 @@ def create_app(
             return
 
         memory_store.add_message(session_id, "assistant", latest_reply)
+        await _speak_full_text(latest_reply)
         yield {
             "type": "assistant_chunk",
             "turn_id": message_id,
@@ -3419,16 +3548,49 @@ def create_app(
         active_pill.show_state(PresenceState.IDLE, f"Pair: {code}")
         return ticket
 
+    def _sync_voice_mode_badges(mode: VoiceMode, badge: str) -> None:
+        presence_flags["voice_mode"] = mode.value
+        presence_flags["voice_badge"] = badge
+        tts_tag = "[MUTED]" if presence_flags["tts_muted"] else "[TTS ON]"
+        presence_flags["tts_badge"] = tts_tag
+        set_badges = getattr(active_pill, "set_voice_badges", None)
+        if callable(set_badges):
+            with contextlib.suppress(Exception):
+                set_badges(
+                    "" if mode == VoiceMode.IDLE else badge,
+                    tts_muted=bool(presence_flags["tts_muted"]),
+                )
+
+    voice_mode_controller = VoiceModeController(
+        audio_bus=active_audio_bus,
+        wake_armed_fn=lambda: bool(presence_flags["wake_enabled"]),
+        start_live_fn=lambda: _get_or_start_live_session(),
+        stop_live_fn=lambda: _stop_live_session(),
+        on_mode_changed=_sync_voice_mode_badges,
+    )
+
     def _current_presence_status() -> dict[str, Any]:
         state_val = getattr(active_tray, "state", PresenceState.IDLE)
         state_str = state_val.value if isinstance(state_val, PresenceState) else str(state_val)
         return {
             "state": state_str,
             "wake_enabled": bool(presence_flags["wake_enabled"]),
+            "double_clap_armed": bool(presence_flags["wake_enabled"]),
             "hey_sushi_loaded": bool(presence_flags["hey_sushi_loaded"]),
+            "hey_sushi_status": "LOADED" if presence_flags["hey_sushi_loaded"] else "MISSING",
+            "silero_vad_loaded": bool(presence_flags["silero_vad_loaded"]),
+            "silero_vad_mode": str(presence_flags["silero_vad_mode"]),
+            "mic_device": str(presence_flags["mic_device"]),
+            "clap_peak_min": float(presence_flags["clap_peak_min"]),
+            "clap_rms_ratio": float(presence_flags["clap_rms_ratio"]),
+            "voice_mode": str(presence_flags["voice_mode"]),
+            "voice_badge": str(presence_flags.get("voice_badge", "[IDLE]")),
+            "tts_badge": "[MUTED]" if presence_flags["tts_muted"] else "[TTS ON]",
             "live_voice_active": bool(presence_flags["live_voice_active"]),
             "screen_share_active": bool(presence_flags["screen_share_active"]),
             "tts_muted": bool(presence_flags["tts_muted"]),
+            "speak_text_replies": bool(presence_flags["speak_text_replies"]),
+            "tts_backend": str(presence_flags["tts_backend"]),
             "active_speech_worker": str(presence_flags["active_speech_worker"]),
             "tree_rss_mb": round(process_tree_rss_mb(process.pid), 2),
         }
@@ -3513,10 +3675,21 @@ def create_app(
         if action == "toggle_wake":
             presence_flags["wake_enabled"] = not bool(presence_flags["wake_enabled"])
         elif action == "toggle_live":
-            if active_live_session is not None and active_live_session.is_running:
-                await _stop_live_session()
+            if active_live_session is not None and (
+                active_live_session.is_running or active_live_session.is_offline_duplex_active
+            ):
+                await voice_mode_controller.stop_live_duplex()
             else:
-                await _get_or_start_live_session()
+                await voice_mode_controller.start_live_duplex(source="presence_action")
+        elif action == "start_one_shot":
+            await voice_mode_controller.start_one_shot(source="presence_action")
+        elif action == "stop_one_shot":
+            await voice_mode_controller.finish_one_shot()
+        elif action == "toggle_one_shot":
+            if voice_mode_controller.mode == VoiceMode.ONE_SHOT:
+                await voice_mode_controller.finish_one_shot()
+            else:
+                await voice_mode_controller.start_one_shot(source="presence_action")
         elif action == "toggle_screen_share":
             if presence_flags["private_mode"]:
                 raise HTTPException(
@@ -3528,8 +3701,35 @@ def create_app(
             presence_flags["screen_share_active"] = new_share
         elif action == "mute_tts":
             presence_flags["tts_muted"] = not bool(presence_flags["tts_muted"])
+            if presence_flags["tts_muted"]:
+                active_tts_engine.barge_in(reason="pill_stop")
+            _sync_voice_mode_badges(
+                voice_mode_controller.mode, voice_mode_controller.mode_badge
+            )
+        elif action == "toggle_speak_text_replies":
+            presence_flags["speak_text_replies"] = not bool(
+                presence_flags["speak_text_replies"]
+            )
+        elif action == "mic_test":
+            from sushi.voice import clap_vad as _clap_mod
+
+            probe = await asyncio.to_thread(
+                _clap_mod.run_mic_probe,
+                duration_s=0.6,
+                device=config.resolved_mic_device,
+                peak_min=config.clap_peak_min,
+                rms_ratio=config.clap_rms_ratio,
+            )
+            if probe.get("device_name"):
+                presence_flags["mic_device"] = str(probe["device_name"])
+            status = _current_presence_status()
+            status["mic_test"] = probe
+            return JSONResponse(status)
         elif action == "stop_speaking":
-            if active_live_session is not None and active_live_session.is_running:
+            active_tts_engine.barge_in(reason="pill_stop")
+            if active_live_session is not None and (
+                active_live_session.is_running or active_live_session.is_offline_duplex_active
+            ):
                 await active_live_session.interrupt(reason="pill_stop")
             active_tray.set_state(PresenceState.IDLE, "Ready")
             active_pill.show_state(PresenceState.IDLE, "Ready")
@@ -3873,6 +4073,22 @@ def create_app(
             else:
                 await _broadcast(_resolved_to_event(resolved, "deny"))
         return Response(content=xml_body, media_type="application/xml")
+
+    @app.post("/api/voice/mic-test")
+    async def voice_mic_test(request: Request) -> JSONResponse:
+        _require_cookie_or_bearer_auth(request)
+        from sushi.voice import clap_vad as _clap_mod
+
+        probe = await asyncio.to_thread(
+            _clap_mod.run_mic_probe,
+            duration_s=0.6,
+            device=config.resolved_mic_device,
+            peak_min=config.clap_peak_min,
+            rms_ratio=config.clap_rms_ratio,
+        )
+        if probe.get("device_name"):
+            presence_flags["mic_device"] = str(probe["device_name"])
+        return JSONResponse(probe)
 
     @app.post("/api/voice")
     async def voice_transcribe(request: Request) -> JSONResponse:

@@ -345,17 +345,30 @@
 
             <div class="voice-status-strip" aria-label="Presence and speech worker telemetry">
               <span id="presence-state-badge" class="voice-stat-badge">STATE: IDLE</span>
+              <span id="voice-mode-badge" class="voice-stat-badge">[IDLE]</span>
+              <span id="tts-status-badge" class="voice-stat-badge is-nominal">[TTS ON]</span>
               <span id="presence-worker-badge" class="voice-stat-badge">WORKER: NONE</span>
-              <span id="presence-wake-badge" class="voice-stat-badge">HEY_SUSHI: STANDBY</span>
               <span id="presence-rss-badge" class="voice-stat-badge mono">TREE RSS -- MB</span>
             </div>
 
+            <div class="voice-setup-panel" aria-label="Voice Setup and Wake Status">
+              <div class="voice-status-strip">
+                <span id="voice-mic-device-badge" class="voice-stat-badge">MIC: DEFAULT</span>
+                <span id="voice-clap-badge" class="voice-stat-badge is-nominal">DOUBLE-CLAP: ON (0.08/5.0x)</span>
+                <span id="presence-wake-badge" class="voice-stat-badge">HEY_SUSHI: MISSING</span>
+                <button id="mic-test-btn" type="button" class="op-action-btn">MIC TEST</button>
+              </div>
+              <div id="voice-mic-test-readout" class="voice-mic-test-readout mono" aria-live="polite">Mic diagnostic ready</div>
+            </div>
+
             <div class="voice-control-matrix" role="group" aria-label="Live voice and presence controls">
-              <button id="live-voice-toggle-btn" type="button" class="voice-ctrl-btn" aria-pressed="false">LIVE VOICE</button>
+              <button id="one-shot-mic-btn" type="button" class="voice-ctrl-btn" aria-pressed="false">ONE-SHOT MIC</button>
+              <button id="live-voice-toggle-btn" type="button" class="voice-ctrl-btn" aria-pressed="false">LIVE JARVIS</button>
               <button id="barge-in-btn" type="button" class="voice-ctrl-btn btn-barge-in">STOP AUDIO / BARGE-IN</button>
-              <button id="screen-share-toggle-btn" type="button" class="voice-ctrl-btn" aria-pressed="false">1 FPS SCREEN SHARE</button>
-              <button id="wake-toggle-btn" type="button" class="voice-ctrl-btn" aria-pressed="false">WAKE WORD</button>
+              <button id="speak-text-toggle-btn" type="button" class="voice-ctrl-btn is-active" aria-pressed="true">SPEAK TEXT REPLIES</button>
               <button id="mute-tts-btn" type="button" class="voice-ctrl-btn" aria-pressed="false">MUTE TTS</button>
+              <button id="wake-toggle-btn" type="button" class="voice-ctrl-btn" aria-pressed="false">WAKE WORD</button>
+              <button id="screen-share-toggle-btn" type="button" class="voice-ctrl-btn" aria-pressed="false">1 FPS SCREEN SHARE</button>
             </div>
 
             <div id="live-voice-fallback-banner" class="voice-fallback-banner hidden" role="status"></div>

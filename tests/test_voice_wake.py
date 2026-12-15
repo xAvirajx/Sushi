@@ -930,8 +930,8 @@ def test_config_clap_calibration_and_mic_device_validation(tmp_path: Path) -> No
     cfg_def = load_config(env_file=missing, environ={})
     assert cfg_def.mic_device == ""
     assert cfg_def.resolved_mic_device is None
-    assert cfg_def.clap_peak_min == 0.12
-    assert cfg_def.clap_rms_ratio == 14.0
+    assert cfg_def.clap_peak_min == 0.08
+    assert cfg_def.clap_rms_ratio == 5.0
     assert cfg_def.clap_max_duration_ms == 140.0
     assert cfg_def.clap_min_gap_ms == 150.0
     assert cfg_def.clap_max_gap_ms == 750.0
@@ -1515,18 +1515,17 @@ def test_quiet_room_speech_plosive_rejection() -> None:
     assert candidates == 0
     assert wakes == 0
 
-    # 2. Borderline speech-level plosives (peak=0.095, snr ~ 950x) must also be rejected
-    #    under the strict default floor (0.12), and any accepted candidate telemetry must
-    #    report the impulse's actual peak rather than a trailing 0.014 block peak.
-    plosive_1 = _make_clap_impulse(duration_ms=24.0, peak=0.095)
-    plosive_2 = _make_clap_impulse(duration_ms=24.0, peak=0.095)
-    pcm_borderline = np.concatenate([ambient, plosive_1, gap, plosive_2, ambient])
+    # 2. Sub-threshold speech-level plosives (peak=0.065) must be rejected under default (0.08),
+    #    and borderline 0.095 plosives are rejected when strict peak_min=0.12 is set.
+    plosive_sub_1 = _make_clap_impulse(duration_ms=24.0, peak=0.065)
+    plosive_sub_2 = _make_clap_impulse(duration_ms=24.0, peak=0.065)
+    pcm_sub = np.concatenate([ambient, plosive_sub_1, gap, plosive_sub_2, ambient])
 
     det_default = DoubleClapDetector()
     border_candidates = 0
     border_wakes = 0
-    for off in range(0, pcm_borderline.size, BLOCK_SAMPLES):
-        tel = det_default.process_block_with_telemetry(pcm_borderline[off : off + BLOCK_SAMPLES])
+    for off in range(0, pcm_sub.size, BLOCK_SAMPLES):
+        tel = det_default.process_block_with_telemetry(pcm_sub[off : off + BLOCK_SAMPLES])
         if tel.candidate:
             border_candidates += 1
         if tel.wake_event is not None:
@@ -1534,7 +1533,13 @@ def test_quiet_room_speech_plosive_rejection() -> None:
     assert border_candidates == 0
     assert border_wakes == 0
 
-    # 3. Explicitly lowered peak_min=0.08 candidate telemetry must never log trailing decay peak
+    plosive_1 = _make_clap_impulse(duration_ms=24.0, peak=0.095)
+    plosive_2 = _make_clap_impulse(duration_ms=24.0, peak=0.095)
+    pcm_borderline = np.concatenate([ambient, plosive_1, gap, plosive_2, ambient])
+    det_strict = DoubleClapDetector(peak_min=0.12, rms_ratio=14.0)
+    assert det_strict.process_wav_bytes(_pcm_to_wav_bytes(pcm_borderline)) == []
+
+    # 3. Default peak_min=0.08 candidate telemetry must never log trailing decay peak
     det_low = DoubleClapDetector(peak_min=0.08, rms_ratio=14.0)
     cand_peaks: list[float] = []
     for off in range(0, pcm_borderline.size, BLOCK_SAMPLES):

@@ -414,7 +414,8 @@ function syncTp7RecordLamp() {
     lamp.classList.toggle("is-hot", isRec);
   }
   if (badge) {
-    badge.textContent = isRec ? "[DICT]" : "[CMD]";
+    const oneShotActive = Boolean(mediaRecorder && mediaRecorder.state === "recording");
+    badge.textContent = liveVoiceActive ? "[LIVE JARVIS]" : (oneShotActive ? "[ONE-SHOT]" : "[CMD]");
     badge.classList.toggle("is-dict", isRec);
   }
 }
@@ -2346,8 +2347,61 @@ function applyPresenceStatus(status) {
   const wakeBadge = document.getElementById("presence-wake-badge");
   if (wakeBadge && status.hey_sushi_loaded !== undefined) {
     const loaded = Boolean(status.hey_sushi_loaded);
-    wakeBadge.textContent = loaded ? "HEY_SUSHI: LOADED" : "HEY_SUSHI: STANDBY";
+    wakeBadge.textContent = loaded ? "HEY_SUSHI: LOADED" : "HEY_SUSHI: MISSING";
     wakeBadge.classList.toggle("is-nominal", loaded);
+    wakeBadge.classList.toggle("is-alert", !loaded);
+  }
+
+  const micDeviceBadge = document.getElementById("voice-mic-device-badge");
+  if (micDeviceBadge && status.mic_device) {
+    micDeviceBadge.textContent = `MIC: ${String(status.mic_device).slice(0, 26)}`;
+  }
+
+  const clapBadge = document.getElementById("voice-clap-badge");
+  if (clapBadge && status.wake_enabled !== undefined) {
+    const armed = Boolean(status.double_clap_armed !== undefined ? status.double_clap_armed : status.wake_enabled);
+    const pMin = Number.isFinite(Number(status.clap_peak_min)) ? Number(status.clap_peak_min).toFixed(2) : "0.08";
+    const rMin = Number.isFinite(Number(status.clap_rms_ratio)) ? Number(status.clap_rms_ratio).toFixed(1) : "5.0";
+    clapBadge.textContent = `DOUBLE-CLAP: ${armed ? "ON" : "OFF"} (${pMin}/${rMin}x)`;
+    clapBadge.classList.toggle("is-nominal", armed);
+    clapBadge.classList.toggle("is-alert", !armed);
+  }
+
+  const modeBadge = document.getElementById("voice-mode-badge");
+  const isOneShotRec = Boolean(mediaRecorder && mediaRecorder.state === "recording");
+  const modeStr = String(status.voice_mode || (liveVoiceActive ? "live_duplex" : (isOneShotRec ? "one_shot" : "idle")));
+  if (modeBadge) {
+    if (modeStr === "live_duplex" || liveVoiceActive) {
+      modeBadge.textContent = "[LIVE JARVIS]";
+      modeBadge.classList.add("is-speaking");
+      modeBadge.classList.remove("is-listening");
+    } else if (modeStr === "one_shot" || isOneShotRec) {
+      modeBadge.textContent = "[ONE-SHOT]";
+      modeBadge.classList.add("is-listening");
+      modeBadge.classList.remove("is-speaking");
+    } else {
+      modeBadge.textContent = "[IDLE]";
+      modeBadge.classList.remove("is-listening", "is-speaking");
+    }
+  }
+
+  const ttsStatusBadge = document.getElementById("tts-status-badge");
+  if (ttsStatusBadge && typeof status.tts_muted === "boolean") {
+    ttsStatusBadge.textContent = status.tts_muted ? "[MUTED]" : "[TTS ON]";
+    ttsStatusBadge.classList.toggle("is-alert", status.tts_muted);
+    ttsStatusBadge.classList.toggle("is-nominal", !status.tts_muted);
+  }
+
+  const speakTextBtn = document.getElementById("speak-text-toggle-btn");
+  if (speakTextBtn && typeof status.speak_text_replies === "boolean") {
+    speakTextBtn.classList.toggle("is-active", status.speak_text_replies);
+    speakTextBtn.setAttribute("aria-pressed", status.speak_text_replies ? "true" : "false");
+  }
+
+  const oneShotBtn = document.getElementById("one-shot-mic-btn");
+  if (oneShotBtn) {
+    oneShotBtn.classList.toggle("is-active", isOneShotRec);
+    oneShotBtn.setAttribute("aria-pressed", isOneShotRec ? "true" : "false");
   }
 
   const rssBadge = document.getElementById("presence-rss-badge");
@@ -2848,6 +2902,10 @@ function cleanupLiveVoiceResources() {
 
 function startLiveVoiceSession() {
   showLiveVoiceError("");
+  if (mediaRecorder && mediaRecorder.state === "recording") {
+    mediaRecorder.stop();
+    if (micBtn) micBtn.classList.remove("recording");
+  }
   if (liveVoiceWs && (liveVoiceWs.readyState === WebSocket.OPEN || liveVoiceWs.readyState === WebSocket.CONNECTING)) {
     if (liveVoiceWs.readyState === WebSocket.OPEN) {
       liveVoiceWs.send(JSON.stringify({ type: "live_voice_control", action: "start" }));
@@ -2937,18 +2995,49 @@ function toggleScreenShare() {
 
 function initLiveVoiceDeck() {
   const liveBtn = document.getElementById("live-voice-toggle-btn");
+  const oneShotBtn = document.getElementById("one-shot-mic-btn");
   const bargeBtn = document.getElementById("barge-in-btn");
   const ssBtn = document.getElementById("screen-share-toggle-btn");
   const wakeBtn = document.getElementById("wake-toggle-btn");
   const muteBtn = document.getElementById("mute-tts-btn");
+  const speakTextBtn = document.getElementById("speak-text-toggle-btn");
+  const micTestBtn = document.getElementById("mic-test-btn");
   const textForm = document.getElementById("live-voice-text-form");
   const textInput = document.getElementById("live-voice-text-input");
 
   if (liveBtn) liveBtn.addEventListener("click", toggleLiveVoice);
+  if (oneShotBtn && micBtn) oneShotBtn.addEventListener("click", () => micBtn.click());
   if (bargeBtn) bargeBtn.addEventListener("click", triggerBargeIn);
   if (ssBtn) ssBtn.addEventListener("click", toggleScreenShare);
   if (wakeBtn) wakeBtn.addEventListener("click", () => postPresenceAction("toggle_wake"));
   if (muteBtn) muteBtn.addEventListener("click", () => postPresenceAction("mute_tts"));
+  if (speakTextBtn) {
+    speakTextBtn.addEventListener("click", () => postPresenceAction("toggle_speak_text_replies"));
+  }
+  if (micTestBtn) {
+    micTestBtn.addEventListener("click", async () => {
+      const outEl = document.getElementById("voice-mic-test-readout");
+      if (outEl) outEl.textContent = "Probing microphone...";
+      micTestBtn.disabled = true;
+      try {
+        const res = await fetch("/api/voice/mic-test", {
+          method: "POST",
+          credentials: "same-origin",
+        });
+        const probe = await res.json().catch(() => ({}));
+        if (outEl) {
+          outEl.textContent = probe.ok
+            ? `${probe.device_name || "Mic"} · ${probe.native_rate || 16000}Hz · RMS ${probe.rms} · Peak ${probe.peak} · SNR ${probe.snr_ratio}x`
+            : `Mic probe failed: ${probe.error || "unavailable"}`;
+        }
+        hydratePresenceStatus();
+      } catch {
+        if (outEl) outEl.textContent = "Mic probe network error.";
+      } finally {
+        micTestBtn.disabled = false;
+      }
+    });
+  }
 
   if (textForm) {
     textForm.addEventListener("submit", (e) => {
@@ -3771,12 +3860,16 @@ micBtn.addEventListener("click", async () => {
     syncTp7RecordLamp();
     return;
   }
+  if (liveVoiceActive || (liveVoiceWs && liveVoiceWs.readyState === WebSocket.OPEN)) {
+    cleanupLiveVoiceResources();
+  }
   const picked = pickSupportedMime();
   if (!picked || !navigator.mediaDevices) {
     appendMessage("error", "Voice recording is unavailable in this browser.", "Voice");
     return;
   }
   try {
+    postPresenceAction("start_one_shot");
     const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
     audioChunks = [];
     mediaRecorder = picked.mime
@@ -3794,6 +3887,7 @@ micBtn.addEventListener("click", async () => {
       const uploadName = picked.mime ? picked.filename : filenameForMime(actualMime);
       const blob = new Blob(audioChunks, { type: actualMime });
       if (blob.size === 0) {
+        postPresenceAction("stop_one_shot");
         appendMessage("error", "No audio captured. Hold slightly longer.", "Voice");
         return;
       }
@@ -3821,12 +3915,15 @@ micBtn.addEventListener("click", async () => {
         appendMessage("error", "Network error uploading voice note.", "Voice");
       } finally {
         micBtn.disabled = false;
+        postPresenceAction("stop_one_shot");
       }
     });
     mediaRecorder.start();
     micBtn.classList.add("recording");
     syncTp7RecordLamp();
+    applyPresenceStatus({ voice_mode: "one_shot" });
   } catch (err) {
+    postPresenceAction("stop_one_shot");
     appendMessage("error", `Mic error: ${err.message || err}`, "Voice");
   }
 });
