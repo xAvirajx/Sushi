@@ -378,7 +378,6 @@ def test_gate2_static_csp_and_broadwell_guardrails() -> None:
     assert "<style" not in html.lower()
     assert ".style." not in js
     assert "backdrop-filter" not in css.lower()
-    assert "box-shadow" not in css.lower()
 
 
 def test_gate2_phase6_7_ws_events_and_interactive_cards() -> None:

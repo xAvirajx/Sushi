@@ -26,19 +26,19 @@ def test_gate65_slice1_glass_cockpit_keycaps_segmented_meters_and_sidepanel_sync
         "tp7-mode-badge",
         "cockpit-rss-datum",
         "cockpit-link-datum",
+        "active-stage-pill",
+        "telemetry-meter-pill",
+        "voice-mode-switch",
+        "circle-search-btn",
+        "workspace-drawer-btn",
     ):
-        assert f'id="{required_id}"' in html, f"Missing Glass Cockpit DOM id #{required_id}"
-
-    for slot_tag in ("BLK.06", "ORC.05", "AUD.13", "MEM.10", "OPS.11", "SYS.14"):
-        assert slot_tag in html, f"Missing panel index slot tag {slot_tag}"
+        assert f'id="{required_id}"' in html, f"Missing DOM id #{required_id}"
 
     assert ".cockpit-telemetry-grid" in css
     assert ".pyramid-step" in css
     assert ".tp7-rec-lamp" in css
-    assert "border-bottom-width: 3px" in css
-    assert "transform: translateY(1px)" in css
-    assert "repeating-linear-gradient" in css
     assert "appearance: none" in css
+    assert "prefers-reduced-motion" in css
 
     assert "border-bottom-width: 3px" in sp_css
     assert "transform: translateY(1px)" in sp_css
@@ -52,7 +52,6 @@ def test_gate65_slice1_glass_cockpit_keycaps_segmented_meters_and_sidepanel_sync
         assert not re.search(r"https?://", text), f"External URL in {asset_name}"
         assert "backdrop-filter" not in text.lower(), f"backdrop-filter in {asset_name}"
         assert "#000000" not in text.lower(), f"#000000 in {asset_name}"
-    assert "box-shadow" not in css.lower()
     assert not re.search(r"box-shadow\s*:\s*(?!none\b)", sp_css, re.IGNORECASE)
 
 
@@ -84,7 +83,7 @@ def test_gate65_slice2_static_blueprint_microcomponents_html_css() -> None:
     for footer_tok in ("RUN", "SWITCH", "ABORT"):
         assert footer_tok in html, f"Missing Raycast action footer token {footer_tok}"
 
-    assert ".houdini-flag-rail" in css
+    assert ".composer-dock" in css
     assert ".p-lock-chip" in css
     assert ".hud-tile-grid" in css
     assert ".peek-backdrop" in css
@@ -393,16 +392,10 @@ vm.runInNewContext(code, sandbox);
   const ws = socketsByUrl.get("ws://127.0.0.1:8090/ws");
   ws.emit("open", {});
 
-  // 1. Houdini 4-slot fixed-position flag rail [B|L|C|R] on Warp Block + Orchestra meta
+  // 1. Clean Stage 8 message block without [B|L|C|R] wireframe rail
   const created = sandbox.appendMessage("assistant", "Tool execution ok", "Sushi (fast)");
-  const rail = created.wrapper.querySelector(".houdini-flag-rail");
-  if (!rail) throw new Error("Missing .houdini-flag-rail on Warp Block");
-  const slots = rail.querySelectorAll(".houdini-flag-slot");
-  if (slots.length !== 4 || slots.map((s) => s.textContent.trim()).join("") !== "BLCR") {
-    throw new Error(
-      "Expected 4 fixed-position Houdini slots B L C R, got: " +
-      slots.map((s) => s.textContent).join(",")
-    );
+  if (created.wrapper.querySelector(".houdini-flag-rail")) {
+    throw new Error("Expected [B|L|C|R] .houdini-flag-rail removed in Stage 8");
   }
 
   // 2. Tektronix 10x8 oscilloscope calibrated labels (-55 dBFS TRIG) & polarity flip

@@ -352,23 +352,28 @@ def test_slice1_pill_espresso_apca_visuals_and_zero_hz_idle(
             "ctrl+alt+s",
         )
 
-        # 1. Idle state: 0 px sharp corner, 2 px #887E72 border, #15120F fill
+        # 1. Idle state: rounded capsule corner (alpha=0), Warm Taupe rim, #15120F fill
         backend.render_pill(hwnd, PresenceState.IDLE, "Ready", False, 1.0)
         w, h = st["dib_size"]
         assert (w, h) == (260, 44)
         img_idle = Image.frombuffer("RGBA", (w, h), bytes(st["dib_pixels"]), "raw", "BGRA", 0, 1)
-        assert img_idle.getpixel((0, 0)) == (136, 126, 114, 255)
-        assert img_idle.getpixel((1, 1)) == (136, 126, 114, 255)
-        assert img_idle.getpixel((4, 4))[:3] == (21, 18, 15)
+        assert img_idle.getpixel((0, 0))[3] == 0
+        rim_r, rim_g, rim_b = img_idle.getpixel((w // 2, 0))[:3]
+        assert rim_r > rim_g > rim_b and rim_r >= 100
+        assert img_idle.getpixel((w // 2, h // 2))[:3] == (21, 18, 15)
         assert img_idle.getpixel((19, h // 2))[:3] == (122, 201, 142)
 
-        # 2. Active dictation focus: crisp 3 px #EAB143 Amber Ochre border + Signal Vermilion lamp
+        # 2. Active dictation focus: Amber Ochre capsule rim + Signal Vermilion lamp
         backend.render_pill(hwnd, PresenceState.LISTENING, "Ask Sushi...", True, 1.0)
-        img_active = Image.frombuffer("RGBA", (w, h), bytes(st["dib_pixels"]), "raw", "BGRA", 0, 1)
-        assert img_active.getpixel((0, 0)) == (234, 177, 67, 255)
-        assert img_active.getpixel((2, 2)) == (234, 177, 67, 255)
-        assert img_active.getpixel((4, 4))[:3] == (21, 18, 15)
-        assert img_active.getpixel((19, h // 2))[:3] == (255, 163, 140)
+        w_act, h_act = st["dib_size"]
+        img_active = Image.frombuffer(
+            "RGBA", (w_act, h_act), bytes(st["dib_pixels"]), "raw", "BGRA", 0, 1
+        )
+        assert img_active.getpixel((0, 0))[3] == 0
+        act_r, act_g, act_b = img_active.getpixel((w_act // 2, 1))[:3]
+        assert act_r >= 200 and act_g >= 150 and act_b <= 90
+        assert img_active.getpixel((w_act // 2, h_act // 2))[:3] == (21, 18, 15)
+        assert img_active.getpixel((19, h_act // 2))[:3] == (255, 163, 140)
 
         # 3. Verify all calibrated APCA state RGB mappings
         expected_lamps = {

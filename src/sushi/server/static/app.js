@@ -80,6 +80,177 @@ let voiceOverlayActive = false;
 let voiceFadeTimer = null;
 const voiceControlMap = new Map();
 let cockpitControlsApi = null;
+let activeTurnId = "";
+let sessionContextChars = 0;
+let sessionOutputTokens = 0;
+let sessionTotalCostInr = 0;
+let lastTurnLatencyMs = 0;
+let workspaceDrawerOpen = false;
+let liveLyricsProvisionalEl = null;
+
+function prefersReducedMotion() {
+  return (
+    typeof window !== "undefined" &&
+    typeof window.matchMedia === "function" &&
+    window.matchMedia("(prefers-reduced-motion: reduce)").matches
+  );
+}
+
+function animateSpring(el, keyframes, options = {}) {
+  if (!el || typeof el.animate !== "function" || prefersReducedMotion()) {
+    return null;
+  }
+  try {
+    return el.animate(keyframes, {
+      duration: options.duration || 280,
+      easing: options.easing || "cubic-bezier(0.22, 1, 0.36, 1)",
+      fill: options.fill || "none",
+    });
+  } catch {
+    return null;
+  }
+}
+
+function formatCompactCount(val) {
+  const n = Math.max(0, Number(val) || 0);
+  if (n >= 1000) {
+    return `${(n / 1000).toFixed(1)}k`;
+  }
+  return String(Math.round(n));
+}
+
+function updateTelemetryMeter(metrics = {}) {
+  const pill = document.getElementById("telemetry-meter-pill");
+  if (!pill) {
+    return;
+  }
+  const ctxTok = Number.isFinite(Number(metrics.context_tokens))
+    ? Math.max(0, Math.round(Number(metrics.context_tokens)))
+    : Math.max(0, Math.round(sessionContextChars / 4));
+  const outTok = Number.isFinite(Number(metrics.output_tokens))
+    ? Math.max(0, Math.round(Number(metrics.output_tokens)))
+    : sessionOutputTokens;
+  if (Number.isFinite(Number(metrics.output_tokens))) {
+    sessionOutputTokens = Math.max(sessionOutputTokens, outTok);
+  }
+  if (Number.isFinite(Number(metrics.cost_inr))) {
+    sessionTotalCostInr = Math.max(0, Number(metrics.cost_inr));
+  }
+  if (Number.isFinite(Number(metrics.latency_ms))) {
+    lastTurnLatencyMs = Math.max(0, Math.round(Number(metrics.latency_ms)));
+  }
+  const costStr = sessionTotalCostInr > 0 ? `₹${sessionTotalCostInr.toFixed(2)}` : "₹0";
+  pill.textContent = `${formatCompactCount(ctxTok)} ctx · ${formatCompactCount(sessionOutputTokens)} tok · ${costStr} · ${lastTurnLatencyMs}ms`;
+}
+
+function syncTurnActivityUi(stage, turnId = "") {
+  const stageUpper = String(stage || "IDLE").toUpperCase();
+  const isBusy = stageUpper === "ROUTING" || stageUpper === "THINKING" || stageUpper === "ACTING" || stageUpper === "VERIFYING";
+  if (isBusy && turnId) {
+    activeTurnId = String(turnId);
+  } else if (stageUpper === "DONE" || stageUpper === "ERROR" || stageUpper === "IDLE") {
+    activeTurnId = "";
+  }
+  const stagePill = document.getElementById("active-stage-pill");
+  const stageText = document.getElementById("active-stage-text");
+  if (stagePill && stageText) {
+    stagePill.classList.remove("is-thinking", "is-acting", "is-done", "is-error");
+    if (stageUpper === "ROUTING" || stageUpper === "THINKING") {
+      stagePill.classList.add("is-thinking");
+      stageText.textContent = stageUpper === "ROUTING" ? "Routing" : "Thinking";
+    } else if (stageUpper === "ACTING" || stageUpper === "VERIFYING") {
+      stagePill.classList.add("is-acting");
+      stageText.textContent = stageUpper === "ACTING" ? "Acting" : "Verifying";
+    } else if (stageUpper === "DONE") {
+      stagePill.classList.add("is-done");
+      stageText.textContent = "Ready";
+    } else if (stageUpper === "ERROR") {
+      stagePill.classList.add("is-error");
+      stageText.textContent = "Error";
+    } else {
+      stageText.textContent = "Ready";
+    }
+  }
+  const stopBtn = document.getElementById("turn-stop-btn");
+  if (stopBtn) {
+    stopBtn.classList.toggle("hidden", !isBusy);
+  }
+}
+
+function syncDrawerUnreadDot() {
+  const dot = document.getElementById("drawer-unread-dot");
+  if (dot) {
+    dot.classList.toggle("hidden", briefUnreadCount === 0 && orchestraUnreadCount === 0);
+  }
+}
+
+function updateLiveLyrics(role, text, isFinal) {
+  const panel = document.getElementById("live-lyrics-panel");
+  const linesEl = document.getElementById("live-lyrics-lines");
+  const modeLbl = document.getElementById("live-lyrics-mode-label");
+  if (!panel || !linesEl) {
+    return;
+  }
+  const clean = String(text || "").trim();
+  if (!clean) {
+    return;
+  }
+  panel.classList.remove("hidden");
+  panel.classList.toggle("is-speaking", role === "assistant");
+  if (modeLbl) {
+    modeLbl.textContent = role === "assistant" ? "Sushi Speaking" : "Live Jarvis · Listening";
+  }
+  if (!isFinal) {
+    if (!liveLyricsProvisionalEl) {
+      linesEl.querySelectorAll(".lyrics-line").forEach((node) => {
+        node.classList.remove("is-active");
+        node.classList.add("is-past");
+      });
+      liveLyricsProvisionalEl = document.createElement("div");
+      liveLyricsProvisionalEl.className = "lyrics-line is-active";
+      linesEl.appendChild(liveLyricsProvisionalEl);
+    }
+    liveLyricsProvisionalEl.textContent = clean;
+  } else {
+    if (liveLyricsProvisionalEl) {
+      liveLyricsProvisionalEl.textContent = clean;
+      liveLyricsProvisionalEl = null;
+    } else {
+      linesEl.querySelectorAll(".lyrics-line").forEach((node) => {
+        node.classList.remove("is-active");
+        node.classList.add("is-past");
+      });
+      const line = document.createElement("div");
+      line.className = "lyrics-line is-active";
+      line.textContent = clean;
+      linesEl.appendChild(line);
+      animateSpring(line, [
+        { opacity: 0.25, transform: "translateY(10px) scale(0.96)" },
+        { opacity: 1, transform: "translateY(0) scale(1)" },
+      ]);
+    }
+  }
+  while (linesEl.children.length > 3 && linesEl.firstElementChild) {
+    linesEl.firstElementChild.remove();
+  }
+}
+
+function updateLiveWaveformBars(normLevel) {
+  const container = document.getElementById("live-waveform-bars");
+  if (!container) {
+    return;
+  }
+  const bars = container.querySelectorAll(".wave-bar");
+  const weights = [0.55, 0.85, 1.0, 0.8, 0.5];
+  bars.forEach((bar, idx) => {
+    const level = Math.max(0, Math.min(8, Math.round(normLevel * 8 * (weights[idx] || 0.7))));
+    if (bar.dataset) {
+      bar.dataset.amp = String(level);
+    } else if (typeof bar.setAttribute === "function") {
+      bar.setAttribute("data-amp", String(level));
+    }
+  });
+}
 
 function unlockApprovalCard(card) {
   if (!card || card.dataset.expired === "1") {
@@ -139,6 +310,15 @@ function showLogin(errorText = "") {
   opBlockSeq = 0;
   briefUnreadCount = 0;
   orchestraUnreadCount = 0;
+  syncDrawerUnreadDot();
+  activeTurnId = "";
+  sessionContextChars = 0;
+  sessionOutputTokens = 0;
+  sessionTotalCostInr = 0;
+  lastTurnLatencyMs = 0;
+  updateTelemetryMeter();
+  syncTurnActivityUi("IDLE", "");
+  liveLyricsProvisionalEl = null;
   activeOrchestraRunId = "";
   pausedBufferedCount = 0;
   pausedTimestamp = "";
@@ -470,6 +650,11 @@ function updateGlanceStrip(committedText, provisionalText, stageName) {
 }
 
 function renderTimeConductorBar() {
+  const conductorBar = document.getElementById("stream-conductor-bar");
+  if (conductorBar) {
+    conductorBar.classList.toggle("is-paused", !streamAutoFollow);
+    conductorBar.classList.toggle("is-quiet", streamAutoFollow);
+  }
   if (streamConductorState) {
     if (streamAutoFollow) {
       streamConductorState.textContent = "● LIVE STREAM";
@@ -660,31 +845,6 @@ function copyTextSafe(text, btnEl) {
   }
 }
 
-function createHoudiniFlagRail(flags = {}) {
-  const rail = document.createElement("div");
-  rail.className = "houdini-flag-rail";
-  if (typeof rail.setAttribute === "function") {
-    rail.setAttribute("aria-label", "Block mechanical flags");
-  }
-  const defs = [
-    ["BYP", "B", Boolean(flags.bypass), "is-bypass", "Bypass"],
-    ["LCK", "L", Boolean(flags.locked), "is-locked", "Locked"],
-    ["CRT", "C", Boolean(flags.critic), "is-critic", "Critic"],
-    ["RUN", "R", Boolean(flags.run), "is-run", "Run"],
-  ];
-  for (const [key, glyph, isOn, activeCls, title] of defs) {
-    const slot = document.createElement("span");
-    slot.className = isOn ? `houdini-flag-slot ${activeCls}` : "houdini-flag-slot";
-    if (slot.dataset) {
-      slot.dataset.flag = key;
-    }
-    slot.title = title;
-    slot.textContent = glyph;
-    rail.appendChild(slot);
-  }
-  return rail;
-}
-
 function openPeekOverlay(wrapper) {
   const overlay = document.getElementById("peek-overlay");
   const metaEl = document.getElementById("peek-meta");
@@ -728,11 +888,10 @@ function closePeekOverlay() {
 }
 
 function appendMessage(role, text, meta = role === "user" ? "You" : "Sushi", queued = false) {
-  const t0 = typeof performance !== "undefined" && typeof performance.now === "function" ? performance.now() : Date.now();
   const wrapper = document.createElement("article");
   wrapper.className = `msg ${role} op-block`;
   wrapper.tabIndex = 0;
-  const seqNum = ++opBlockSeq;
+  opBlockSeq += 1;
   const roleBadgeText = resolveBlockRoleBadge(role, meta, queued);
   if (roleBadgeText === "BODY") {
     wrapper.dataset.provider = "body";
@@ -744,32 +903,28 @@ function appendMessage(role, text, meta = role === "user" ? "You" : "Sushi", que
   const metaEl = document.createElement("div");
   metaEl.className = "op-block-meta-left";
 
-  const seqEl = document.createElement("span");
-  seqEl.className = "op-seq";
-  seqEl.textContent = `#${String(seqNum).padStart(3, "0")}`;
-
   const badgeEl = document.createElement("span");
   badgeEl.className = "op-role-badge";
-  badgeEl.textContent = roleBadgeText;
+  badgeEl.textContent = role === "user" ? "You" : role === "error" ? "Notice" : "Sushi";
 
   const routeEl = document.createElement("span");
   routeEl.className = "op-route-tag";
-  routeEl.textContent = role === "user" ? "INPUT" : role === "error" ? "FAULT" : "LOCAL";
-
-  const statusEl = document.createElement("span");
-  statusEl.className = role === "error" ? "op-status-tag is-err" : "op-status-tag is-ok";
-  statusEl.textContent = role === "error" ? "ERR" : queued ? "HOLD" : "OK";
-
-  const latEl = document.createElement("span");
-  latEl.className = "op-latency-tag";
-  const dt = Math.max(0, Math.round((typeof performance !== "undefined" && typeof performance.now === "function" ? performance.now() : Date.now()) - t0));
-  latEl.textContent = `${dt} ms`;
+  const prettyRoute = roleBadgeText.startsWith("SUSHI (")
+    ? roleBadgeText.slice(7, -1)
+    : roleBadgeText === "SYSTEM"
+      ? "Local"
+      : roleBadgeText;
+  routeEl.textContent = prettyRoute;
 
   const timeEl = document.createElement("span");
   timeEl.className = "op-time";
   timeEl.textContent = formatClockTime();
 
-  metaEl.append(seqEl, badgeEl, routeEl, statusEl, latEl, timeEl);
+  if (role === "user") {
+    metaEl.append(badgeEl, timeEl);
+  } else {
+    metaEl.append(badgeEl, routeEl, timeEl);
+  }
 
   if (queued) {
     const qBadge = document.createElement("span");
@@ -780,13 +935,6 @@ function appendMessage(role, text, meta = role === "user" ? "You" : "Sushi", que
 
   const actionsEl = document.createElement("div");
   actionsEl.className = "op-block-actions";
-
-  const houdiniRail = createHoudiniFlagRail({
-    bypass: roleBadgeText === "FAST_PATH",
-    locked: Boolean(queued),
-    critic: role === "error" || Boolean(pLockVerify),
-    run: role === "assistant",
-  });
 
   const bodyEl = document.createElement("div");
   bodyEl.className = "msg-body op-block-body";
@@ -818,7 +966,7 @@ function appendMessage(role, text, meta = role === "user" ? "You" : "Sushi", que
     collapseBtn.textContent = collapsed ? "Expand" : "Collapse";
   });
 
-  actionsEl.append(houdiniRail, peekBtn, copyBtn, collapseBtn);
+  actionsEl.append(peekBtn, copyBtn, collapseBtn);
   head.append(metaEl, actionsEl);
 
   applyBlockTextAndTools(wrapper, bodyEl, toolsEl, text, wrapper.dataset.provider || "");
@@ -830,6 +978,14 @@ function appendMessage(role, text, meta = role === "user" ? "You" : "Sushi", que
     }
   });
   chatFeed.appendChild(wrapper);
+  animateSpring(wrapper, [
+    { opacity: 0, transform: "translateY(10px) scale(0.985)" },
+    { opacity: 1, transform: "translateY(0) scale(1)" },
+  ]);
+  if (text) {
+    sessionContextChars += String(text).length;
+    updateTelemetryMeter();
+  }
   enforceBoundedFeedWindow();
   if (!streamAutoFollow) {
     pausedBufferedCount += 1;
@@ -998,6 +1154,10 @@ function handleTurnStageEvent(ev) {
   trace.stagePill.textContent = stage;
   trace.tierBadge.textContent = `${tier} · ${provider}`;
   trace.timerEl.textContent = `${elapsedSec.toFixed(1)}s`;
+  syncTurnActivityUi(stage, turnId);
+  if (Number.isFinite(elapsedMs)) {
+    updateTelemetryMeter({ latency_ms: elapsedMs });
+  }
 
   if (stage === "DONE" || stage === "ERROR") {
     trace.finished = true;
@@ -1043,10 +1203,18 @@ function handleThinkingDeltaEvent(ev) {
     return;
   }
   trace.steps += 1;
+  trace.logEl.querySelectorAll(".thinking-trace-line").forEach((prev) => {
+    prev.classList.remove("is-active");
+    prev.classList.add("is-past");
+  });
   const line = document.createElement("div");
-  line.className = "thinking-trace-line";
+  line.className = "thinking-trace-line is-active";
   line.textContent = text;
   trace.logEl.appendChild(line);
+  animateSpring(line, [
+    { opacity: 0.2, transform: "translateY(8px) scale(0.97)" },
+    { opacity: 1, transform: "translateY(0) scale(1)" },
+  ]);
   trace.logEl.scrollTop = trace.logEl.scrollHeight;
 }
 
@@ -1622,7 +1790,7 @@ function renderPrivacyBlockedCard(ev) {
 }
 
 function bumpBriefUnread() {
-  if (activeInspectorTab === "brief") {
+  if (activeInspectorTab === "brief" && workspaceDrawerOpen) {
     return;
   }
   briefUnreadCount += 1;
@@ -1631,6 +1799,7 @@ function bumpBriefUnread() {
     badge.textContent = String(briefUnreadCount);
     badge.classList.remove("hidden");
   }
+  syncDrawerUnreadDot();
 }
 
 function clearBriefUnread() {
@@ -1640,10 +1809,11 @@ function clearBriefUnread() {
     badge.textContent = "0";
     badge.classList.add("hidden");
   }
+  syncDrawerUnreadDot();
 }
 
 function bumpOrchestraUnread() {
-  if (activeInspectorTab === "orchestra") {
+  if (activeInspectorTab === "orchestra" && workspaceDrawerOpen) {
     return;
   }
   orchestraUnreadCount += 1;
@@ -1652,6 +1822,7 @@ function bumpOrchestraUnread() {
     badge.textContent = String(orchestraUnreadCount);
     badge.classList.remove("hidden");
   }
+  syncDrawerUnreadDot();
 }
 
 function clearOrchestraUnread() {
@@ -1661,6 +1832,7 @@ function clearOrchestraUnread() {
     badge.textContent = "0";
     badge.classList.add("hidden");
   }
+  syncDrawerUnreadDot();
 }
 
 const ORCHESTRA_STAGES = [
@@ -1725,14 +1897,6 @@ function syncOrchestraStageTracker(stage, attempt, maxAttempts, runId) {
     if (oldRail) {
       oldRail.remove();
     }
-    orchMetaEl.appendChild(
-      createHoudiniFlagRail({
-        bypass: false,
-        locked: normStage === "awaiting_grill" || normStage === "circuit_open",
-        critic: normStage === "visual_qa" || normStage === "failed" || normStage === "circuit_open",
-        run: normStage === "research" || normStage === "scaffold" || normStage === "build" || normStage === "completed",
-      })
-    );
   }
 
   const rail = document.getElementById("orchestra-stage-rail");
@@ -2438,6 +2602,36 @@ function applyPresenceStatus(status) {
   if (flagVad) {
     flagVad.classList.toggle("is-active", Boolean(liveVoiceActive || liveVoiceMicActive));
   }
+
+  const segSwitch = document.getElementById("voice-mode-switch");
+  const segOneShot = document.getElementById("mode-one-shot-btn");
+  const segLive = document.getElementById("mode-live-jarvis-btn");
+  const dockLiveBtn = document.getElementById("dock-live-btn");
+  const isLive = Boolean(liveVoiceActive || (liveVoiceWs && liveVoiceWs.readyState === WebSocket.OPEN));
+  const modeAttr = isLive ? "live" : (isOneShotRec || modeStr === "one_shot") ? "one_shot" : "idle";
+  if (segSwitch) {
+    if (segSwitch.dataset) segSwitch.dataset.mode = modeAttr;
+    else if (typeof segSwitch.setAttribute === "function") segSwitch.setAttribute("data-mode", modeAttr);
+  }
+  if (segOneShot) {
+    segOneShot.setAttribute("aria-pressed", modeAttr === "one_shot" ? "true" : "false");
+  }
+  if (segLive) {
+    segLive.setAttribute("aria-pressed", modeAttr === "live" ? "true" : "false");
+  }
+  if (dockLiveBtn) {
+    dockLiveBtn.setAttribute("aria-pressed", modeAttr === "live" ? "true" : "false");
+    dockLiveBtn.classList.toggle("is-active", modeAttr === "live");
+  }
+  const lyricsPanel = document.getElementById("live-lyrics-panel");
+  if (lyricsPanel) {
+    if (isLive) {
+      lyricsPanel.classList.remove("hidden");
+    } else if (!liveLyricsProvisionalEl && lyricsPanel.dataset && lyricsPanel.dataset.pinned !== "1") {
+      lyricsPanel.classList.add("hidden");
+      updateLiveWaveformBars(0);
+    }
+  }
   syncTp7RecordLamp();
   syncVoiceCanvasLoop();
 }
@@ -2507,10 +2701,12 @@ function handleLiveVoiceEvent(data) {
       updateGlanceStrip(`${prefix}${txt}`, "Buffer synced", "IDLE");
       updateHinglishHoldTicks(0, 0);
       appendVoiceLogEntry(role, txt, isOffline);
+      updateLiveLyrics(role, txt, true);
     } else {
       updateGlanceStrip(null, txt, "PLAN");
       const segs = Math.max(1, Math.min(5, Math.ceil(txt.trim().length / 10)));
       updateHinglishHoldTicks(segs, 650);
+      updateLiveLyrics(role, txt, false);
     }
   } else if (evType === "live_voice_fallback") {
     liveVoiceActive = false;
@@ -2676,6 +2872,7 @@ function drawVoiceRmsFrame(isStaticResting = false) {
   // Single-stroke 2D 500 ms rolling amplitude polyline (64-sample ring buffer)
   const rmsDb = 20 * Math.log10(Math.max(rms, 1e-5));
   const normLevel = Math.max(0, Math.min(1, (rmsDb + 80) / 80));
+  updateLiveWaveformBars(isStaticResting ? 0 : normLevel);
   voiceRollingRms.shift();
   voiceRollingRms.push(normLevel);
 
@@ -2708,8 +2905,10 @@ function drawVoiceRmsFrame(isStaticResting = false) {
 }
 
 function syncVoiceCanvasLoop() {
+  const lyricsPanel = document.getElementById("live-lyrics-panel");
+  const lyricsVisible = Boolean(lyricsPanel && !lyricsPanel.classList.contains("hidden"));
   const canRun =
-    activeInspectorTab === "voice" &&
+    (activeInspectorTab === "voice" || lyricsVisible) &&
     (!document || !document.hidden) &&
     (liveVoiceActive || liveVoiceMicActive);
 
@@ -2721,8 +2920,9 @@ function syncVoiceCanvasLoop() {
     return;
   }
   const tick = (now) => {
+    const stillLyrics = Boolean(lyricsPanel && !lyricsPanel.classList.contains("hidden"));
     const stillRun =
-      activeInspectorTab === "voice" &&
+      (activeInspectorTab === "voice" || stillLyrics) &&
       (!document || !document.hidden) &&
       (liveVoiceActive || liveVoiceMicActive);
     if (!stillRun) {
@@ -3490,6 +3690,14 @@ function connectWebSocket() {
       if (pendingChunkDeltas.has(data.message_id)) {
         pendingChunkDeltas.delete(data.message_id);
       }
+      if (data.metrics) {
+        updateTelemetryMeter(data.metrics);
+      } else if (data.full_text) {
+        sessionContextChars += String(data.full_text).length;
+        sessionOutputTokens += Math.max(1, Math.round(String(data.full_text).length / 4));
+        updateTelemetryMeter();
+      }
+      syncTurnActivityUi("DONE", "");
       const item = streamingBubbles.get(data.message_id);
       if (item) {
         applyBlockTextAndTools(
@@ -3723,6 +3931,14 @@ async function sendViaSseFallback(text, profile, flags = {}) {
       assistantEl.textContent += parsed.delta || "";
       chatFeed.scrollTop = chatFeed.scrollHeight;
     } else if (eventName === "done") {
+      if (parsed.metrics) {
+        updateTelemetryMeter(parsed.metrics);
+      } else if (parsed.full_text) {
+        sessionContextChars += String(parsed.full_text).length;
+        sessionOutputTokens += Math.max(1, Math.round(String(parsed.full_text).length / 4));
+        updateTelemetryMeter();
+      }
+      syncTurnActivityUi("DONE", "");
       if (assistantEl) {
         assistantEl.textContent = parsed.full_text || assistantEl.textContent;
       } else {
@@ -3791,6 +4007,7 @@ composerForm.addEventListener("submit", async (e) => {
   const useCritical = pLockCritical;
   const text = pLockDryRun && !rawText.startsWith("[DRY-RUN]") ? `[DRY-RUN] ${rawText}` : rawText;
   messageInput.value = "";
+  messageInput.rows = 1;
   resetPLockFlags();
   if (ws && ws.readyState === WebSocket.OPEN && laptopOnline) {
     const turnId =
@@ -3937,9 +4154,57 @@ function initCockpitShellControls() {
   const inspectorTabsEl = document.getElementById("inspector-tabs");
   const pilotPanel = document.getElementById("pilot-panel");
   const mobileNav = document.getElementById("mobile-nav");
+  const workspaceDrawer = document.getElementById("workspace-drawer");
+  const workspaceDrawerBtn = document.getElementById("workspace-drawer-btn");
+  const workspaceDrawerCloseBtn = document.getElementById("workspace-drawer-close-btn");
+  const workspaceDrawerScrim = document.getElementById("workspace-drawer-scrim");
   const commandPalette = document.getElementById("command-palette");
   const paletteInput = document.getElementById("palette-input");
   const paletteList = document.getElementById("palette-list");
+
+  function openWorkspaceDrawer(tabName = "") {
+    if (tabName) {
+      activateInspectorTab(tabName);
+    }
+    workspaceDrawerOpen = true;
+    if (workspaceDrawer) {
+      workspaceDrawer.classList.remove("is-closed");
+      workspaceDrawer.setAttribute("aria-hidden", "false");
+    }
+    if (workspaceDrawerScrim) {
+      workspaceDrawerScrim.classList.remove("hidden");
+    }
+    if (workspaceDrawerBtn) {
+      workspaceDrawerBtn.setAttribute("aria-expanded", "true");
+    }
+    if (activeInspectorTab === "brief") {
+      clearBriefUnread();
+    } else if (activeInspectorTab === "orchestra") {
+      clearOrchestraUnread();
+    }
+  }
+
+  function closeWorkspaceDrawer() {
+    workspaceDrawerOpen = false;
+    if (workspaceDrawer) {
+      workspaceDrawer.classList.add("is-closed");
+      workspaceDrawer.setAttribute("aria-hidden", "true");
+    }
+    if (workspaceDrawerScrim) {
+      workspaceDrawerScrim.classList.add("hidden");
+    }
+    if (workspaceDrawerBtn) {
+      workspaceDrawerBtn.setAttribute("aria-expanded", "false");
+    }
+  }
+
+  function toggleWorkspaceDrawer() {
+    if (workspaceDrawerOpen) {
+      closeWorkspaceDrawer();
+    } else {
+      openWorkspaceDrawer();
+    }
+  }
 
   const TAB_NAMES = ["orchestra", "voice", "brief", "memory", "ops", "system"];
   const PALETTE_GROUPS = ["ACTIONS", "MISSIONS", "MEMORY", "SYSTEM"];
@@ -3969,7 +4234,7 @@ function initCockpitShellControls() {
     }
     writeStorage("sushi_theme", next);
     if (themeToggleBtn) {
-      themeToggleBtn.textContent = next === "light" ? "LIGHT" : "DARK";
+      themeToggleBtn.textContent = next === "light" ? "Light" : "Dark";
       themeToggleBtn.setAttribute("aria-pressed", next === "light" ? "true" : "false");
     }
     if (voiceOverlayActive) {
@@ -4106,6 +4371,11 @@ function initCockpitShellControls() {
 
   function setMobileView(viewName) {
     const showInspector = viewName === "inspector";
+    if (showInspector) {
+      openWorkspaceDrawer();
+    } else {
+      closeWorkspaceDrawer();
+    }
     if (pilotPanel) {
       if (showInspector) {
         pilotPanel.classList.add("mobile-inspector");
@@ -4559,6 +4829,68 @@ function initCockpitShellControls() {
   if (paletteOpenBtn) {
     paletteOpenBtn.addEventListener("click", openPalette);
   }
+  if (workspaceDrawerBtn) {
+    workspaceDrawerBtn.addEventListener("click", toggleWorkspaceDrawer);
+  }
+  if (workspaceDrawerCloseBtn) {
+    workspaceDrawerCloseBtn.addEventListener("click", closeWorkspaceDrawer);
+  }
+  if (workspaceDrawerScrim) {
+    workspaceDrawerScrim.addEventListener("click", closeWorkspaceDrawer);
+  }
+  const modeOneShotBtn = document.getElementById("mode-one-shot-btn");
+  if (modeOneShotBtn && micBtn) {
+    modeOneShotBtn.addEventListener("click", () => micBtn.click());
+  }
+  const modeLiveBtn = document.getElementById("mode-live-jarvis-btn");
+  if (modeLiveBtn) {
+    modeLiveBtn.addEventListener("click", () => toggleLiveVoice());
+  }
+  const dockLiveBtn = document.getElementById("dock-live-btn");
+  if (dockLiveBtn) {
+    dockLiveBtn.addEventListener("click", () => toggleLiveVoice());
+  }
+  const circleSearchBtn = document.getElementById("circle-search-btn");
+  if (circleSearchBtn) {
+    circleSearchBtn.addEventListener("click", () => {
+      postPresenceAction("circle_search");
+    });
+  }
+  const turnStopBtn = document.getElementById("turn-stop-btn");
+  if (turnStopBtn) {
+    turnStopBtn.addEventListener("click", async () => {
+      const tid = activeTurnId;
+      if (tid) {
+        if (ws && ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ type: "turn_abort", turn_id: tid }));
+        } else {
+          await fetch(`/api/turns/${encodeURIComponent(tid)}/abort`, {
+            method: "POST",
+            credentials: "same-origin",
+          }).catch(() => {});
+        }
+      }
+      triggerBargeIn();
+      syncTurnActivityUi("IDLE", "");
+    });
+  }
+  if (messageInput && typeof messageInput.addEventListener === "function") {
+    messageInput.addEventListener("input", () => {
+      const val = String(messageInput.value || "");
+      const lineCount = Math.min(6, Math.max(1, val.split("\n").length + Math.floor(val.length / 84)));
+      messageInput.rows = lineCount;
+    });
+    messageInput.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        e.preventDefault();
+        if (composerForm && typeof composerForm.requestSubmit === "function") {
+          composerForm.requestSubmit();
+        } else if (composerForm && typeof composerForm.dispatchEvent === "function") {
+          composerForm.dispatchEvent(new Event("submit", { cancelable: true }));
+        }
+      }
+    });
+  }
   if (pLockVerifyBtn) {
     pLockVerifyBtn.addEventListener("click", () => {
       pLockVerify = !pLockVerify;
@@ -4579,7 +4911,10 @@ function initCockpitShellControls() {
   }
   if (rhinoClearBtn) {
     rhinoClearBtn.addEventListener("click", () => {
-      if (messageInput) messageInput.value = "";
+      if (messageInput) {
+        messageInput.value = "";
+        messageInput.rows = 1;
+      }
       resetPLockFlags();
       if (messageInput && typeof messageInput.focus === "function") {
         messageInput.focus();
@@ -4715,6 +5050,9 @@ function initCockpitShellControls() {
       } else if (e.key === "Escape" && commandPalette && !commandPalette.classList.contains("hidden")) {
         e.preventDefault();
         closePalette();
+      } else if (e.key === "Escape" && workspaceDrawerOpen) {
+        e.preventDefault();
+        closeWorkspaceDrawer();
       } else if (!e.ctrlKey && !e.metaKey && !e.altKey) {
         const activeTag =
           document && document.activeElement

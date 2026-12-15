@@ -87,12 +87,40 @@ ULW_ALPHA = 0x00000002
 AC_SRC_OVER = 0x00
 AC_SRC_ALPHA = 0x01
 
-_PILL_GROUND_RGBA: tuple[int, int, int, int] = (21, 18, 15, 255)      # #15120F Deep Espresso
-_PILL_BORDER_RGBA: tuple[int, int, int, int] = (136, 126, 114, 255)   # #887E72 Warm Taupe (2 px)
-_PILL_ACTIVE_RGBA: tuple[int, int, int, int] = (234, 177, 67, 255)    # #EAB143 Amber Ochre (3 px)
-_PILL_TEXT_RGBA: tuple[int, int, int, int] = (240, 233, 221, 255)     # #F0E9DD Warm Bone
-_PILL_STOP_BG_RGBA: tuple[int, int, int, int] = (42, 37, 31, 255)     # #2A251F Warm Charcoal
-_PILL_STOP_BORDER_RGBA: tuple[int, int, int, int] = (255, 163, 140, 255)  # #FFA38C Signal Vermilion
+_PILL_GROUND_RGBA: tuple[int, int, int, int] = (21, 18, 15, 250)         # #15120F Deep Espresso
+_PILL_RIM_HIGHLIGHT_RGBA: tuple[int, int, int, int] = (240, 233, 221, 34) # Warm Bone hairline
+_PILL_BORDER_RGBA: tuple[int, int, int, int] = (136, 126, 114, 255)      # #887E72 Warm Taupe
+_PILL_ACTIVE_RGBA: tuple[int, int, int, int] = (234, 177, 67, 255)       # #EAB143 Amber Ochre
+_PILL_TEXT_RGBA: tuple[int, int, int, int] = (240, 233, 221, 255)        # #F0E9DD Warm Bone
+_PILL_STOP_BG_RGBA: tuple[int, int, int, int] = (42, 37, 31, 255)        # #2A251F Warm Charcoal
+_PILL_CHIP_BG_RGBA: tuple[int, int, int, int] = (34, 29, 25, 255)        # Elevated Charcoal chip
+_PILL_STOP_BORDER_RGBA: tuple[int, int, int, int] = (255, 163, 140, 255) # #FFA38C Signal Vermilion
+
+_FONT_CACHE: dict[int, Any] = {}
+
+
+def _load_pill_font(size_px: int) -> Any:
+    """Load crisp system sans font for the native pill, with clean PIL fallback."""
+    cached = _FONT_CACHE.get(size_px)
+    if cached is not None:
+        return cached
+    from PIL import ImageFont
+
+    font_obj: Any = None
+    for candidate in (
+        r"C:\Windows\Fonts\segoeui.ttf",
+        r"C:\Windows\Fonts\segoeuib.ttf",
+        r"C:\Windows\Fonts\arial.ttf",
+    ):
+        try:
+            font_obj = ImageFont.truetype(candidate, size=max(10, int(size_px)))
+            break
+        except OSError:
+            continue
+    if font_obj is None:
+        font_obj = ImageFont.load_default()
+    _FONT_CACHE[size_px] = font_obj
+    return font_obj
 
 _STATE_DOT_RGB: dict[PresenceState, tuple[int, int, int]] = {
     PresenceState.IDLE: (122, 201, 142),            # #7AC98E Sage Oxide
@@ -601,6 +629,19 @@ class _Win32PillBackend:
         g32.SelectObject.restype = wintypes.HGDIOBJ
         g32.DeleteObject.argtypes = [wintypes.HGDIOBJ]
         g32.DeleteObject.restype = wintypes.BOOL
+        if hasattr(g32, "CreateRoundRectRgn"):
+            g32.CreateRoundRectRgn.argtypes = [
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+            ]
+            g32.CreateRoundRectRgn.restype = wintypes.HRGN
+        if hasattr(u32, "SetWindowRgn"):
+            u32.SetWindowRgn.argtypes = [wintypes.HWND, wintypes.HRGN, wintypes.BOOL]
+            u32.SetWindowRgn.restype = ctypes.c_int
 
     @property
     def idle_redraw_hz(self) -> int:
@@ -851,6 +892,18 @@ class _Win32PillBackend:
             return
         self._render_pill_ui(hwnd, state, label, input_visible, dpi_scale)
 
+    def _apply_round_rect_region(self, hwnd: int, w: int, h: int, radius: int) -> None:
+        create_rgn = getattr(self._g32, "CreateRoundRectRgn", None)
+        set_rgn = getattr(self._u32, "SetWindowRgn", None)
+        if not callable(create_rgn) or not callable(set_rgn):
+            return
+        diam = max(2, int(radius) * 2)
+        hrgn = create_rgn(0, 0, w + 1, h + 1, diam, diam)
+        if not hrgn:
+            return
+        if not bool(set_rgn(hwnd, hrgn, True)):
+            self._g32.DeleteObject(hrgn)
+
     def _render_pill_ui(
         self,
         hwnd: int,
@@ -869,90 +922,158 @@ class _Win32PillBackend:
             PresenceState.SPEAKING,
             PresenceState.APPROVAL_NEEDED,
         )
-        txt = (label or state.value.replace("_", " ").title())[:34]
+        txt = (label or state.value.replace("_", " ").title())[:36]
+        has_circle = self._on_circle is not None
         if input_visible:
             w = max(w_base, int(round(260 * dpi_scale)))
-            h = max(h_base, int(round(40 * dpi_scale)))
+            h = max(h_base, int(round(42 * dpi_scale)))
         elif active_stage:
-            est_w = int(round((102 + len(txt) * 7) * dpi_scale))
+            extra_circle = int(round(58 * dpi_scale)) if has_circle else 0
+            est_w = int(round((112 + len(txt) * 7) * dpi_scale)) + extra_circle
             w = max(
                 w_base,
-                min(int(round(380 * dpi_scale)), max(int(round(280 * dpi_scale)), est_w)),
+                min(int(round(420 * dpi_scale)), max(int(round(300 * dpi_scale)), est_w)),
             )
-            h = max(h_base, int(round(36 * dpi_scale)))
+            h = max(h_base, int(round(38 * dpi_scale)))
         else:
-            w = max(w_base, int(round(220 * dpi_scale))) if self._on_circle is not None else w_base
+            w = max(w_base, int(round(228 * dpi_scale))) if has_circle else w_base
             h = h_base
 
-        img = Image.new("RGBA", (w, h), (0, 0, 0, 0))
-        draw = ImageDraw.Draw(img)
+        # 2x supersampled RGBA canvas for crisp anti-aliased capsule corners
+        ss = 2
+        sw, sh = w * ss, h * ss
+        img_hi = Image.new("RGBA", (sw, sh), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(img_hi)
+
         dot_rgb = _STATE_DOT_RGB.get(state, (122, 201, 142))
         is_active = bool(input_visible or not self._noactivate or active_stage)
         border_rgba = _PILL_ACTIVE_RGBA if is_active else _PILL_BORDER_RGBA
-        border_width = 3 if is_active else 2
-        draw.rectangle(
-            (0, 0, w - 1, h - 1),
+        border_width = 2 if is_active else 1
+        outer_r = min(sh // 2, int(round((h // 2) * ss)))
+
+        draw.rounded_rectangle(
+            (0, 0, sw - 1, sh - 1),
+            radius=outer_r,
             fill=_PILL_GROUND_RGBA,
             outline=border_rgba,
-            width=border_width,
+            width=border_width * ss,
         )
-        dot_r = 5 if h <= 30 else 7
-        dot_left = 10 if h <= 30 else 12
-        draw.ellipse(
-            (dot_left, h // 2 - dot_r, dot_left + dot_r * 2, h // 2 + dot_r),
-            fill=(*dot_rgb, 255),
-        )
-        text_x = dot_left + dot_r * 2 + 6
-        if active_stage:
-            stop_w = max(44, int(round(48 * dpi_scale)))
-            stop_pad = max(5, int(round(6 * dpi_scale)))
-            sx1 = w - stop_w - stop_pad
-            sy1 = stop_pad
-            sx2 = w - stop_pad
-            sy2 = h - stop_pad
-            max_chars = max(8, (sx1 - text_x - 8) // 6)
-            draw.text((text_x, max(4, h // 2 - 6)), txt[:max_chars], fill=_PILL_TEXT_RGBA)
-            draw.rectangle(
-                (sx1, sy1, sx2, sy2),
-                fill=_PILL_STOP_BG_RGBA,
-                outline=_PILL_STOP_BORDER_RGBA,
+        # Subtle warm hairline inner rim for hardware island depth
+        inner_pad = (border_width + 1) * ss
+        if sw > inner_pad * 2 + 8 and sh > inner_pad * 2 + 8:
+            draw.rounded_rectangle(
+                (inner_pad, inner_pad, sw - 1 - inner_pad, sh - 1 - inner_pad),
+                radius=max(2, outer_r - inner_pad),
+                fill=None,
+                outline=_PILL_RIM_HIGHLIGHT_RGBA,
                 width=1,
             )
+
+        dot_r = (5 if h <= 30 else 7) * ss
+        dot_left = (11 if h <= 30 else 12) * ss
+        draw.ellipse(
+            (dot_left, sh // 2 - dot_r, dot_left + dot_r * 2, sh // 2 + dot_r),
+            fill=(*dot_rgb, 255),
+        )
+
+        text_x = dot_left + dot_r * 2 + 8 * ss
+        font_main = _load_pill_font(max(11, int(round(12 * dpi_scale))) * ss)
+        font_chip = _load_pill_font(max(10, int(round(11 * dpi_scale))) * ss)
+        text_y = max(4 * ss, sh // 2 - int(round(7 * dpi_scale * ss)))
+
+        if active_stage:
+            stop_w = max(46, int(round(50 * dpi_scale)))
+            pad = max(5, int(round(6 * dpi_scale)))
+            sx1 = w - stop_w - pad
+            sy1 = pad
+            sx2 = w - pad
+            sy2 = h - pad
+            self._stop_rects[hwnd] = (sx1, sy1, sx2, sy2)
+
+            right_edge = sx1
+            if has_circle:
+                cw = max(50, int(round(54 * dpi_scale)))
+                cx1 = sx1 - cw - pad
+                cy1 = pad
+                cx2 = sx1 - pad
+                cy2 = h - pad
+                self._circle_rects[hwnd] = (cx1, cy1, cx2, cy2)
+                right_edge = cx1
+            else:
+                self._circle_rects.pop(hwnd, None)
+
+            max_chars = max(8, (right_edge - (text_x // ss) - 8) // 6)
+            draw.text((text_x, text_y), txt[:max_chars], fill=_PILL_TEXT_RGBA, font=font_main)
+
+            if has_circle:
+                cx1, cy1, cx2, cy2 = self._circle_rects[hwnd]
+                chip_r = max(4 * ss, ((cy2 - cy1) * ss) // 2)
+                draw.rounded_rectangle(
+                    (cx1 * ss, cy1 * ss, cx2 * ss, cy2 * ss),
+                    radius=chip_r,
+                    fill=_PILL_CHIP_BG_RGBA,
+                    outline=_PILL_ACTIVE_RGBA,
+                    width=ss,
+                )
+                draw.text(
+                    ((cx1 + 10) * ss, max(4 * ss, ((cy1 + cy2) * ss) // 2 - 7 * ss)),
+                    "Circle",
+                    fill=_PILL_ACTIVE_RGBA,
+                    font=font_chip,
+                )
+
+            stop_r = max(4 * ss, ((sy2 - sy1) * ss) // 2)
+            draw.rounded_rectangle(
+                (sx1 * ss, sy1 * ss, sx2 * ss, sy2 * ss),
+                radius=stop_r,
+                fill=_PILL_STOP_BG_RGBA,
+                outline=_PILL_STOP_BORDER_RGBA,
+                width=ss,
+            )
             draw.text(
-                (sx1 + 9, max(4, (sy1 + sy2) // 2 - 6)),
+                ((sx1 + 10) * ss, max(4 * ss, ((sy1 + sy2) * ss) // 2 - 7 * ss)),
                 "STOP",
                 fill=_PILL_STOP_BORDER_RGBA,
+                font=font_chip,
             )
-            self._stop_rects[hwnd] = (sx1, sy1, sx2, sy2)
-            self._circle_rects.pop(hwnd, None)
         else:
             self._stop_rects.pop(hwnd, None)
-            if not input_visible and self._on_circle is not None:
-                cw = max(48, int(round(52 * dpi_scale)))
+            if not input_visible and has_circle:
+                cw = max(50, int(round(54 * dpi_scale)))
                 cpad = max(4, int(round(4 * dpi_scale)))
                 cx1 = w - cw - cpad
                 cy1 = cpad
                 cx2 = w - cpad
                 cy2 = h - cpad
-                max_chars = max(6, (cx1 - text_x - 6) // 6)
-                draw.text((text_x, max(4, h // 2 - 6)), txt[:max_chars], fill=_PILL_TEXT_RGBA)
-                draw.rectangle(
-                    (cx1, cy1, cx2, cy2),
-                    fill=_PILL_STOP_BG_RGBA,
+                max_chars = max(6, (cx1 - (text_x // ss) - 6) // 6)
+                draw.text((text_x, text_y), txt[:max_chars], fill=_PILL_TEXT_RGBA, font=font_main)
+                chip_r = max(4 * ss, ((cy2 - cy1) * ss) // 2)
+                draw.rounded_rectangle(
+                    (cx1 * ss, cy1 * ss, cx2 * ss, cy2 * ss),
+                    radius=chip_r,
+                    fill=_PILL_CHIP_BG_RGBA,
                     outline=_PILL_ACTIVE_RGBA,
-                    width=1,
+                    width=ss,
                 )
                 draw.text(
-                    (cx1 + 7, max(4, (cy1 + cy2) // 2 - 6)),
+                    ((cx1 + 10) * ss, max(4 * ss, ((cy1 + cy2) * ss) // 2 - 7 * ss)),
                     "Circle",
                     fill=_PILL_ACTIVE_RGBA,
+                    font=font_chip,
                 )
                 self._circle_rects[hwnd] = (cx1, cy1, cx2, cy2)
             else:
                 self._circle_rects.pop(hwnd, None)
                 if not input_visible:
-                    max_chars = max(8, (w - text_x - 8) // 6)
-                    draw.text((text_x, max(4, h // 2 - 6)), txt[:max_chars], fill=_PILL_TEXT_RGBA)
+                    max_chars = max(8, (w - (text_x // ss) - 8) // 6)
+                    draw.text(
+                        (text_x, text_y),
+                        txt[:max_chars],
+                        fill=_PILL_TEXT_RGBA,
+                        font=font_main,
+                    )
+
+        img = img_hi.resize((w, h), Image.Resampling.LANCZOS)
         if state in (PresenceState.IDLE, PresenceState.OFFLINE_ERROR):
             self._idle_redraw_hz = 0
 
@@ -970,6 +1091,7 @@ class _Win32PillBackend:
                 h,
                 SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOZORDER,
             )
+            self._apply_round_rect_region(hwnd, w, h, h // 2)
             hdc_win = self._u32.GetDC(hwnd)
             try:
                 if hdc_win:

@@ -1829,12 +1829,22 @@ def create_app(
                 "delta": brief.markdown,
                 "provider": "ramble_to_brief",
             }
+            ctx_toks = max(1, (len(text) + len(brief.markdown)) // 4)
+            out_toks = max(1, len(brief.markdown) // 4)
+            elapsed_ms = max(0, int(round((time.monotonic() - started_mono) * 1000.0)))
             yield {
                 "type": "assistant_done",
                 "turn_id": message_id,
                 "message_id": message_id,
                 "full_text": brief.markdown,
                 "provider": "ramble_to_brief",
+                "metrics": {
+                    "context_tokens": ctx_toks,
+                    "output_tokens": out_toks,
+                    "total_tokens": ctx_toks + out_toks,
+                    "cost_inr": 0.0,
+                    "latency_ms": elapsed_ms,
+                },
             }
             yield _stage_ev("DONE", "Brief ready", tier="T0", provider="ramble_to_brief")
             return
@@ -1857,12 +1867,22 @@ def create_app(
                 "delta": fp_res.reply,
                 "provider": "fast_path",
             }
+            ctx_toks = max(1, (len(text) + len(fp_res.reply)) // 4)
+            out_toks = max(1, len(fp_res.reply) // 4)
+            elapsed_ms = max(0, int(round((time.monotonic() - started_mono) * 1000.0)))
             yield {
                 "type": "assistant_done",
                 "turn_id": message_id,
                 "message_id": message_id,
                 "full_text": fp_res.reply,
                 "provider": "fast_path",
+                "metrics": {
+                    "context_tokens": ctx_toks,
+                    "output_tokens": out_toks,
+                    "total_tokens": ctx_toks + out_toks,
+                    "cost_inr": 0.0,
+                    "latency_ms": elapsed_ms,
+                },
             }
             yield _stage_ev("DONE", "Done", tier="T0", provider="fast_path")
             return
@@ -2258,12 +2278,23 @@ def create_app(
             )
             if not streamed_live_to_client or (tool_history and full_text):
                 await _speak_full_text(full_text)
+            ctx_chars = sum(len(m.content) for m in prompt_messages) + len(full_text)
+            ctx_toks = max(1, ctx_chars // 4)
+            out_toks = max(1, len(full_text) // 4)
+            elapsed_ms = max(0, int(round((time.monotonic() - started_mono) * 1000.0)))
             yield {
                 "type": "assistant_done",
                 "turn_id": message_id,
                 "message_id": message_id,
                 "full_text": full_text,
                 "provider": last_provider,
+                "metrics": {
+                    "context_tokens": ctx_toks,
+                    "output_tokens": out_toks,
+                    "total_tokens": ctx_toks + out_toks,
+                    "cost_inr": 0.0,
+                    "latency_ms": elapsed_ms,
+                },
             }
             yield _stage_ev(
                 "DONE",
@@ -2402,12 +2433,23 @@ def create_app(
             "delta": latest_reply,
             "provider": last_provider,
         }
+        ctx_chars = sum(len(m.content) for m in prompt_messages) + len(latest_reply)
+        ctx_toks = max(1, ctx_chars // 4)
+        out_toks = max(1, len(latest_reply) // 4)
+        elapsed_ms = max(0, int(round((time.monotonic() - started_mono) * 1000.0)))
         yield {
             "type": "assistant_done",
             "turn_id": message_id,
             "message_id": message_id,
             "full_text": latest_reply,
             "provider": last_provider,
+            "metrics": {
+                "context_tokens": ctx_toks,
+                "output_tokens": out_toks,
+                "total_tokens": ctx_toks + out_toks,
+                "cost_inr": 0.0,
+                "latency_ms": elapsed_ms,
+            },
         }
         yield _stage_ev(
             "DONE",
@@ -4465,6 +4507,8 @@ def create_app(
                             "provider": ev["provider"],
                             "queued": False,
                         }
+                        if "metrics" in ev:
+                            data["metrics"] = ev["metrics"]
                         yield f"event: done\ndata: {json.dumps(data)}\n\n"
                     elif ev_type == "privacy_blocked":
                         data = {

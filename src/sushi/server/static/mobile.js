@@ -28,7 +28,7 @@
   function setTheme(t) {
     const next = t === "light" ? "light" : "dark";
     document.documentElement.setAttribute("data-theme", next);
-    themeBtn.textContent = next === "light" ? "LIGHT" : "DARK";
+    themeBtn.textContent = next === "light" ? "Light" : "Dark";
     themeBtn.setAttribute("aria-pressed", String(next === "light"));
     try { localStorage.setItem("sushi_m_theme", next); } catch {}
   }
@@ -101,7 +101,8 @@
   function traceLine(tid, line) {
     const t = getTrace(tid);
     t.steps += 1;
-    t.log.appendChild(el("div", "", line));
+    t.log.querySelectorAll(".m-trace-line").forEach((n) => n.classList.add("is-past"));
+    t.log.appendChild(el("div", "m-trace-line", line));
     t.summary.textContent = line + " (" + ((Date.now() - t.start) / 1000).toFixed(1) + "s)";
   }
 

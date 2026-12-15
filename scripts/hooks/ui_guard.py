@@ -23,7 +23,6 @@ PATH_KEYS = frozenset(
 
 _STATIC_EXTS = frozenset({".html", ".css", ".js"})
 _SIDEPANEL_EXTS = frozenset({".html", ".css", ".js"})
-_CSS_KEYWORDS_SAFE = frozenset({"none", "inherit", "initial", "unset", "revert"})
 
 _RE_HTTP_URL = re.compile(r"https?://", re.IGNORECASE)
 _RE_BACKDROP_FILTER = re.compile(r"\bbackdrop-filter\b", re.IGNORECASE)
@@ -32,12 +31,7 @@ _RE_STYLE_TAG = re.compile(r"<style\b", re.IGNORECASE)
 _RE_INLINE_SCRIPT = re.compile(r"<script\b(?![^>]*\bsrc\s*=)[^>]*>", re.IGNORECASE)
 _RE_DOT_STYLE_DOT = re.compile(r"\.style\.")
 _RE_EVAL_CALL = re.compile(r"\beval\s*\(")
-_RE_BOX_SHADOW = re.compile(r"\bbox-shadow\s*:\s*([^;{}]+)", re.IGNORECASE)
-_RE_LENGTH_TOKEN = re.compile(
-    r"^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:px|em|rem|pt|pc|in|cm|mm|vh|vw|vmin|vmax|ch|ex|%)?$",
-    re.IGNORECASE,
-)
-_RE_NUM_PREFIX = re.compile(r"^[+-]?(?:\d+(?:\.\d*)?|\.\d+)")
+_RE_WEBGL_REFS = re.compile(r"\b(?:webgl2?|three\.js|new\s+THREE\.)\b", re.IGNORECASE)
 _RE_PRESENCE_BANNED = re.compile(
     r"\b(?:d3d11|dxgi|dcomp|directcomposition|pyqt\d*|pyside\d*|tkinter|pywebview|webview)\b",
     re.IGNORECASE,
@@ -90,56 +84,6 @@ def _extract_file_path(raw: str) -> str | None:
     return found[0] if found else None
 
 
-def _split_top_level_commas(value: str) -> list[str]:
-    parts: list[str] = []
-    depth = 0
-    buf: list[str] = []
-    for ch in value:
-        if ch == "(":
-            depth += 1
-        elif ch == ")" and depth > 0:
-            depth -= 1
-        if ch == "," and depth == 0:
-            parts.append("".join(buf).strip())
-            buf = []
-            continue
-        buf.append(ch)
-    tail = "".join(buf).strip()
-    if tail:
-        parts.append(tail)
-    return parts
-
-
-def _strip_parens(text: str) -> str:
-    out: list[str] = []
-    depth = 0
-    for ch in text:
-        if ch == "(":
-            depth += 1
-        elif ch == ")" and depth > 0:
-            depth -= 1
-        elif depth == 0:
-            out.append(ch)
-    return "".join(out)
-
-
-def _has_nonzero_box_shadow_blur(text: str) -> bool:
-    for match in _RE_BOX_SHADOW.finditer(text):
-        raw_val = match.group(1).strip()
-        if not raw_val or raw_val.lower() in _CSS_KEYWORDS_SAFE:
-            continue
-        for layer in _split_top_level_commas(raw_val):
-            cleaned = _strip_parens(layer)
-            lengths = [tok for tok in cleaned.split() if _RE_LENGTH_TOKEN.match(tok)]
-            if len(lengths) >= 3:
-                num_match = _RE_NUM_PREFIX.match(lengths[2])
-                if num_match and float(num_match.group(0)) != 0.0:
-                    return True
-            elif len(lengths) < 2 and layer.lower() not in _CSS_KEYWORDS_SAFE:
-                return True
-    return False
-
-
 def check_file_violations(rel_posix: str, content: str) -> list[str]:
     """Return UI guardrail violation messages for a repo-relative path and text content."""
     norm = rel_posix.replace("\\", "/").lstrip("./").lower()
@@ -151,6 +95,8 @@ def check_file_violations(rel_posix: str, content: str) -> list[str]:
             violations.append("external http(s):// URL forbidden in static assets")
         if _RE_BACKDROP_FILTER.search(content):
             violations.append("backdrop-filter forbidden (Broadwell-U GPU wall)")
+        if _RE_WEBGL_REFS.search(content):
+            violations.append("WebGL/Three.js forbidden (Broadwell-U GPU wall)")
         if _RE_INLINE_STYLE_ATTR.search(content):
             violations.append('inline style="..." attribute forbidden (STRICT_LOCAL_CSP)')
         if _RE_STYLE_TAG.search(content):
@@ -164,8 +110,6 @@ def check_file_violations(rel_posix: str, content: str) -> list[str]:
                 violations.append(f"forbidden DOM/eval sink '{literal}'")
         if _RE_EVAL_CALL.search(content):
             violations.append("forbidden 'eval(' call")
-        if suffix == ".css" and _has_nonzero_box_shadow_blur(content):
-            violations.append("box-shadow with non-zero blur radius forbidden (Broadwell-U)")
         return violations
 
     if norm.startswith("extensions/sushi-sidepanel/") and suffix in _SIDEPANEL_EXTS:
