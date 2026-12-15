@@ -4804,11 +4804,43 @@ function makeProgressBar(pct, isOverflow) {
 function renderMemoryOverview(data) {
   const listEl = document.getElementById("memory-tier3-list");
   const notesBadge = document.getElementById("memory-notes-badge");
+  const entitiesBadge = document.getElementById("memory-entities-badge");
+  const edgesBadge = document.getElementById("memory-edges-badge");
+  const vecBadge = document.getElementById("memory-vec-badge");
   if (notesBadge && data) {
     const cnt = Number.isFinite(Number(data.knowledge_notes_count))
       ? Number(data.knowledge_notes_count)
       : 0;
     notesBadge.textContent = `NOTES: ${cnt}`;
+  }
+  const gs = data && data.graph_stats && typeof data.graph_stats === "object"
+    ? data.graph_stats
+    : null;
+  if (entitiesBadge) {
+    const entCnt = gs && Number.isFinite(Number(gs.entities_count))
+      ? Number(gs.entities_count)
+      : 0;
+    entitiesBadge.textContent = `ENTITIES: ${entCnt}`;
+  }
+  if (edgesBadge) {
+    const actCnt = gs && Number.isFinite(Number(gs.active_edges_count))
+      ? Number(gs.active_edges_count)
+      : 0;
+    const supCnt = gs && Number.isFinite(Number(gs.superseded_edges_count))
+      ? Number(gs.superseded_edges_count)
+      : 0;
+    edgesBadge.textContent = `EDGES: ${actCnt} active · ${supCnt} superseded`;
+  }
+  if (vecBadge) {
+    if (!gs) {
+      vecBadge.textContent = "VEC: --";
+    } else if (gs.vec_enabled) {
+      const vecCnt = Number.isFinite(Number(gs.vectors_count)) ? Number(gs.vectors_count) : 0;
+      const backend = String(gs.embedding_backend || gs.vector_health || "ready").toUpperCase();
+      vecBadge.textContent = `VEC: ${backend} (${vecCnt})`;
+    } else {
+      vecBadge.textContent = "VEC: FTS+GRAPH";
+    }
   }
   if (!listEl) {
     return;

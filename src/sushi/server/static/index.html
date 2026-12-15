@@ -414,6 +414,12 @@
               </div>
             </div>
 
+            <div id="memory-graph-strip" class="cc-graph-telemetry" aria-label="Bi-temporal graph and vector index health">
+              <span id="memory-entities-badge" class="voice-stat-badge mono">ENTITIES: --</span>
+              <span id="memory-edges-badge" class="voice-stat-badge mono">EDGES: -- active · -- superseded</span>
+              <span id="memory-vec-badge" class="voice-stat-badge mono">VEC: --</span>
+            </div>
+
             <div id="memory-tier3-list" class="cc-stack" aria-label="Tier-3 Markdown archival strips">
               <p class="pane-placeholder">Loading SOUL.md, USER.md, and MEMORY.md...</p>
             </div>
@@ -438,10 +444,10 @@
             </form>
 
             <div class="cc-section-bar">
-              <span class="field-label">SQLite WAL + FTS5 Recall</span>
+              <span class="field-label">Hybrid RRF Recall (FTS5 + Vec0 + Graph)</span>
             </div>
             <form id="memory-search-form" class="orch-lookup-form">
-              <input id="memory-search-input" type="text" class="orch-input" placeholder="Search observations, notes, messages..." aria-label="Search FTS5 memory">
+              <input id="memory-search-input" type="text" class="orch-input" placeholder="Search observations, notes, graph facts..." aria-label="Search hybrid memory">
               <button id="memory-search-btn" type="submit" class="brief-btn primary">Search</button>
             </form>
             <div id="memory-search-results" class="cc-table-wrap" aria-live="polite"></div>

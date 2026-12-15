@@ -13,6 +13,20 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from agy_error_guard import classify_agy_result, run_agy_with_account_failover  # noqa: E402, F401
+
+def _append_agy_failover_log(msg: str) -> None:
+    try:
+        log_dir = Path(__file__).resolve().parent.parent / 'stages' / 'logs'
+        log_dir.mkdir(parents=True, exist_ok=True)
+        with (log_dir / 'agy_failover.log').open('a', encoding='utf-8') as fh:
+            fh.write(msg + '\n')
+    except OSError as exc:
+        print(f"[WARN] failed to write agy_failover.log: {exc}", file=sys.stderr)
+
+
+
 WORKSPACE = Path(r"D:\Sushi V2")
 STAGES_DIR = WORKSPACE / "stages"
 LOGS_DIR = STAGES_DIR / "logs"
@@ -37,13 +51,6 @@ MODEL_BY_EFFORT: dict[str, str] = {
     "high": "gemini-4-hydrogen-high",
     "xhigh": "gemini-4-hydrogen-xhigh",
 }
-
-QUOTA_AUTH_PATTERNS = (
-    "429",
-    "resource_exhausted",
-    "quota",
-    "authentication required",
-)
 
 MAX_FIX_RETRIES = 2
 PRINT_TIMEOUT = "25m"
@@ -368,11 +375,6 @@ def save_state(state: dict[str, Any]) -> None:
     )
 
 
-def contains_quota_or_auth_error(*texts: str) -> bool:
-    combined = "\n".join(t for t in texts if t).lower()
-    return any(pat in combined for pat in QUOTA_AUTH_PATTERNS)
-
-
 def parse_agy_json(stdout: str) -> dict[str, Any]:
     text = stdout.strip()
     if not text:
@@ -600,29 +602,54 @@ def main(argv: list[str] | None = None) -> int:
                     f"Failure output:\n{truncated}"
                 )
 
-            cmd = build_agy_command(
-                agy_bin,
-                prompt,
-                model_slug,
-                conversation_id=conversation_id,
-            )
+            def _build_cmd(
+                resume_conv: str | None,
+                _agy_bin: str = agy_bin,
+                _prompt: str = prompt,
+                _model_slug: str = model_slug,
+            ) -> list[str]:
+                return build_agy_command(
+                    _agy_bin,
+                    _prompt,
+                    _model_slug,
+                    conversation_id=resume_conv,
+                )
+
             sync_skills(spec.skills)
             try:
-                res = run_cmd(cmd)
+                proc, outcome = run_agy_with_account_failover(
+                    _build_cmd,
+                    cwd=Path(__file__).resolve().parent.parent,
+                    timeout_s=1800,
+                    max_same_account_retries=2,
+                    wait_for_quota_refresh=True,     # Wait instead of stopping when all 3 accounts hit quota
+                    quota_poll_interval_s=900.0,     # Fallback probe every 15m if API gives no reset time
+                    heartbeat_interval_s=300.0,      # Print live countdown every 5m
+                    max_quota_wait_s=None,           # None = wait as long as needed until quota refreshes
+                    probe_timeout_s=90,
+                    on_log=_append_agy_failover_log,
+                )
+
+                if outcome.kind in ("QUOTA_EXCEEDED", "AUTH_ERROR"):
+                    print(f"[STOP] Unrecoverable {outcome.kind}: {outcome.error_summary}")
+                    sys.exit(2)
             finally:
                 restore_baseline_skills()
 
-            payload = parse_agy_json(res.stdout)
-            conversation_id = payload.get("conversation_id") or conversation_id
-            status_val = str(payload.get("status", ""))
+            payload = parse_agy_json(proc.stdout)
+            conversation_id = (
+                outcome.conversation_id or payload.get("conversation_id") or conversation_id
+            )
+            status_val = outcome.status or str(payload.get("status", ""))
             err_val = str(payload.get("error", ""))
-            resp_val = str(payload.get("response", ""))
+            resp_val = outcome.response_text or str(payload.get("response", ""))
             denied_actions = payload.get("denied_actions")
 
             append_stage_log(
                 sid,
-                f"\n--- Attempt {attempt} (agy exit={res.returncode}, status={status_val}, "
-                f"conv={conversation_id}) ---\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}",
+                f"\n--- Attempt {attempt} (agy exit={proc.returncode}, kind={outcome.kind}, "
+                f"status={status_val}, conv={conversation_id}) ---\n"
+                f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}",
             )
 
             if denied_actions:
@@ -631,7 +658,7 @@ def main(argv: list[str] | None = None) -> int:
                     f"Response: {resp_val}"
                 )
 
-            if contains_quota_or_auth_error(res.stdout, res.stderr, err_val, resp_val):
+            if outcome.kind in ("QUOTA_EXCEEDED", "AUTH_ERROR"):
                 state.setdefault("stages", {})[str(sid)] = {
                     "status": "aborted_quota_or_auth",
                     "conversation_id": conversation_id,
@@ -641,13 +668,17 @@ def main(argv: list[str] | None = None) -> int:
                 }
                 save_state(state)
                 print(
-                    f"[STOP] Quota or authentication error detected on Stage {sid:02d}.",
+                    f"[STOP] All configured agy accounts failed with {outcome.kind}: "
+                    f"{outcome.error_summary}",
                     file=sys.stderr,
                 )
                 return 2
 
-            if res.returncode != 0 or status_val == "ERROR":
-                last_failure_log = f"agy error (exit={res.returncode}): {err_val or res.stderr}"
+            if outcome.kind != "OK" or proc.returncode != 0 or status_val == "ERROR":
+                last_failure_log = (
+                    outcome.error_summary
+                    or f"agy error (exit={proc.returncode}): {err_val or proc.stderr}"
+                )
                 continue
 
             ok, gate_log = run_verification_gate(sid)

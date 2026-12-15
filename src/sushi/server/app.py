@@ -101,6 +101,7 @@ from sushi.core.memory import (
     ApprovalRecord,
     MemoryStore,
 )
+from sushi.core.memory_graph import EmbeddingProvider, MemoryExtractionWorker
 from sushi.core.privacy_guard import PrivacyBlockedError, PrivacyRouterGuard
 from sushi.core.redaction import (
     collect_configured_secrets,
@@ -743,6 +744,12 @@ def create_app(
     )
     active_skill_loader = RuntimeSkillLoader()
     active_privacy_guard = PrivacyRouterGuard()
+    active_embedding_provider = EmbeddingProvider(gemini_api_key=config.gemini_api_key)
+    active_memory_extractor = MemoryExtractionWorker(
+        memory=memory_store,
+        router=llm_router,
+        embeddings=active_embedding_provider,
+    )
     active_verification_pipeline = verification_pipeline or VerificationPipeline(
         config=config,
         memory=memory_store,
@@ -1343,6 +1350,8 @@ def create_app(
         fastapi_app.state.wake_engine = active_wake_engine
         fastapi_app.state.orchestra_engine = active_orchestra_engine
         fastapi_app.state.inbox_service = active_inbox_service
+        fastapi_app.state.embedding_provider = active_embedding_provider
+        fastapi_app.state.memory_extractor = active_memory_extractor
         active_whatsapp_service: WhatsAppService | None = whatsapp_service
         if active_whatsapp_service is None and config.whatsapp_enabled:
             from sushi.addons.whatsapp import WhatsAppService
@@ -1404,6 +1413,7 @@ def create_app(
             active_local_triggers.start()
         if active_whatsapp_service is not None:
             active_whatsapp_service.start()
+        active_memory_extractor.start()
         if config.mode == SushiMode.SPLIT:
             with contextlib.suppress(Exception):
                 await asyncio.to_thread(
@@ -1434,6 +1444,7 @@ def create_app(
             active_sockets.clear()
             socket_locks.clear()
             await _run_cleanup_step("local_triggers.stop", active_local_triggers.stop)
+            await _run_cleanup_step("memory_extractor.stop", active_memory_extractor.stop)
             if active_whatsapp_service is not None:
                 await _run_cleanup_step("whatsapp_service.stop", active_whatsapp_service.stop)
             if active_gesture_controller is not None:
@@ -1752,6 +1763,12 @@ def create_app(
         if fp_res.matched:
             memory_store.add_message(session_id, "user", text)
             memory_store.add_message(session_id, "assistant", fp_res.reply)
+            active_memory_extractor.enqueue_turn(
+                session_id=session_id,
+                user_text=text,
+                assistant_text=fp_res.reply,
+                fast_path_matched=True,
+            )
             await _speak_full_text(fp_res.reply)
             yield _thought_ev(f"Fast-path matched ({fp_res.intent or 'local'}).")
             yield {
@@ -1809,7 +1826,7 @@ def create_app(
                 yield _stage_ev("ERROR", "Privacy guard blocked", tier="T1", provider="privacy")
                 return
 
-        memory_store.add_message(session_id, "user", text)
+        user_stored_msg = memory_store.add_message(session_id, "user", text)
 
         dyn_state: dict[str, Any] = {"mode": config.mode.value}
         style_inst = active_style.prompt_instruction()
@@ -2128,7 +2145,18 @@ def create_app(
                     "delta": f"\n{full_text}",
                     "provider": last_provider,
                 }
-            memory_store.add_message(session_id, "assistant", full_text)
+            asst_stored_msg = memory_store.add_message(session_id, "assistant", full_text)
+            raw_ids = [
+                mid
+                for mid in (user_stored_msg.message_id, asst_stored_msg.message_id)
+                if mid is not None
+            ]
+            active_memory_extractor.enqueue_turn(
+                session_id=session_id,
+                user_text=text,
+                assistant_text=full_text,
+                raw_message_ids=raw_ids,
+            )
             if not streamed_live_to_client or (tool_history and full_text):
                 await _speak_full_text(full_text)
             yield {
@@ -2255,7 +2283,18 @@ def create_app(
             )
             return
 
-        memory_store.add_message(session_id, "assistant", latest_reply)
+        asst_verified_msg = memory_store.add_message(session_id, "assistant", latest_reply)
+        raw_verified_ids = [
+            mid
+            for mid in (user_stored_msg.message_id, asst_verified_msg.message_id)
+            if mid is not None
+        ]
+        active_memory_extractor.enqueue_turn(
+            session_id=session_id,
+            user_text=text,
+            assistant_text=latest_reply,
+            raw_message_ids=raw_verified_ids,
+        )
         await _speak_full_text(latest_reply)
         yield {
             "type": "assistant_chunk",
@@ -2696,12 +2735,16 @@ def create_app(
             for rec in memory_store.list_pending_approvals()
             if rec.action == "tier3_markdown_write"
         ]
+        graph_stats = memory_store.memory_graph_stats()
+        graph_stats["embedding_backend"] = active_embedding_provider.health_label
         return JSONResponse(
             {
                 "files": files_payload,
                 "knowledge_notes_count": memory_store.count_knowledge_notes(),
                 "memory_write_approval": bool(config.memory_write_approval),
                 "pending_memory_proposals": pending_mem,
+                "graph_stats": graph_stats,
+                "extractor_stats": active_memory_extractor.stats(),
             }
         )
 
@@ -2710,6 +2753,7 @@ def create_app(
         request: Request,
         q: str = "",
         limit: int = Query(default=20, ge=1, le=50),
+        include_invalid: bool = False,
     ) -> JSONResponse:
         _require_cookie_or_bearer_auth(request)
         cleaned_q = q.strip()[:200]
@@ -2728,45 +2772,107 @@ def create_app(
                     }
                 )
         else:
-            for obs in memory_store.search(cleaned_q, limit=limit):
+            query_vec = await active_embedding_provider.embed_async(cleaned_q)
+            for h in memory_store.hybrid_recall(
+                cleaned_q,
+                limit=limit,
+                query_embedding=query_vec,
+                include_invalid=include_invalid,
+            ):
                 hits.append(
                     {
-                        "source": "observation",
-                        "id": f"obs:{obs.obs_id}",
+                        "source": h.source,
+                        "id": h.item_id,
+                        "session_id": str(h.metadata.get("session_id") or h.source),
+                        "kind": str(
+                            h.metadata.get("kind") or h.metadata.get("relation") or h.source
+                        ),
+                        "title": redact_secrets(h.title[:160], config=config),
+                        "snippet": redact_secrets(h.snippet[:200], config=config),
+                        "rrf_score": h.rrf_score,
+                        "created_at": h.created_at,
+                    }
+                )
+        return JSONResponse({"query": cleaned_q, "limit": limit, "hits": hits[:limit]})
+
+    @app.get("/api/memory/timeline")
+    async def memory_timeline(
+        request: Request,
+        anchor_id: int | None = Query(default=None, ge=1),
+        entity: str = "",
+        before: int = Query(default=3, ge=0, le=20),
+        after: int = Query(default=3, ge=0, le=20),
+        include_invalid: bool = True,
+        limit: int = Query(default=20, ge=1, le=50),
+    ) -> JSONResponse:
+        _require_cookie_or_bearer_auth(request)
+        obs_items: list[dict[str, Any]] = []
+        if anchor_id is not None:
+            for obs in memory_store.timeline(anchor_id, before=before, after=after):
+                obs_items.append(
+                    {
+                        "obs_id": obs.obs_id,
                         "session_id": obs.session_id,
                         "kind": obs.kind,
                         "title": redact_secrets(obs.title[:160], config=config),
                         "snippet": redact_secrets(obs.snippet[:200], config=config),
+                        "token_est": obs.token_est,
                         "created_at": obs.created_at,
                     }
                 )
-            if len(hits) < limit:
-                for note in memory_store.recall_knowledge(cleaned_q, limit=limit - len(hits)):
-                    hits.append(
-                        {
-                            "source": "knowledge",
-                            "id": f"note:{note.note_id}",
-                            "session_id": "knowledge",
-                            "kind": note.topic,
-                            "title": redact_secrets(note.topic[:160], config=config),
-                            "snippet": redact_secrets(note.content[:200], config=config),
-                            "created_at": note.updated_at,
-                        }
-                    )
-            if len(hits) < limit:
-                for msg in memory_store.recall(cleaned_q, limit=limit - len(hits)):
-                    hits.append(
-                        {
-                            "source": "message",
-                            "id": f"msg:{msg.message_id}",
-                            "session_id": msg.session_id,
-                            "kind": msg.role,
-                            "title": f"{msg.session_id} / {msg.role}",
-                            "snippet": redact_secrets(msg.content[:200], config=config),
-                            "created_at": msg.created_at,
-                        }
-                    )
-        return JSONResponse({"query": cleaned_q, "limit": limit, "hits": hits[:limit]})
+        edge_items: list[dict[str, Any]] = []
+        cleaned_ent = entity.strip()[:160]
+        if cleaned_ent:
+            for edge in memory_store.graph_timeline(
+                cleaned_ent,
+                include_invalid=include_invalid,
+                limit=limit,
+            ):
+                edge_items.append(
+                    {
+                        "edge_id": edge.edge_id,
+                        "source": redact_secrets(edge.source_name, config=config),
+                        "target": redact_secrets(edge.target_name, config=config),
+                        "relation": edge.relation,
+                        "fact_text": redact_secrets(edge.fact_text[:240], config=config),
+                        "valid_at": edge.valid_at,
+                        "invalid_at": edge.invalid_at,
+                        "episode_id": edge.episode_id,
+                    }
+                )
+        return JSONResponse({"observations": obs_items, "edges": edge_items})
+
+    @app.get("/api/memory/observations")
+    async def memory_observations(
+        request: Request,
+        ids: str = Query(default="", max_length=500),
+    ) -> JSONResponse:
+        _require_cookie_or_bearer_auth(request)
+        parsed_ids: list[int] = []
+        for tok in ids.split(","):
+            tok_s = tok.strip()
+            if tok_s.isdigit():
+                parsed_ids.append(int(tok_s))
+            if len(parsed_ids) >= 25:
+                break
+        recs = memory_store.get_observations(parsed_ids)
+        return JSONResponse(
+            {
+                "observations": [
+                    {
+                        "obs_id": r.obs_id,
+                        "session_id": r.session_id,
+                        "kind": r.kind,
+                        "title": redact_secrets(r.title, config=config),
+                        "summary": redact_secrets(r.summary, config=config),
+                        "full_text": redact_secrets(r.full_text, config=config),
+                        "token_est": r.token_est,
+                        "created_at": r.created_at,
+                    }
+                    for r in recs
+                ]
+            }
+        )
 
     @app.post("/api/memory/propose", status_code=202)
     async def memory_propose(request: Request) -> JSONResponse:

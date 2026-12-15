@@ -2941,6 +2941,17 @@ select:focus {
   gap: 0.4rem;
 }
 
+.cc-graph-telemetry {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.4rem;
+  padding: 0.35rem 0.45rem;
+  border: var(--stroke-t1) solid var(--border-structural);
+  background: var(--bg-panel);
+  border-radius: 0px;
+}
+
 .cc-section-bar {
   display: flex;
   align-items: center;

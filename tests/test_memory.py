@@ -312,11 +312,11 @@ def test_context_compaction_bounds_verbose_tool_and_retry_traces(tmp_path: Path)
         store.close()
 
 
-def test_compiled_knowledge_tier_is_evidence_gated_deduplicated_and_bounded(
+def test_compiled_knowledge_tier_is_evidence_gated_deduplicated_and_retained(
     tmp_path: Path,
 ) -> None:
-    """Compiled knowledge notes require evidence, deduplicate, cap storage, and recall via FTS5."""
-    from sushi.core.memory import MAX_KNOWLEDGE_NOTES, MemoryErrorBase
+    """Compiled knowledge requires evidence, deduplicates, retains all rows, recalls via FTS5."""
+    from sushi.core.memory import MemoryErrorBase
 
     store, _cfg_dir, _data_dir = _setup_store(tmp_path)
     try:
@@ -355,14 +355,14 @@ def test_compiled_knowledge_tier_is_evidence_gated_deduplicated_and_bounded(
         assert "verify_phase3.py" not in msgs[0].content  # Static prefix stays pure
         assert "verify_phase3.py" in "\n".join(m.content for m in msgs[1:])
 
-        # 4. Bounded storage cap prevents unbounded SQLite growth
-        for idx in range(MAX_KNOWLEDGE_NOTES + 15):
+        # 4. Unlimited long-term retention (no 500-row FIFO eviction)
+        for idx in range(520):
             store.add_knowledge_note(
                 topic=f"topic-{idx}",
                 content=f"Verified fact number {idx}",
                 evidence_ref=f"test-run-{idx}",
             )
-        assert store.count_knowledge_notes() <= MAX_KNOWLEDGE_NOTES
+        assert store.count_knowledge_notes() == 521
     finally:
         store.close()
 

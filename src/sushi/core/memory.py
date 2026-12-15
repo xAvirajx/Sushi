@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import logging
@@ -17,6 +18,18 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+from sushi.core.memory_graph import (
+    VECTOR_DIM,
+    EdgeRecord,
+    EntityRecord,
+    EpisodeRecord,
+    HybridRecallHit,
+    VectorHit,
+    compute_rrf_scores,
+    normalize_canonical_key,
+    normalize_relation_name,
+    pack_float32_vector,
+)
 from sushi.core.redaction import redact_secrets, redact_value
 from sushi.core.router import ChatMessage
 
@@ -29,7 +42,6 @@ MAX_CONTEXT_CHARS = 12_000
 DEFAULT_APPROVAL_TTL_SECONDS = 600
 MAX_TRACE_ENTRY_CHARS = 600
 MAX_KNOWLEDGE_NOTE_CHARS = 800
-MAX_KNOWLEDGE_NOTES = 500
 MAX_MEMORY_MD_CHARS = 2_200
 MAX_USER_MD_CHARS = 1_375
 DEFAULT_WAL_CHECKPOINT_THRESHOLD_BYTES = 4 * 1024 * 1024  # 4 MB
@@ -59,6 +71,7 @@ _ALLOWED_TIER3_TARGETS: dict[str, str] = {
 
 _FTS_TOKEN_RE = re.compile(r"[A-Za-z0-9_]+")
 _DYNAMIC_TAG_RE = re.compile(r"<\s*(/?)\s*dynamic_context\b", re.IGNORECASE)
+_ACTIVE_EDGE_FILTER = "AND e.invalid_at IS NULL AND e.expired_at IS NULL"
 
 
 class MemoryErrorBase(RuntimeError):
@@ -107,6 +120,10 @@ class KnowledgeNote:
     content_hash: str
     created_at: str
     updated_at: str
+    salience: float = 1.0
+    access_count: int = 0
+    archived: bool = False
+    last_accessed_at: str | None = None
 
 
 def compact_tool_output(raw_text: str, *, max_chars: int = MAX_TRACE_ENTRY_CHARS) -> str:
@@ -437,8 +454,24 @@ class MemoryStore:
         self._db_path = self._data_dir / "sushi.db"
         self._conn = sqlite3.connect(self._db_path, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
+        self._vec_enabled = False
+        self._load_vec_extension()
         self._configure_pragmas()
         self._init_schema()
+
+    def _load_vec_extension(self) -> None:
+        try:
+            import sqlite_vec  # type: ignore[import-untyped]
+
+            self._conn.enable_load_extension(True)
+            sqlite_vec.load(self._conn)
+            self._vec_enabled = True
+        except Exception as exc:
+            logger.warning("memory.sqlite_vec_unavailable err=%s", exc)
+            self._vec_enabled = False
+        finally:
+            with contextlib.suppress(sqlite3.Error):
+                self._conn.enable_load_extension(False)
 
     def register_redaction_secrets(self, secrets: Sequence[str]) -> None:
         """Register additional runtime secrets for redaction before SQLite persistence."""
@@ -608,6 +641,10 @@ class MemoryStore:
             content TEXT NOT NULL,
             evidence_ref TEXT NOT NULL,
             content_hash TEXT NOT NULL UNIQUE,
+            salience REAL NOT NULL DEFAULT 1.0,
+            access_count INTEGER NOT NULL DEFAULT 0,
+            archived INTEGER NOT NULL DEFAULT 0,
+            last_accessed_at TEXT,
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL
         );
@@ -828,6 +865,116 @@ class MemoryStore:
 
         CREATE INDEX IF NOT EXISTS idx_split_outbox_status_expires
             ON split_outbox(status, expires_at);
+
+        CREATE TABLE IF NOT EXISTS memory_entities (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL,
+            canonical_key TEXT NOT NULL UNIQUE,
+            entity_type TEXT NOT NULL,
+            summary TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            last_accessed_at TEXT NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_memory_entities_type
+            ON memory_entities(entity_type);
+
+        CREATE INDEX IF NOT EXISTS idx_memory_entities_accessed
+            ON memory_entities(last_accessed_at DESC);
+
+        CREATE VIRTUAL TABLE IF NOT EXISTS memory_entities_fts USING fts5(
+            name,
+            entity_type,
+            summary,
+            content='memory_entities',
+            content_rowid='id'
+        );
+
+        CREATE TRIGGER IF NOT EXISTS memory_entities_ai AFTER INSERT ON memory_entities BEGIN
+            INSERT INTO memory_entities_fts(rowid, name, entity_type, summary)
+            VALUES (new.id, new.name, new.entity_type, new.summary);
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS memory_entities_ad AFTER DELETE ON memory_entities BEGIN
+            INSERT INTO memory_entities_fts(
+                memory_entities_fts, rowid, name, entity_type, summary
+            )
+            VALUES ('delete', old.id, old.name, old.entity_type, old.summary);
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS memory_entities_au AFTER UPDATE ON memory_entities BEGIN
+            INSERT INTO memory_entities_fts(
+                memory_entities_fts, rowid, name, entity_type, summary
+            )
+            VALUES ('delete', old.id, old.name, old.entity_type, old.summary);
+            INSERT INTO memory_entities_fts(rowid, name, entity_type, summary)
+            VALUES (new.id, new.name, new.entity_type, new.summary);
+        END;
+
+        CREATE TABLE IF NOT EXISTS memory_episodes (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            source_type TEXT NOT NULL,
+            summary TEXT NOT NULL,
+            raw_message_ids TEXT NOT NULL DEFAULT '[]',
+            created_at TEXT NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_memory_episodes_created
+            ON memory_episodes(created_at DESC);
+
+        CREATE TABLE IF NOT EXISTS memory_edges (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            source_entity_id INTEGER NOT NULL,
+            target_entity_id INTEGER NOT NULL,
+            relation TEXT NOT NULL,
+            fact_text TEXT NOT NULL,
+            confidence REAL NOT NULL DEFAULT 1.0,
+            episode_id INTEGER,
+            valid_at TEXT NOT NULL,
+            invalid_at TEXT,
+            expired_at TEXT,
+            created_at TEXT NOT NULL,
+            FOREIGN KEY(source_entity_id) REFERENCES memory_entities(id),
+            FOREIGN KEY(target_entity_id) REFERENCES memory_entities(id),
+            FOREIGN KEY(episode_id) REFERENCES memory_episodes(id)
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_memory_edges_src_active
+            ON memory_edges(source_entity_id, invalid_at, expired_at);
+
+        CREATE INDEX IF NOT EXISTS idx_memory_edges_tgt_active
+            ON memory_edges(target_entity_id, invalid_at, expired_at);
+
+        CREATE INDEX IF NOT EXISTS idx_memory_edges_rel_active
+            ON memory_edges(relation, invalid_at);
+
+        CREATE INDEX IF NOT EXISTS idx_memory_edges_valid_at
+            ON memory_edges(valid_at DESC);
+
+        CREATE VIRTUAL TABLE IF NOT EXISTS memory_edges_fts USING fts5(
+            relation,
+            fact_text,
+            content='memory_edges',
+            content_rowid='id'
+        );
+
+        CREATE TRIGGER IF NOT EXISTS memory_edges_ai AFTER INSERT ON memory_edges BEGIN
+            INSERT INTO memory_edges_fts(rowid, relation, fact_text)
+            VALUES (new.id, new.relation, new.fact_text);
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS memory_edges_ad AFTER DELETE ON memory_edges BEGIN
+            INSERT INTO memory_edges_fts(memory_edges_fts, rowid, relation, fact_text)
+            VALUES ('delete', old.id, old.relation, old.fact_text);
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS memory_edges_au AFTER UPDATE ON memory_edges BEGIN
+            INSERT INTO memory_edges_fts(memory_edges_fts, rowid, relation, fact_text)
+            VALUES ('delete', old.id, old.relation, old.fact_text);
+            INSERT INTO memory_edges_fts(rowid, relation, fact_text)
+            VALUES (new.id, new.relation, new.fact_text);
+        END;
         """
         with self._lock:
             self._conn.executescript(schema)
@@ -847,6 +994,41 @@ class MemoryStore:
                 self._conn.execute(
                     "ALTER TABLE split_outbox ADD COLUMN "
                     "session_id TEXT NOT NULL DEFAULT 'default'"
+                )
+            kn_cols = {
+                str(r["name"])
+                for r in self._conn.execute("PRAGMA table_info(knowledge_notes)").fetchall()
+            }
+            if "salience" not in kn_cols:
+                self._conn.execute(
+                    "ALTER TABLE knowledge_notes ADD COLUMN salience REAL NOT NULL DEFAULT 1.0"
+                )
+            if "access_count" not in kn_cols:
+                self._conn.execute(
+                    "ALTER TABLE knowledge_notes ADD COLUMN "
+                    "access_count INTEGER NOT NULL DEFAULT 0"
+                )
+            if "archived" not in kn_cols:
+                self._conn.execute(
+                    "ALTER TABLE knowledge_notes ADD COLUMN archived INTEGER NOT NULL DEFAULT 0"
+                )
+            if "last_accessed_at" not in kn_cols:
+                self._conn.execute(
+                    "ALTER TABLE knowledge_notes ADD COLUMN last_accessed_at TEXT"
+                )
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_knowledge_notes_salience "
+                "ON knowledge_notes(archived, salience DESC, updated_at DESC)"
+            )
+            if self._vec_enabled:
+                self._conn.execute(
+                    f"""
+                    CREATE VIRTUAL TABLE IF NOT EXISTS memory_vectors USING vec0(
+                        item_id TEXT PRIMARY KEY,
+                        source_type TEXT,
+                        embedding float[{VECTOR_DIM}] distance_metric=cosine
+                    )
+                    """
                 )
             self._conn.commit()
 
@@ -988,14 +1170,36 @@ class MemoryStore:
             for row in rows
         ]
 
+    def _row_to_knowledge_note(self, row: sqlite3.Row) -> KnowledgeNote:
+        keys = set(row.keys()) if hasattr(row, "keys") else set()
+        return KnowledgeNote(
+            note_id=int(row["id"]),
+            topic=str(row["topic"]),
+            content=str(row["content"]),
+            evidence_ref=str(row["evidence_ref"]),
+            content_hash=str(row["content_hash"]),
+            created_at=str(row["created_at"]),
+            updated_at=str(row["updated_at"]),
+            salience=float(row["salience"]) if "salience" in keys else 1.0,
+            access_count=int(row["access_count"]) if "access_count" in keys else 0,
+            archived=bool(row["archived"]) if "archived" in keys else False,
+            last_accessed_at=(
+                str(row["last_accessed_at"])
+                if "last_accessed_at" in keys and row["last_accessed_at"]
+                else None
+            ),
+        )
+
     def add_knowledge_note(
         self,
         *,
         topic: str,
         content: str,
         evidence_ref: str,
+        salience: float = 1.0,
+        embedding: Sequence[float] | None = None,
     ) -> KnowledgeNote:
-        """Persist an evidence-gated, deduplicated knowledge note within bounded capacity."""
+        """Persist an evidence-gated, deduplicated knowledge note with unlimited retention."""
         clean_topic = redact_secrets(topic.strip(), extra_secrets=self._secrets)
         clean_evidence = redact_secrets(evidence_ref.strip(), extra_secrets=self._secrets)
         clean_content = redact_secrets(
@@ -1008,6 +1212,14 @@ class MemoryStore:
             raise MemoryErrorBase(
                 "Knowledge note rejected: non-empty evidence_ref is required (evidence-gated)."
             )
+        try:
+            salience_val = float(salience)
+        except (TypeError, ValueError):
+            salience_val = 1.0
+        if not (0.05 <= salience_val <= 10.0):
+            salience_val = (
+                max(0.05, min(10.0, salience_val)) if salience_val == salience_val else 1.0
+            )
 
         digest_src = f"{clean_topic.lower()}\n{clean_content}".encode()
         content_hash = hashlib.sha256(digest_src).hexdigest()
@@ -1017,30 +1229,29 @@ class MemoryStore:
             self._conn.execute(
                 """
                 INSERT INTO knowledge_notes(
-                    topic, content, evidence_ref, content_hash, created_at, updated_at
+                    topic, content, evidence_ref, content_hash,
+                    salience, access_count, archived, last_accessed_at,
+                    created_at, updated_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, 0, 0, ?, ?, ?)
                 ON CONFLICT(content_hash) DO UPDATE SET
                     evidence_ref = excluded.evidence_ref,
+                    salience = MAX(knowledge_notes.salience, excluded.salience),
+                    archived = 0,
+                    last_accessed_at = excluded.last_accessed_at,
                     updated_at = excluded.updated_at
                 """,
-                (clean_topic, clean_content, clean_evidence, content_hash, now_iso, now_iso),
+                (
+                    clean_topic,
+                    clean_content,
+                    clean_evidence,
+                    content_hash,
+                    salience_val,
+                    now_iso,
+                    now_iso,
+                    now_iso,
+                ),
             )
-            count_row = self._conn.execute("SELECT COUNT(*) FROM knowledge_notes").fetchone()
-            total = int(count_row[0]) if count_row is not None else 0
-            if total > MAX_KNOWLEDGE_NOTES:
-                excess = total - MAX_KNOWLEDGE_NOTES
-                self._conn.execute(
-                    """
-                    DELETE FROM knowledge_notes
-                    WHERE id IN (
-                        SELECT id FROM knowledge_notes
-                        ORDER BY updated_at ASC, id ASC
-                        LIMIT ?
-                    )
-                    """,
-                    (excess,),
-                )
             self._commit_unlocked()
             row = self._conn.execute(
                 "SELECT * FROM knowledge_notes WHERE content_hash = ?",
@@ -1048,45 +1259,52 @@ class MemoryStore:
             ).fetchone()
             if row is None:
                 raise MemoryErrorBase("Failed to retrieve persisted knowledge note.")
-            return KnowledgeNote(
-                note_id=int(row["id"]),
-                topic=str(row["topic"]),
-                content=str(row["content"]),
-                evidence_ref=str(row["evidence_ref"]),
-                content_hash=str(row["content_hash"]),
-                created_at=str(row["created_at"]),
-                updated_at=str(row["updated_at"]),
-            )
+            note = self._row_to_knowledge_note(row)
+            if embedding is not None and self._vec_enabled:
+                self._upsert_vector_unlocked(
+                    item_id=f"note:{note.note_id}",
+                    source_type="knowledge",
+                    embedding=embedding,
+                )
+                self._commit_unlocked()
+            return note
 
-    def recall_knowledge(self, query: str, *, limit: int = 5) -> list[KnowledgeNote]:
-        """Search compiled knowledge notes via FTS5 BM25 ranking."""
+    def archive_knowledge_note(self, note_id: int, *, archived: bool = True) -> bool:
+        """Mark a knowledge note archived or active without deleting it from SQLite."""
+        with self._lock:
+            cur = self._conn.execute(
+                "UPDATE knowledge_notes SET archived = ?, updated_at = ? WHERE id = ?",
+                (1 if archived else 0, _format_iso(self._now()), int(note_id)),
+            )
+            self._commit_unlocked()
+            return cur.rowcount > 0
+
+    def recall_knowledge(
+        self,
+        query: str,
+        *,
+        limit: int = 5,
+        include_archived: bool = False,
+    ) -> list[KnowledgeNote]:
+        """Search compiled knowledge notes via FTS5 BM25 + salience ranking."""
         fts_query = _sanitize_fts_query(query)
         if not fts_query or limit <= 0:
             return []
+        archive_clause = "" if include_archived else "AND k.archived = 0"
         with self._lock:
             rows = self._conn.execute(
-                """
+                f"""
                 SELECT k.*
                 FROM knowledge_notes_fts f
                 JOIN knowledge_notes k ON k.id = f.rowid
                 WHERE knowledge_notes_fts MATCH ?
-                ORDER BY bm25(knowledge_notes_fts) ASC, k.id DESC
+                {archive_clause}
+                ORDER BY (bm25(knowledge_notes_fts) - (0.35 * k.salience)) ASC, k.id DESC
                 LIMIT ?
                 """,
                 (fts_query, limit),
             ).fetchall()
-        return [
-            KnowledgeNote(
-                note_id=int(row["id"]),
-                topic=str(row["topic"]),
-                content=str(row["content"]),
-                evidence_ref=str(row["evidence_ref"]),
-                content_hash=str(row["content_hash"]),
-                created_at=str(row["created_at"]),
-                updated_at=str(row["updated_at"]),
-            )
-            for row in rows
-        ]
+        return [self._row_to_knowledge_note(row) for row in rows]
 
     def count_knowledge_notes(self) -> int:
         """Return total persisted compiled knowledge note rows."""
@@ -1162,11 +1380,19 @@ class MemoryStore:
         user_md: str,
         recalled: Sequence[StoredMessage],
         knowledge_hits: Sequence[KnowledgeNote],
+        graph_hits: Sequence[EdgeRecord] = (),
         dynamic_state: Mapping[str, Any] | str | None,
     ) -> str:
         sections: list[str] = [f"timestamp: {_format_iso(self._now())}"]
         if user_md:
             sections.append(user_md)
+        if graph_hits:
+            g_lines = [
+                f"- [{e.source_name} {e.relation} {e.target_name} | valid_at={e.valid_at}] "
+                f"{e.fact_text}"
+                for e in graph_hits
+            ]
+            sections.append("## Active Knowledge Graph\n" + "\n".join(g_lines))
         if knowledge_hits:
             k_lines = [
                 f"- [{k.topic} | {k.evidence_ref}] {k.content}" for k in knowledge_hits
@@ -1213,6 +1439,7 @@ class MemoryStore:
         if not recalled:
             recalled = self.recall(query, limit=recall_limit)
         knowledge_hits = self.recall_knowledge(query, limit=recall_limit)
+        graph_hits = self.query_edges(query, limit=recall_limit)
 
         static_prefix = self._assemble_static_prefix(
             soul,
@@ -1233,6 +1460,7 @@ class MemoryStore:
             user_md=user_md,
             recalled=recalled,
             knowledge_hits=knowledge_hits,
+            graph_hits=graph_hits,
             dynamic_state=dynamic_state,
         )
         context_cap = max(max_chars // 2, max_chars - 4000)
@@ -2344,6 +2572,7 @@ class MemoryStore:
         title: str,
         summary: str,
         full_text: str,
+        embedding: Sequence[float] | None = None,
     ) -> ObservationRecord:
         """Persist a 3-layer progressive observation in `memory_observations` + FTS5."""
         clean_title = redact_secrets(title.strip(), extra_secrets=self._secrets)[:180]
@@ -2364,6 +2593,12 @@ class MemoryStore:
                 (session_id, kind, clean_title, clean_summary, clean_full, token_est, now_iso),
             )
             obs_id = int(cur.lastrowid or 0)
+            if embedding is not None and self._vec_enabled:
+                self._upsert_vector_unlocked(
+                    item_id=f"obs:{obs_id}",
+                    source_type="observation",
+                    embedding=embedding,
+                )
             self._commit_unlocked()
         return ObservationRecord(
             obs_id=obs_id,
@@ -3109,3 +3344,838 @@ class MemoryStore:
             except sqlite3.Error as exc:
                 logger.warning("memory.prune_checkpoint_failed err=%s", exc)
         return deleted
+
+    def record_episode(
+        self,
+        *,
+        source_type: str,
+        summary: str,
+        raw_message_ids: Sequence[int] = (),
+    ) -> EpisodeRecord:
+        """Persist an episodic provenance record in `memory_episodes`."""
+        clean_source = (source_type.strip() or "chat")[:64]
+        clean_summary = redact_secrets(summary.strip(), extra_secrets=self._secrets)[:1000]
+        if not clean_summary:
+            raise MemoryErrorBase("Episode summary cannot be empty.")
+        clean_ids = tuple(int(mid) for mid in raw_message_ids)
+        now_iso = _format_iso(self._now())
+        with self._lock:
+            cur = self._conn.execute(
+                """
+                INSERT INTO memory_episodes(source_type, summary, raw_message_ids, created_at)
+                VALUES (?, ?, ?, ?)
+                """,
+                (clean_source, clean_summary, json.dumps(list(clean_ids)), now_iso),
+            )
+            ep_id = int(cur.lastrowid or 0)
+            self._commit_unlocked()
+        return EpisodeRecord(
+            episode_id=ep_id,
+            source_type=clean_source,
+            summary=clean_summary,
+            raw_message_ids=clean_ids,
+            created_at=now_iso,
+        )
+
+    def _row_to_entity(self, row: sqlite3.Row) -> EntityRecord:
+        return EntityRecord(
+            entity_id=int(row["id"]),
+            name=str(row["name"]),
+            canonical_key=str(row["canonical_key"]),
+            entity_type=str(row["entity_type"]),
+            summary=str(row["summary"]),
+            created_at=str(row["created_at"]),
+            updated_at=str(row["updated_at"]),
+            last_accessed_at=str(row["last_accessed_at"]),
+        )
+
+    def upsert_entity(
+        self,
+        *,
+        name: str,
+        entity_type: str = "concept",
+        summary: str = "",
+        canonical_key: str | None = None,
+    ) -> EntityRecord:
+        """Insert or update a canonical entity node in `memory_entities`."""
+        clean_name = redact_secrets(name.strip(), extra_secrets=self._secrets)[:160]
+        if not clean_name:
+            raise MemoryErrorBase("Entity name cannot be empty.")
+        clean_type = (entity_type.strip().lower() or "concept")[:64]
+        clean_summary = redact_secrets(summary.strip(), extra_secrets=self._secrets)[:500]
+        key = (
+            canonical_key.strip().lower()[:180]
+            if canonical_key and canonical_key.strip()
+            else normalize_canonical_key(clean_name, clean_type)
+        )
+        now_iso = _format_iso(self._now())
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO memory_entities(
+                    name, canonical_key, entity_type, summary,
+                    created_at, updated_at, last_accessed_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(canonical_key) DO UPDATE SET
+                    name = excluded.name,
+                    summary = CASE
+                        WHEN length(excluded.summary) > 0 THEN excluded.summary
+                        ELSE memory_entities.summary
+                    END,
+                    updated_at = excluded.updated_at,
+                    last_accessed_at = excluded.last_accessed_at
+                """,
+                (clean_name, key, clean_type, clean_summary, now_iso, now_iso, now_iso),
+            )
+            self._commit_unlocked()
+            row = self._conn.execute(
+                "SELECT * FROM memory_entities WHERE canonical_key = ?",
+                (key,),
+            ).fetchone()
+            assert row is not None
+            return self._row_to_entity(row)
+
+    def _row_to_edge(self, row: sqlite3.Row) -> EdgeRecord:
+        return EdgeRecord(
+            edge_id=int(row["id"]),
+            source_entity_id=int(row["source_entity_id"]),
+            target_entity_id=int(row["target_entity_id"]),
+            source_name=str(row["source_name"]),
+            target_name=str(row["target_name"]),
+            relation=str(row["relation"]),
+            fact_text=str(row["fact_text"]),
+            confidence=float(row["confidence"]),
+            episode_id=int(row["episode_id"]) if row["episode_id"] is not None else None,
+            valid_at=str(row["valid_at"]),
+            invalid_at=str(row["invalid_at"]) if row["invalid_at"] else None,
+            expired_at=str(row["expired_at"]) if row["expired_at"] else None,
+            created_at=str(row["created_at"]),
+        )
+
+    def _upsert_vector_unlocked(
+        self, *, item_id: str, source_type: str, embedding: Sequence[float]
+    ) -> bool:
+        if not self._vec_enabled:
+            return False
+        packed = pack_float32_vector(embedding, dim=VECTOR_DIM)
+        self._conn.execute("DELETE FROM memory_vectors WHERE item_id = ?", (item_id,))
+        self._conn.execute(
+            "INSERT INTO memory_vectors(item_id, source_type, embedding) VALUES (?, ?, ?)",
+            (item_id, source_type, packed),
+        )
+        return True
+
+    def upsert_vector(
+        self, *, item_id: str, source_type: str, embedding: Sequence[float]
+    ) -> bool:
+        """Insert or replace a float32 embedding in `memory_vectors` (`vec0`)."""
+        if not self._vec_enabled:
+            return False
+        clean_id = item_id.strip()
+        clean_src = source_type.strip() or "edge"
+        if not clean_id:
+            return False
+        with self._lock:
+            ok = self._upsert_vector_unlocked(
+                item_id=clean_id, source_type=clean_src, embedding=embedding
+            )
+            self._commit_unlocked()
+            return ok
+
+    def search_vectors(
+        self,
+        query_embedding: Sequence[float],
+        *,
+        limit: int = 10,
+        source_type: str | None = None,
+    ) -> list[VectorHit]:
+        """Run cosine KNN search against `sqlite-vec` `memory_vectors`."""
+        if not self._vec_enabled or limit <= 0:
+            return []
+        packed = pack_float32_vector(query_embedding, dim=VECTOR_DIM)
+        fetch_k = max(1, int(limit)) * (3 if source_type is not None else 1)
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT item_id, source_type, distance
+                FROM memory_vectors
+                WHERE embedding MATCH ? AND k = ?
+                ORDER BY distance ASC
+                """,
+                (packed, fetch_k),
+            ).fetchall()
+        hits: list[VectorHit] = []
+        for row in rows:
+            row_src = str(row["source_type"])
+            if source_type is not None and row_src != source_type:
+                continue
+            hits.append(
+                VectorHit(
+                    item_id=str(row["item_id"]),
+                    source_type=row_src,
+                    distance=float(row["distance"]),
+                )
+            )
+            if len(hits) >= limit:
+                break
+        return hits
+
+    def upsert_bi_temporal_edge(
+        self,
+        *,
+        source_name: str,
+        target_name: str,
+        relation: str,
+        fact_text: str,
+        source_type: str = "concept",
+        target_type: str = "concept",
+        confidence: float = 1.0,
+        episode_id: int | None = None,
+        valid_at: datetime | str | None = None,
+        supersedes: bool = True,
+        supersede_edge_ids: Sequence[int] = (),
+        embedding: Sequence[float] | None = None,
+    ) -> EdgeRecord:
+        """Insert a bi-temporal fact edge, setting `invalid_at` on superseded active edges."""
+        clean_fact = redact_secrets(fact_text.strip(), extra_secrets=self._secrets)[:800]
+        if not clean_fact:
+            raise MemoryErrorBase("Graph edge fact_text cannot be empty.")
+        clean_rel = normalize_relation_name(relation)
+        conf = max(0.0, min(1.0, float(confidence)))
+        now_dt = self._now()
+        now_iso = _format_iso(now_dt)
+        if valid_at is None:
+            valid_iso = now_iso
+        elif isinstance(valid_at, datetime):
+            valid_iso = _format_iso(valid_at)
+        else:
+            valid_iso = str(valid_at).strip() or now_iso
+
+        src_entity = self.upsert_entity(name=source_name, entity_type=source_type)
+        tgt_entity = self.upsert_entity(name=target_name, entity_type=target_type)
+
+        with self._lock:
+            existing = self._conn.execute(
+                """
+                SELECT e.*, s.name AS source_name, t.name AS target_name
+                FROM memory_edges e
+                JOIN memory_entities s ON s.id = e.source_entity_id
+                JOIN memory_entities t ON t.id = e.target_entity_id
+                WHERE e.source_entity_id = ?
+                  AND e.target_entity_id = ?
+                  AND e.relation = ?
+                  AND e.fact_text = ?
+                  AND e.invalid_at IS NULL
+                  AND e.expired_at IS NULL
+                ORDER BY e.id DESC
+                LIMIT 1
+                """,
+                (src_entity.entity_id, tgt_entity.entity_id, clean_rel, clean_fact),
+            ).fetchone()
+            if existing is not None:
+                if embedding is not None and self._vec_enabled:
+                    self._upsert_vector_unlocked(
+                        item_id=f"edge:{int(existing['id'])}",
+                        source_type="edge",
+                        embedding=embedding,
+                    )
+                    self._commit_unlocked()
+                return self._row_to_edge(existing)
+
+            superseded_ids: list[int] = [int(eid) for eid in supersede_edge_ids]
+            if supersedes:
+                active_rows = self._conn.execute(
+                    """
+                    SELECT id FROM memory_edges
+                    WHERE source_entity_id = ?
+                      AND relation = ?
+                      AND invalid_at IS NULL
+                      AND expired_at IS NULL
+                    """,
+                    (src_entity.entity_id, clean_rel),
+                ).fetchall()
+                for row in active_rows:
+                    rid = int(row["id"])
+                    if rid not in superseded_ids:
+                        superseded_ids.append(rid)
+
+            if superseded_ids:
+                placeholders = ", ".join("?" for _ in superseded_ids)
+                self._conn.execute(
+                    f"""
+                    UPDATE memory_edges
+                    SET invalid_at = ?
+                    WHERE id IN ({placeholders}) AND invalid_at IS NULL
+                    """,
+                    [valid_iso, *superseded_ids],
+                )
+                if self._vec_enabled:
+                    for old_id in superseded_ids:
+                        self._conn.execute(
+                            "DELETE FROM memory_vectors WHERE item_id = ?",
+                            (f"edge:{old_id}",),
+                        )
+
+            cur = self._conn.execute(
+                """
+                INSERT INTO memory_edges(
+                    source_entity_id, target_entity_id, relation, fact_text,
+                    confidence, episode_id, valid_at, invalid_at, expired_at, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?)
+                """,
+                (
+                    src_entity.entity_id,
+                    tgt_entity.entity_id,
+                    clean_rel,
+                    clean_fact,
+                    conf,
+                    episode_id,
+                    valid_iso,
+                    now_iso,
+                ),
+            )
+            new_id = int(cur.lastrowid or 0)
+            if embedding is not None and self._vec_enabled:
+                self._upsert_vector_unlocked(
+                    item_id=f"edge:{new_id}",
+                    source_type="edge",
+                    embedding=embedding,
+                )
+            self._commit_unlocked()
+            row = self._conn.execute(
+                """
+                SELECT e.*, s.name AS source_name, t.name AS target_name
+                FROM memory_edges e
+                JOIN memory_entities s ON s.id = e.source_entity_id
+                JOIN memory_entities t ON t.id = e.target_entity_id
+                WHERE e.id = ?
+                """,
+                (new_id,),
+            ).fetchone()
+            assert row is not None
+            return self._row_to_edge(row)
+
+    def invalidate_edge(self, edge_id: int, *, invalid_at: datetime | str | None = None) -> bool:
+        """Mark a bi-temporal edge invalid while keeping full historical provenance."""
+        ts = (
+            _format_iso(invalid_at)
+            if isinstance(invalid_at, datetime)
+            else (str(invalid_at).strip() if invalid_at else _format_iso(self._now()))
+        )
+        with self._lock:
+            cur = self._conn.execute(
+                "UPDATE memory_edges SET invalid_at = ? WHERE id = ? AND invalid_at IS NULL",
+                (ts, int(edge_id)),
+            )
+            if self._vec_enabled:
+                self._conn.execute(
+                    "DELETE FROM memory_vectors WHERE item_id = ?",
+                    (f"edge:{int(edge_id)}",),
+                )
+            self._commit_unlocked()
+            return cur.rowcount > 0
+
+    def query_edges(
+        self,
+        query: str = "",
+        *,
+        entity_key: str | None = None,
+        include_invalid: bool = False,
+        limit: int = 10,
+    ) -> list[EdgeRecord]:
+        """Query bi-temporal edges; returns only active (`invalid_at IS NULL`) edges by default."""
+        if limit <= 0:
+            return []
+        active_filter = "" if include_invalid else _ACTIVE_EDGE_FILTER
+        cleaned_q = query.strip()
+        with self._lock:
+            if entity_key:
+                rows = self._conn.execute(
+                    f"""
+                    SELECT e.*, s.name AS source_name, t.name AS target_name
+                    FROM memory_edges e
+                    JOIN memory_entities s ON s.id = e.source_entity_id
+                    JOIN memory_entities t ON t.id = e.target_entity_id
+                    WHERE (s.canonical_key = ? OR t.canonical_key = ?)
+                    {active_filter}
+                    ORDER BY e.valid_at DESC, e.id DESC
+                    LIMIT ?
+                    """,
+                    (entity_key.strip().lower(), entity_key.strip().lower(), limit),
+                ).fetchall()
+                return [self._row_to_edge(r) for r in rows]
+
+            if not cleaned_q:
+                rows = self._conn.execute(
+                    f"""
+                    SELECT e.*, s.name AS source_name, t.name AS target_name
+                    FROM memory_edges e
+                    JOIN memory_entities s ON s.id = e.source_entity_id
+                    JOIN memory_entities t ON t.id = e.target_entity_id
+                    WHERE 1=1 {active_filter}
+                    ORDER BY e.valid_at DESC, e.id DESC
+                    LIMIT ?
+                    """,
+                    (limit,),
+                ).fetchall()
+                return [self._row_to_edge(r) for r in rows]
+
+            fts_q = _sanitize_fts_query(cleaned_q)
+            if not fts_q:
+                return []
+            edge_rows = self._conn.execute(
+                f"""
+                SELECT e.*, s.name AS source_name, t.name AS target_name
+                FROM memory_edges_fts f
+                JOIN memory_edges e ON e.id = f.rowid
+                JOIN memory_entities s ON s.id = e.source_entity_id
+                JOIN memory_entities t ON t.id = e.target_entity_id
+                WHERE memory_edges_fts MATCH ?
+                {active_filter}
+                ORDER BY bm25(memory_edges_fts) ASC, e.valid_at DESC, e.id DESC
+                LIMIT ?
+                """,
+                (fts_q, limit),
+            ).fetchall()
+            seen_ids: set[int] = set()
+            results: list[EdgeRecord] = []
+            for r in edge_rows:
+                eid = int(r["id"])
+                if eid not in seen_ids:
+                    seen_ids.add(eid)
+                    results.append(self._row_to_edge(r))
+            if len(results) < limit:
+                ent_rows = self._conn.execute(
+                    """
+                    SELECT e.id
+                    FROM memory_entities_fts f
+                    JOIN memory_entities e ON e.id = f.rowid
+                    WHERE memory_entities_fts MATCH ?
+                    ORDER BY bm25(memory_entities_fts) ASC
+                    LIMIT 8
+                    """,
+                    (fts_q,),
+                ).fetchall()
+                if ent_rows:
+                    ent_ids = [int(er["id"]) for er in ent_rows]
+                    ph = ", ".join("?" for _ in ent_ids)
+                    linked_rows = self._conn.execute(
+                        f"""
+                        SELECT e.*, s.name AS source_name, t.name AS target_name
+                        FROM memory_edges e
+                        JOIN memory_entities s ON s.id = e.source_entity_id
+                        JOIN memory_entities t ON t.id = e.target_entity_id
+                        WHERE (e.source_entity_id IN ({ph}) OR e.target_entity_id IN ({ph}))
+                        {active_filter}
+                        ORDER BY e.valid_at DESC, e.id DESC
+                        LIMIT ?
+                        """,
+                        [*ent_ids, *ent_ids, limit],
+                    ).fetchall()
+                    for r in linked_rows:
+                        eid = int(r["id"])
+                        if eid not in seen_ids:
+                            seen_ids.add(eid)
+                            results.append(self._row_to_edge(r))
+                            if len(results) >= limit:
+                                break
+        return results[:limit]
+
+    def memory_graph_stats(self) -> dict[str, Any]:
+        """Return counts and vector index health for the bi-temporal memory store."""
+        with self._lock:
+            ent_row = self._conn.execute("SELECT COUNT(*) FROM memory_entities").fetchone()
+            act_row = self._conn.execute(
+                "SELECT COUNT(*) FROM memory_edges WHERE invalid_at IS NULL AND expired_at IS NULL"
+            ).fetchone()
+            sup_row = self._conn.execute(
+                "SELECT COUNT(*) FROM memory_edges WHERE invalid_at IS NOT NULL"
+            ).fetchone()
+            ep_row = self._conn.execute("SELECT COUNT(*) FROM memory_episodes").fetchone()
+            vec_count = 0
+            if self._vec_enabled:
+                v_row = self._conn.execute("SELECT COUNT(*) FROM memory_vectors").fetchone()
+                vec_count = int(v_row[0]) if v_row is not None else 0
+        return {
+            "entities_count": int(ent_row[0]) if ent_row is not None else 0,
+            "active_edges_count": int(act_row[0]) if act_row is not None else 0,
+            "superseded_edges_count": int(sup_row[0]) if sup_row is not None else 0,
+            "episodes_count": int(ep_row[0]) if ep_row is not None else 0,
+            "vectors_count": vec_count,
+            "vec_enabled": self._vec_enabled,
+            "vector_dim": VECTOR_DIM,
+            "vector_health": "ready" if self._vec_enabled else "fts_graph_fallback",
+        }
+
+    def graph_timeline(
+        self,
+        entity_query: str,
+        *,
+        include_invalid: bool = True,
+        limit: int = 20,
+    ) -> list[EdgeRecord]:
+        """Return chronological bi-temporal edge history for entities matching `entity_query`."""
+        cleaned = entity_query.strip()
+        if not cleaned or limit <= 0:
+            return []
+        fts_q = _sanitize_fts_query(cleaned)
+        active_filter = "" if include_invalid else _ACTIVE_EDGE_FILTER
+        with self._lock:
+            ent_ids: list[int] = []
+            if fts_q:
+                ent_rows = self._conn.execute(
+                    """
+                    SELECT e.id
+                    FROM memory_entities_fts f
+                    JOIN memory_entities e ON e.id = f.rowid
+                    WHERE memory_entities_fts MATCH ?
+                    ORDER BY bm25(memory_entities_fts) ASC
+                    LIMIT 10
+                    """,
+                    (fts_q,),
+                ).fetchall()
+                ent_ids = [int(r["id"]) for r in ent_rows]
+            if not ent_ids:
+                return self.query_edges(cleaned, include_invalid=include_invalid, limit=limit)
+            placeholders = ", ".join("?" for _ in ent_ids)
+            rows = self._conn.execute(
+                f"""
+                SELECT e.*, s.name AS source_name, t.name AS target_name
+                FROM memory_edges e
+                JOIN memory_entities s ON s.id = e.source_entity_id
+                JOIN memory_entities t ON t.id = e.target_entity_id
+                WHERE (e.source_entity_id IN ({placeholders})
+                       OR e.target_entity_id IN ({placeholders}))
+                {active_filter}
+                ORDER BY e.valid_at DESC, e.id DESC
+                LIMIT ?
+                """,
+                [*ent_ids, *ent_ids, limit],
+            ).fetchall()
+        return [self._row_to_edge(r) for r in rows]
+
+    def hybrid_recall(
+        self,
+        query: str,
+        *,
+        limit: int = 10,
+        query_embedding: Sequence[float] | None = None,
+        rrf_k: int = 60,
+        include_invalid: bool = False,
+    ) -> list[HybridRecallHit]:
+        """Fuse FTS5, sqlite-vec semantic KNN, and active bi-temporal graph edges via RRF."""
+        if limit <= 0:
+            return []
+        cleaned_q = query.strip()
+        fts_q = _sanitize_fts_query(cleaned_q)
+        if not fts_q and query_embedding is None:
+            return []
+
+        candidate_k = max(20, int(limit) * 3)
+        active_filter = "" if include_invalid else _ACTIVE_EDGE_FILTER
+        ranked_lists: list[list[str]] = []
+        weights: list[float] = []
+        payloads: dict[str, tuple[str, str, str, str, dict[str, Any]]] = {}
+
+        with self._lock:
+            # 1. Bi-temporal knowledge graph edges (FTS5 on edges + entity-linked active edges)
+            graph_ids: list[str] = []
+            if fts_q:
+                edge_rows = self._conn.execute(
+                    f"""
+                    SELECT e.*, s.name AS source_name, t.name AS target_name
+                    FROM memory_edges_fts f
+                    JOIN memory_edges e ON e.id = f.rowid
+                    JOIN memory_entities s ON s.id = e.source_entity_id
+                    JOIN memory_entities t ON t.id = e.target_entity_id
+                    WHERE memory_edges_fts MATCH ?
+                    {active_filter}
+                    ORDER BY bm25(memory_edges_fts) ASC, e.valid_at DESC, e.id DESC
+                    LIMIT ?
+                    """,
+                    (fts_q, candidate_k),
+                ).fetchall()
+                for row in edge_rows:
+                    item_id = f"edge:{int(row['id'])}"
+                    if item_id not in payloads:
+                        payloads[item_id] = (
+                            "graph_edge",
+                            f"{row['source_name']} [{row['relation']}] {row['target_name']}",
+                            str(row["fact_text"])[:200],
+                            str(row["valid_at"]),
+                            {
+                                "edge_id": int(row["id"]),
+                                "relation": str(row["relation"]),
+                                "valid_at": str(row["valid_at"]),
+                                "invalid_at": row["invalid_at"],
+                            },
+                        )
+                    if item_id not in graph_ids:
+                        graph_ids.append(item_id)
+
+                ent_rows = self._conn.execute(
+                    """
+                    SELECT e.id
+                    FROM memory_entities_fts f
+                    JOIN memory_entities e ON e.id = f.rowid
+                    WHERE memory_entities_fts MATCH ?
+                    ORDER BY bm25(memory_entities_fts) ASC
+                    LIMIT 8
+                    """,
+                    (fts_q,),
+                ).fetchall()
+                if ent_rows:
+                    ent_ids = [int(r["id"]) for r in ent_rows]
+                    ph = ", ".join("?" for _ in ent_ids)
+                    linked_rows = self._conn.execute(
+                        f"""
+                        SELECT e.*, s.name AS source_name, t.name AS target_name
+                        FROM memory_edges e
+                        JOIN memory_entities s ON s.id = e.source_entity_id
+                        JOIN memory_entities t ON t.id = e.target_entity_id
+                        WHERE (e.source_entity_id IN ({ph}) OR e.target_entity_id IN ({ph}))
+                        {active_filter}
+                        ORDER BY e.valid_at DESC, e.id DESC
+                        LIMIT ?
+                        """,
+                        [*ent_ids, *ent_ids, candidate_k],
+                    ).fetchall()
+                    for row in linked_rows:
+                        item_id = f"edge:{int(row['id'])}"
+                        if item_id not in payloads:
+                            payloads[item_id] = (
+                                "graph_edge",
+                                f"{row['source_name']} [{row['relation']}] {row['target_name']}",
+                                str(row["fact_text"])[:200],
+                                str(row["valid_at"]),
+                                {
+                                    "edge_id": int(row["id"]),
+                                    "relation": str(row["relation"]),
+                                    "valid_at": str(row["valid_at"]),
+                                    "invalid_at": row["invalid_at"],
+                                },
+                            )
+                        if item_id not in graph_ids:
+                            graph_ids.append(item_id)
+            if graph_ids:
+                ranked_lists.append(graph_ids)
+                weights.append(1.25)
+
+            # 2. sqlite-vec semantic nearest neighbors
+            vec_ids: list[str] = []
+            if query_embedding is not None and self._vec_enabled:
+                packed = pack_float32_vector(query_embedding, dim=VECTOR_DIM)
+                vec_rows = self._conn.execute(
+                    """
+                    SELECT item_id, source_type, distance
+                    FROM memory_vectors
+                    WHERE embedding MATCH ? AND k = ?
+                    ORDER BY distance ASC
+                    """,
+                    (packed, candidate_k),
+                ).fetchall()
+                for vr in vec_rows:
+                    vid = str(vr["item_id"])
+                    vdist = float(vr["distance"])
+                    if vid.startswith("edge:"):
+                        eid = int(vid.split(":", 1)[1])
+                        erow = self._conn.execute(
+                            """
+                            SELECT e.*, s.name AS source_name, t.name AS target_name
+                            FROM memory_edges e
+                            JOIN memory_entities s ON s.id = e.source_entity_id
+                            JOIN memory_entities t ON t.id = e.target_entity_id
+                            WHERE e.id = ?
+                            """,
+                            (eid,),
+                        ).fetchone()
+                        if erow is None:
+                            continue
+                        if not include_invalid and (
+                            erow["invalid_at"] is not None or erow["expired_at"] is not None
+                        ):
+                            continue
+                        if vid not in payloads:
+                            payloads[vid] = (
+                                "graph_edge",
+                                f"{erow['source_name']} [{erow['relation']}] {erow['target_name']}",
+                                str(erow["fact_text"])[:200],
+                                str(erow["valid_at"]),
+                                {
+                                    "edge_id": eid,
+                                    "relation": str(erow["relation"]),
+                                    "valid_at": str(erow["valid_at"]),
+                                    "invalid_at": erow["invalid_at"],
+                                    "distance": vdist,
+                                },
+                            )
+                        vec_ids.append(vid)
+                    elif vid.startswith("obs:"):
+                        oid = int(vid.split(":", 1)[1])
+                        if vid not in payloads:
+                            orow = self._conn.execute(
+                                "SELECT obs_id, session_id, kind, title, summary, created_at "
+                                "FROM memory_observations WHERE obs_id = ?",
+                                (oid,),
+                            ).fetchone()
+                            if orow is None:
+                                continue
+                            payloads[vid] = (
+                                "observation",
+                                str(orow["title"])[:160],
+                                str(orow["summary"])[:200],
+                                str(orow["created_at"]),
+                                {
+                                    "obs_id": oid,
+                                    "session_id": str(orow["session_id"]),
+                                    "kind": str(orow["kind"]),
+                                    "distance": vdist,
+                                },
+                            )
+                        vec_ids.append(vid)
+                    elif vid.startswith("note:"):
+                        nid = int(vid.split(":", 1)[1])
+                        if vid not in payloads:
+                            nrow = self._conn.execute(
+                                "SELECT id, topic, content, evidence_ref, archived, updated_at "
+                                "FROM knowledge_notes WHERE id = ?",
+                                (nid,),
+                            ).fetchone()
+                            if nrow is None or bool(nrow["archived"]):
+                                continue
+                            payloads[vid] = (
+                                "knowledge",
+                                str(nrow["topic"])[:160],
+                                str(nrow["content"])[:200],
+                                str(nrow["updated_at"]),
+                                {
+                                    "note_id": nid,
+                                    "evidence_ref": str(nrow["evidence_ref"]),
+                                    "distance": vdist,
+                                },
+                            )
+                        vec_ids.append(vid)
+            if vec_ids:
+                ranked_lists.append(vec_ids)
+                weights.append(1.25)
+
+            # 3. FTS5 keyword lists: observations, knowledge notes, episodic messages
+            if fts_q:
+                obs_rows = self._conn.execute(
+                    """
+                    SELECT m.obs_id, m.session_id, m.kind, m.title, m.summary, m.created_at
+                    FROM memory_observations_fts f
+                    JOIN memory_observations m ON m.obs_id = f.rowid
+                    WHERE memory_observations_fts MATCH ?
+                    ORDER BY bm25(memory_observations_fts) ASC, m.obs_id DESC
+                    LIMIT ?
+                    """,
+                    (fts_q, candidate_k),
+                ).fetchall()
+                obs_ids: list[str] = []
+                for row in obs_rows:
+                    item_id = f"obs:{int(row['obs_id'])}"
+                    if item_id not in payloads:
+                        payloads[item_id] = (
+                            "observation",
+                            str(row["title"])[:160],
+                            str(row["summary"])[:200],
+                            str(row["created_at"]),
+                            {
+                                "obs_id": int(row["obs_id"]),
+                                "session_id": str(row["session_id"]),
+                                "kind": str(row["kind"]),
+                            },
+                        )
+                    obs_ids.append(item_id)
+                if obs_ids:
+                    ranked_lists.append(obs_ids)
+                    weights.append(1.0)
+
+                kn_rows = self._conn.execute(
+                    """
+                    SELECT k.id, k.topic, k.content, k.evidence_ref, k.salience, k.updated_at
+                    FROM knowledge_notes_fts f
+                    JOIN knowledge_notes k ON k.id = f.rowid
+                    WHERE knowledge_notes_fts MATCH ? AND k.archived = 0
+                    ORDER BY (bm25(knowledge_notes_fts) - (0.35 * k.salience)) ASC, k.id DESC
+                    LIMIT ?
+                    """,
+                    (fts_q, candidate_k),
+                ).fetchall()
+                kn_ids: list[str] = []
+                for row in kn_rows:
+                    item_id = f"note:{int(row['id'])}"
+                    if item_id not in payloads:
+                        payloads[item_id] = (
+                            "knowledge",
+                            str(row["topic"])[:160],
+                            str(row["content"])[:200],
+                            str(row["updated_at"]),
+                            {
+                                "note_id": int(row["id"]),
+                                "evidence_ref": str(row["evidence_ref"]),
+                                "salience": float(row["salience"]),
+                            },
+                        )
+                    kn_ids.append(item_id)
+                if kn_ids:
+                    ranked_lists.append(kn_ids)
+                    weights.append(1.0)
+
+                msg_rows = self._conn.execute(
+                    """
+                    SELECT m.id, m.session_id, m.role, m.content, m.created_at
+                    FROM messages_fts f
+                    JOIN messages m ON m.id = f.rowid
+                    WHERE messages_fts MATCH ?
+                    ORDER BY bm25(messages_fts) ASC, m.id DESC
+                    LIMIT ?
+                    """,
+                    (fts_q, candidate_k),
+                ).fetchall()
+                msg_ids: list[str] = []
+                for row in msg_rows:
+                    item_id = f"msg:{int(row['id'])}"
+                    if item_id not in payloads:
+                        payloads[item_id] = (
+                            "message",
+                            f"{row['session_id']} / {row['role']}",
+                            str(row["content"])[:200],
+                            str(row["created_at"]),
+                            {
+                                "message_id": int(row["id"]),
+                                "session_id": str(row["session_id"]),
+                                "role": str(row["role"]),
+                            },
+                        )
+                    msg_ids.append(item_id)
+                if msg_ids:
+                    ranked_lists.append(msg_ids)
+                    weights.append(0.85)
+
+        if not ranked_lists:
+            return []
+
+        rrf_scores = compute_rrf_scores(ranked_lists, rrf_k=rrf_k, weights=weights)
+        ordered = sorted(rrf_scores.items(), key=lambda kv: (-kv[1], kv[0]))[:limit]
+        results: list[HybridRecallHit] = []
+        for item_id, score in ordered:
+            meta_tuple = payloads.get(item_id)
+            if meta_tuple is None:
+                continue
+            source, title, snippet, created_at, meta = meta_tuple
+            results.append(
+                HybridRecallHit(
+                    item_id=item_id,
+                    source=source,
+                    title=title,
+                    snippet=snippet,
+                    rrf_score=round(score, 6),
+                    created_at=created_at,
+                    metadata=meta,
+                )
+            )
+        return results
