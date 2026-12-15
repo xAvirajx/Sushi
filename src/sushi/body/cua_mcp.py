@@ -405,25 +405,9 @@ def _default_win32_mouse_click(x: int, y: int) -> str:
         raise OSPrimitiveError(
             "UNSUPPORTED_PLATFORM", "Win32 mouse click is only available on Windows."
         )
-    from sushi.body.os_primitives import _INPUT, _INPUT_UNION
+    from sushi.body.os_primitives import click_mouse_win32
 
-    u32 = ctypes.windll.user32
-    u32.SetCursorPos.argtypes = [ctypes.c_int, ctypes.c_int]
-    u32.SetCursorPos.restype = wintypes.BOOL
-    u32.SendInput.argtypes = [wintypes.UINT, ctypes.c_void_p, ctypes.c_int]
-    u32.SendInput.restype = wintypes.UINT
-    if not u32.SetCursorPos(int(x), int(y)):
-        raise OSPrimitiveError("MOUSE_MOVE_FAILED", f"SetCursorPos({x}, {y}) failed.")
-
-    down = _INPUT(type=0, union=_INPUT_UNION())
-    down.union.mi.dwFlags = 0x0002  # MOUSEEVENTF_LEFTDOWN
-    up = _INPUT(type=0, union=_INPUT_UNION())
-    up.union.mi.dwFlags = 0x0004  # MOUSEEVENTF_LEFTUP
-    arr = (_INPUT * 2)(down, up)
-    sent = int(u32.SendInput(2, ctypes.byref(arr), ctypes.sizeof(_INPUT)))
-    if sent != 2:
-        raise OSPrimitiveError("SENDINPUT_FAILED", f"Win32 mouse click failed at ({x}, {y}).")
-    return f"Clicked ({x}, {y}) via Win32 SendInput."
+    return click_mouse_win32(int(x), int(y))
 
 
 @dataclass(frozen=True, slots=True)

@@ -8,11 +8,13 @@ import os
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from collections.abc import Callable, Mapping
 from ctypes import wintypes
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import psutil
 
@@ -1055,15 +1057,293 @@ def send_win32_hotkey(
 def send_win32_text(
     text: str,
     *,
+    speed: str | None = None,
     unicode_event_fn: Callable[[int, bool], None] | None = None,
+    bulk_text_fn: Callable[[str], None] | None = None,
+    sleep_fn: Callable[[float], None] | None = None,
 ) -> str:
     """Type Unicode text into the foreground window via Win32 `KEYEVENTF_UNICODE`."""
     if not text:
         raise OSPrimitiveError("INVALID_TEXT", "Text to type cannot be empty.")
+    profile = get_action_speed_profile(speed)
+    if profile.key_delay_ms <= 0:
+        if bulk_text_fn is not None:
+            bulk_text_fn(text)
+        elif unicode_event_fn is not None:
+            utf16 = text.encode("utf-16-le")
+            for idx in range(0, len(utf16), 2):
+                code_unit = int.from_bytes(utf16[idx : idx + 2], "little")
+                unicode_event_fn(code_unit, False)
+                unicode_event_fn(code_unit, True)
+        else:
+            _default_win32_send_unicode_bulk(text)
+        return f"Typed {len(text)} character(s)."
+
     emitter = unicode_event_fn or _default_win32_send_unicode_char
+    sleeper = sleep_fn or time.sleep
+    delay_s = profile.key_delay_ms / 1000.0
     utf16 = text.encode("utf-16-le")
-    for idx in range(0, len(utf16), 2):
+    char_count = len(utf16) // 2
+    for step, idx in enumerate(range(0, len(utf16), 2)):
         code_unit = int.from_bytes(utf16[idx : idx + 2], "little")
         emitter(code_unit, False)
         emitter(code_unit, True)
+        if step < char_count - 1 and delay_s > 0:
+            sleeper(delay_s)
     return f"Typed {len(text)} character(s)."
+
+
+ActionSpeed = Literal["deliberate", "normal", "instant"]
+
+
+@dataclass(frozen=True, slots=True)
+class ActionSpeedProfile:
+    """Timing profile for synthetic cursor glide and keystroke cadence."""
+
+    name: ActionSpeed
+    glide_ms: int
+    glide_steps: int
+    key_delay_ms: int
+
+
+ACTION_SPEED_PROFILES: dict[ActionSpeed, ActionSpeedProfile] = {
+    "deliberate": ActionSpeedProfile(
+        name="deliberate", glide_ms=280, glide_steps=18, key_delay_ms=25
+    ),
+    "normal": ActionSpeedProfile(
+        name="normal", glide_ms=90, glide_steps=9, key_delay_ms=8
+    ),
+    "instant": ActionSpeedProfile(
+        name="instant", glide_ms=0, glide_steps=1, key_delay_ms=0
+    ),
+}
+
+_ACTION_SPEED_LOCK = threading.Lock()
+_active_action_speed: ActionSpeed = "normal"
+
+_INPUT_MOUSE = 0
+_MOUSEEVENTF_MOVE = 0x0001
+_MOUSEEVENTF_LEFTDOWN = 0x0002
+_MOUSEEVENTF_LEFTUP = 0x0004
+_MOUSEEVENTF_RIGHTDOWN = 0x0008
+_MOUSEEVENTF_RIGHTUP = 0x0010
+_MOUSEEVENTF_MIDDLEDOWN = 0x0020
+_MOUSEEVENTF_MIDDLEUP = 0x0040
+_MOUSEEVENTF_VIRTUALDESK = 0x4000
+_MOUSEEVENTF_ABSOLUTE = 0x8000
+_SM_XVIRTUALSCREEN = 76
+_SM_YVIRTUALSCREEN = 77
+_SM_CXVIRTUALSCREEN = 78
+_SM_CYVIRTUALSCREEN = 79
+
+
+def get_action_speed() -> ActionSpeed:
+    """Return the active global `SUSHI_ACTION_SPEED` profile name."""
+    with _ACTION_SPEED_LOCK:
+        return _active_action_speed
+
+
+def set_action_speed(speed: str) -> ActionSpeed:
+    """Live-switch `SUSHI_ACTION_SPEED` (`deliberate`, `normal`, or `instant`)."""
+    global _active_action_speed
+    norm = speed.strip().lower()
+    if norm not in ACTION_SPEED_PROFILES:
+        raise OSPrimitiveError(
+            "INVALID_ACTION_SPEED",
+            f"Unsupported action speed '{speed}'. Expected deliberate, normal, or instant.",
+        )
+    typed: ActionSpeed = norm  # noqa: ERA001
+    with _ACTION_SPEED_LOCK:
+        _active_action_speed = typed
+    return typed
+
+
+def get_action_speed_profile(speed: str | None = None) -> ActionSpeedProfile:
+    """Resolve `ActionSpeedProfile` for an explicit or active global speed."""
+    if speed is None:
+        return ACTION_SPEED_PROFILES[get_action_speed()]
+    norm = speed.strip().lower()
+    if norm not in ACTION_SPEED_PROFILES:
+        raise OSPrimitiveError(
+            "INVALID_ACTION_SPEED",
+            f"Unsupported action speed '{speed}'. Expected deliberate, normal, or instant.",
+        )
+    return ACTION_SPEED_PROFILES[norm]
+
+
+def _default_win32_send_unicode_bulk(text: str) -> None:
+    if not _IS_WIN:
+        raise OSPrimitiveError(
+            "UNSUPPORTED_PLATFORM", "Win32 SendInput is only available on Windows."
+        )
+    user32, _k32 = _configure_win32_apis()
+    utf16 = text.encode("utf-16-le")
+    inputs: list[_INPUT] = []
+    for idx in range(0, len(utf16), 2):
+        code_unit = int.from_bytes(utf16[idx : idx + 2], "little")
+        inputs.append(
+            _INPUT(
+                type=_INPUT_KEYBOARD,
+                union=_INPUT_UNION(
+                    ki=_KEYBDINPUT(
+                        wVk=0, wScan=code_unit, dwFlags=_KEYEVENTF_UNICODE, time=0, dwExtraInfo=0
+                    )
+                ),
+            )
+        )
+        inputs.append(
+            _INPUT(
+                type=_INPUT_KEYBOARD,
+                union=_INPUT_UNION(
+                    ki=_KEYBDINPUT(
+                        wVk=0,
+                        wScan=code_unit,
+                        dwFlags=_KEYEVENTF_UNICODE | _KEYEVENTF_KEYUP,
+                        time=0,
+                        dwExtraInfo=0,
+                    )
+                ),
+            )
+        )
+    if not inputs:
+        return
+    arr = (_INPUT * len(inputs))(*inputs)
+    sent = int(user32.SendInput(len(inputs), ctypes.byref(arr), ctypes.sizeof(_INPUT)))
+    if sent != len(inputs):
+        raise OSPrimitiveError(
+            "SENDINPUT_FAILED", f"Bulk SendInput failed ({sent}/{len(inputs)} events sent)."
+        )
+
+
+def _default_get_cursor_pos() -> tuple[int, int]:
+    if not _IS_WIN:
+        return (0, 0)
+    u32 = ctypes.windll.user32
+    u32.GetCursorPos.argtypes = [ctypes.POINTER(wintypes.POINT)]
+    u32.GetCursorPos.restype = wintypes.BOOL
+    pt = wintypes.POINT()
+    if not u32.GetCursorPos(ctypes.byref(pt)):
+        return (0, 0)
+    return (int(pt.x), int(pt.y))
+
+
+def _default_win32_move_cursor(x: int, y: int) -> None:
+    """Move cursor via `SendInput` (`MOUSEEVENTF_ABSOLUTE`) so `LLMHF_INJECTED` is set."""
+    if not _IS_WIN:
+        raise OSPrimitiveError(
+            "UNSUPPORTED_PLATFORM", "Win32 mouse move is only available on Windows."
+        )
+    user32, _k32 = _configure_win32_apis()
+    user32.GetSystemMetrics.argtypes = [ctypes.c_int]
+    user32.GetSystemMetrics.restype = ctypes.c_int
+
+    vx = int(user32.GetSystemMetrics(_SM_XVIRTUALSCREEN))
+    vy = int(user32.GetSystemMetrics(_SM_YVIRTUALSCREEN))
+    vw = max(1, int(user32.GetSystemMetrics(_SM_CXVIRTUALSCREEN)))
+    vh = max(1, int(user32.GetSystemMetrics(_SM_CYVIRTUALSCREEN)))
+
+    abs_x = max(0, min(65535, round(((int(x) - vx) * 65535) / max(1, vw - 1))))
+    abs_y = max(0, min(65535, round(((int(y) - vy) * 65535) / max(1, vh - 1))))
+
+    inp = _INPUT(
+        type=_INPUT_MOUSE,
+        union=_INPUT_UNION(
+            mi=_MOUSEINPUT(
+                dx=abs_x,
+                dy=abs_y,
+                mouseData=0,
+                dwFlags=_MOUSEEVENTF_MOVE | _MOUSEEVENTF_ABSOLUTE | _MOUSEEVENTF_VIRTUALDESK,
+                time=0,
+                dwExtraInfo=0,
+            )
+        ),
+    )
+    sent = int(user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(_INPUT)))
+    if sent != 1:
+        raise OSPrimitiveError("SENDINPUT_FAILED", f"Win32 mouse move failed to ({x}, {y}).")
+
+
+def _default_win32_mouse_button(button: str = "left") -> None:
+    if not _IS_WIN:
+        raise OSPrimitiveError(
+            "UNSUPPORTED_PLATFORM", "Win32 mouse click is only available on Windows."
+        )
+    user32, _k32 = _configure_win32_apis()
+    btn = button.strip().lower()
+    if btn == "right":
+        down_flag, up_flag = _MOUSEEVENTF_RIGHTDOWN, _MOUSEEVENTF_RIGHTUP
+    elif btn == "middle":
+        down_flag, up_flag = _MOUSEEVENTF_MIDDLEDOWN, _MOUSEEVENTF_MIDDLEUP
+    else:
+        down_flag, up_flag = _MOUSEEVENTF_LEFTDOWN, _MOUSEEVENTF_LEFTUP
+    down = _INPUT(type=_INPUT_MOUSE, union=_INPUT_UNION(mi=_MOUSEINPUT(dwFlags=down_flag)))
+    up = _INPUT(type=_INPUT_MOUSE, union=_INPUT_UNION(mi=_MOUSEINPUT(dwFlags=up_flag)))
+    arr = (_INPUT * 2)(down, up)
+    sent = int(user32.SendInput(2, ctypes.byref(arr), ctypes.sizeof(_INPUT)))
+    if sent != 2:
+        raise OSPrimitiveError("SENDINPUT_FAILED", f"Win32 {btn} mouse click failed.")
+
+
+def move_mouse_win32(
+    x: int,
+    y: int,
+    *,
+    speed: str | None = None,
+    start_pos: tuple[int, int] | None = None,
+    move_fn: Callable[[int, int], None] | None = None,
+    sleep_fn: Callable[[float], None] | None = None,
+    on_expected_cursor: Callable[[int, int], None] | None = None,
+) -> str:
+    """Move cursor to `(x, y)` using the active `SUSHI_ACTION_SPEED` ease-out profile."""
+    profile = get_action_speed_profile(speed)
+    mover = move_fn or _default_win32_move_cursor
+    sleeper = sleep_fn or time.sleep
+    tx, ty = int(x), int(y)
+
+    if profile.glide_ms <= 0 or profile.glide_steps <= 1:
+        if on_expected_cursor is not None:
+            on_expected_cursor(tx, ty)
+        mover(tx, ty)
+        return f"Moved cursor to ({tx}, {ty}) [{profile.name}]."
+
+    sx, sy = start_pos if start_pos is not None else _default_get_cursor_pos()
+    steps = profile.glide_steps
+    step_sleep_s = (profile.glide_ms / 1000.0) / steps
+    for step in range(1, steps + 1):
+        t = step / steps
+        eased = 1.0 - (1.0 - t) ** 2
+        ix = round(sx + (tx - sx) * eased)
+        iy = round(sy + (ty - sy) * eased)
+        if on_expected_cursor is not None:
+            on_expected_cursor(ix, iy)
+        mover(ix, iy)
+        if step_sleep_s > 0:
+            sleeper(step_sleep_s)
+    return f"Moved cursor to ({tx}, {ty}) [{profile.name}]."
+
+
+def click_mouse_win32(
+    x: int,
+    y: int,
+    *,
+    button: str = "left",
+    speed: str | None = None,
+    start_pos: tuple[int, int] | None = None,
+    move_fn: Callable[[int, int], None] | None = None,
+    click_fn: Callable[[str], None] | None = None,
+    sleep_fn: Callable[[float], None] | None = None,
+    on_expected_cursor: Callable[[int, int], None] | None = None,
+) -> str:
+    """Move cursor to `(x, y)` with `SUSHI_ACTION_SPEED` glide and click via `SendInput`."""
+    move_mouse_win32(
+        x,
+        y,
+        speed=speed,
+        start_pos=start_pos,
+        move_fn=move_fn,
+        sleep_fn=sleep_fn,
+        on_expected_cursor=on_expected_cursor,
+    )
+    clicker = click_fn or _default_win32_mouse_button
+    clicker(button)
+    return f"Clicked ({int(x)}, {int(y)}) via Win32 SendInput."

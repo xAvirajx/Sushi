@@ -49,7 +49,14 @@ SKYDIVE_MAX_JPEG_BYTES = 256 * 1024
 SKYDIVE_MAX_SESSION_DURATION_S = 7200.0  # 2-hour resumption-backed continuous session
 SKYDIVE_DEFAULT_MAX_RECONNECTS = 12
 SKYDIVE_OVERLAY_TOOLS: frozenset[str] = frozenset(
-    {"annotate_screen", "show_overlay_text", "clear_overlay"}
+    {
+        "annotate_screen",
+        "show_overlay_text",
+        "clear_overlay",
+        "coach_highlight",
+        "coach_text",
+        "coach_clear",
+    }
 )
 
 
@@ -255,12 +262,55 @@ def _skydive_tool_schemas() -> list[dict[str, Any]]:
                 "properties": {
                     "text": {"type": "STRING"},
                     "position": {"type": "STRING"},
+                    "bg_color": {"type": "STRING"},
+                    "text_color": {"type": "STRING"},
                     "ttl_ms": {"type": "INTEGER"},
                 },
                 "required": ["text"],
             },
         },
         {"name": "clear_overlay", "description": "Clear all on-screen annotations and text cards."},
+        {
+            "name": "coach_highlight",
+            "description": (
+                "Coach Mode: draw a click-through circle, box, or arrow over the target app "
+                "without moving or clicking the mouse."
+            ),
+            "parameters": {
+                "type": "OBJECT",
+                "properties": {
+                    "kind": {"type": "STRING"},
+                    "x": {"type": "INTEGER"},
+                    "y": {"type": "INTEGER"},
+                    "x1": {"type": "INTEGER"},
+                    "y1": {"type": "INTEGER"},
+                    "x2": {"type": "INTEGER"},
+                    "y2": {"type": "INTEGER"},
+                    "radius": {"type": "INTEGER"},
+                    "label": {"type": "STRING"},
+                    "color": {"type": "STRING"},
+                },
+            },
+        },
+        {
+            "name": "coach_text",
+            "description": "Coach Mode: show a concise floating step callout on screen.",
+            "parameters": {
+                "type": "OBJECT",
+                "properties": {
+                    "text": {"type": "STRING"},
+                    "position": {"type": "STRING"},
+                    "bg_color": {"type": "STRING"},
+                    "text_color": {"type": "STRING"},
+                    "ttl_ms": {"type": "INTEGER"},
+                },
+                "required": ["text"],
+            },
+        },
+        {
+            "name": "coach_clear",
+            "description": "Coach Mode: clear all on-screen highlights and callouts.",
+        },
         {
             "name": "delete_file",
             "description": "Delete a workspace file (Red-tier SafetyGate approval required).",
@@ -597,6 +647,18 @@ class SkydiveSession(LiveVoiceSession):
         self._last_block_hash = ""
         await super().stop()
         self._set_skydive_state(SkydiveState.IDLE, "Ready")
+
+    async def emergency_kill(self, *, reason: str = "double_esc") -> None:
+        """Instant Double-Esc kill switch: flush TTS, clear annotations, halt Skydive -> IDLE."""
+        if self._offline_tts is not None:
+            with contextlib.suppress(Exception):
+                barge_reason: Literal[
+                    "vad_speech", "double_clap", "hotkey", "pill_stop", "gesture_stop"
+                ] = "hotkey" if reason == "double_esc" else "pill_stop"
+                self._offline_tts.barge_in(reason=barge_reason)
+        with contextlib.suppress(Exception):
+            await self._emit_overlay_action("clear_overlay", {})
+        await self.stop()
 
     async def feed_audio_pcm(self, pcm_int16: bytes) -> None:
         """Stream 16 kHz PCM audio unless Skydive input mode is currently `TEXT`."""

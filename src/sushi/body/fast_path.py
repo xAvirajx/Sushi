@@ -24,6 +24,7 @@ from sushi.body.os_primitives import (
     launch_allowlisted_app,
     lock_workstation,
     run_shell_command,
+    set_action_speed,
     set_master_volume,
     set_mute,
 )
@@ -83,6 +84,21 @@ _VOL_SET_RE = re.compile(
 )
 _LOCK_RE = re.compile(
     r"^lock (?:(?:the|my) )?(?:screen|pc|computer|workstation)$",
+    re.IGNORECASE,
+)
+_SPEED_SLOW_RE = re.compile(
+    r"^(?:slow down (?:your )?(?:mouse|cursor|actions?)|slower (?:mouse|cursor)|"
+    r"deliberate (?:mouse|action) speed)$",
+    re.IGNORECASE,
+)
+_SPEED_FAST_RE = re.compile(
+    r"^(?:(?:move )?(?:mouse|cursor) faster|speed up (?:your )?(?:mouse|cursor)|"
+    r"faster (?:mouse|cursor)|instant (?:mouse|action) speed)$",
+    re.IGNORECASE,
+)
+_SPEED_SET_RE = re.compile(
+    r"^(?:set|change) (?:(?:the|your) )?(?:mouse|cursor|action) speed (?:to )?"
+    r"(deliberate|normal|instant)$",
     re.IGNORECASE,
 )
 _OPEN_APP_RE = re.compile(r"^(?:open|launch|start)\s+([a-z0-9_. -]+)$", re.IGNORECASE)
@@ -494,6 +510,37 @@ class FastPathRouter:
             return self._result(
                 matched=True,
                 intent="system_status",
+                tier=tier,
+                reply=str(reply),
+                start_ns=start_ns,
+            )
+
+        target_speed: str | None = None
+        if _SPEED_SLOW_RE.fullmatch(normalized):
+            target_speed = "deliberate"
+        elif _SPEED_FAST_RE.fullmatch(normalized):
+            target_speed = "instant"
+        else:
+            speed_match = _SPEED_SET_RE.fullmatch(normalized)
+            if speed_match:
+                target_speed = speed_match.group(1).lower()
+
+        if target_speed is not None:
+            chosen_speed = target_speed
+
+            def _apply_speed() -> str:
+                return f"Mouse and action speed set to {set_action_speed(chosen_speed)}."
+
+            tier, reply = await self._run_gated(
+                tool_name="set_action_speed",
+                args={"speed": chosen_speed},
+                session_id=session_id,
+                summary=f"Set action speed to {chosen_speed}",
+                fn=_apply_speed,
+            )
+            return self._result(
+                matched=True,
+                intent="set_action_speed",
                 tier=tier,
                 reply=str(reply),
                 start_ns=start_ns,

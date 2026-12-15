@@ -853,6 +853,9 @@ def create_app(
             interval_seconds=float(config.relay_drain_interval_s),
         )
 
+    from sushi.body.os_primitives import get_action_speed, set_action_speed
+    from sushi.body.user_control import GlobalDoubleEscMonitor
+    from sushi.presence.annotation_overlay import AnnotationOverlay
     from sushi.voice.audio_bus import AudioBus, AudioBusMode, _HeadlessOutputBackend
     from sushi.voice.clap_vad import (
         DoubleClapDetector,
@@ -867,12 +870,14 @@ def create_app(
     from sushi.voice.voice_mode import VoiceMode, VoiceModeController
     from sushi.voice.wakeword import WakeWordEngine
 
+    set_action_speed(config.action_speed)
     active_wake_worker = wake_worker
     active_live_session: Any = None
     active_skydive_session: Any = None
     active_speech_reaper = IdleModelReaper(idle_ttl_s=config.speech_idle_ttl_s)
     active_offline_stt = OfflineSttEngine(config=config, reaper=active_speech_reaper)
     presence_headless = (not config.tray_enabled) or (sys.platform != "win32")
+    active_annotation_overlay = AnnotationOverlay(headless=presence_headless)
     silero_model_path = Path(config.data_dir) / "models" / "silero_vad.onnx"
     shared_vad_gate: SileroVadGate | None = None
     if silero_model_path.is_file():
@@ -1045,6 +1050,27 @@ def create_app(
             name="sushi-circle-search",
             daemon=True,
         ).start()
+
+    def _handle_double_esc_kill() -> None:
+        active_tts_engine.barge_in(reason="hotkey")
+        with contextlib.suppress(Exception):
+            active_annotation_overlay.clear_overlay()
+
+        async def _kill_skydive() -> None:
+            sess = active_skydive_session or getattr(app.state, "skydive_session", None)
+            if sess is not None and sess.is_running:
+                await sess.emergency_kill(reason="double_esc")
+            presence_flags["skydive_active"] = False
+            presence_flags["skydive_state"] = "IDLE"
+            presence_flags["screen_share_active"] = False
+            _sync_skydive_pill_badge()
+
+        _schedule_on_loop(_kill_skydive)
+
+    active_double_esc_monitor = GlobalDoubleEscMonitor(
+        on_double_esc=_handle_double_esc_kill,
+        use_ll_hooks=not presence_headless,
+    )
 
     def _trigger_skydive_toggle() -> None:
         _schedule_on_loop(lambda: _handle_skydive_control("toggle"))
@@ -1302,6 +1328,7 @@ def create_app(
                 offline_stt=active_offline_stt,
                 offline_tts=active_tts_engine,
                 fast_path_router=fast_path_router,
+                overlay_handler=active_annotation_overlay.handle_tool_action,
                 on_event=_handle_skydive_event,
             )
             app.state.skydive_session = active_skydive_session
@@ -1329,6 +1356,8 @@ def create_app(
 
     async def _stop_skydive_session() -> None:
         nonlocal active_skydive_session
+        with contextlib.suppress(Exception):
+            active_annotation_overlay.clear_overlay()
         sess = active_skydive_session or getattr(app.state, "skydive_session", None)
         if sess is not None:
             await sess.stop()
@@ -1626,6 +1655,8 @@ def create_app(
         fastapi_app.state.urgent_cascade = active_urgent_cascade
         fastapi_app.state.tray_controller = active_tray
         fastapi_app.state.presence_pill = active_pill
+        fastapi_app.state.annotation_overlay = active_annotation_overlay
+        fastapi_app.state.double_esc_monitor = active_double_esc_monitor
         fastapi_app.state.red_modal = active_red_modal
         fastapi_app.state.speech_reaper = active_speech_reaper
         fastapi_app.state.audio_bus = active_audio_bus
@@ -1682,6 +1713,7 @@ def create_app(
                 active_tray.show_alert("Sushi Win11 ORT Preflight Error", str(exc))
             active_tray.start()
             active_pill.show_state(PresenceState.IDLE, "Ready")
+            active_double_esc_monitor.start()
         if wake_drain_worker is not None:
             wake_drain_worker.start()
         if active_wake_worker is not None:
@@ -1747,6 +1779,8 @@ def create_app(
             await _run_cleanup_step("google_oauth.aclose", active_google_oauth.aclose)
             await _run_cleanup_step("mcp_hub.aclose", active_mcp_hub.aclose)
             await _run_cleanup_step("skydive_session.stop", _stop_skydive_session)
+            await _run_cleanup_step("double_esc_monitor.stop", active_double_esc_monitor.stop)
+            await _run_cleanup_step("annotation_overlay.close", active_annotation_overlay.close)
             await _run_cleanup_step("live_session.stop", _stop_live_session)
             await _run_cleanup_step("tts_engine.unload", active_tts_engine.unload)
             await _run_cleanup_step("audio_bus.stop", active_audio_bus.stop)
@@ -4276,6 +4310,38 @@ def create_app(
         else:
             raise HTTPException(status_code=400, detail=f"Unsupported presence action '{action}'.")
         return JSONResponse(_current_presence_status())
+
+    @app.get("/api/settings/action-speed")
+    async def get_action_speed_setting(request: Request) -> JSONResponse:
+        _require_cookie_or_bearer_auth(request)
+        return JSONResponse({"action_speed": get_action_speed()})
+
+    @app.post("/api/settings/action-speed")
+    async def set_action_speed_setting(request: Request) -> JSONResponse:
+        _require_cookie_or_bearer_auth(request)
+        body = await request.json()
+        raw_speed = str((body or {}).get("speed") or "").strip().lower()
+        try:
+            updated = set_action_speed(raw_speed)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return JSONResponse({"ok": True, "action_speed": updated})
+
+    @app.post("/api/settings/overlay-colors")
+    async def set_overlay_colors_setting(request: Request) -> JSONResponse:
+        _require_cookie_or_bearer_auth(request)
+        body = await request.json()
+        if not isinstance(body, dict):
+            raise HTTPException(status_code=400, detail="Expected JSON object.")
+        try:
+            active_annotation_overlay.set_theme_colors(
+                bg_color=body.get("bg_color"),
+                text_color=body.get("text_color"),
+                accent_color=body.get("accent_color"),
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return JSONResponse({"ok": True})
 
     @app.post("/api/sidepanel/context")
     async def sidepanel_context(request: Request) -> JSONResponse:

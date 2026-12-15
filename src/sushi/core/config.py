@@ -284,6 +284,7 @@ class SushiConfig:
     live_model: str = "gemini-3.8-live"
     live_duplex: bool = False
     live_screen_fps: float = 1.0
+    action_speed: str = "normal"
 
     # Phase 9 Cross-App Orchestra, Roster, Inbox & Opt-In Add-Ons (ADR-012)
     orchestra_max_attempts: int = 3
@@ -563,6 +564,11 @@ class SushiConfig:
             raise ConfigError("SUSHI_PIPER_VOICE cannot be empty.")
         if not self.live_model.strip():
             raise ConfigError("SUSHI_LIVE_MODEL cannot be empty.")
+        if self.action_speed.strip().lower() not in {"deliberate", "normal", "instant"}:
+            raise ConfigError(
+                f"Invalid SUSHI_ACTION_SPEED='{self.action_speed}'. "
+                "Expected one of: deliberate, normal, instant."
+            )
         validate_model_allowed(self.live_model)
         if not math.isfinite(self.live_screen_fps) or not (0.0 < self.live_screen_fps <= 5.0):
             raise ConfigError("SUSHI_LIVE_SCREEN_FPS must be in (0.0, 5.0].")
@@ -918,6 +924,7 @@ def load_config(
             get("SUSHI_LIVE_SCREEN_FPS", "1.0"),
             field_name="SUSHI_LIVE_SCREEN_FPS",
         ),
+        action_speed=get("SUSHI_ACTION_SPEED", "normal").strip().lower(),
         orchestra_max_attempts=_parse_int(
             get("SUSHI_ORCHESTRA_MAX_ATTEMPTS", "3"),
             field_name="SUSHI_ORCHESTRA_MAX_ATTEMPTS",

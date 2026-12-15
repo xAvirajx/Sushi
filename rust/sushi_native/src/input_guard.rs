@@ -25,14 +25,38 @@ struct GuardState {
     hook_thread_id: AtomicU32,
     filtered_injected_count: AtomicU64,
     physical_event_count: AtomicU64,
+    double_esc_only: AtomicBool,
+    double_esc_window_ms: AtomicU64,
+    last_esc_down_ms: AtomicU64,
+    esc_is_down: AtomicBool,
 }
 
 impl GuardState {
-    fn new(deadzone_px: f64) -> Self {
+    fn new(deadzone_px: f64, double_esc_only: bool, double_esc_window_ms: u64) -> Self {
         Self {
             deadzone_bits: AtomicU64::new(deadzone_px.max(1.0).to_bits()),
+            double_esc_only: AtomicBool::new(double_esc_only),
+            double_esc_window_ms: AtomicU64::new(double_esc_window_ms.max(50)),
             ..Self::default()
         }
+    }
+
+    fn record_escape_press(&self, now_ms: u64, is_key_down: bool) -> bool {
+        if !is_key_down {
+            self.esc_is_down.store(false, Ordering::Release);
+            return false;
+        }
+        if self.esc_is_down.swap(true, Ordering::AcqRel) {
+            return false;
+        }
+        let prev = self.last_esc_down_ms.load(Ordering::Acquire);
+        let window = self.double_esc_window_ms.load(Ordering::Acquire);
+        if prev > 0 && now_ms.saturating_sub(prev) < window {
+            self.last_esc_down_ms.store(0, Ordering::Release);
+            return true;
+        }
+        self.last_esc_down_ms.store(now_ms, Ordering::Release);
+        false
     }
 
     fn reason_str(code: u8) -> Option<&'static str> {
@@ -68,12 +92,13 @@ mod win32_hooks {
 
     use windows::Win32::Foundation::{HINSTANCE, LPARAM, LRESULT, WPARAM};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::System::SystemInformation::GetTickCount64;
     use windows::Win32::System::Threading::GetCurrentThreadId;
     use windows::Win32::UI::WindowsAndMessaging::{
         CallNextHookEx, GetMessageW, HHOOK, KBDLLHOOKSTRUCT, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE,
         PeekMessageW, PostThreadMessageW, SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL,
-        WH_MOUSE_LL, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-        WM_QUIT, WM_RBUTTONDOWN, WM_SYSKEYDOWN, WM_XBUTTONDOWN,
+        WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEMOVE,
+        WM_MOUSEWHEEL, WM_QUIT, WM_RBUTTONDOWN, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN,
     };
 
     struct HookThreadCtx {
@@ -109,15 +134,25 @@ mod win32_hooks {
                         .fetch_add(1, Ordering::Relaxed);
                 } else {
                     let wp = wparam.0 as u32;
-                    if (wp == WM_KEYDOWN || wp == WM_SYSKEYDOWN)
-                        && ctx.state.monitoring_active.load(Ordering::Acquire)
-                    {
-                        let code = if kbd.vkCode == 0x1B {
-                            REASON_ESCAPE
-                        } else {
-                            REASON_KEYBOARD
-                        };
-                        ctx.state.try_trip(code, 0.0, &ctx.dispatch_thread);
+                    let is_down = wp == WM_KEYDOWN || wp == WM_SYSKEYDOWN;
+                    let is_up = wp == WM_KEYUP || wp == WM_SYSKEYUP;
+                    if ctx.state.monitoring_active.load(Ordering::Acquire) {
+                        if ctx.state.double_esc_only.load(Ordering::Acquire) {
+                            if kbd.vkCode == 0x1B && (is_down || is_up) {
+                                // SAFETY: `GetTickCount64` has no preconditions.
+                                let now_ms = unsafe { GetTickCount64() };
+                                if ctx.state.record_escape_press(now_ms, is_down) {
+                                    ctx.state.try_trip(REASON_ESCAPE, 0.0, &ctx.dispatch_thread);
+                                }
+                            }
+                        } else if is_down {
+                            let code = if kbd.vkCode == 0x1B {
+                                REASON_ESCAPE
+                            } else {
+                                REASON_KEYBOARD
+                            };
+                            ctx.state.try_trip(code, 0.0, &ctx.dispatch_thread);
+                        }
                     }
                 }
             }
@@ -305,10 +340,14 @@ impl Drop for NativeInputGuard {
 #[pymethods]
 impl NativeInputGuard {
     #[new]
-    #[pyo3(signature = (deadzone_px = 15.0))]
-    fn new(deadzone_px: f64) -> Self {
+    #[pyo3(signature = (deadzone_px = 15.0, double_esc_only = false, double_esc_window_ms = 800))]
+    fn new(deadzone_px: f64, double_esc_only: bool, double_esc_window_ms: u64) -> Self {
         Self {
-            state: Arc::new(GuardState::new(deadzone_px)),
+            state: Arc::new(GuardState::new(
+                deadzone_px,
+                double_esc_only,
+                double_esc_window_ms,
+            )),
             hook_thread: Mutex::new(None),
             dispatch_thread: Mutex::new(None),
         }
@@ -449,10 +488,21 @@ mod tests {
 
     #[test]
     fn guard_state_initial_values() {
-        let g = NativeInputGuard::new(15.0);
+        let g = NativeInputGuard::new(15.0, false, 800);
         assert!(!g.is_active());
         assert!(!g.hooks_active());
         assert_eq!(g.filtered_injected_count(), 0);
         assert_eq!(g.triggered_reason(), None);
+    }
+
+    #[test]
+    fn double_esc_window_detection() {
+        let s = GuardState::new(15.0, true, 800);
+        assert!(!s.record_escape_press(1000, true));
+        assert!(!s.record_escape_press(1020, true)); // auto-repeat ignored
+        assert!(!s.record_escape_press(1050, false)); // keyup
+        assert!(!s.record_escape_press(2000, true)); // > 800ms: no trigger
+        assert!(!s.record_escape_press(2040, false));
+        assert!(s.record_escape_press(2350, true)); // < 800ms: triggers!
     }
 }

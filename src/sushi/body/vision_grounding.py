@@ -566,25 +566,12 @@ def parse_vision_target_json(
 def _default_win32_mouse_click(x: int, y: int) -> None:
     if not _IS_WIN:
         raise VisionGroundingError("Win32 mouse click requires Windows.")
-    from sushi.body.os_primitives import _HARDWAREINPUT, _INPUT, _INPUT_UNION, _KEYBDINPUT
+    from sushi.body.os_primitives import OSPrimitiveError, click_mouse_win32
 
-    del _HARDWAREINPUT, _KEYBDINPUT  # imported to match Win64 40-byte _INPUT layout
-    u32 = ctypes.windll.user32
-    u32.SetCursorPos.argtypes = [ctypes.c_int, ctypes.c_int]
-    u32.SetCursorPos.restype = wintypes.BOOL
-    u32.SendInput.argtypes = [wintypes.UINT, ctypes.c_void_p, ctypes.c_int]
-    u32.SendInput.restype = wintypes.UINT
-    if not u32.SetCursorPos(int(x), int(y)):
-        raise VisionGroundingError(f"SetCursorPos({x}, {y}) failed.")
-
-    down = _INPUT(type=0, union=_INPUT_UNION())
-    down.union.mi.dwFlags = 0x0002  # MOUSEEVENTF_LEFTDOWN
-    up = _INPUT(type=0, union=_INPUT_UNION())
-    up.union.mi.dwFlags = 0x0004  # MOUSEEVENTF_LEFTUP
-    arr = (_INPUT * 2)(down, up)
-    sent = int(u32.SendInput(2, ctypes.byref(arr), ctypes.sizeof(_INPUT)))
-    if sent != 2:
-        raise VisionGroundingError(f"SendInput mouse click failed at ({x}, {y}).")
+    try:
+        click_mouse_win32(int(x), int(y))
+    except OSPrimitiveError as exc:
+        raise VisionGroundingError(str(exc)) from exc
 
 
 class VisionGroundingEngine:

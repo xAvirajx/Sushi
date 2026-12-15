@@ -66,6 +66,10 @@ _TIER0_GREEN = frozenset(
         "annotate_screen",
         "show_overlay_text",
         "clear_overlay",
+        "coach_highlight",
+        "coach_text",
+        "coach_clear",
+        "set_action_speed",
     }
 )
 _TIER0_YELLOW = frozenset(

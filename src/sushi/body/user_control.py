@@ -49,10 +49,13 @@ VK_ESCAPE = 0x1B
 DEFAULT_POLL_INTERVAL_S = 0.04
 DEFAULT_CURSOR_DEADZONE_PX = 15.0
 DEFAULT_POST_SYNTHETIC_GRACE_S = 0.08
+DOUBLE_ESC_WINDOW_MS = 800.0
 
 WM_QUIT = 0x0012
 WM_KEYDOWN = 0x0100
+WM_KEYUP = 0x0101
 WM_SYSKEYDOWN = 0x0104
+WM_SYSKEYUP = 0x0105
 WM_MOUSEMOVE = 0x0200
 WM_LBUTTONDOWN = 0x0201
 WM_RBUTTONDOWN = 0x0204
@@ -75,6 +78,9 @@ __all__ = [
     "DEFAULT_CURSOR_DEADZONE_PX",
     "DEFAULT_POLL_INTERVAL_S",
     "DEFAULT_POST_SYNTHETIC_GRACE_S",
+    "DOUBLE_ESC_WINDOW_MS",
+    "DoubleEscTracker",
+    "GlobalDoubleEscMonitor",
     "KBDLLHOOKSTRUCT",
     "LLKHF_INJECTED",
     "LLKHF_LOWER_IL_INJECTED",
@@ -87,6 +93,8 @@ __all__ = [
     "UserControlReason",
     "WH_KEYBOARD_LL",
     "WH_MOUSE_LL",
+    "WM_KEYDOWN",
+    "WM_KEYUP",
 ]
 
 
@@ -712,3 +720,205 @@ class UserControlMonitor:
             yield ev
         finally:
             await self.stop()
+
+
+class DoubleEscTracker:
+    """Tracks physical `VK_ESCAPE` presses within `< 800 ms`, ignoring injected & auto-repeat."""
+
+    def __init__(self, *, window_ms: float = DOUBLE_ESC_WINDOW_MS) -> None:
+        self._window_ms = max(50.0, float(window_ms))
+        self._lock = threading.Lock()
+        self._last_press_ms: float | None = None
+        self._is_down: bool = False
+
+    def reset(self) -> None:
+        with self._lock:
+            self._last_press_ms = None
+            self._is_down = False
+
+    def record_key_event(
+        self,
+        vk_code: int,
+        *,
+        flags: int,
+        wparam: int,
+        now_ms: float | None = None,
+    ) -> bool:
+        """Return True only when two distinct physical `Esc` presses occur within `window_ms`."""
+        if flags & (LLKHF_INJECTED | LLKHF_LOWER_IL_INJECTED):
+            return False
+        if vk_code != VK_ESCAPE:
+            return False
+        if wparam in (WM_KEYUP, WM_SYSKEYUP):
+            with self._lock:
+                self._is_down = False
+            return False
+        if wparam not in (WM_KEYDOWN, WM_SYSKEYDOWN):
+            return False
+
+        ts = float(now_ms) if now_ms is not None else time.monotonic() * 1000.0
+        with self._lock:
+            if self._is_down:
+                return False
+            self._is_down = True
+            prev = self._last_press_ms
+            if prev is not None and (ts - prev) < self._window_ms:
+                self._last_press_ms = None
+                return True
+            self._last_press_ms = ts
+            return False
+
+
+class GlobalDoubleEscMonitor:
+    """Global `WH_KEYBOARD_LL` Double-`Esc` (`< 800 ms`) kill-switch monitor."""
+
+    def __init__(
+        self,
+        *,
+        on_double_esc: Callable[[], Any],
+        window_ms: float = DOUBLE_ESC_WINDOW_MS,
+        use_ll_hooks: bool | None = None,
+    ) -> None:
+        self._on_double_esc = on_double_esc
+        self._tracker = DoubleEscTracker(window_ms=window_ms)
+        self._window_ms = max(50.0, float(window_ms))
+        self._use_ll_hooks = _IS_WIN if use_ll_hooks is None else bool(use_ll_hooks)
+        self._lock = threading.Lock()
+        self._active = False
+        self._hook_thread: threading.Thread | None = None
+        self._hook_thread_id: int = 0
+        self._kbd_hook_ref: Any = None
+        self._native_guard: Any | None = None
+
+    @property
+    def is_active(self) -> bool:
+        with self._lock:
+            return self._active
+
+    def process_ll_keyboard_event(
+        self,
+        *,
+        vk_code: int,
+        flags: int,
+        wparam: int,
+        now_ms: float | None = None,
+    ) -> bool:
+        """Evaluate a keyboard event; invokes `on_double_esc` immediately on double-Esc."""
+        if self._tracker.record_key_event(
+            vk_code, flags=flags, wparam=wparam, now_ms=now_ms
+        ):
+            try:
+                self._on_double_esc()
+            except Exception as exc:
+                logger.warning("user_control.double_esc_callback_failed err=%s", exc)
+            return True
+        return False
+
+    def start(self) -> bool:
+        """Start global `WH_KEYBOARD_LL` listener for Double-`Esc` kill switch."""
+        with self._lock:
+            if self._active:
+                return True
+            self._active = True
+            self._tracker.reset()
+
+        if not self._use_ll_hooks:
+            return True
+
+        native_mod = _load_native_input_guard()
+        if native_mod is not None and hasattr(native_mod, "NativeInputGuard"):
+            try:
+                guard = native_mod.NativeInputGuard(
+                    DEFAULT_CURSOR_DEADZONE_PX,
+                    True,
+                    int(self._window_ms),
+                )
+
+                def _on_native_trip(reason: str, _delta: float) -> None:
+                    if reason == "escape_key":
+                        try:
+                            self._on_double_esc()
+                        except Exception as exc:
+                            logger.warning("user_control.double_esc_callback_failed err=%s", exc)
+                        with self._lock:
+                            still_active = self._active
+                        if still_active:
+                            with contextlib.suppress(Exception):
+                                guard.start(_on_native_trip, 0, 0)
+
+                if guard.start(_on_native_trip, 0, 0):
+                    with self._lock:
+                        self._native_guard = guard
+                    return True
+            except Exception as exc:
+                logger.debug("user_control.native_double_esc_unavailable err=%s", exc)
+
+        if not _IS_WIN:
+            return False
+
+        u32 = ctypes.windll.user32
+        k32 = ctypes.windll.kernel32
+        _configure_hook_apis(u32, k32)
+        ready = threading.Event()
+        ok_box: list[bool] = [False]
+
+        def _pump() -> None:
+            tid = int(k32.GetCurrentThreadId()) if hasattr(k32, "GetCurrentThreadId") else 0
+            with self._lock:
+                self._hook_thread_id = tid
+            hhk: Any = None
+            try:
+                init_msg = wintypes.MSG()
+                u32.PeekMessageW(ctypes.byref(init_msg), None, 0, 0, 0)
+                hmod = k32.GetModuleHandleW(None)
+
+                def _cb(ncode: int, wparam: int, lparam: int) -> int:
+                    if ncode >= 0 and lparam:
+                        kbd = ctypes.cast(lparam, ctypes.POINTER(KBDLLHOOKSTRUCT)).contents
+                        self.process_ll_keyboard_event(
+                            vk_code=int(kbd.vkCode),
+                            flags=int(kbd.flags),
+                            wparam=int(wparam),
+                        )
+                    return int(u32.CallNextHookEx(hhk, ncode, wparam, lparam))
+
+                self._kbd_hook_ref = _HOOKPROC_TYPE(_cb)
+                hhk = u32.SetWindowsHookExW(WH_KEYBOARD_LL, self._kbd_hook_ref, hmod, 0)
+                ok_box[0] = bool(hhk)
+                ready.set()
+                if not hhk:
+                    return
+                msg = wintypes.MSG()
+                while self.is_active and int(u32.GetMessageW(ctypes.byref(msg), None, 0, 0)) > 0:
+                    pass
+            finally:
+                if hhk:
+                    with contextlib.suppress(Exception):
+                        u32.UnhookWindowsHookEx(hhk)
+                with self._lock:
+                    self._hook_thread_id = 0
+                self._kbd_hook_ref = None
+
+        t = threading.Thread(target=_pump, name="sushi-double-esc-hook", daemon=True)
+        self._hook_thread = t
+        t.start()
+        ready.wait(timeout=0.5)
+        return ok_box[0]
+
+    def stop(self) -> None:
+        """Stop the global Double-`Esc` hook cleanly."""
+        with self._lock:
+            self._active = False
+            guard = self._native_guard
+            self._native_guard = None
+            tid = self._hook_thread_id
+            thread = self._hook_thread
+            self._hook_thread = None
+        if guard is not None:
+            with contextlib.suppress(Exception):
+                guard.stop()
+        if tid and _IS_WIN:
+            with contextlib.suppress(Exception):
+                ctypes.windll.user32.PostThreadMessageW(tid, WM_QUIT, 0, 0)
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=0.5)
