@@ -404,6 +404,7 @@ class _Win32PillBackend:
     _CLASS_NAME = "SushiPresencePillWindow"
     _HOTKEY_ID = 7701
     _CIRCLE_HOTKEY_ID = 7702
+    _SKYDIVE_HOTKEY_ID = 7703
 
     def __init__(self) -> None:
         if not _IS_WIN:
@@ -435,6 +436,8 @@ class _Win32PillBackend:
         self._on_stop: Callable[[], None] | None = None
         self._on_circle: Callable[[], None] | None = None
         self._circle_hotkey: str = "ctrl+alt+c"
+        self._on_skydive: Callable[[], None] | None = None
+        self._skydive_hotkey: str = "ctrl+alt+v"
 
     def set_on_stop(self, on_stop: Callable[[], None] | None) -> None:
         """Register callback invoked when the inline `[STOP]` button is clicked."""
@@ -449,6 +452,16 @@ class _Win32PillBackend:
         """Register callback and global hotkey for the inline `[Circle]` trigger."""
         self._on_circle = on_circle
         self._circle_hotkey = hotkey
+
+    def set_on_skydive(
+        self,
+        on_skydive: Callable[[], None] | None,
+        *,
+        hotkey: str = "ctrl+alt+v",
+    ) -> None:
+        """Register callback and global hotkey (`Ctrl+Alt+V`) for Skydive toggle."""
+        self._on_skydive = on_skydive
+        self._skydive_hotkey = hotkey
 
     def get_stop_rect(self, hwnd: int) -> tuple[int, int, int, int] | None:
         """Return active inline `[STOP]` hit-test rectangle `(x1, y1, x2, y2)` or None."""
@@ -754,6 +767,13 @@ class _Win32PillBackend:
             ):
                 self._on_circle()
                 return 0
+            if (
+                msg == WM_HOTKEY
+                and wparam == self._SKYDIVE_HOTKEY_ID
+                and self._on_skydive is not None
+            ):
+                self._on_skydive()
+                return 0
             if msg == WM_PAINT:
                 self._paint_cached_surface(hwnd)
                 return 0
@@ -827,6 +847,9 @@ class _Win32PillBackend:
         if self._on_circle is not None and self._circle_hotkey.strip():
             c_mods, c_vk = _parse_hotkey(self._circle_hotkey)
             self._u32.RegisterHotKey(hwnd, self._CIRCLE_HOTKEY_ID, c_mods, c_vk)
+        if self._on_skydive is not None and self._skydive_hotkey.strip():
+            s_mods, s_vk = _parse_hotkey(self._skydive_hotkey)
+            self._u32.RegisterHotKey(hwnd, self._SKYDIVE_HOTKEY_ID, s_mods, s_vk)
         self._u32.ShowWindow(hwnd, SW_SHOWNOACTIVATE)
         return hwnd
 
@@ -1276,6 +1299,8 @@ class _Win32PillBackend:
             with contextlib.suppress(Exception):
                 self._u32.UnregisterHotKey(hwnd, self._CIRCLE_HOTKEY_ID)
             with contextlib.suppress(Exception):
+                self._u32.UnregisterHotKey(hwnd, self._SKYDIVE_HOTKEY_ID)
+            with contextlib.suppress(Exception):
                 self._u32.UnregisterClassW(cls_name, self._k32.GetModuleHandleW(None))
 
     def destroy_pill_window(self, hwnd: int) -> None:
@@ -1289,6 +1314,8 @@ class _Win32PillBackend:
                 self._u32.UnregisterHotKey(hwnd, self._HOTKEY_ID)
             with contextlib.suppress(Exception):
                 self._u32.UnregisterHotKey(hwnd, self._CIRCLE_HOTKEY_ID)
+            with contextlib.suppress(Exception):
+                self._u32.UnregisterHotKey(hwnd, self._SKYDIVE_HOTKEY_ID)
             with contextlib.suppress(Exception):
                 self._u32.DestroyWindow(hwnd)
         self._cleanup_pill_handle(hwnd)
@@ -1304,12 +1331,14 @@ class PresencePill:
         backend: PillBackendProtocol | None = None,
         hotkey: str = "ctrl+alt+s",
         circle_hotkey: str = "ctrl+alt+c",
+        skydive_hotkey: str = "ctrl+alt+v",
         width: int = 180,
         height: int = 28,
         on_submit: Callable[[str], None] | None = None,
         on_barge_in: Callable[[], None] | None = None,
         on_stop: Callable[[], None] | None = None,
         on_circle: Callable[[], None] | None = None,
+        on_skydive: Callable[[], None] | None = None,
     ) -> None:
         self._headless = headless or (not _IS_WIN and backend is None)
         self._backend: PillBackendProtocol = backend or (
@@ -1317,12 +1346,14 @@ class PresencePill:
         )
         self._hotkey = hotkey
         self._circle_hotkey = circle_hotkey
+        self._skydive_hotkey = skydive_hotkey
         self._width = width
         self._height = height
         self._on_submit_cb = on_submit
         self._on_barge_in = on_barge_in
         self._on_stop_cb = on_stop
         self._on_circle_cb = on_circle
+        self._on_skydive_cb = on_skydive
 
         self._lock = threading.RLock()
         self._stop_event = threading.Event()
@@ -1331,6 +1362,8 @@ class PresencePill:
         self._state = PresenceState.IDLE
         self._label = "Ready"
         self._mode_badge = ""
+        self._skydive_badge = ""
+        self._skydive_active = False
         self._tts_muted = False
         self._input_visible = False
         self._submitted_event = threading.Event()
@@ -1353,6 +1386,9 @@ class PresencePill:
                     set_circle_fn = getattr(self._backend, "set_on_circle", None)
                     if callable(set_circle_fn):
                         set_circle_fn(self._handle_circle, hotkey=self._circle_hotkey)
+                    set_skydive_fn = getattr(self._backend, "set_on_skydive", None)
+                    if callable(set_skydive_fn):
+                        set_skydive_fn(self._handle_skydive, hotkey=self._skydive_hotkey)
                     hwnd = self._backend.create_pill_window(
                         PILL_EX_STYLE_IDLE,
                         self._width,
@@ -1425,6 +1461,34 @@ class PresencePill:
         """Programmatically invoke the Pill's Circle-to-Search trigger."""
         self._handle_circle()
 
+    def _handle_skydive(self) -> None:
+        if self._on_skydive_cb is not None:
+            self._on_skydive_cb()
+
+    def trigger_skydive(self) -> None:
+        """Programmatically invoke the Pill's Skydive toggle trigger (`Ctrl+Alt+V`)."""
+        self._handle_skydive()
+
+    @property
+    def skydive_active(self) -> bool:
+        """True while Skydive mode is active on the Pill."""
+        with self._lock:
+            return self._skydive_active
+
+    def set_skydive_badge(self, badge: str = "", *, active: bool = False) -> None:
+        """Update Pill Skydive mode badge and active flag."""
+        hwnd = self._ensure_started()
+        with self._lock:
+            self._skydive_badge = badge.strip()
+            self._skydive_active = bool(active)
+            st = self._state
+            lbl = self._label
+            input_vis = self._input_visible
+            active_badge = self._skydive_badge if self._skydive_active else self._mode_badge
+        if hwnd and not input_vis:
+            combined = f"{active_badge} {lbl}".strip() if active_badge else lbl
+            self._backend.render_pill(hwnd, st, combined, False, 1.0)
+
     def _handle_click(self) -> None:
         with self._lock:
             st = self._state
@@ -1470,7 +1534,7 @@ class PresencePill:
             self._state = state
             self._label = label or state.value.replace("_", " ").title()
             lbl = self._label
-            mode_badge = self._mode_badge
+            mode_badge = self._skydive_badge if self._skydive_active else self._mode_badge
             input_vis = self._input_visible
         if hwnd:
             display = f"{mode_badge} {lbl}".strip() if (mode_badge and not input_vis) else lbl

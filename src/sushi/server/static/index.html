@@ -69,6 +69,11 @@
           <button id="mode-live-jarvis-btn" type="button" class="seg-btn" aria-pressed="false" title="Live Jarvis duplex voice">Live Jarvis</button>
         </div>
 
+        <button id="skydive-toggle-btn" type="button" class="btn-pill skydive-btn" aria-pressed="false" title="Toggle Skydive Live Vision+Audio (Ctrl+Alt+V)">
+          <span class="skydive-dot" aria-hidden="true"></span>
+          <span>Skydive</span>
+        </button>
+
         <button id="circle-search-btn" type="button" class="btn-pill" title="Circle to Search (Ctrl+Alt+C)">
           <svg class="btn-svg" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
             <circle cx="11" cy="11" r="7"/>
@@ -108,6 +113,10 @@
               <span class="live-pulse-dot" aria-hidden="true"></span>
               <span id="live-lyrics-mode-label" class="live-lyrics-title">Live Jarvis</span>
             </div>
+            <div id="skydive-controls-bar" class="skydive-controls-bar hidden" role="group" aria-label="Skydive steering controls">
+              <button id="skydive-input-mode-btn" type="button" class="btn-pill btn-sm" aria-pressed="false" title="Switch Skydive Voice / Text input (Alt+D)">Input: Voice</button>
+              <button id="skydive-silent-overlay-btn" type="button" class="btn-pill btn-sm" aria-pressed="false" title="Toggle Silent Text-Overlay Reply">Silent Overlay</button>
+            </div>
             <div id="live-waveform-bars" class="live-waveform-bars" aria-hidden="true">
               <span class="wave-bar" data-amp="1"></span>
               <span class="wave-bar" data-amp="2"></span>
@@ -119,6 +128,11 @@
           <div id="live-lyrics-lines" class="live-lyrics-lines">
             <div class="lyrics-line is-active">Listening for your voice...</div>
           </div>
+        </div>
+
+        <div id="skydive-overlay-card" class="skydive-overlay-card hidden" role="status" aria-live="polite">
+          <span class="skydive-overlay-badge">Overlay Reply</span>
+          <span id="skydive-overlay-text" class="skydive-overlay-text"></span>
         </div>
 
         <div id="chat-feed" class="chat-feed" aria-live="polite">

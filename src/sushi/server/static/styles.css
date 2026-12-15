@@ -988,6 +988,78 @@ select:hover {
 .wave-bar[data-amp="5"] { transform: scaleY(0.80); }
 .wave-bar[data-amp="6"] { transform: scaleY(0.90); }
 .wave-bar[data-amp="7"] { transform: scaleY(0.96); }
+
+/* Skydive Mode Top Bar Toggle, Controls & Silent Overlay Card */
+.skydive-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.skydive-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--ink-meta);
+  transition: background-color 180ms ease, transform 200ms var(--spring-gentle);
+}
+
+.skydive-btn.is-active {
+  border-color: var(--signal-caution);
+  background: var(--caution-tint);
+  color: var(--signal-caution);
+}
+
+.skydive-btn.is-active .skydive-dot {
+  background: var(--signal-caution);
+  transform: scale(1.25);
+}
+
+.skydive-controls-bar {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.skydive-controls-bar .btn-pill.is-active {
+  border-color: var(--signal-focus);
+  background: var(--focus-tint);
+  color: var(--signal-focus);
+}
+
+.skydive-overlay-card {
+  width: min(780px, calc(100% - 48px));
+  margin-top: 10px;
+  padding: 10px 14px;
+  border-radius: 14px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--signal-caution);
+  box-shadow: var(--shadow-card);
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-shrink: 0;
+  transition: transform 240ms var(--spring-gentle), opacity 180ms ease;
+}
+
+.skydive-overlay-badge {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  padding: 2px 8px;
+  border-radius: var(--radius-pill);
+  background: var(--caution-tint);
+  color: var(--signal-caution);
+  white-space: nowrap;
+}
+
+.skydive-overlay-text {
+  font-size: 13px;
+  color: var(--ink-primary);
+  line-height: 1.4;
+}
 .wave-bar[data-amp="8"] { transform: scaleY(1.0); }
 
 .live-lyrics-lines {

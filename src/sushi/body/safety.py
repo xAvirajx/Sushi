@@ -63,6 +63,9 @@ _TIER0_GREEN = frozenset(
         "calendar_read",
         "github_read",
         "canva_read",
+        "annotate_screen",
+        "show_overlay_text",
+        "clear_overlay",
     }
 )
 _TIER0_YELLOW = frozenset(
@@ -89,6 +92,7 @@ _TIER0_YELLOW = frozenset(
         "calendar_write",
         "github_draft",
         "canva_write",
+        "fast_path",
     }
 )
 _TIER0_RED = frozenset(

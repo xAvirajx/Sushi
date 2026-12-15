@@ -308,38 +308,52 @@ async def _default_genai_connect(
     if not api_key:
         raise LiveVoiceError("GEMINI_API_KEY is required for Gemini Live voice.")
 
-    decls = [
-        types.FunctionDeclaration(
-            name=d["name"],
-            description=d.get("description", ""),
-            parameters_json_schema=d.get("parameters"),
-        )
-        for d in _live_tool_schemas()
-    ]
+    tool_schemas = live_config.get("tools") or _live_tool_schemas()
+    behavior_enum = getattr(types, "Behavior", None)
+    decls = []
+    for d in tool_schemas:
+        decl_kwargs: dict[str, Any] = {
+            "name": d["name"],
+            "description": d.get("description", ""),
+            "parameters_json_schema": d.get("parameters"),
+        }
+        raw_behavior = d.get("behavior")
+        if raw_behavior:
+            if behavior_enum is not None and hasattr(behavior_enum, str(raw_behavior)):
+                decl_kwargs["behavior"] = getattr(behavior_enum, str(raw_behavior))
+            else:
+                decl_kwargs["behavior"] = raw_behavior
+        decls.append(types.FunctionDeclaration(**decl_kwargs))
     trigger_tokens = int(live_config.get("sliding_window_trigger_tokens", 8000))
     resumption_handle = live_config.get("resumption_handle")
     duplex = bool(live_config.get("duplex", False))
 
-    sdk_cfg = types.LiveConnectConfig(
-        response_modalities=[types.Modality.AUDIO],
-        output_audio_transcription=types.AudioTranscriptionConfig(),
-        input_audio_transcription=types.AudioTranscriptionConfig(),
-        context_window_compression=types.ContextWindowCompressionConfig(
+    cfg_kwargs: dict[str, Any] = {
+        "response_modalities": [types.Modality.AUDIO],
+        "output_audio_transcription": types.AudioTranscriptionConfig(),
+        "input_audio_transcription": types.AudioTranscriptionConfig(),
+        "context_window_compression": types.ContextWindowCompressionConfig(
             trigger_tokens=trigger_tokens,
             sliding_window=types.SlidingWindow(target_tokens=max(1000, trigger_tokens // 2)),
         ),
-        session_resumption=types.SessionResumptionConfig(
+        "session_resumption": types.SessionResumptionConfig(
             handle=str(resumption_handle) if resumption_handle else None
         ),
-        realtime_input_config=types.RealtimeInputConfig(
+        "realtime_input_config": types.RealtimeInputConfig(
             automatic_activity_detection=types.AutomaticActivityDetection(disabled=not duplex)
         ),
-        system_instruction=types.Content(
+        "system_instruction": types.Content(
             parts=[types.Part(text=str(live_config.get("system_instruction", "")))]
         ),
-        tools=[types.Tool(function_declarations=decls)],
-    )
-    client = genai.Client(api_key=api_key)
+        "tools": [types.Tool(function_declarations=decls)],
+    }
+    if live_config.get("proactive_video") and hasattr(types, "ProactivityConfig"):
+        cfg_kwargs["proactivity"] = types.ProactivityConfig(proactive_video=True)
+    sdk_cfg = types.LiveConnectConfig(**cfg_kwargs)
+    client_kwargs: dict[str, Any] = {"api_key": api_key}
+    if live_config.get("api_version"):
+        client_kwargs["http_options"] = {"api_version": str(live_config["api_version"])}
+    client = genai.Client(**client_kwargs)
     async with client.aio.live.connect(model=model, config=sdk_cfg) as sdk_session:
         yield _GenaiSessionAdapter(sdk_session, types)
 

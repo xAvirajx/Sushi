@@ -869,6 +869,7 @@ def create_app(
 
     active_wake_worker = wake_worker
     active_live_session: Any = None
+    active_skydive_session: Any = None
     active_speech_reaper = IdleModelReaper(idle_ttl_s=config.speech_idle_ttl_s)
     active_offline_stt = OfflineSttEngine(config=config, reaper=active_speech_reaper)
     presence_headless = (not config.tray_enabled) or (sys.platform != "win32")
@@ -978,6 +979,9 @@ def create_app(
         cleaned = raw_text.strip()
         if not cleaned:
             return
+        if active_skydive_session is not None and active_skydive_session.is_running:
+            _schedule_on_loop(lambda: active_skydive_session.feed_text(cleaned))
+            return
         _schedule_on_loop(lambda: _run_pill_turn(cleaned))
 
     async def _run_circle_turn(result: CircleCaptureResult) -> None:
@@ -1042,13 +1046,21 @@ def create_app(
             daemon=True,
         ).start()
 
+    def _trigger_skydive_toggle() -> None:
+        _schedule_on_loop(lambda: _handle_skydive_control("toggle"))
+
     def _handle_pill_barge_in() -> None:
+        if active_skydive_session is not None and active_skydive_session.is_running:
+            _schedule_on_loop(lambda: _handle_skydive_control("barge_in"))
+            return
         _schedule_on_loop(lambda: _handle_live_control("barge_in"))
 
     def _handle_pill_stop() -> None:
         async def _stop_all() -> None:
             active_tts_engine.barge_in(reason="pill_stop")
             await _abort_active_turn(None)
+            if active_skydive_session is not None and active_skydive_session.is_running:
+                await _handle_skydive_control("stop")
             if presence_flags.get("live_voice_active"):
                 await _handle_live_control("barge_in")
 
@@ -1123,10 +1135,12 @@ def create_app(
         headless=presence_headless,
         hotkey=config.pill_hotkey,
         circle_hotkey="ctrl+alt+c",
+        skydive_hotkey=config.skydive_hotkey,
         on_submit=_handle_pill_submit,
         on_barge_in=_handle_pill_barge_in,
         on_stop=_handle_pill_stop,
         on_circle=_trigger_circle_search,
+        on_skydive=_trigger_skydive_toggle,
     )
     active_deck_launcher: DeckLauncherProtocol | None = deck_launcher or (
         DeckLauncher() if (not presence_headless and tray_controller is None) else None
@@ -1144,6 +1158,10 @@ def create_app(
             tts_q is not None and not tts_q.empty()
         ):
             active_tts_engine.barge_in(reason="double_clap")
+        if active_skydive_session is not None and (
+            active_skydive_session.is_running or active_skydive_session.is_offline_duplex_active
+        ):
+            _schedule_on_loop(lambda: active_skydive_session.interrupt(reason="double_clap"))
         if active_live_session is not None and (
             active_live_session.is_running or active_live_session.is_offline_duplex_active
         ):
@@ -1197,6 +1215,10 @@ def create_app(
         "tts_backend": str(config.tts_backend),
         "active_speech_worker": "none",
         "private_mode": False,
+        "skydive_active": False,
+        "skydive_state": "IDLE",
+        "skydive_input_mode": "voice",
+        "skydive_silent_overlay": False,
     }
     pairing_state: dict[str, Any] = {
         "ticket": None,
@@ -1225,8 +1247,195 @@ def create_app(
             presence_flags["screen_share_active"] = False
         await _broadcast(ev)
 
+    async def _handle_skydive_event(ev: dict[str, Any]) -> None:
+        ev_type = ev.get("type")
+        if ev_type == "skydive_state":
+            presence_flags["skydive_active"] = bool(ev.get("skydive_active", False))
+            presence_flags["skydive_state"] = str(ev.get("state") or "IDLE")
+            presence_flags["skydive_input_mode"] = str(ev.get("input_mode") or "voice")
+            presence_flags["skydive_silent_overlay"] = bool(
+                ev.get("silent_overlay_reply", False)
+            )
+            presence_flags["screen_share_active"] = bool(ev.get("skydive_active", False))
+        elif ev_type == "live_voice_fallback":
+            presence_flags["skydive_active"] = False
+            presence_flags["skydive_state"] = "IDLE"
+            presence_flags["screen_share_active"] = False
+        await _broadcast(ev)
+
+    def _sync_skydive_pill_badge() -> None:
+        set_sky = getattr(active_pill, "set_skydive_badge", None)
+        if not callable(set_sky):
+            return
+        with contextlib.suppress(Exception):
+            if presence_flags["skydive_active"]:
+                mode_tag = "TEXT" if presence_flags["skydive_input_mode"] == "text" else "VOICE"
+                set_sky(f"[SKY:{mode_tag}]", active=True)
+            else:
+                set_sky("", active=False)
+
+    async def _get_or_start_skydive_session() -> Any:
+        nonlocal active_skydive_session
+        if active_live_session is not None:
+            await _stop_live_session()
+            await voice_mode_controller.sync_idle()
+        if voice_mode_controller.mode == VoiceMode.ONE_SHOT:
+            await voice_mode_controller.cancel_one_shot(reason="mode_switch")
+        if active_skydive_session is None:
+            from sushi.voice.skydive_session import SkydiveSession
+
+            if not active_audio_bus.is_running and not (
+                active_wake_worker is not None and active_wake_worker.is_running
+            ):
+                active_audio_bus.start()
+            active_skydive_session = SkydiveSession(
+                config=config,
+                audio_bus=active_audio_bus,
+                reaper=active_speech_reaper,
+                dispatcher=desktop_dispatcher,
+                safety_gate=active_safety_gate,
+                presence_pill=active_pill,
+                tray_controller=active_tray,
+                red_modal=active_red_modal,
+                privacy_guard=active_privacy_guard,
+                vad_gate=shared_vad_gate,
+                offline_stt=active_offline_stt,
+                offline_tts=active_tts_engine,
+                fast_path_router=fast_path_router,
+                on_event=_handle_skydive_event,
+            )
+            app.state.skydive_session = active_skydive_session
+        active_skydive_session.set_private_mode(bool(presence_flags["private_mode"]))
+        if not active_skydive_session.is_running:
+            from sushi.voice.skydive_session import SkydiveInputMode, SkydiveSessionConfig
+
+            cur_mode = (
+                SkydiveInputMode.TEXT
+                if presence_flags.get("skydive_input_mode") == "text"
+                else SkydiveInputMode.VOICE
+            )
+            await active_skydive_session.start(
+                SkydiveSessionConfig.from_sushi_config(
+                    config,
+                    input_mode=cur_mode,
+                    silent_overlay_reply=bool(presence_flags.get("skydive_silent_overlay", False)),
+                )
+            )
+            presence_flags["skydive_active"] = bool(active_skydive_session.is_running)
+            presence_flags["skydive_state"] = active_skydive_session.skydive_state.value
+            presence_flags["screen_share_active"] = bool(active_skydive_session.is_running)
+            _sync_skydive_pill_badge()
+        return active_skydive_session
+
+    async def _stop_skydive_session() -> None:
+        nonlocal active_skydive_session
+        sess = active_skydive_session or getattr(app.state, "skydive_session", None)
+        if sess is not None:
+            await sess.stop()
+            active_skydive_session = None
+            app.state.skydive_session = None
+        presence_flags["skydive_active"] = False
+        presence_flags["skydive_state"] = "IDLE"
+        presence_flags["screen_share_active"] = False
+        _sync_skydive_pill_badge()
+
+    async def _handle_skydive_control(action: str) -> dict[str, Any]:
+        from sushi.voice.skydive_session import SkydiveInputMode
+
+        act = action.strip().lower()
+        sess = active_skydive_session or getattr(app.state, "skydive_session", None)
+        if act == "toggle":
+            act = "stop" if (sess is not None and sess.is_running) else "start"
+        if act == "start":
+            sess = await _get_or_start_skydive_session()
+            payload: dict[str, Any] = {
+                "type": "skydive_state",
+                "state": sess.skydive_state.value,
+                "detail": "Skydive Watching",
+                "skydive_active": bool(sess.is_running),
+                "input_mode": sess.input_mode.value,
+                "silent_overlay_reply": bool(sess.silent_overlay_reply),
+            }
+            await _broadcast(payload)
+            return payload
+        if act == "stop":
+            await _stop_skydive_session()
+            payload = {
+                "type": "skydive_state",
+                "state": "IDLE",
+                "detail": "Ready",
+                "skydive_active": False,
+                "input_mode": str(presence_flags["skydive_input_mode"]),
+                "silent_overlay_reply": bool(presence_flags["skydive_silent_overlay"]),
+            }
+            await _broadcast(payload)
+            return payload
+        if act == "barge_in":
+            active_tts_engine.barge_in(reason="pill_stop")
+            if sess is not None and sess.is_running:
+                ev = await sess.interrupt(reason="pill_stop")
+                return {
+                    "type": "barge_in",
+                    "reason": ev.reason,
+                    "flushed_ms": ev.flushed_ms,
+                }
+            return {"type": "barge_in", "reason": "pill_stop", "flushed_ms": 0.0}
+        if act in {"toggle_input_mode", "input_mode_voice", "input_mode_text"}:
+            if act == "input_mode_voice":
+                next_mode = SkydiveInputMode.VOICE
+            elif act == "input_mode_text":
+                next_mode = SkydiveInputMode.TEXT
+            else:
+                next_mode = (
+                    SkydiveInputMode.TEXT
+                    if presence_flags["skydive_input_mode"] == "voice"
+                    else SkydiveInputMode.VOICE
+                )
+            presence_flags["skydive_input_mode"] = next_mode.value
+            if sess is not None:
+                sess.set_input_mode(next_mode)
+            _sync_skydive_pill_badge()
+            payload = {
+                "type": "skydive_state",
+                "state": str(presence_flags["skydive_state"]),
+                "detail": (
+                    "Skydive Text Mode"
+                    if next_mode == SkydiveInputMode.TEXT
+                    else "Skydive Voice Mode"
+                ),
+                "skydive_active": bool(presence_flags["skydive_active"]),
+                "input_mode": next_mode.value,
+                "silent_overlay_reply": bool(presence_flags["skydive_silent_overlay"]),
+            }
+            await _broadcast(payload)
+            return payload
+        if act in {"toggle_silent_overlay", "silent_overlay_on", "silent_overlay_off"}:
+            if act == "silent_overlay_on":
+                next_silent = True
+            elif act == "silent_overlay_off":
+                next_silent = False
+            else:
+                next_silent = not bool(presence_flags["skydive_silent_overlay"])
+            presence_flags["skydive_silent_overlay"] = next_silent
+            if sess is not None:
+                sess.set_silent_overlay_reply(next_silent)
+            _sync_skydive_pill_badge()
+            payload = {
+                "type": "skydive_state",
+                "state": str(presence_flags["skydive_state"]),
+                "detail": "Silent Overlay On" if next_silent else "Spoken Reply On",
+                "skydive_active": bool(presence_flags["skydive_active"]),
+                "input_mode": str(presence_flags["skydive_input_mode"]),
+                "silent_overlay_reply": next_silent,
+            }
+            await _broadcast(payload)
+            return payload
+        raise ValueError(f"Unsupported skydive_control action '{action}'.")
+
     async def _get_or_start_live_session() -> Any:
         nonlocal active_live_session
+        if active_skydive_session is not None:
+            await _stop_skydive_session()
         if active_live_session is None:
             from sushi.voice.live_session import LiveVoiceSession
 
@@ -1537,6 +1746,7 @@ def create_app(
             await _run_cleanup_step("calendar.aclose", active_calendar_connector.aclose)
             await _run_cleanup_step("google_oauth.aclose", active_google_oauth.aclose)
             await _run_cleanup_step("mcp_hub.aclose", active_mcp_hub.aclose)
+            await _run_cleanup_step("skydive_session.stop", _stop_skydive_session)
             await _run_cleanup_step("live_session.stop", _stop_live_session)
             await _run_cleanup_step("tts_engine.unload", active_tts_engine.unload)
             await _run_cleanup_step("audio_bus.stop", active_audio_bus.stop)
@@ -1612,6 +1822,7 @@ def create_app(
     app.state.abort_active_turn = _abort_active_turn
     app.state.red_modal = active_red_modal
     app.state.live_session = active_live_session
+    app.state.skydive_session = active_skydive_session
     app.state.speech_reaper = active_speech_reaper
     app.state.audio_bus = active_audio_bus
     app.state.tts_engine = active_tts_engine
@@ -3886,6 +4097,10 @@ def create_app(
             "speak_text_replies": bool(presence_flags["speak_text_replies"]),
             "tts_backend": str(presence_flags["tts_backend"]),
             "active_speech_worker": str(presence_flags["active_speech_worker"]),
+            "skydive_active": bool(presence_flags["skydive_active"]),
+            "skydive_state": str(presence_flags["skydive_state"]),
+            "skydive_input_mode": str(presence_flags["skydive_input_mode"]),
+            "skydive_silent_overlay": bool(presence_flags["skydive_silent_overlay"]),
             "tree_rss_mb": round(process_tree_rss_mb(process.pid), 2),
         }
 
@@ -3968,6 +4183,16 @@ def create_app(
         action = payload.action.strip().lower()
         if action == "toggle_wake":
             presence_flags["wake_enabled"] = not bool(presence_flags["wake_enabled"])
+        elif action == "toggle_skydive":
+            await _handle_skydive_control("toggle")
+        elif action == "start_skydive":
+            await _handle_skydive_control("start")
+        elif action == "stop_skydive":
+            await _handle_skydive_control("stop")
+        elif action == "toggle_skydive_input_mode":
+            await _handle_skydive_control("toggle_input_mode")
+        elif action == "toggle_skydive_silent_overlay":
+            await _handle_skydive_control("toggle_silent_overlay")
         elif action == "toggle_live":
             if active_live_session is not None and (
                 active_live_session.is_running or active_live_session.is_offline_duplex_active
@@ -4650,7 +4875,9 @@ def create_app(
                     break
                 raw_bytes = ws_msg.get("bytes")
                 if isinstance(raw_bytes, (bytes, bytearray)) and raw_bytes:
-                    if active_live_session is not None and active_live_session.is_running:
+                    if active_skydive_session is not None and active_skydive_session.is_running:
+                        await active_skydive_session.feed_audio_pcm(bytes(raw_bytes))
+                    elif active_live_session is not None and active_live_session.is_running:
                         await active_live_session.feed_audio_pcm(bytes(raw_bytes))
                     continue
                 raw_text = ws_msg.get("text")
@@ -4687,6 +4914,36 @@ def create_app(
                                 "details": {},
                             },
                         )
+                elif msg_type == "skydive_control":
+                    try:
+                        await _handle_skydive_control(str(msg.get("action") or ""))
+                    except (ValueError, HTTPException, PrivacyBlockedError, PermissionError) as exc:
+                        await _send_ws_json(
+                            websocket,
+                            {
+                                "type": "error",
+                                "code": "skydive_error",
+                                "message": redact_secrets(str(exc), config=config),
+                                "details": {},
+                            },
+                        )
+                elif msg_type == "skydive_text" or (
+                    msg_type == "text"
+                    and active_skydive_session is not None
+                    and active_skydive_session.is_running
+                ):
+                    if active_skydive_session is not None and active_skydive_session.is_running:
+                        try:
+                            await active_skydive_session.feed_text(str(msg.get("text") or ""))
+                        except PrivacyBlockedError as exc:
+                            await _send_ws_json(
+                                websocket,
+                                {
+                                    "type": "privacy_blocked",
+                                    "categories": list(exc.categories),
+                                    "redacted_preview": exc.redacted_preview,
+                                },
+                            )
                 elif msg_type == "text" and active_live_session is not None:
                     try:
                         await active_live_session.feed_text(str(msg.get("text") or ""))
@@ -4833,6 +5090,46 @@ def create_app(
                                 "type": "error",
                                 "code": "live_voice_error",
                                 "message": redact_secrets(str(exc), config=config),
+                                "details": {},
+                            },
+                        )
+                    continue
+
+                if msg_type == "skydive_control":
+                    try:
+                        await _handle_skydive_control(str(msg.get("action") or ""))
+                    except (ValueError, HTTPException, PrivacyBlockedError, PermissionError) as exc:
+                        await _send_ws_json(
+                            websocket,
+                            {
+                                "type": "error",
+                                "code": "skydive_error",
+                                "message": redact_secrets(str(exc), config=config),
+                                "details": {},
+                            },
+                        )
+                    continue
+
+                if msg_type == "skydive_text":
+                    if active_skydive_session is not None and active_skydive_session.is_running:
+                        try:
+                            await active_skydive_session.feed_text(str(msg.get("text") or ""))
+                        except PrivacyBlockedError as exc:
+                            await _send_ws_json(
+                                websocket,
+                                {
+                                    "type": "privacy_blocked",
+                                    "categories": list(exc.categories),
+                                    "redacted_preview": exc.redacted_preview,
+                                },
+                            )
+                    else:
+                        await _send_ws_json(
+                            websocket,
+                            {
+                                "type": "error",
+                                "code": "skydive_not_active",
+                                "message": "Skydive session is not active.",
                                 "details": {},
                             },
                         )

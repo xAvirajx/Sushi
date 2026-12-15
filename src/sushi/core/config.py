@@ -265,6 +265,7 @@ class SushiConfig:
     # Phase 8 Native Windows Presence, Voice Stack & Side-Panel (ADR-012)
     tray_enabled: bool = False
     pill_hotkey: str = "ctrl+alt+s"
+    skydive_hotkey: str = "ctrl+alt+v"
     extension_id: str = ""
     extension_origins: str = ""
     wakeword_model: str = "data/models/hey_sushi.onnx"
@@ -539,6 +540,8 @@ class SushiConfig:
             validate_model_allowed(self.azure_foundry_model)
         if not self.pill_hotkey.strip():
             raise ConfigError("SUSHI_PILL_HOTKEY cannot be empty.")
+        if not self.skydive_hotkey.strip():
+            raise ConfigError("SUSHI_SKYDIVE_HOTKEY cannot be empty.")
         if not math.isfinite(self.wakeword_threshold) or not (0.0 < self.wakeword_threshold <= 1.0):
             raise ConfigError("SUSHI_WAKEWORD_THRESHOLD must be in (0.0, 1.0].")
         if not math.isfinite(self.wakeword_cooldown_s) or self.wakeword_cooldown_s < 0.0:
@@ -878,6 +881,7 @@ def load_config(
             field_name="SUSHI_TRAY_ENABLED",
         ),
         pill_hotkey=get("SUSHI_PILL_HOTKEY", "ctrl+alt+s"),
+        skydive_hotkey=get("SUSHI_SKYDIVE_HOTKEY", "ctrl+alt+v"),
         extension_id=get("SUSHI_EXTENSION_ID", ""),
         extension_origins=get("SUSHI_EXTENSION_ORIGINS", ""),
         wakeword_model=get("SUSHI_WAKEWORD_MODEL", "data/models/hey_sushi.onnx"),

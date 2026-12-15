@@ -53,6 +53,10 @@ let chordPendingG = false;
 let chordTimer = null;
 let liveVoiceWs = null;
 let liveVoiceActive = false;
+let skydiveActive = false;
+let skydiveState = "IDLE";
+let skydiveInputMode = "voice";
+let skydiveSilentOverlay = false;
 let liveVoiceMicActive = false;
 let liveVoiceScreenShare = false;
 let liveVoiceStream = null;
@@ -1762,7 +1766,17 @@ function renderPrivacyBlockedCard(ev) {
       appendMessage("error", "Nothing left after redaction.", "Privacy");
       return;
     }
-    if (ws && ws.readyState === WebSocket.OPEN && laptopOnline) {
+    if (skydiveActive && ws && ws.readyState === WebSocket.OPEN && laptopOnline) {
+    appendMessage("user", text, "Skydive");
+    ws.send(JSON.stringify({ type: "skydive_text", text }));
+    return;
+  }
+  if (skydiveActive && liveVoiceWs && liveVoiceWs.readyState === WebSocket.OPEN) {
+    appendMessage("user", text, "Skydive");
+    liveVoiceWs.send(JSON.stringify({ type: "skydive_text", text }));
+    return;
+  }
+  if (ws && ws.readyState === WebSocket.OPEN && laptopOnline) {
       appendMessage("user", redactedText);
       ws.send(
         JSON.stringify({
@@ -2623,9 +2637,17 @@ function applyPresenceStatus(status) {
     dockLiveBtn.setAttribute("aria-pressed", modeAttr === "live" ? "true" : "false");
     dockLiveBtn.classList.toggle("is-active", modeAttr === "live");
   }
+  if (
+    typeof status.skydive_active === "boolean" ||
+    status.skydive_state !== undefined ||
+    status.skydive_input_mode !== undefined ||
+    typeof status.skydive_silent_overlay === "boolean"
+  ) {
+    applySkydiveState(status);
+  }
   const lyricsPanel = document.getElementById("live-lyrics-panel");
   if (lyricsPanel) {
-    if (isLive) {
+    if (isLive || skydiveActive) {
       lyricsPanel.classList.remove("hidden");
     } else if (!liveLyricsProvisionalEl && lyricsPanel.dataset && lyricsPanel.dataset.pinned !== "1") {
       lyricsPanel.classList.add("hidden");
@@ -2670,6 +2692,153 @@ async function postPresenceAction(action) {
     showLiveVoiceError("Network error dispatching presence action.");
     return null;
   }
+}
+
+function applySkydiveState(payload) {
+  if (!payload || typeof payload !== "object") {
+    return;
+  }
+  if (typeof payload.skydive_active === "boolean") {
+    skydiveActive = payload.skydive_active;
+  }
+  if (payload.skydive_state !== undefined) {
+    skydiveState = String(payload.skydive_state || "IDLE").toUpperCase();
+  } else if (payload.type === "skydive_state" && payload.state !== undefined) {
+    skydiveState = String(payload.state || "IDLE").toUpperCase();
+  }
+  if (payload.skydive_input_mode !== undefined) {
+    skydiveInputMode = String(payload.skydive_input_mode || "voice").toLowerCase();
+  } else if (payload.input_mode !== undefined) {
+    skydiveInputMode = String(payload.input_mode || "voice").toLowerCase();
+  }
+  if (typeof payload.skydive_silent_overlay === "boolean") {
+    skydiveSilentOverlay = payload.skydive_silent_overlay;
+  } else if (typeof payload.silent_overlay_reply === "boolean") {
+    skydiveSilentOverlay = payload.silent_overlay_reply;
+  }
+
+  const skyBtn = document.getElementById("skydive-toggle-btn");
+  if (skyBtn) {
+    skyBtn.classList.toggle("is-active", skydiveActive);
+    skyBtn.setAttribute("aria-pressed", skydiveActive ? "true" : "false");
+  }
+  const controlsBar = document.getElementById("skydive-controls-bar");
+  if (controlsBar) {
+    controlsBar.classList.toggle("hidden", !skydiveActive);
+  }
+  const inputBtn = document.getElementById("skydive-input-mode-btn");
+  if (inputBtn) {
+    const isText = skydiveInputMode === "text";
+    inputBtn.textContent = isText ? "Input: Text" : "Input: Voice";
+    inputBtn.classList.toggle("is-active", isText);
+    inputBtn.setAttribute("aria-pressed", isText ? "true" : "false");
+  }
+  const silentBtn = document.getElementById("skydive-silent-overlay-btn");
+  if (silentBtn) {
+    silentBtn.classList.toggle("is-active", skydiveSilentOverlay);
+    silentBtn.setAttribute("aria-pressed", skydiveSilentOverlay ? "true" : "false");
+  }
+  if (messageInput) {
+    messageInput.placeholder = skydiveActive
+      ? (skydiveInputMode === "text"
+          ? "Steer Skydive in text (Alt+D for Voice)..."
+          : "Skydive Voice active — type to steer anytime (Alt+D)...")
+      : "Message Sushi...";
+  }
+
+  const lyricsPanel = document.getElementById("live-lyrics-panel");
+  const modeLbl = document.getElementById("live-lyrics-mode-label");
+  if (lyricsPanel) {
+    if (skydiveActive) {
+      lyricsPanel.classList.remove("hidden");
+      if (modeLbl) {
+        modeLbl.textContent = `Skydive · ${skydiveInputMode === "text" ? "Text" : "Voice"}`;
+      }
+    } else if (!liveVoiceActive) {
+      if (modeLbl) modeLbl.textContent = "Live Jarvis";
+    }
+  }
+  if (!skydiveActive) {
+    const ovCard = document.getElementById("skydive-overlay-card");
+    if (ovCard) ovCard.classList.add("hidden");
+  }
+
+  const stagePill = document.getElementById("active-stage-pill");
+  const stageText = document.getElementById("active-stage-text");
+  if (stagePill && stageText && (skydiveActive || String(skydiveState).startsWith("SKYDIVE_") || payload.type === "skydive_state")) {
+    stagePill.classList.remove("is-thinking", "is-acting", "is-done", "is-error");
+    if (skydiveState === "SKYDIVE_WATCHING") {
+      stagePill.classList.add("is-thinking");
+      stageText.textContent = "Skydive · Watching";
+    } else if (skydiveState === "SKYDIVE_ACTING") {
+      stagePill.classList.add("is-acting");
+      stageText.textContent = "Skydive · Acting";
+    } else if (skydiveState === "SKYDIVE_COACHING") {
+      stagePill.classList.add("is-acting");
+      stageText.textContent = "Skydive · Coaching";
+    } else if (skydiveState === "SKYDIVE_RESUMING") {
+      stagePill.classList.add("is-thinking");
+      stageText.textContent = "Skydive · Resuming";
+    } else if (!skydiveActive) {
+      stageText.textContent = "Ready";
+    }
+  }
+}
+
+function handleSkydiveOverlay(data) {
+  const card = document.getElementById("skydive-overlay-card");
+  const textEl = document.getElementById("skydive-overlay-text");
+  if (!card || !textEl || !data) {
+    return;
+  }
+  const act = String(data.action || "");
+  if (act === "clear_overlay") {
+    textEl.textContent = "";
+    card.classList.add("hidden");
+    return;
+  }
+  if (act === "show_overlay_text" && data.text) {
+    textEl.textContent = String(data.text);
+    card.classList.remove("hidden");
+    return;
+  }
+  if (act === "annotate_screen") {
+    const lbl = data.label ? String(data.label) : `${String(data.kind || "highlight")} overlay`;
+    textEl.textContent = lbl;
+    card.classList.remove("hidden");
+  }
+}
+
+function sendSkydiveControl(action) {
+  const act = String(action || "").trim().toLowerCase();
+  if (!act) return;
+  if (ws && ws.readyState === WebSocket.OPEN) {
+    ws.send(JSON.stringify({ type: "skydive_control", action: act }));
+    return;
+  }
+  if (liveVoiceWs && liveVoiceWs.readyState === WebSocket.OPEN) {
+    liveVoiceWs.send(JSON.stringify({ type: "skydive_control", action: act }));
+    return;
+  }
+  if (act === "toggle" || act === "start" || act === "stop") {
+    postPresenceAction(act === "toggle" ? "toggle_skydive" : `${act}_skydive`);
+  } else if (act === "toggle_input_mode") {
+    postPresenceAction("toggle_skydive_input_mode");
+  } else if (act === "toggle_silent_overlay") {
+    postPresenceAction("toggle_skydive_silent_overlay");
+  }
+}
+
+function toggleSkydiveMode() {
+  sendSkydiveControl("toggle");
+}
+
+function toggleSkydiveInputMode() {
+  sendSkydiveControl("toggle_input_mode");
+}
+
+function toggleSkydiveSilentOverlay() {
+  sendSkydiveControl("toggle_silent_overlay");
 }
 
 function handleLiveVoiceEvent(data) {
@@ -2727,7 +2896,11 @@ function handleLiveVoiceEvent(data) {
       readout.classList.add("is-interrupted");
     }
     updateGlanceStrip(null, `INTERRUPTED (${ms} ms flushed)`, "IDLE");
-  } else if (evType === "error" && (data.code === "live_voice_error" || data.code === "VISION_PRIVACY_BLOCKED")) {
+  } else if (data.type === "skydive_state") {
+    applySkydiveState(data);
+  } else if (data.type === "skydive_overlay") {
+    handleSkydiveOverlay(data);
+  } else if (evType === "error" && (data.code === "live_voice_error" || data.code === "VISION_PRIVACY_BLOCKED" || data.code === "skydive_error")) {
     showLiveVoiceError(data.message || "Live voice error");
     if (data.code === "VISION_PRIVACY_BLOCKED") {
       applyPresenceStatus({ screen_share: false });
@@ -3802,11 +3975,13 @@ function connectWebSocket() {
       data.type === "live_voice_ready" ||
       data.type === "live_voice_transcript" ||
       data.type === "live_voice_fallback" ||
-      data.type === "barge_in"
+      data.type === "barge_in" ||
+      data.type === "skydive_state" ||
+      data.type === "skydive_overlay"
     ) {
       handleLiveVoiceEvent(data);
     } else if (data.type === "error") {
-      if (data.code === "live_voice_error" || data.code === "VISION_PRIVACY_BLOCKED") {
+      if (data.code === "live_voice_error" || data.code === "VISION_PRIVACY_BLOCKED" || data.code === "skydive_error") {
         handleLiveVoiceEvent(data);
         return;
       }
@@ -4009,6 +4184,16 @@ composerForm.addEventListener("submit", async (e) => {
   messageInput.value = "";
   messageInput.rows = 1;
   resetPLockFlags();
+  if (skydiveActive && ws && ws.readyState === WebSocket.OPEN && laptopOnline) {
+    appendMessage("user", text, "Skydive");
+    ws.send(JSON.stringify({ type: "skydive_text", text }));
+    return;
+  }
+  if (skydiveActive && liveVoiceWs && liveVoiceWs.readyState === WebSocket.OPEN) {
+    appendMessage("user", text, "Skydive");
+    liveVoiceWs.send(JSON.stringify({ type: "skydive_text", text }));
+    return;
+  }
   if (ws && ws.readyState === WebSocket.OPEN && laptopOnline) {
     const turnId =
       typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
@@ -4553,6 +4738,30 @@ function initCockpitShellControls() {
       },
     },
     {
+      id: "cmd-toggle-skydive",
+      group: "ACTIONS",
+      label: "Toggle Skydive Mode (Live Vision+Audio)",
+      alias: "skydive",
+      shortcut: "Ctrl+Alt+V",
+      run: () => toggleSkydiveMode(),
+    },
+    {
+      id: "cmd-toggle-skydive-input",
+      group: "ACTIONS",
+      label: "Switch Skydive Voice / Text Input",
+      alias: "steer",
+      shortcut: "Alt+D",
+      run: () => toggleSkydiveInputMode(),
+    },
+    {
+      id: "cmd-toggle-skydive-silent",
+      group: "ACTIONS",
+      label: "Toggle Skydive Silent Text-Overlay Reply",
+      alias: "silent",
+      shortcut: "",
+      run: () => toggleSkydiveSilentOverlay(),
+    },
+    {
       id: "cmd-barge-in",
       group: "ACTIONS",
       label: "Barge-In / Stop Audio",
@@ -4850,6 +5059,18 @@ function initCockpitShellControls() {
   if (dockLiveBtn) {
     dockLiveBtn.addEventListener("click", () => toggleLiveVoice());
   }
+  const skydiveToggleBtn = document.getElementById("skydive-toggle-btn");
+  if (skydiveToggleBtn) {
+    skydiveToggleBtn.addEventListener("click", () => toggleSkydiveMode());
+  }
+  const skydiveInputBtn = document.getElementById("skydive-input-mode-btn");
+  if (skydiveInputBtn) {
+    skydiveInputBtn.addEventListener("click", () => toggleSkydiveInputMode());
+  }
+  const skydiveSilentBtn = document.getElementById("skydive-silent-overlay-btn");
+  if (skydiveSilentBtn) {
+    skydiveSilentBtn.addEventListener("click", () => toggleSkydiveSilentOverlay());
+  }
   const circleSearchBtn = document.getElementById("circle-search-btn");
   if (circleSearchBtn) {
     circleSearchBtn.addEventListener("click", () => {
@@ -5032,6 +5253,12 @@ function initCockpitShellControls() {
       } else if (e.altKey && e.key.toLowerCase() === "t") {
         e.preventDefault();
         toggleTheme();
+      } else if (e.altKey && e.key.toLowerCase() === "d") {
+        e.preventDefault();
+        toggleSkydiveInputMode();
+      } else if (e.ctrlKey && e.altKey && e.key.toLowerCase() === "v") {
+        e.preventDefault();
+        toggleSkydiveMode();
       } else if (e.altKey && e.key.toLowerCase() === "n") {
         e.preventDefault();
         toggleVoiceNumbers();
