@@ -1,0 +1,73 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+  <meta name="theme-color" content="#15120F">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <title>Sushi Mobile</title>
+  <link rel="manifest" href="/m/manifest.json">
+  <link rel="icon" href="/static/icon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" sizes="192x192" href="/static/icon-192.png">
+  <link rel="stylesheet" href="/static/mobile.css">
+</head>
+<body>
+  <main id="m-login-view" class="m-auth hidden" aria-label="Mobile authentication">
+    <section class="m-auth-card">
+      <div class="m-auth-head">
+        <img src="/static/icon.svg" alt="" class="m-brand-icon">
+        <div>
+          <h1>SUSHI MOBILE</h1>
+          <p class="m-sub">Tailnet Cockpit · /m</p>
+        </div>
+      </div>
+      <form id="m-login-form" class="m-auth-form">
+        <label for="m-secret-input" class="m-label">Access Secret</label>
+        <input id="m-secret-input" type="password" autocomplete="current-password" placeholder="SUSHI_APP_SECRET" required>
+        <button id="m-login-btn" type="submit" class="m-btn m-btn-primary">Unlock</button>
+        <p id="m-login-error" class="m-err hidden" role="alert"></p>
+      </form>
+      <a href="/" class="m-desktop-link">Desktop View</a>
+    </section>
+  </main>
+
+  <section id="m-app-view" class="m-shell hidden" aria-label="Sushi Mobile Cockpit">
+    <header class="m-header">
+      <div class="m-header-left">
+        <span id="m-conn-badge" class="m-badge" aria-live="polite">
+          <span class="m-dot" aria-hidden="true"></span>
+          <span id="m-conn-text">CONNECTING</span>
+        </span>
+        <span id="m-stage-pill" class="m-stage" aria-live="polite">IDLE</span>
+      </div>
+      <div class="m-header-right">
+        <button id="m-stop-btn" type="button" class="m-btn m-btn-stop hidden" aria-label="Emergency stop">STOP</button>
+        <button id="m-theme-btn" type="button" class="m-btn m-btn-ghost" aria-pressed="false" aria-label="Toggle color theme">DARK</button>
+      </div>
+    </header>
+
+    <div id="m-hazard-tray" class="m-hazard-tray hidden" role="region" aria-label="SafetyGate mobile hazard alerts"></div>
+
+    <main id="m-stream" class="m-stream" aria-label="Conversation stream" aria-live="polite"></main>
+
+    <nav id="m-chips" class="m-chips" aria-label="Quick actions">
+      <button type="button" class="m-chip" data-chip="pause">Pause/Play</button>
+      <button type="button" class="m-chip" data-chip="brief">Morning Brief</button>
+      <button type="button" class="m-chip" data-chip="status">Battery/Status</button>
+      <button type="button" class="m-chip" data-chip="mute" aria-pressed="false">Mute TTS</button>
+      <button type="button" class="m-chip" data-chip="cancel">Cancel</button>
+    </nav>
+
+    <form id="m-dock" class="m-dock" aria-label="Message and voice input">
+      <input id="m-input" type="text" class="m-input" placeholder="Ask Sushi..." autocomplete="off" aria-label="Message input">
+      <button id="m-send-btn" type="submit" class="m-btn m-btn-primary m-dock-btn" aria-label="Send message">Send</button>
+      <button id="m-mic-btn" type="button" class="m-btn m-btn-ghost m-dock-btn" aria-pressed="false" aria-label="One-shot microphone">Mic</button>
+      <button id="m-live-btn" type="button" class="m-btn m-btn-ghost m-dock-btn" aria-pressed="false" aria-label="Toggle Live Jarvis">Live</button>
+    </form>
+  </section>
+
+  <script src="/static/mobile.js" defer></script>
+</body>
+</html>

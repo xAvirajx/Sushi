@@ -42,6 +42,9 @@ docs/codebase-map/.cache/
 docs/codebase-map/cache/
 docs/codebase-map/.graphify_*
 
+# Stage runner logs & checkpoints
+stages/logs/
+
 # Node / Cloudflare Workers
 node_modules/
 .wrangler/

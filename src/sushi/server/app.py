@@ -141,17 +141,22 @@ from sushi.scheduler import (
 from sushi.server.auth import (
     SESSION_COOKIE_NAME,
     SESSION_TTL_SECONDS,
+    TAILSCALE_SESSION_TTL_SECONDS,
     IPRateLimiter,
     extract_client_ip,
+    has_tailscale_identity_header,
     is_allowed_host_header,
     is_allowed_http_origin,
     is_allowed_ws_origin,
     is_browser_extension_origin,
     is_https_connection,
+    is_mobile_client_request,
+    is_trusted_tailscale_serve_user,
     sign_session_token,
     verify_app_secret,
     verify_session_token,
 )
+from sushi.server.mobile_routes import create_mobile_router
 from sushi.verification import (
     AttemptFeedback,
     AttemptOutcome,
@@ -619,7 +624,10 @@ def create_app(
             try:
                 sock_payload = (
                     {**payload, "browser_approve_allowed": False}
-                    if (is_approval_req and is_browser_extension_origin(sock))
+                    if (
+                        is_approval_req
+                        and (is_browser_extension_origin(sock) or is_mobile_client_request(sock))
+                    )
                     else payload
                 )
                 await _send_ws_json(sock, sock_payload)
@@ -1446,8 +1454,15 @@ def create_app(
         elif parsed_relay.netloc:
             extra_hosts_list.append(parsed_relay.netloc.lower())
     candidate_tunnel_hosts: list[str] = []
-    if config.mode in {SushiMode.HYBRID, SushiMode.SPLIT}:
-        candidate_tunnel_hosts.append(config.tailscale_hostname)
+    if config.tailscale_hostname:
+        parsed_ts = urlparse(
+            config.tailscale_hostname
+            if "://" in config.tailscale_hostname
+            else f"https://{config.tailscale_hostname}"
+        )
+        if parsed_ts.netloc:
+            extra_hosts_list.append(f"https://{parsed_ts.netloc.lower()}")
+            extra_hosts_list.append(parsed_ts.netloc.lower())
     if config.mode == SushiMode.SPLIT:
         candidate_tunnel_hosts.append(config.split_body_url)
     if config.public_base_url:
@@ -1487,8 +1502,17 @@ def create_app(
         clock=clock,
     )
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+    app.include_router(create_mobile_router(static_dir=STATIC_DIR, config=config))
 
     def _require_cookie_auth(request: Request) -> None:
+        if has_tailscale_identity_header(request):
+            if is_trusted_tailscale_serve_user(
+                request, config.tailscale_allowed_users
+            ):
+                return
+            raise HTTPException(
+                status_code=403, detail="Untrusted Tailscale identity header."
+            )
         token = request.cookies.get(SESSION_COOKIE_NAME)
         if not verify_session_token(token, config.app_secret):
             raise HTTPException(status_code=401, detail="Authentication required.")
@@ -1502,6 +1526,14 @@ def create_app(
         raise HTTPException(status_code=401, detail="Bearer authentication required.")
 
     def _require_cookie_or_bearer_auth(request: Request) -> None:
+        if has_tailscale_identity_header(request):
+            if is_trusted_tailscale_serve_user(
+                request, config.tailscale_allowed_users
+            ):
+                return
+            raise HTTPException(
+                status_code=403, detail="Untrusted Tailscale identity header."
+            )
         token = request.cookies.get(SESSION_COOKIE_NAME)
         if verify_session_token(token, config.app_secret):
             return
@@ -2103,7 +2135,34 @@ def create_app(
         return JSONResponse(payload)
 
     @app.get("/api/auth/me")
-    async def auth_me(request: Request) -> JSONResponse:
+    async def auth_me(request: Request, response: Response) -> JSONResponse:
+        if has_tailscale_identity_header(request):
+            ts_user = is_trusted_tailscale_serve_user(
+                request, config.tailscale_allowed_users
+            )
+            if ts_user is None:
+                raise HTTPException(
+                    status_code=403, detail="Untrusted Tailscale identity header."
+                )
+            token = request.cookies.get(SESSION_COOKIE_NAME)
+            if not verify_session_token(token, config.app_secret) and config.app_secret:
+                new_token = sign_session_token(
+                    config.app_secret,
+                    ttl_seconds=TAILSCALE_SESSION_TTL_SECONDS,
+                )
+                response.set_cookie(
+                    key=SESSION_COOKIE_NAME,
+                    value=new_token,
+                    max_age=TAILSCALE_SESSION_TTL_SECONDS,
+                    httponly=True,
+                    samesite="strict",
+                    secure=True,
+                    path="/",
+                )
+            return JSONResponse(
+                {"authenticated": True, "user": ts_user, "auth_method": "tailscale"},
+                headers=dict(response.headers),
+            )
         _require_cookie_auth(request)
         return JSONResponse({"authenticated": True})
 
@@ -2205,6 +2264,14 @@ def create_app(
                 detail=(
                     "RED_APPROVAL_BROWSER_FORBIDDEN: SafetyTier.RED approval is forbidden "
                     "from browser extensions; approve via native Windows modal or PWA."
+                ),
+            )
+        if is_mobile_client_request(request) and decision_norm == "approve":
+            raise HTTPException(
+                status_code=403,
+                detail=(
+                    "RED_APPROVAL_MOBILE_FORBIDDEN: SafetyTier.RED approval is forbidden "
+                    "from /m mobile PWA; approve physically on the laptop Win32 Quarantine HWND."
                 ),
             )
         try:
@@ -4137,10 +4204,13 @@ def create_app(
             active_sockets.add(websocket)
             # Replay all unresolved pending Red-tier Action Cards & Escalation Cards on connect
             ws_is_ext = is_browser_extension_origin(websocket)
+            ws_is_mobile = is_mobile_client_request(websocket)
             for rec in memory_store.list_pending_approvals():
                 await _send_ws_json(
                     websocket,
-                    _approval_to_event(rec, browser_approve_allowed=not ws_is_ext),
+                    _approval_to_event(
+                        rec, browser_approve_allowed=not (ws_is_ext or ws_is_mobile)
+                    ),
                 )
             for ticket in active_escalation_waiter.list_pending():
                 await _send_ws_json(
@@ -4266,6 +4336,23 @@ def create_app(
                                 "message": (
                                     "SafetyTier.RED approval is forbidden from browser extensions; "
                                     "approve via native Windows modal or PWA."
+                                ),
+                                "details": {"request_id": request_id},
+                            },
+                        )
+                        continue
+                    if (
+                        is_mobile_client_request(websocket)
+                        or str(msg.get("client", "")).strip().lower() == "mobile"
+                    ) and decision == "approve":
+                        await _send_ws_json(
+                            websocket,
+                            {
+                                "type": "error",
+                                "code": "RED_APPROVAL_MOBILE_FORBIDDEN",
+                                "message": (
+                                    "SafetyTier.RED approval is forbidden from /m mobile PWA; "
+                                    "approve physically on the laptop Win32 Quarantine HWND."
                                 ),
                                 "details": {"request_id": request_id},
                             },

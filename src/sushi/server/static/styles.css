@@ -3382,3 +3382,43 @@ select:focus {
   background: var(--bg-panel);
   border-radius: 0px;
 }
+
+.mobile-switch-banner {
+  display: none;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding: 0.45rem 0.75rem;
+  background: var(--bg-deck);
+  border-bottom: var(--stroke-t2) solid var(--border-struct);
+  color: var(--ink-primary);
+  font-size: 0.8125rem;
+}
+
+.mobile-switch-banner.hidden {
+  display: none;
+}
+
+.mobile-switch-actions {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+}
+
+.mobile-switch-link {
+  display: inline-flex;
+  align-items: center;
+  min-height: 36px;
+  padding: 0 0.65rem;
+  border: var(--stroke-t2) solid var(--signal-focus);
+  color: var(--signal-focus);
+  text-decoration: none;
+  font-family: var(--font-mono);
+  font-size: 0.75rem;
+}
+
+@media (max-width: 767px) {
+  .mobile-switch-banner:not(.hidden) {
+    display: flex;
+  }
+}

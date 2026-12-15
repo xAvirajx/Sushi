@@ -195,6 +195,7 @@ class SushiConfig:
     relay_url: str = ""
     relay_secret: str = ""
     tailscale_hostname: str = ""
+    tailscale_allowed_users: tuple[str, ...] = ()
     relay_drain_interval_s: int = 30
 
     # Locked constitutional security defaults
@@ -707,6 +708,11 @@ def load_config(
         relay_url=get("SUSHI_RELAY_URL", "").rstrip("/"),
         relay_secret=get("SUSHI_RELAY_SECRET", ""),
         tailscale_hostname=get("TAILSCALE_HOSTNAME", "").rstrip("/"),
+        tailscale_allowed_users=tuple(
+            u.strip().lower()
+            for u in get("SUSHI_TAILSCALE_ALLOWED_USERS", "").split(",")
+            if u.strip()
+        ),
         relay_drain_interval_s=_parse_int(
             get("SUSHI_RELAY_DRAIN_INTERVAL_S", "30"),
             field_name="SUSHI_RELAY_DRAIN_INTERVAL_S",

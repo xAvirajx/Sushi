@@ -16,9 +16,11 @@ from starlette.requests import HTTPConnection
 
 SESSION_COOKIE_NAME = "sushi_session"
 SESSION_TTL_SECONDS = 7 * 24 * 60 * 60  # 7 days
+TAILSCALE_SESSION_TTL_SECONDS = 4 * 60 * 60  # 4 hours (short-lived Tailscale Serve cookie)
 MAX_AUTH_FAILURES = 5
 LOCKOUT_SECONDS = 5 * 60  # 5 minutes
 MAX_RATE_LIMIT_RECORDS = 1024
+_STRICT_LOOPBACK_PEERS = frozenset({"127.0.0.1", "::1"})
 _LOOPBACK_PROXIES = frozenset({"127.0.0.1", "::1", "localhost", "testclient"})
 _LOOPBACK_HOST_NAMES = frozenset(
     {"127.0.0.1", "localhost", "[::1]", "::1", "testserver", "testclient"}
@@ -244,6 +246,49 @@ def _allowed_origins(
                 allowed.add((expected_scheme, _normalize_host_port(cleaned, expected_scheme)))
 
     return allowed
+
+
+def has_tailscale_identity_header(conn: HTTPConnection) -> bool:
+    """Return True if the request/socket carries a non-empty Tailscale-User-Login header."""
+    return bool(conn.headers.get("tailscale-user-login", "").strip())
+
+
+def is_trusted_tailscale_serve_user(
+    conn: HTTPConnection,
+    allowed_users: Iterable[str] | None,
+) -> str | None:
+    """Validate Tailscale Serve `Tailscale-User-Login` strictly from 127.0.0.1/::1 + allowlist."""
+    raw_login = conn.headers.get("tailscale-user-login", "").strip().lower()
+    if not raw_login:
+        return None
+    client_host = conn.client.host if conn.client else ""
+    if client_host not in _STRICT_LOOPBACK_PEERS:
+        return None
+    if not allowed_users:
+        return None
+    normalized_allowlist = [u.strip().lower() for u in allowed_users if u and u.strip()]
+    if not normalized_allowlist:
+        return None
+    for allowed in normalized_allowlist:
+        if hmac.compare_digest(raw_login, allowed):
+            return allowed
+    return None
+
+
+def is_mobile_client_request(conn: HTTPConnection) -> bool:
+    """Return True if the request or WebSocket originates from the `/m` mobile PWA."""
+    client_hdr = conn.headers.get("x-sushi-client", "").strip().lower()
+    if client_hdr == "mobile":
+        return True
+    if conn.query_params.get("client", "").strip().lower() == "mobile":
+        return True
+    referer = conn.headers.get("referer", "").strip()
+    if referer:
+        parsed = urlparse(referer)
+        path = parsed.path or ""
+        if path == "/m" or path.startswith("/m/"):
+            return True
+    return False
 
 
 def is_browser_extension_origin(conn: HTTPConnection) -> bool:

@@ -113,9 +113,18 @@ def _print_banner(
     relay_url: str = "",
     funnel: bool = False,
 ) -> None:
-    print(f"\n[sushi-tunnel] Provider: {provider}{' (Funnel)' if funnel else ''}")
+    print(f"\n[sushi-tunnel] Provider: {provider}{' (Funnel)' if funnel else ' (Private Tailnet Serve)'}")
     if funnel:
+        print(
+            "[sushi-tunnel] WARNING: Public Tailscale Funnel is enabled — "
+            "this exposes your endpoint to the public internet. Prefer private Tailnet Serve."
+        )
         print(f"[sushi-tunnel] Tailscale Funnel origin: {url}")
+    elif provider == "tailscale":
+        print(
+            "[sushi-tunnel] WARNING: Keep Tailscale Funnel disabled (--funnel) for mobile; "
+            "private Tailnet Serve keeps /m inside your Tailnet."
+        )
     if relay_url:
         print(f"[sushi-tunnel] Permanent Relay PWA URL: {relay_url}")
     qr_target = relay_url or url
@@ -170,9 +179,10 @@ def start_tunnel(
         if res.returncode != 0:
             subcmd = "funnel" if use_funnel else "serve"
             raise TunnelError(f"tailscale {subcmd} exited with code {res.returncode}")
+        target_url = tailscale_url if use_funnel else f"{tailscale_url.rstrip('/')}/m"
         _print_banner(
             "tailscale",
-            tailscale_url,
+            target_url,
             relay_url=relay_url,
             funnel=use_funnel,
         )

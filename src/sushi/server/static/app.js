@@ -5572,6 +5572,33 @@ function initOpsControlCenter() {
   }
 }
 
+(function initMobileBanner() {
+  const banner = document.getElementById("mobile-switch-banner");
+  const dismissBtn = document.getElementById("dismiss-mobile-banner-btn");
+  if (!banner) return;
+  try {
+    if (
+      window.matchMedia &&
+      window.matchMedia("(max-width: 767px)").matches &&
+      sessionStorage.getItem("sushi_desktop_view") !== "1"
+    ) {
+      banner.classList.remove("hidden");
+    }
+  } catch {
+    // ignore storage/media errors
+  }
+  if (dismissBtn) {
+    dismissBtn.addEventListener("click", () => {
+      banner.classList.add("hidden");
+      try {
+        sessionStorage.setItem("sushi_desktop_view", "1");
+      } catch {
+        // ignore storage errors
+      }
+    });
+  }
+})();
+
 (async function boot() {
   try {
     const res = await fetch("/api/auth/me");
