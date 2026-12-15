@@ -8,6 +8,7 @@ import ctypes
 import inspect
 import logging
 import math
+import os
 import sys
 import threading
 import time
@@ -19,6 +20,12 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Literal
 
 from sushi.body.safety import SafetyError
+from sushi.native_core import (
+    classify_ll_keyboard_event as _py_classify_ll_keyboard_event,
+)
+from sushi.native_core import (
+    classify_ll_mouse_event as _py_classify_ll_mouse_event,
+)
 from sushi.presence.red_modal import (
     KBDLLHOOKSTRUCT,
     LLKHF_INJECTED,
@@ -85,6 +92,18 @@ __all__ = [
 
 class _LASTINPUTINFO(ctypes.Structure):
     _fields_ = [("cbSize", wintypes.UINT), ("dwTime", wintypes.DWORD)]
+
+
+def _load_native_input_guard() -> Any | None:
+    """Return `sushi_native.input_guard` when compiled and not disabled."""
+    if os.environ.get("SUSHI_DISABLE_RUST_NATIVE") == "1":
+        return None
+    try:
+        import sushi_native
+
+        return getattr(sushi_native, "input_guard", None)
+    except ImportError:
+        return None
 
 
 def _default_get_cursor_pos() -> tuple[int, int]:
@@ -262,6 +281,7 @@ class UserControlMonitor:
         self._hooks_active: bool = False
         self._kbd_hook_ref: Any = None
         self._mouse_hook_ref: Any = None
+        self._native_guard: Any | None = None
 
     @property
     def is_monitoring(self) -> bool:
@@ -278,8 +298,12 @@ class UserControlMonitor:
 
     def set_expected_cursor(self, x: int, y: int) -> None:
         """Update expected cursor coordinates after an intentional Sushi pointer move."""
+        ix, iy = int(x), int(y)
         with self._state_lock:
-            self._expected_cursor = (int(x), int(y))
+            self._expected_cursor = (ix, iy)
+            native_guard = self._native_guard
+        if native_guard is not None:
+            native_guard.set_expected_cursor(ix, iy)
 
     @contextmanager
     def suppress_synthetic_input(
@@ -304,6 +328,9 @@ class UserControlMonitor:
                 self._last_cursor = cur_pos
                 self._baseline_input_ms = baseline_ms
                 self._post_synthetic_grace_until = grace_until
+                native_guard = self._native_guard
+            if native_guard is not None:
+                native_guard.set_expected_cursor(cur_pos[0], cur_pos[1])
 
     def _record_trip_sync(
         self, reason: UserControlReason, *, delta_px: float = 0.0
@@ -379,9 +406,20 @@ class UserControlMonitor:
         if wparam not in (WM_KEYDOWN, WM_SYSKEYDOWN):
             return False
         with self._state_lock:
-            if not self._monitoring_active or self._triggered_event is not None:
-                return False
-        reason: UserControlReason = "escape_key" if int(vk_code) == VK_ESCAPE else "keyboard_input"
+            monitoring_active = self._monitoring_active
+            already_triggered = self._triggered_event is not None
+        reason_str = _py_classify_ll_keyboard_event(
+            int(vk_code),
+            int(flags),
+            int(wparam),
+            monitoring_active,
+            already_triggered,
+        )
+        if reason_str is None:
+            return False
+        reason: UserControlReason = (
+            "escape_key" if reason_str == "escape_key" else "keyboard_input"
+        )
         self._schedule_hook_trip(reason, 0.0)
         return True
 
@@ -394,16 +432,21 @@ class UserControlMonitor:
                 self._last_cursor = (ix, iy)
             return False
         with self._state_lock:
-            if not self._monitoring_active or self._triggered_event is not None:
-                return False
+            monitoring_active = self._monitoring_active
+            already_triggered = self._triggered_event is not None
             exp_x, exp_y = self._expected_cursor
-        delta_px = math.hypot(ix - exp_x, iy - exp_y)
-        if wparam == WM_MOUSEMOVE:
-            if delta_px <= self._deadzone_px:
-                return False
-            self._schedule_hook_trip("cursor_divergence", delta_px)
-            return True
-        if wparam in _PHYSICAL_MOUSE_BUTTON_MSGS:
+        _upd, tripped, delta_px = _py_classify_ll_mouse_event(
+            ix,
+            iy,
+            int(flags),
+            int(wparam),
+            exp_x,
+            exp_y,
+            self._deadzone_px,
+            monitoring_active,
+            already_triggered,
+        )
+        if tripped > 0.0:
             self._schedule_hook_trip("cursor_divergence", delta_px)
             return True
         return False
@@ -411,6 +454,35 @@ class UserControlMonitor:
     def _start_ll_hooks(self) -> bool:
         if not self._use_ll_hooks:
             return False
+        if self._user32_override is None and self._kernel32_override is None:
+            native_mod = _load_native_input_guard()
+            if native_mod is not None:
+                try:
+                    guard = native_mod.NativeInputGuard(deadzone_px=self._deadzone_px)
+                    with self._state_lock:
+                        exp_x, exp_y = self._expected_cursor
+
+                    def _on_native_takeover(reason: str, delta_px: float) -> None:
+                        typed_reason: UserControlReason = (
+                            "escape_key"
+                            if reason == "escape_key"
+                            else (
+                                "cursor_divergence"
+                                if reason == "cursor_divergence"
+                                else "keyboard_input"
+                            )
+                        )
+                        self._schedule_hook_trip(typed_reason, float(delta_px))
+
+                    if guard.start(_on_native_takeover, expected_x=exp_x, expected_y=exp_y):
+                        with self._state_lock:
+                            self._native_guard = guard
+                            self._hooks_active = True
+                            self._hook_thread_id = int(guard.hook_thread_id)
+                        return True
+                except Exception as exc:
+                    logger.debug("user_control.native_guard_fallback err=%s", exc)
+
         u32 = self._user32_override or (ctypes.windll.user32 if _IS_WIN else None)
         k32 = self._kernel32_override or (ctypes.windll.kernel32 if _IS_WIN else None)
         if u32 is None or k32 is None:
@@ -607,6 +679,13 @@ class UserControlMonitor:
         """Stop hooks and polling immediately and await cleanup so zero tasks/threads leak."""
         with self._state_lock:
             self._monitoring_active = False
+            native_guard = self._native_guard
+            self._native_guard = None
+        if native_guard is not None:
+            await asyncio.to_thread(native_guard.stop)
+            with self._state_lock:
+                self._hooks_active = False
+                self._hook_thread_id = 0
         thread = self._post_hook_quit()
         task = self._poll_task
         self._poll_task = None

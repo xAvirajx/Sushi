@@ -14,13 +14,16 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Sequ
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import httpx
 
 from sushi.core.config import SushiConfig, validate_model_allowed
 from sushi.core.privacy_guard import PrivacyBlockedError, PrivacyRouterGuard
 from sushi.core.redaction import redact_secrets
+
+if TYPE_CHECKING:
+    from sushi.core.honeytoken import HoneytokenScanner
 
 logger = logging.getLogger(__name__)
 
@@ -446,6 +449,7 @@ class LLMRouter:
         clock: Callable[[], float] | None = None,
         sleep_fn: Callable[[float], Awaitable[None]] | None = None,
         now_fn: Callable[[], datetime] | None = None,
+        honeytoken_scanner: HoneytokenScanner | None = None,
     ) -> None:
         config.validate()
         self._config = config
@@ -456,12 +460,31 @@ class LLMRouter:
         self._now = now_fn or (lambda: datetime.now(UTC))
         self._cooldowns: dict[tuple[str, str], float] = {}
         self._privacy_guard = PrivacyRouterGuard()
+        self._honeytoken_scanner = honeytoken_scanner
         self._budget_lock = threading.Lock()
         self._bedrock_day: str = self._current_utc_day()
         self._bedrock_input_tokens: int = 0
         self._bedrock_output_tokens: int = 0
         self._bedrock_spend_usd: float = 0.0
         self._bedrock_inflight_usd: float = 0.0
+
+    def set_honeytoken_scanner(self, scanner: HoneytokenScanner | None) -> None:
+        """Attach or replace the pre-inference decoy honeytoken scanner."""
+        self._honeytoken_scanner = scanner
+
+    def _enforce_no_honeytokens(self, messages: Sequence[ChatMessage]) -> None:
+        scanner = self._honeytoken_scanner
+        if scanner is None or not messages:
+            return
+        hits = scanner.scan_value(messages)
+        if not hits:
+            return
+        from sushi.body.safety import HoneytokenDetectedError
+
+        logger.warning("router.honeytoken_blocked labels=%s", ",".join(hits))
+        raise HoneytokenDetectedError(
+            f"Pre-inference HoneytokenScanner blocked dispatch (labels={','.join(hits)})."
+        )
 
     def _current_utc_day(self) -> str:
         return self._now().astimezone(UTC).date().isoformat()
@@ -1085,6 +1108,7 @@ class LLMRouter:
         requires_audio: bool = False,
     ) -> RouterResponse:
         """Execute a non-streaming LLM request across the verified fallback chain."""
+        self._enforce_no_honeytokens(messages)
         needs_vision, needs_audio = _detect_modalities(
             messages, requires_vision=requires_vision, requires_audio=requires_audio
         )
@@ -1208,6 +1232,7 @@ class LLMRouter:
         requires_audio: bool = False,
     ) -> AsyncIterator[StreamChunk]:
         """Stream LLM deltas, allowing failover only before the first emitted token."""
+        self._enforce_no_honeytokens(messages)
         needs_vision, needs_audio = _detect_modalities(
             messages, requires_vision=requires_vision, requires_audio=requires_audio
         )

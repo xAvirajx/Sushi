@@ -104,6 +104,8 @@ module = [
     "google.*",
     "cv2",
     "cv2.*",
+    "sushi_native",
+    "sushi_native.*",
 ]
 ignore_missing_imports = true
 

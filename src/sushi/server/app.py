@@ -63,7 +63,13 @@ from sushi.body.desktop_tools import (
 )
 from sushi.body.fast_path import FastPathError, FastPathRouter, OSHandlers
 from sushi.body.proactive_monitor import ProactiveMonitor
-from sushi.body.safety import ExecutionRequest, SafetyError, SafetyGate, SafetyTier
+from sushi.body.safety import (
+    ExecutionRequest,
+    HoneytokenDetectedError,
+    SafetyError,
+    SafetyGate,
+    SafetyTier,
+)
 from sushi.body.spotify_fast import SpotifyFastController
 from sushi.body.user_control import UserControlEvent, UserControlMonitor
 from sushi.body.vision_grounding import VisionGroundingEngine
@@ -87,6 +93,7 @@ from sushi.core.config import (
     SushiMode,
     validate_model_allowed,
 )
+from sushi.core.honeytoken import HoneytokenRegistry
 from sushi.core.memory import (
     MAX_MEMORY_MD_CHARS,
     MAX_USER_MD_CHARS,
@@ -641,12 +648,26 @@ def create_app(
     async def _broadcast_approval_resolved(record: ApprovalRecord) -> None:
         await _broadcast(_resolved_to_event(record, record.status))
 
+    active_honeytoken_registry = HoneytokenRegistry(
+        data_dir=Path(config.data_dir),
+        config_dir=Path(config.config_dir),
+    )
+    active_honeytoken_registry.plant_decoys()
+
     active_safety_gate = safety_gate or SafetyGate(
         memory_store,
         on_approval_request=_broadcast,
         on_approval_resolved=_broadcast_approval_resolved,
         default_ttl_seconds=config.approval_ttl_s,
+        honeytoken_scanner=active_honeytoken_registry.scanner,
     )
+    if active_safety_gate._honeytoken_scanner is None:
+        active_safety_gate.set_honeytoken_scanner(active_honeytoken_registry.scanner)
+    if (
+        hasattr(llm_router, "set_honeytoken_scanner")
+        and getattr(llm_router, "_honeytoken_scanner", None) is None
+    ):
+        llm_router.set_honeytoken_scanner(active_honeytoken_registry.scanner)
     if active_safety_gate._on_approval_request is None:
         active_safety_gate._on_approval_request = _broadcast
     if active_safety_gate._on_approval_resolved is None:
@@ -1750,6 +1771,20 @@ def create_app(
             yield _stage_ev("DONE", "Done", tier="T0", provider="fast_path")
             return
 
+        try:
+            active_safety_gate.enforce_no_honeytokens(text, source="pre_inference_input")
+        except HoneytokenDetectedError as exc:
+            safe_err = redact_secrets(exc.message, config=config)
+            logger.warning("chat.honeytoken_blocked err=%s", safe_err)
+            yield {
+                "type": "error",
+                "code": exc.error_code.lower(),
+                "message": safe_err,
+                "details": {"message_id": message_id, "turn_id": message_id},
+            }
+            yield _stage_ev("ERROR", safe_err[:60], tier="T3", provider="honeytoken")
+            return
+
         has_private_tier = bool(
             (config.azure_foundry_endpoint.strip() and config.azure_foundry_api_key.strip())
             or (
@@ -1834,6 +1869,7 @@ def create_app(
         )
 
         try:
+            active_safety_gate.enforce_no_honeytokens(loop_messages, source="pre_inference")
             for _iteration in range(MAX_TOOL_ITERATIONS):
                 parts: list[str] = []
                 sniff_chunks: list[tuple[str, str]] = []
@@ -2039,6 +2075,17 @@ def create_app(
                 full_text = enforce_honest_reply(
                     "Reached maximum desktop action steps for this turn.", tool_history
                 )
+        except HoneytokenDetectedError as exc:
+            safe_err = redact_secrets(exc.message, config=config)
+            logger.warning("chat.honeytoken_blocked err=%s", safe_err)
+            yield {
+                "type": "error",
+                "code": exc.error_code.lower(),
+                "message": safe_err,
+                "details": {"message_id": message_id, "turn_id": message_id},
+            }
+            yield _stage_ev("ERROR", safe_err[:60], tier="T3", provider="honeytoken")
+            return
         except PrivacyBlockedError as exc:
             logger.warning("chat.privacy_blocked categories=%s", ",".join(exc.categories))
             yield {

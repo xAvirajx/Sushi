@@ -28,6 +28,7 @@ from sushi.presence.red_modal import (
 if TYPE_CHECKING:
     from sushi.body.consent_overlay import ConsentOverlayProtocol
     from sushi.body.user_control import UserControlEvent, UserControlMonitor
+    from sushi.core.honeytoken import HoneytokenScanner
 from sushi.body.path_jail import (
     PROTECTED_PATH_PREFIXES as PROTECTED_PATH_PREFIXES,
 )
@@ -205,6 +206,13 @@ class ApprovalTimeoutError(SafetyError):
 
     def __init__(self, message: str) -> None:
         super().__init__("APPROVAL_TIMEOUT_FAIL_CLOSED", message)
+
+
+class HoneytokenDetectedError(SafetyError):
+    """Raised fail-closed when a decoy honeytoken appears in model context or tool output."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__("HONEYTOKEN_DETECTED", message)
 
 
 @dataclass(frozen=True, slots=True)
@@ -402,6 +410,7 @@ class SafetyGate:
         default_ttl_seconds: float = DEFAULT_DESKTOP_APPROVAL_TTL_S,
         red_modal: Any | None = None,
         now_fn: Callable[[], datetime] | None = None,
+        honeytoken_scanner: HoneytokenScanner | None = None,
     ) -> None:
         self._memory = memory
         self._on_approval_request = on_approval_request
@@ -409,6 +418,7 @@ class SafetyGate:
         self._on_toast = on_toast
         self._default_ttl_seconds = float(default_ttl_seconds)
         self._red_modal = red_modal
+        self._honeytoken_scanner = honeytoken_scanner
         self._now_fn = (
             now_fn
             or getattr(memory, "_now", None)
@@ -510,6 +520,7 @@ class SafetyGate:
             modal_digest=modal_digest,
         )
         output = await self._invoke_executor(executor)
+        self.enforce_no_honeytokens(output, source=f"tool_output:{request.tool_name}")
         return ExecutionResult(
             ok=True,
             tier_level=request.tier_level,
@@ -522,6 +533,27 @@ class SafetyGate:
                 "reversible": reversible,
                 "approval_digest": verified_digest,
             },
+        )
+
+    def set_honeytoken_scanner(self, scanner: HoneytokenScanner | None) -> None:
+        """Attach or replace the pre-inference / tool-output honeytoken scanner."""
+        self._honeytoken_scanner = scanner
+
+    def enforce_no_honeytokens(self, payload: Any, *, source: str = "context") -> None:
+        """Fail closed (`HONEYTOKEN_DETECTED`) if any planted decoy token appears."""
+        scanner = self._honeytoken_scanner
+        if scanner is None:
+            return
+        hits = scanner.scan_value(payload)
+        if not hits:
+            return
+        self._memory.log_audit(
+            "honeytoken_detected",
+            source,
+            {"labels": hits},
+        )
+        raise HoneytokenDetectedError(
+            f"Decoy honeytoken detected in {source} (labels={','.join(hits)}); failing closed."
         )
 
     @property
@@ -804,6 +836,10 @@ class SafetyGate:
                 "USER_CONTROL active: automated execution halted until user resumes control.",
                 event=self._last_user_control_event,
             )
+        self.enforce_no_honeytokens(
+            {"tool": request.tool_name, "summary": request.summary, "args": request.args},
+            source=f"tool_input:{request.tool_name}",
+        )
         effective_ttl = (
             self._default_ttl_seconds if ttl_seconds is None else float(ttl_seconds)
         )
@@ -826,6 +862,7 @@ class SafetyGate:
 
         if safety_tier == SafetyTier.GREEN:
             output = await self._invoke_executor(executor)
+            self.enforce_no_honeytokens(output, source=f"tool_output:{request.tool_name}")
             return ExecutionResult(
                 ok=True,
                 tier_level=request.tier_level,
@@ -876,6 +913,7 @@ class SafetyGate:
                             await asyncio.to_thread(consent_overlay.close)
 
                 out = await self._invoke_executor(executor)
+                self.enforce_no_honeytokens(out, source=f"tool_output:{request.tool_name}")
                 if (
                     user_control_monitor is not None
                     and user_control_monitor.triggered_event is not None

@@ -19,6 +19,11 @@ venv/
 .coverage
 htmlcov/
 
+# Rust / PyO3 build artifacts
+rust/*/target/
+rust/**/*.pyd
+rust/**/*.pdb
+
 # Archives & heavy local data
 *.zip
 *.tar.gz

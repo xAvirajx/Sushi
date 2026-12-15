@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import io
 import logging
+import os
 import threading
 import time
 import wave
@@ -26,6 +27,18 @@ if TYPE_CHECKING:
     from sushi.voice.wispr_bridge import WisprBridge
 
 logger = logging.getLogger(__name__)
+
+
+def _load_native_audio_dsp() -> Any | None:
+    """Return `sushi_native.audio_dsp` when compiled and not disabled."""
+    if os.environ.get("SUSHI_DISABLE_RUST_NATIVE") == "1":
+        return None
+    try:
+        import sushi_native
+
+        return getattr(sushi_native, "audio_dsp", None)
+    except ImportError:
+        return None
 
 
 def _get_ort_module() -> Any:
@@ -145,6 +158,7 @@ class DoubleClapDetector:
         min_gap_ms: float = CLAP_MIN_GAP_MS,
         max_gap_ms: float = CLAP_MAX_GAP_MS,
         cooldown_s: float = CLAP_COOLDOWN_S,
+        use_native: bool | None = None,
     ) -> None:
         self._sample_rate = sample_rate
         self._peak_min = peak_min
@@ -153,6 +167,20 @@ class DoubleClapDetector:
         self._min_gap_ms = min_gap_ms
         self._max_gap_ms = max_gap_ms
         self._cooldown_s = cooldown_s
+
+        self._native: Any | None = None
+        if use_native is not False:
+            audio_mod = _load_native_audio_dsp()
+            if audio_mod is not None:
+                self._native = audio_mod.NativeDoubleClapDetector(
+                    sample_rate=sample_rate,
+                    peak_min=peak_min,
+                    rms_ratio=rms_ratio,
+                    max_duration_ms=max_duration_ms,
+                    min_gap_ms=min_gap_ms,
+                    max_gap_ms=max_gap_ms,
+                    cooldown_s=cooldown_s,
+                )
 
         self._total_samples = 0
         self._noise_rms: deque[float] = deque(maxlen=25)
@@ -216,6 +244,16 @@ class DoubleClapDetector:
     def _finalize_impulse(self) -> WakeEvent | None:
         self._last_candidate_accepted = False
         self._last_rejection_reason = None
+        if self._native is not None:
+            tup = self._native.finalize_impulse()
+            if tup is None:
+                return None
+            return WakeEvent(
+                timestamp_s=float(tup[0]),
+                first_peak=float(tup[1]),
+                second_peak=float(tup[2]),
+                gap_ms=float(tup[3]),
+            )
         if not self._in_impulse:
             return None
         self._in_impulse = False
@@ -289,6 +327,36 @@ class DoubleClapDetector:
         """Process one PCM block and return DSP telemetry plus any emitted `WakeEvent`."""
         self._last_candidate_accepted = False
         self._last_rejection_reason = None
+        if self._native is not None:
+            arr = np.asarray(block).reshape(-1)
+            if arr.dtype not in (np.int16, np.float32, np.float64):
+                arr = _to_float32(arr)
+            elif not arr.flags["C_CONTIGUOUS"]:
+                arr = np.ascontiguousarray(arr)
+            rms, peak, noise_floor, snr_ratio, cand, wake_tup, rej_reason = (
+                self._native.process_block_with_telemetry(arr)
+            )
+            self._last_candidate_accepted = bool(cand)
+            self._last_rejection_reason = rej_reason
+            wake_ev = (
+                WakeEvent(
+                    timestamp_s=float(wake_tup[0]),
+                    first_peak=float(wake_tup[1]),
+                    second_peak=float(wake_tup[2]),
+                    gap_ms=float(wake_tup[3]),
+                )
+                if wake_tup is not None
+                else None
+            )
+            return BlockTelemetry(
+                rms=float(rms),
+                peak=float(peak),
+                noise_floor=float(noise_floor),
+                snr_ratio=float(snr_ratio),
+                candidate=bool(cand),
+                wake_event=wake_ev,
+                rejection_reason=rej_reason,
+            )
         samples = _to_float32(block)
         if samples.size == 0:
             return BlockTelemetry(
@@ -400,6 +468,21 @@ class DoubleClapDetector:
     ) -> list[WakeEvent]:
         """Scan a contiguous mono PCM array and return all emitted `WakeEvent` triggers."""
         arr = np.asarray(pcm).reshape(-1)
+        if self._native is not None:
+            if arr.dtype not in (np.int16, np.float32, np.float64):
+                arr = _to_float32(arr)
+            elif not arr.flags["C_CONTIGUOUS"]:
+                arr = np.ascontiguousarray(arr)
+            raw_events = self._native.process_pcm(arr, int(block_samples))
+            return [
+                WakeEvent(
+                    timestamp_s=float(ev[0]),
+                    first_peak=float(ev[1]),
+                    second_peak=float(ev[2]),
+                    gap_ms=float(ev[3]),
+                )
+                for ev in raw_events
+            ]
         events: list[WakeEvent] = []
         for offset in range(0, arr.size, block_samples):
             ev = self.process_block(arr[offset : offset + block_samples])
@@ -582,6 +665,12 @@ def _resample_mono_int16(
     out_len: int,
 ) -> np.ndarray:
     raw_arr = np.asarray(samples, dtype=np.int16)
+    audio_mod = _load_native_audio_dsp()
+    if audio_mod is not None and out_len <= 1_000_000:
+        if not raw_arr.flags["C_CONTIGUOUS"]:
+            raw_arr = np.ascontiguousarray(raw_arr)
+        raw_bytes = audio_mod.resample_mono_i16(raw_arr, int(src_rate), int(dst_rate), int(out_len))
+        return np.frombuffer(raw_bytes, dtype=np.int16).copy()
     if raw_arr.ndim >= 2:
         if raw_arr.shape[1] > 1:
             raw_arr = np.round(raw_arr.astype(np.float32).mean(axis=1)).astype(np.int16)
@@ -1277,11 +1366,16 @@ class VoiceWakeWorker:
         with self._stream_lock:
             stream = self._active_stream
         if stream is not None:
-            for method_name in ("abort", "stop", "close"):
-                fn = getattr(stream, method_name, None)
-                if callable(fn):
-                    with contextlib.suppress(Exception):
-                        fn()
+            # Only abort/stop to unblock `stream.read()`; let `with sd.InputStream(...)`
+            # on the capture thread call `close()` once so PortAudio never double-closes.
+            abort_fn = getattr(stream, "abort", None)
+            stop_fn = getattr(stream, "stop", None)
+            if callable(abort_fn):
+                with contextlib.suppress(Exception):
+                    abort_fn()
+            elif callable(stop_fn):
+                with contextlib.suppress(Exception):
+                    stop_fn()
         thread = self._thread
         if thread is not None:
             await asyncio.to_thread(thread.join, 2.0)

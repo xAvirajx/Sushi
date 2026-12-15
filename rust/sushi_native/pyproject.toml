@@ -1,0 +1,13 @@
+[build-system]
+requires = ["maturin>=1.16,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "sushi_native"
+version = "0.1.0"
+requires-python = ">=3.12"
+
+[tool.maturin]
+python-source = "python"
+module-name = "sushi_native._native"
+features = ["python-module"]
