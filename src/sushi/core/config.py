@@ -35,9 +35,9 @@ class BannedModelError(ValueError):
     """Raised when a retired/banned late-2026 model or provider is referenced."""
 
 
-HARD_MAX_RAM_MB = 500
-DEFAULT_TARGET_RAM_MB = 384
-DEFAULT_MAX_RAM_MB = 500
+HARD_MAX_RAM_MB = 1536
+DEFAULT_TARGET_RAM_MB = 1024
+DEFAULT_MAX_RAM_MB = 1536
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8090
 PINNED_SIDEPANEL_EXTENSION_ID = "gnpgmfhdlkepjppdkkjiieabkoibnhdb"

@@ -1,6 +1,6 @@
 # Project Sushi — `SUSHI_MODE=split` (Cloud Linux Brain <-> Windows Body)
 
-Deploy Sushi's always-on Cloud Brain on an Oracle Always Free (`1 GB` ARM/AMD) or Azure Student Linux VM paired with your Windows Interactive Session 1 Body over **Tailscale Personal (`$0`)** — zero Docker, zero public ports, `<= 384 MB` steady RSS (`500 MB` `MemoryMax`).
+Deploy Sushi's always-on Cloud Brain on an Oracle Always Free (`1 GB` ARM/AMD) or Azure Student Linux VM paired with your Windows Interactive Session 1 Body over **Tailscale Personal (`$0`)** — zero Docker, zero public ports, `<= 1024 MiB` idle RSS (`1536M` `MemoryMax`).
 
 ## 1. Cloud Brain Setup (`systemd`)
 

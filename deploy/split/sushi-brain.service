@@ -18,9 +18,9 @@ ExecStart=/opt/sushi/.venv/bin/sushi start --host 127.0.0.1 --port 8090 --env-fi
 Restart=on-failure
 RestartSec=5s
 
-# Constitutional RAM caps (<= 384 MB steady target, 500 MB hard ceiling)
-MemoryHigh=384M
-MemoryMax=500M
+# Stage 14+ RAM caps (<= 1024 MiB idle target, 1536 MiB peak ceiling)
+MemoryHigh=1024M
+MemoryMax=1536M
 OOMPolicy=kill
 
 # Systemd sandboxing

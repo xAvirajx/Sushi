@@ -24,8 +24,8 @@ def test_default_config_values(tmp_path: Path) -> None:
     cfg = load_config(env_file=tmp_path / "missing.env", environ={})
     assert isinstance(cfg, SushiConfig)
     assert cfg.mode == SushiMode.LOCAL
-    assert cfg.target_ram_mb == 384
-    assert cfg.max_ram_mb == 500
+    assert cfg.target_ram_mb == 1024
+    assert cfg.max_ram_mb == 1536
     assert cfg.host == "127.0.0.1"
     assert cfg.port == 8090
     assert cfg.primary_model == "gemini-3.8-flash"
@@ -56,14 +56,14 @@ def test_invalid_sushi_mode_raises(tmp_path: Path) -> None:
 
 
 def test_ram_ceiling_enforcement(tmp_path: Path) -> None:
-    """Exceeding the 500 MB constitutional ceiling raises ConfigError."""
-    with pytest.raises(ConfigError, match="500"):
+    """Exceeding the 1536 MiB (1.5 GiB) constitutional ceiling raises ConfigError."""
+    with pytest.raises(ConfigError, match="1536"):
         load_config(env_file=tmp_path / "missing.env", environ={"SUSHI_MAX_RAM_MB": "6144"})
 
     with pytest.raises(ConfigError, match="SUSHI_TARGET_RAM_MB"):
         load_config(
             env_file=tmp_path / "missing.env",
-            environ={"SUSHI_TARGET_RAM_MB": "450", "SUSHI_MAX_RAM_MB": "400"},
+            environ={"SUSHI_TARGET_RAM_MB": "1200", "SUSHI_MAX_RAM_MB": "1100"},
         )
 
 

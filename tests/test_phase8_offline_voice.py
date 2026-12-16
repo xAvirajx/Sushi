@@ -244,7 +244,7 @@ async def test_idle_model_reaper_mutual_exclusion_ttl_and_watchdog_hook(tmp_path
     cfg = SushiConfig(data_dir=tmp_path / "data", config_dir=tmp_path / "config")
     sup = WatchdogSupervisor(
         cfg,
-        rss_fn=lambda _pid: 410.0,
+        rss_fn=lambda _pid: 1100.0,
         soft_reap_fn=reaper.kill_all,
     )
     snap = await sup.poll_once(12345)

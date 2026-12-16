@@ -35,7 +35,7 @@ def _make_orchestra_test_app(tmp_path: Path):
         app_secret="test-gate3-secret",
         gemini_api_key="AIzaFakeKey12345678",
         agy_min_free_mb=150,
-        max_ram_mb=500,
+        max_ram_mb=1536,
     )
     store = MemoryStore(data_dir=cfg.data_dir, config_dir=cfg.config_dir)
     gate = SafetyGate(store, default_ttl_seconds=5.0)

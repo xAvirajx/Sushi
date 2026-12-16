@@ -25,7 +25,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(REPO_ROOT / "src"))
 
-LIVE_RSS_CEILING_MB = 384.0
+LIVE_RSS_CEILING_MB = 1024.0
 ZONE1_RSS_CEILING_MB = 25.0
 
 

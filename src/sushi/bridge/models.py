@@ -94,7 +94,7 @@ class BatchMaxRetriesError(BridgeError):
 
 
 class SdkRssGateError(BridgeError):
-    """Raised when AgySdkBackend breaches the 384 MB RSS or idle-delta gate."""
+    """Raised when AgySdkBackend breaches the 1024 MiB RSS or idle-delta gate."""
 
     def __init__(self, message: str) -> None:
         super().__init__("SDK_RSS_GATE_FAILED", message)

@@ -812,7 +812,7 @@ async def test_p8_high_04_tts_abort_kills_worker_piper_cached_and_reaper_async(
     reaped_pids: list[int] = []
     sup = WatchdogSupervisor(
         SushiConfig(data_dir=tmp_path / "data", config_dir=tmp_path / "config"),
-        rss_fn=lambda _pid: 420.0,
+        rss_fn=lambda _pid: 1100.0,
         child_pids_fn=lambda _root: [77777],
         kill_speech_pid_fn=lambda pid: reaped_pids.append(pid) or True,
     )

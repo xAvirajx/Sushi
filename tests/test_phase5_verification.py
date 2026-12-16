@@ -167,7 +167,7 @@ def test_release_assets_and_live_agentshield_audit_pass() -> None:
 def test_verify_phase5_cli_flags_env_guards_and_offline_gates(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """verify_phase5.py enforces NO_PROXY, trust_env=False, >=85% cov, <50ms, <=384MB, batch."""
+    """verify_phase5.py enforces NO_PROXY, trust_env=False, >=85% cov, <50ms, <=1024MB, batch."""
     mod = _load_script("verify_phase5", "verify_phase5.py")
 
     args_default = mod.parse_args([])
@@ -206,10 +206,10 @@ def test_verify_phase5_cli_flags_env_guards_and_offline_gates(
 
     with pytest.raises(RuntimeError, match="50.0 ms"):
         mod._assert_fast_path_p99(50.2)
-    with pytest.raises(RuntimeError, match="384"):
-        mod._assert_rss_bounds(384.5)
-    with pytest.raises(RuntimeError, match="500"):
-        mod._assert_rss_bounds(500.5)
+    with pytest.raises(RuntimeError, match="1024"):
+        mod._assert_rss_bounds(1024.5)
+    with pytest.raises(RuntimeError, match="1536"):
+        mod._assert_rss_bounds(1536.5)
 
     # Real offline Phase 5 gates
     mod._check_no_torch_installed()
@@ -218,7 +218,7 @@ def test_verify_phase5_cli_flags_env_guards_and_offline_gates(
     mod._check_batch_dry_run_zero_soft_denials()
     mod._check_sdk_benchmark_status(require_sdk=False)
     rss_mb = mod._check_integrated_live_rss_mb()
-    assert 0.0 < rss_mb <= 384.0
+    assert 0.0 < rss_mb <= 1024.0
 
 
 def test_agentshield_scans_docs_and_catches_popen_bare_shell_and_nonfalse_shell(

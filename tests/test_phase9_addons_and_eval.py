@@ -357,7 +357,8 @@ async def test_split_rpc_endpoint_auth_safety_and_offline_outbox(tmp_path: Path)
         assert "/opt/sushi/skills/learned" in rw_lines[0]
         assert "/opt/sushi/skills-lock.json" in rw_lines[0]
     service_txt = Path("deploy/split/sushi-brain.service").read_text(encoding="utf-8")
-    assert "MemoryMax=500M" in service_txt
+    assert "MemoryHigh=1024M" in service_txt
+    assert "MemoryMax=1536M" in service_txt
     assert "SUSHI_MODE=split" in service_txt
 
 

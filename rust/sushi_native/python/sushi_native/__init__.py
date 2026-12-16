@@ -168,6 +168,7 @@ input_guard = _native.input_guard
 audio_dsp = _native.audio_dsp
 honeytoken = _native.honeytoken
 screen_streamer = _native.screen_streamer
+uia_tree = _native.uia_tree
 
 __all__ = [
     "audio_dsp",
@@ -184,4 +185,5 @@ __all__ = [
     "resample_mono_i16_bytes",
     "scan_honeytokens_plain",
     "screen_streamer",
+    "uia_tree",
 ]

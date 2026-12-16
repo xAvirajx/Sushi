@@ -33,31 +33,31 @@ def _make_memory(tmp_path: Path, now_box: list[datetime] | None = None) -> Memor
 def test_config_loads_phase2_aliases_and_rejects_excess_watchdog_hard_mb(
     tmp_path: Path,
 ) -> None:
-    """Phase 2 aliases load cleanly and WATCHDOG_HARD_MB > 500 is rejected."""
+    """Phase 2 aliases load cleanly and WATCHDOG_HARD_MB > 1536 is rejected."""
     cfg = load_config(
         env_file=tmp_path / "missing.env",
         environ={
             "VOICE_BACKEND": "groq",
-            "WATCHDOG_SOFT_MB": "350",
-            "WATCHDOG_HARD_MB": "480",
+            "WATCHDOG_SOFT_MB": "900",
+            "WATCHDOG_HARD_MB": "1400",
             "BROWSER_CDP_URL": "http://127.0.0.1:9333",
             "WISPR_HOTKEY": "ctrl+alt+space",
             "SUSHI_BRIDGE_IDLE_TTL_S": "45",
         },
     )
     assert cfg.voice_backend == "groq"
-    assert cfg.target_ram_mb == 350
-    assert cfg.max_ram_mb == 480
-    assert cfg.watchdog_soft_mb == 350
-    assert cfg.watchdog_hard_mb == 480
+    assert cfg.target_ram_mb == 900
+    assert cfg.max_ram_mb == 1400
+    assert cfg.watchdog_soft_mb == 900
+    assert cfg.watchdog_hard_mb == 1400
     assert cfg.browser_cdp_url == "http://127.0.0.1:9333"
     assert cfg.wispr_hotkey == "ctrl+alt+space"
     assert cfg.bridge_idle_ttl_s == 45
 
-    with pytest.raises(ConfigError, match="500"):
+    with pytest.raises(ConfigError, match="1536"):
         load_config(
             env_file=tmp_path / "missing.env",
-            environ={"WATCHDOG_HARD_MB": "501"},
+            environ={"WATCHDOG_HARD_MB": "1537"},
         )
 
     with pytest.raises(ConfigError, match="VOICE_BACKEND"):

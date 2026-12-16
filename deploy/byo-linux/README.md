@@ -28,7 +28,7 @@ NTFY_TOPIC=<your-private-ntfy-topic>
 
 ## 3. Install & Start `sushi.service`
 
-`deploy/byo-linux/sushi.service` binds strictly to `127.0.0.1:8090`, reads `/opt/sushi/.env` via `EnvironmentFile=`, restarts automatically (`Restart=on-failure`), and enforces `MemoryMax=500M` (`MemoryHigh=384M`).
+`deploy/byo-linux/sushi.service` binds strictly to `127.0.0.1:8090`, reads `/opt/sushi/.env` via `EnvironmentFile=`, restarts automatically (`Restart=on-failure`), and enforces `MemoryMax=1536M` (`MemoryHigh=1024M`).
 
 ```bash
 sudo cp /opt/sushi/deploy/byo-linux/sushi.service /etc/systemd/system/sushi.service

@@ -49,7 +49,8 @@ DEFAULT_WAL_CHECKPOINT_WRITE_INTERVAL = 250
 
 CORE_INVARIANTS = (
     "## Core Invariants\n"
-    "- Local-first runtime (<= 384 MB RSS, shell=False, fail-closed SafetyGate).\n"
+    "- Local-first runtime (<= 1024 MiB idle / 1536 MiB peak RSS, "
+    "shell=False, fail-closed SafetyGate).\n"
     "- Require Red-tier approval for deletes, external sends, credentials, or Tier-3 edits."
 )
 

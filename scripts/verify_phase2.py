@@ -43,8 +43,8 @@ from sushi.voice.clap_vad import (  # noqa: E402
 )
 from sushi.voice.wispr_bridge import WisprBridge  # noqa: E402
 
-TARGET_RSS_MB = 384.0
-HARD_RSS_MB = 500.0
+TARGET_RSS_MB = 1024.0
+HARD_RSS_MB = 1536.0
 
 
 def _run_cmd(cmd: list[str], *, label: str) -> None:

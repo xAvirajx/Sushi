@@ -22,8 +22,8 @@ async def test_accelerated_soak_passes_adr008_thresholds(tmp_path: Path) -> None
     )
     assert analysis.ok is True, f"Accelerated soak failed: {analysis.failures}"
     assert analysis.sample_count >= 4
-    assert analysis.steady_rss_mb <= 384.0
-    assert analysis.peak_rss_mb < 500.0
+    assert analysis.steady_rss_mb <= 1024.0
+    assert analysis.peak_rss_mb < 1536.0
     assert analysis.rss_delta_mb <= 2.0
     assert analysis.max_wal_mb <= 8.0
     assert analysis.handles_delta <= 2

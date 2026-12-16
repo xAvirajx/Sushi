@@ -185,7 +185,7 @@ def test_cli_watchdog_subcommand_invokes_supervisor(
 ) -> None:
     """`sushi watchdog` CLI subcommand loads config and runs WatchdogSupervisor."""
     env_file = tmp_path / ".env"
-    env_file.write_text("SUSHI_MODE=local\nWATCHDOG_HARD_MB=500\n", encoding="utf-8")
+    env_file.write_text("SUSHI_MODE=local\nWATCHDOG_HARD_MB=1536\n", encoding="utf-8")
 
     called: dict[str, Any] = {}
 
@@ -199,7 +199,7 @@ def test_cli_watchdog_subcommand_invokes_supervisor(
     monkeypatch.setattr(wd_mod, "run_watchdog_cli", _fake_runner)
     rc = cli_main(["watchdog", "--env-file", str(env_file), "--poll-interval", "2.5"])
     assert rc == 0
-    assert called["max_ram_mb"] == 500
+    assert called["max_ram_mb"] == 1536
     assert called["poll_interval_s"] == 2.5
 
 

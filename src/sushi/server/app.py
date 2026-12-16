@@ -2801,11 +2801,20 @@ def create_app(
     @app.get("/api/health")
     async def health() -> JSONResponse:
         rss_mb = round(process.memory_info().rss / (1024 * 1024), 2)
+        if rss_mb > config.max_ram_mb:
+            ram_budget_status = "hard_exceeded"
+        elif rss_mb > config.target_ram_mb:
+            ram_budget_status = "soft_warn"
+        else:
+            ram_budget_status = "ok"
         payload: dict[str, Any] = {
             "status": "ok",
             "mode": config.mode.value,
             "laptop_online": True,
             "rss_mb": rss_mb,
+            "target_ram_mb": config.target_ram_mb,
+            "max_ram_mb": config.max_ram_mb,
+            "ram_budget_status": ram_budget_status,
             "asyncio_tasks": len(asyncio.all_tasks()),
         }
         if config.mode == SushiMode.HYBRID:
@@ -4318,6 +4327,8 @@ def create_app(
             "skydive_input_mode": str(presence_flags["skydive_input_mode"]),
             "skydive_silent_overlay": bool(presence_flags["skydive_silent_overlay"]),
             "tree_rss_mb": round(process_tree_rss_mb(process.pid), 2),
+            "target_ram_mb": config.target_ram_mb,
+            "max_ram_mb": config.max_ram_mb,
         }
 
     @app.post("/api/presence/pair/create")

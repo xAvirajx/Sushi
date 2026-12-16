@@ -356,10 +356,10 @@ async def test_agy_sdk_backend_timeout_aclose_and_bridge_integration(tmp_path: P
         mem.close()
 
 
-def test_benchmark_agy_sdk_enforces_384mb_and_idle_delta_gate(
+def test_benchmark_agy_sdk_enforces_1024mb_and_idle_delta_gate(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """benchmark_agy_sdk.py raises SDK_RSS_GATE_FAILED on >384 MB or unjustified idle delta."""
+    """benchmark_agy_sdk.py raises SDK_RSS_GATE_FAILED on >1024 MiB or unjustified idle delta."""
     from sushi.bridge import SdkRssGateError
 
     script = REPO_ROOT / "scripts" / "benchmark_agy_sdk.py"
@@ -370,13 +370,13 @@ def test_benchmark_agy_sdk_enforces_384mb_and_idle_delta_gate(
     monkeypatch.setitem(sys.modules, "benchmark_agy_sdk", mod)
     spec.loader.exec_module(mod)
 
-    # 1. Over 384 MB live RSS -> raises SdkRssGateError (SDK_RSS_GATE_FAILED) & locks CLI
+    # 1. Over 1024 MiB live RSS -> raises SdkRssGateError (SDK_RSS_GATE_FAILED) & locks CLI
     with pytest.raises(SdkRssGateError, match="SDK_RSS_GATE_FAILED"):
         mod.evaluate_sdk_rss_gate(
             cli_idle_rss_mb=0.0,
             cli_peak_rss_mb=72.0,
             sdk_idle_delta_mb=12.0,
-            sdk_peak_rss_mb=392.5,
+            sdk_peak_rss_mb=1030.5,
             sdk_cleanup_ok=True,
             raise_on_fail=True,
         )
@@ -407,7 +407,7 @@ def test_benchmark_agy_sdk_enforces_384mb_and_idle_delta_gate(
     assert report_ok.error_code is None
 
     # 4. CLI invocation emits structured JSON locking cli when [agy-sdk] is absent,
-    #    and exits non-zero with SDK_RSS_GATE_FAILED when simulated RSS breaches 384 MB
+    #    and exits non-zero with SDK_RSS_GATE_FAILED when simulated RSS breaches 1024 MiB
     ok_proc = subprocess.run(
         [sys.executable, str(script), "--json"],
         cwd=REPO_ROOT,
@@ -428,7 +428,7 @@ def test_benchmark_agy_sdk_enforces_384mb_and_idle_delta_gate(
             str(script),
             "--json",
             "--simulate-sdk-peak-mb",
-            "401.0",
+            "1050.0",
             "--simulate-sdk-idle-delta-mb",
             "35.0",
         ],

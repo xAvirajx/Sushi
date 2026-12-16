@@ -35,8 +35,8 @@ from sushi.core.config import SushiConfig, load_config  # noqa: E402
 from sushi.core.memory import MemoryStore  # noqa: E402
 from sushi.core.router import LLMRouter  # noqa: E402
 
-TARGET_RSS_MB = 384.0
-HARD_RSS_MB = 500.0
+TARGET_RSS_MB = 1024.0
+HARD_RSS_MB = 1536.0
 MAX_FAST_PATH_P99_MS = 50.0
 
 

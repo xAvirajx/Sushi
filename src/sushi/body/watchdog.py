@@ -1,4 +1,4 @@
-"""Outer <25 MiB process-tree watchdog enforcing 384 MB soft reap and 500 MB hard ceiling."""
+"""Outer <25 MiB process-tree watchdog enforcing 1024 MiB soft reap and 1536 MiB hard ceiling."""
 
 from __future__ import annotations
 
@@ -428,7 +428,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     """Module entrypoint (`python -m sushi.body.watchdog`)."""
     parser = argparse.ArgumentParser(
         prog="sushi-watchdog",
-        description="Outer 500 MB-capped process-tree watchdog for Project Sushi.",
+        description="Outer 1536 MiB-capped process-tree watchdog for Project Sushi.",
     )
     parser.add_argument("--env-file", default=".env", help="Path to .env file.")
     parser.add_argument(

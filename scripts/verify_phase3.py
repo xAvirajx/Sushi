@@ -52,8 +52,8 @@ from sushi.verification import (  # noqa: E402
     render_sandboxed_evidence,
 )
 
-TARGET_RSS_MB = 384.0
-HARD_RSS_MB = 500.0
+TARGET_RSS_MB = 1024.0
+HARD_RSS_MB = 1536.0
 
 
 def _subprocess_env() -> dict[str, str]:
@@ -393,7 +393,7 @@ def _check_antigravity_bridge_safety_and_cleanup() -> None:
             low_ram_backend = AgyCliBackend(
                 config=cfg,
                 which_fn=lambda _name: "/usr/bin/agy",
-                rss_fn=lambda _pid: 400.0,
+                rss_fn=lambda _pid: 1436.0,
             )
             try:
                 await low_ram_backend.execute(

@@ -78,7 +78,7 @@ def test_verify_phase2_offline_checks_pass() -> None:
     mod._check_no_torch_installed()
 
     rss_mb = mod._check_integrated_live_rss_mb()
-    assert 0.0 < rss_mb <= 384.0
+    assert 0.0 < rss_mb <= 1024.0
 
 
 def test_download_silero_vad_enforces_expected_sha256(

@@ -31,8 +31,8 @@ if str(REPO_ROOT / "src") not in sys.path:
 
 EXT_DIR = REPO_ROOT / "extensions" / "sushi-sidepanel"
 REQUIRED_COVERAGE_PCT = 85.0
-LIVE_RSS_TARGET_MB = 384.0
-LIVE_RSS_HARD_CAP_MB = 500.0
+LIVE_RSS_TARGET_MB = 1024.0
+LIVE_RSS_HARD_CAP_MB = 1536.0
 TRAY_PILL_DELTA_CAP_MB = 25.0
 FAST_PATH_P99_BUDGET_MS = 50.0
 
@@ -529,7 +529,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--live",
         action="store_true",
-        help="Boot live integrated Phase 8 server on loopback and assert RSS <= 384 MB.",
+        help="Boot live integrated Phase 8 server on loopback and assert RSS <= 1024 MiB.",
     )
     parser.add_argument(
         "--skip-suite",

@@ -33,8 +33,8 @@ from sushi.bridge.models import (  # noqa: E402
 from sushi.core.config import SushiConfig  # noqa: E402
 from sushi.core.memory import MemoryStore  # noqa: E402
 
-TARGET_RSS_MB = 384.0
-HARD_RSS_MB = 500.0
+TARGET_RSS_MB = 1024.0
+HARD_RSS_MB = 1536.0
 DEFAULT_MAX_IDLE_DELTA_MB = 20.0
 
 
@@ -81,7 +81,7 @@ def evaluate_sdk_rss_gate(
     max_idle_delta_mb: float = DEFAULT_MAX_IDLE_DELTA_MB,
     raise_on_fail: bool = False,
 ) -> BenchmarkReport:
-    """Enforce <= 384 MB RSS, justified idle delta vs CLI, and clean shutdown."""
+    """Enforce <= 1024 MiB RSS, justified idle delta vs CLI, and clean shutdown."""
     failures: list[str] = []
     if sdk_peak_rss_mb > HARD_RSS_MB:
         failures.append(

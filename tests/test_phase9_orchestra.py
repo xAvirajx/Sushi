@@ -384,6 +384,7 @@ async def test_orchestra_state_machine_pause_resume_circuit_breaker_and_api(
         app_secret="test-orchestra-secret",
         gemini_api_key="AIzaFakeKey12345678",
         agy_min_free_mb=150,
+        target_ram_mb=384,
         max_ram_mb=500,
     )
     store = MemoryStore(data_dir=cfg.data_dir, config_dir=cfg.config_dir)

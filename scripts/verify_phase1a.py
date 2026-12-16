@@ -25,8 +25,8 @@ from sushi.core.config import BannedModelError, load_config, validate_model_allo
 from sushi.core.memory import MemoryStore  # noqa: E402
 from sushi.core.router import ChatMessage, LLMRouter, TaskProfile  # noqa: E402
 
-TARGET_RSS_MB = 384.0
-HARD_RSS_MB = 500.0
+TARGET_RSS_MB = 1024.0
+HARD_RSS_MB = 1536.0
 
 
 def _run_cmd(cmd: list[str], *, label: str) -> None:
@@ -259,7 +259,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.live:
         asyncio.run(_run_live_smoke())
 
-    print(f"\n[verify_phase1a] ALL CHECKS PASSED (RSS={rss_mb:.2f} MB <= 384 MB)")
+    print(f"\n[verify_phase1a] ALL CHECKS PASSED (RSS={rss_mb:.2f} MB <= 1024 MB)")
     return 0
 
 

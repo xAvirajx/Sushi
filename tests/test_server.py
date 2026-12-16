@@ -92,6 +92,9 @@ def test_health_and_pwa_static_shell(tmp_path: Path) -> None:
         assert data["status"] == "ok"
         assert data["mode"] == "local"
         assert isinstance(data["rss_mb"], float)
+        assert data["target_ram_mb"] == 1024
+        assert data["max_ram_mb"] == 1536
+        assert data["ram_budget_status"] in {"ok", "soft_warn", "hard_exceeded"}
         assert "super-secret" not in health.text
 
         index = client.get("/")

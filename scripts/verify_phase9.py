@@ -27,8 +27,8 @@ if str(REPO_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(REPO_ROOT / "src"))
 
 REQUIRED_COVERAGE_PCT = 85.0
-LIVE_RSS_TARGET_MB = 384.0
-LIVE_RSS_HARD_CAP_MB = 500.0
+LIVE_RSS_TARGET_MB = 1024.0
+LIVE_RSS_HARD_CAP_MB = 1536.0
 FAST_PATH_P99_BUDGET_MS = 50.0
 
 
@@ -525,7 +525,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--live",
         action="store_true",
-        help="Boot live integrated Phase 9 server on loopback and assert RSS <= 384 MB.",
+        help="Boot live integrated Phase 9 server on loopback and assert RSS <= 1024 MiB.",
     )
     parser.add_argument(
         "--skip-suite",

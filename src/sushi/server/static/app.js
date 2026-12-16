@@ -441,8 +441,13 @@ function drawWatchdogRssSparkline() {
   ctx.fillStyle = bgCol;
   ctx.fillRect(0, 0, w, h);
 
-  // 384 MB target reference line against 500 MB watchdog cap
-  const refY = Math.floor(h - (384 / 500) * (h - 4) - 2) + 0.5;
+let rssTargetMb = 1024;
+let rssMaxMb = 1536;
+
+  // Target reference line (default 1024 MiB) against hard watchdog cap (default 1536 MiB)
+  const safeMax = Number.isFinite(rssMaxMb) && rssMaxMb > 0 ? rssMaxMb : 1536;
+  const safeTarget = Number.isFinite(rssTargetMb) && rssTargetMb > 0 ? Math.min(safeMax, rssTargetMb) : 1024;
+  const refY = Math.floor(h - (safeTarget / safeMax) * (h - 4) - 2) + 0.5;
   ctx.save();
   ctx.strokeStyle = refCol;
   ctx.lineWidth = 1;
@@ -459,14 +464,14 @@ function drawWatchdogRssSparkline() {
 
   if (rssSparkHistory.length > 0) {
     const latest = rssSparkHistory[rssSparkHistory.length - 1];
-    const strokeCol = latest > 384 ? refCol : lineCol;
+    const strokeCol = latest > safeTarget ? refCol : lineCol;
     ctx.strokeStyle = strokeCol;
     ctx.fillStyle = strokeCol;
     ctx.lineWidth = 1.5;
     const n = rssSparkHistory.length;
     if (n === 1) {
-      const clamped = Math.max(0, Math.min(500, rssSparkHistory[0]));
-      const y = Math.round(h - 2 - (clamped / 500) * (h - 4));
+      const clamped = Math.max(0, Math.min(safeMax, rssSparkHistory[0]));
+      const y = Math.round(h - 2 - (clamped / safeMax) * (h - 4));
       ctx.beginPath();
       ctx.moveTo(2, y);
       ctx.lineTo(w - 2, y);
@@ -476,8 +481,8 @@ function drawWatchdogRssSparkline() {
       ctx.beginPath();
       for (let i = 0; i < n; i++) {
         const x = Math.round((i / (n - 1)) * (w - 4)) + 2;
-        const clamped = Math.max(0, Math.min(500, rssSparkHistory[i]));
-        const y = Math.round(h - 2 - (clamped / 500) * (h - 4));
+        const clamped = Math.max(0, Math.min(safeMax, rssSparkHistory[i]));
+        const y = Math.round(h - 2 - (clamped / safeMax) * (h - 4));
         if (i === 0) ctx.moveTo(x, y);
         else ctx.lineTo(x, y);
       }
@@ -492,6 +497,12 @@ function updateTelemetryStrip(data) {
   const cockpitRssEl = document.getElementById("cockpit-rss-datum");
   const modeEl = document.getElementById("telemetry-mode");
   const tasksEl = document.getElementById("telemetry-tasks");
+  if (data && Number.isFinite(Number(data.target_ram_mb)) && Number(data.target_ram_mb) > 0) {
+    rssTargetMb = Number(data.target_ram_mb);
+  }
+  if (data && Number.isFinite(Number(data.max_ram_mb)) && Number(data.max_ram_mb) > 0) {
+    rssMaxMb = Number(data.max_ram_mb);
+  }
   if (data && Number.isFinite(Number(data.rss_mb))) {
     const val = Number(data.rss_mb);
     if (rssEl) {

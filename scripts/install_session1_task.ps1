@@ -73,7 +73,7 @@ Register-ScheduledTask `
     -Trigger $trigger `
     -Principal $principal `
     -Settings $settings `
-    -Description "Project Sushi Interactive Session 1 Watchdog (<=384 MB soft / 500 MB hard)" `
+    -Description "Project Sushi Interactive Session 1 Watchdog (<=1024 MiB soft / 1536 MiB hard)" `
     -Force | Out-Null
 
 Write-Output "[install_session1_task] Registered Interactive Session 1 task '$TaskName' for $userId."

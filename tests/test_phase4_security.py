@@ -969,7 +969,8 @@ def test_byo_linux_split_bundle_and_phase4_security_regressions(tmp_path: Path) 
     assert readme_file.is_file()
 
     service_txt = service_file.read_text(encoding="utf-8")
-    assert "MemoryMax=500M" in service_txt
+    assert "MemoryHigh=1024M" in service_txt
+    assert "MemoryMax=1536M" in service_txt
     assert "Restart=on-failure" in service_txt
     assert "127.0.0.1" in service_txt
     assert "8090" in service_txt
