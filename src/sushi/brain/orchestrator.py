@@ -26,6 +26,7 @@ from sushi.brain.line_parser import (
     format_dsl_guide,
 )
 from sushi.brain.providers.base import ModelProvider, ProviderImage, ProviderMessage
+from sushi.core.outbound_log import OutboundPayloadLog
 from sushi.safety.gate import (
     ApprovalDeniedError,
     ApprovalTimeoutError,
@@ -130,6 +131,8 @@ class BrainOrchestrator:
         session_id: str = "default",
         mode: ExecutionMode | None = None,
         on_step: Callable[[OrchestratorStepRecord], Awaitable[None] | None] | None = None,
+        outbound_log: OutboundPayloadLog | None = None,
+        get_privacy_state: Callable[[], dict[str, Any]] | None = None,
     ) -> None:
         self._planner = planner
         self._decision = decision
@@ -142,6 +145,8 @@ class BrainOrchestrator:
         self._session_id = session_id
         self._mode = mode
         self._on_step = on_step
+        self._outbound_log = outbound_log
+        self._get_privacy_state = get_privacy_state
 
     async def _observe(self) -> DesktopObservation:
         obs_fn = getattr(self._observer, "observe", None)
@@ -160,6 +165,45 @@ class BrainOrchestrator:
         if inspect.isawaitable(res):
             return await res  # type: ignore[no-any-return]
         return res  # type: ignore[no-any-return]
+
+    def _record_outbound_call(
+        self,
+        *,
+        role: str,
+        provider: str,
+        model: str,
+        obs: DesktopObservation,
+        prompt_summary: str,
+        image_bytes: bytes | None,
+    ) -> None:
+        if self._outbound_log is None:
+            return
+        priv_state = self._get_privacy_state() if self._get_privacy_state is not None else {}
+        eff_mode = (
+            self._mode.value
+            if self._mode is not None
+            else str(priv_state.get("execution_mode") or self._executor.mode.value)
+        )
+        priv_mode = bool(priv_state.get("private_mode", bool(obs.masked_apps)))
+        priv_hwnd = priv_state.get("private_app_hwnd")
+        pw_count = int(
+            getattr(obs, "redacted_password_count", 0)
+            or sum(1 for c in obs.controls if c.is_password)
+        )
+        self._outbound_log.record(
+            provider=provider,
+            model=model,
+            role=role,
+            execution_mode=eff_mode,
+            private_mode=priv_mode,
+            private_app_hwnd=int(priv_hwnd) if priv_hwnd else None,
+            masked_apps=tuple(getattr(obs, "masked_apps", ()) or ()),
+            uia_control_count=len(obs.controls),
+            redacted_password_count=pw_count,
+            prompt_summary=prompt_summary,
+            image_bytes=image_bytes,
+            image_format=obs.image_format,
+        )
 
     async def _emit_step(self, rec: OrchestratorStepRecord) -> None:
         if self._on_step is None:
@@ -311,6 +355,19 @@ class BrainOrchestrator:
                 failure_context=failure_context,
                 zoom_obs=zoom_obs,
                 recent_context=recent_context,
+            )
+            sent_frame = (
+                (prev_obs.som_frame or prev_obs.raw_frame)
+                if not prev_obs.privacy_redacted
+                else None
+            )
+            self._record_outbound_call(
+                role="planner",
+                provider=self._planner.name,
+                model=self._planner.model,
+                obs=prev_obs,
+                prompt_summary=goal,
+                image_bytes=sent_frame,
             )
             zoom_obs = None
             failure_context = ""

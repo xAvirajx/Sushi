@@ -6,7 +6,7 @@ import json
 import math
 import os
 import re
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
@@ -48,6 +48,12 @@ ERGO_MIN_OUTPUT_TOKENS = 8192
 ERGO_MAX_OUTPUT_TOKENS_CAP = 32_768
 ERGO_DEFAULT_REASONING_EFFORT = "low"
 _AWS_REGION_RE = re.compile(r"^[a-z0-9-]+$")
+DEFAULT_EXCLUDE_APPS: tuple[str, ...] = (
+    "KeePass.exe",
+    "Bitwarden.exe",
+    "1Password.exe",
+    "KeePassXC.exe",
+)
 SUPPORTED_STT_MODELS: frozenset[str] = frozenset(
     {"tiny.en", "base.en", "small.en", "medium", "tiny", "base", "small", "medium.en"}
 )
@@ -154,6 +160,20 @@ class OverflowProviderConfig:
     enabled: bool = True
     supports_vision: bool = False
     extra_headers: tuple[tuple[str, str], ...] = ()
+
+
+def merge_exclude_apps(raw_csv: str | Sequence[str] = "") -> tuple[str, ...]:
+    """Merge `DEFAULT_EXCLUDE_APPS` with user-configured apps (case-insensitive unique)."""
+    items: list[str] = list(DEFAULT_EXCLUDE_APPS)
+    seen = {a.casefold() for a in items}
+    raw_iter = raw_csv.split(",") if isinstance(raw_csv, str) else raw_csv
+    for raw in raw_iter:
+        for token in str(raw).split(","):
+            clean = token.strip()
+            if clean and clean.casefold() not in seen:
+                seen.add(clean.casefold())
+                items.append(clean)
+    return tuple(items)
 
 
 def _parse_overflow_providers(raw: str) -> tuple[OverflowProviderConfig, ...]:
@@ -394,6 +414,9 @@ class SushiConfig:
     overflow_providers: tuple[OverflowProviderConfig, ...] = ()
     overnight_digest_enabled: bool = False
     overnight_max_todos: int = 5
+
+    # Stage 17: Rust Private Mode & App Exclusion Masking
+    exclude_apps: tuple[str, ...] = DEFAULT_EXCLUDE_APPS
 
     @property
     def local_webhook_secret(self) -> str:
@@ -1152,6 +1175,7 @@ def load_config(
             get("SUSHI_OVERNIGHT_MAX_TODOS", "5"),
             field_name="SUSHI_OVERNIGHT_MAX_TODOS",
         ),
+        exclude_apps=merge_exclude_apps(get("SUSHI_EXCLUDE_APPS", "")),
     )
     cfg.validate()
     return cfg

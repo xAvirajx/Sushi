@@ -46,6 +46,7 @@ from sushi.safety.gate import (
 
 if TYPE_CHECKING:
     from sushi.presence.annotation_overlay import AnnotationOverlay
+    from sushi.ui.guide_hud import GuideHud
     from sushi.vision.observer import DesktopObservation, DesktopObserver, UiaControlRecord
 
 logger = logging.getLogger(__name__)
@@ -240,6 +241,7 @@ class ActionExecutor:
         type_text_fn: Callable[..., Any] | None = None,
         hotkey_fn: Callable[..., Any] | None = None,
         overlay: AnnotationOverlay | None = None,
+        guide_hud: GuideHud | None = None,
         on_dry_run_event: Callable[[DryRunActionEvent], Awaitable[None] | None] | None = None,
         on_guide_step: Callable[[GuideStep], Awaitable[None] | None] | None = None,
         on_confirmation_prompt: Callable[[dict[str, Any]], Awaitable[None] | None] | None = None,
@@ -265,6 +267,7 @@ class ActionExecutor:
         self._type_text_fn = type_text_fn or send_win32_text
         self._hotkey_fn = hotkey_fn or send_win32_hotkey
         self._overlay = overlay
+        self._guide_hud = guide_hud
         self._on_dry_run_event = on_dry_run_event
         self._on_guide_step = on_guide_step
         self._on_confirmation_prompt = on_confirmation_prompt
@@ -341,6 +344,8 @@ class ActionExecutor:
             self._loop = asyncio.get_running_loop()
 
     def _on_native_takeover_threadsafe(self, reason: str, delta_px: float) -> None:
+        if self._guide_hud is not None:
+            self._guide_hud.clear()
         self._queue.flush(mark_aborted=True)
         mapped_reason = (
             "escape_key"
@@ -406,6 +411,8 @@ class ActionExecutor:
 
     def trigger_takeover(self, *, reason: str = "manual_abort", delta_px: float = 0.0) -> int:
         """Atomically trip abort, flush Python/Rust queues, and release all 11 modifiers."""
+        if self._guide_hud is not None:
+            self._guide_hud.clear()
         dropped = self._queue.flush(mark_aborted=True)
         if self._guard is not None:
             if hasattr(self._guard, "trigger_abort"):
@@ -667,6 +674,13 @@ class ActionExecutor:
             would_execute=True,
             reason=assessment.reason,
         )
+        if self._guide_hud is not None:
+            caption = (
+                f"[DRY-RUN] {action.action_type}"
+                + (f" #{action.target_id}" if action.target_id is not None else "")
+                + (f' "{target.control_name[:24]}"' if target.control_name else "")
+            )
+            self._guide_hud.show_dry_run_marker(ev, caption=caption)
         await self._emit(self._on_dry_run_event, ev)
         return ActionExecutionResult(
             ok=True,
@@ -719,6 +733,8 @@ class ActionExecutor:
                     (to_pt[1] / fh) * 1000.0,
                 )
                 self._overlay.show_overlay_text(f"Step {step_idx + 1}: {label}")
+        if self._guide_hud is not None and target.bbox_screen is not None:
+            self._guide_hud.show_guide_steps([step])
         await self._emit(self._on_guide_step, step)
         return ActionExecutionResult(
             ok=True,
@@ -1105,6 +1121,8 @@ class ActionExecutor:
         async def _gated_drive() -> Any:
             return await asyncio.to_thread(_drive_sync)
 
+        if not is_demo and self._guide_hud is not None:
+            self._guide_hud.show_drive_indicator(True)
         gate_res = await self._gate.gate_gui_action(
             gui_ctx,
             _gated_drive,
@@ -1112,6 +1130,8 @@ class ActionExecutor:
             on_confirmation_prompt=self._on_confirmation_prompt,
         )
         self._sync_takeover_if_guard_tripped()
+        if self._is_aborted() and self._guide_hud is not None:
+            self._guide_hud.clear()
         return ActionExecutionResult(
             ok=True,
             mode=reported_mode or (ExecutionMode.DEMO if is_demo else ExecutionMode.DRIVE),

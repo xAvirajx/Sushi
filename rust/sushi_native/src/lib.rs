@@ -9,6 +9,7 @@ use pyo3::prelude::*;
 
 pub mod audio_dsp;
 pub mod honeytoken;
+pub mod hud_overlay;
 pub mod input_guard;
 pub mod js;
 pub mod port;
@@ -752,6 +753,7 @@ fn native_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     crate::input_guard::register_submodule(m)?;
     crate::audio_dsp::register_submodule(m)?;
     crate::honeytoken::register_submodule(m)?;
+    crate::hud_overlay::register_submodule(m)?;
     crate::screen_streamer::register_submodule(m)?;
     crate::uia_actions::register_submodule(m)?;
     crate::uia_tree::register_submodule(m)?;

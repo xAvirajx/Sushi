@@ -127,6 +127,13 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Force isolated Path B Deck profile + Win32 Job Object regardless of free RAM.",
     )
+    start_parser.add_argument(
+        "--exclude-app",
+        dest="exclude_app",
+        action="append",
+        default=[],
+        help="Process name or window title pattern to mask in Rust screen captures (repeatable).",
+    )
 
     status_parser = subparsers.add_parser(
         "status",
@@ -332,9 +339,17 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(list(argv) if argv is not None else None)
 
     if args.command == "start":
+        from sushi.core.config import merge_exclude_apps
+
         cfg = load_config(env_file=args.env_file)
         if getattr(args, "tray_override", None) is not None:
             cfg = replace(cfg, tray_enabled=bool(args.tray_override))
+        extra_excludes = getattr(args, "exclude_app", None) or []
+        if extra_excludes:
+            cfg = replace(
+                cfg,
+                exclude_apps=merge_exclude_apps([*cfg.exclude_apps, *extra_excludes]),
+            )
         host = args.host or cfg.host
         port = args.port or cfg.port
         if host not in LOOPBACK_HOSTS and not args.allow_lan:

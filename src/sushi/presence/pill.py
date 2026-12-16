@@ -69,7 +69,17 @@ WM_COMMAND = 0x0111
 CMD_PILL_STOP = 1001
 CMD_PILL_CIRCLE = 1002
 CMD_PILL_SKYDIVE = 1003
+CMD_PILL_MODE = 1004
+CMD_PILL_PRIVATE = 1005
 MA_NOACTIVATE = 3
+
+EXECUTION_MODE_ORDER: tuple[str, ...] = ("background", "guide", "dry_run", "drive")
+_MODE_CHIP_LABELS: dict[str, str] = {
+    "background": "BG",
+    "guide": "GUIDE",
+    "dry_run": "DRY",
+    "drive": "DRIVE",
+}
 
 LWA_ALPHA = 0x00000002
 SRCCOPY = 0x00CC0020
@@ -433,6 +443,8 @@ class _Win32PillBackend:
         self._stop_rects: dict[int, tuple[int, int, int, int]] = {}
         self._circle_rects: dict[int, tuple[int, int, int, int]] = {}
         self._skydive_rects: dict[int, tuple[int, int, int, int]] = {}
+        self._mode_rects: dict[int, tuple[int, int, int, int]] = {}
+        self._private_rects: dict[int, tuple[int, int, int, int]] = {}
         self._drag_origin: dict[int, tuple[int, int, int, int, bool]] = {}
         self._arrow_cursor: int = 0
         self._noactivate = True
@@ -449,6 +461,26 @@ class _Win32PillBackend:
         self._circle_hotkey: str = "ctrl+alt+c"
         self._on_skydive: Callable[[], None] | None = None
         self._skydive_hotkey: str = "ctrl+alt+v"
+        self._on_mode_cycle: Callable[[], None] | None = None
+        self._on_private_toggle: Callable[[], None] | None = None
+        self._execution_mode: str = "background"
+        self._private_mode: bool = False
+
+    def set_on_mode_cycle(self, on_mode_cycle: Callable[[], None] | None) -> None:
+        """Register callback invoked when the inline mode chip (`BG/GUIDE/DRY/DRIVE`) is clicked."""
+        self._on_mode_cycle = on_mode_cycle
+
+    def set_on_private_toggle(self, on_private_toggle: Callable[[], None] | None) -> None:
+        """Register callback invoked when the inline `[PRIV]` toggle chip is clicked."""
+        self._on_private_toggle = on_private_toggle
+
+    def set_execution_mode_display(self, mode: str) -> None:
+        """Store execution mode displayed on the Pill mode chip."""
+        self._execution_mode = str(mode or "background").strip().lower()
+
+    def set_private_mode_display(self, enabled: bool) -> None:
+        """Store Private Mode flag displayed on the Pill `[PRIV]` chip."""
+        self._private_mode = bool(enabled)
 
     def set_on_stop(self, on_stop: Callable[[], None] | None) -> None:
         """Register callback invoked when the inline `[STOP]` button is clicked."""
@@ -523,12 +555,34 @@ class _Win32PillBackend:
         """Return True when client coordinate `(x, y)` lies inside the inline `[Sky]` button."""
         return self._rect_contains(self._skydive_rects.get(hwnd), x, y)
 
+    def hit_test_mode(self, hwnd: int, x: int, y: int) -> bool:
+        """Return True when client coordinate `(x, y)` lies inside the inline mode chip."""
+        return self._rect_contains(self._mode_rects.get(hwnd), x, y)
+
+    def hit_test_private(self, hwnd: int, x: int, y: int) -> bool:
+        """Return True when client coordinate `(x, y)` lies inside the inline `[PRIV]` chip."""
+        return self._rect_contains(self._private_rects.get(hwnd), x, y)
+
     def _is_on_action_chip(self, hwnd: int, x: int, y: int) -> bool:
         return (
             self.hit_test_stop(hwnd, x, y)
             or self.hit_test_circle(hwnd, x, y)
             or self.hit_test_skydive(hwnd, x, y)
+            or self.hit_test_mode(hwnd, x, y)
+            or self.hit_test_private(hwnd, x, y)
         )
+
+    def _trigger_mode_if_hit(self, hwnd: int, x: int, y: int) -> bool:
+        if self.hit_test_mode(hwnd, x, y):
+            self._dispatch_action(self._on_mode_cycle)
+            return True
+        return False
+
+    def _trigger_private_if_hit(self, hwnd: int, x: int, y: int) -> bool:
+        if self.hit_test_private(hwnd, x, y):
+            self._dispatch_action(self._on_private_toggle)
+            return True
+        return False
 
     def _trigger_stop_if_hit(self, hwnd: int, x: int, y: int) -> bool:
         if self.hit_test_stop(hwnd, x, y):
@@ -821,6 +875,10 @@ class _Win32PillBackend:
                     ly = ctypes.c_short((lparam >> 16) & 0xFFFF).value
                     if self._trigger_stop_if_hit(hwnd, lx, ly):
                         return 0
+                    if self._trigger_mode_if_hit(hwnd, lx, ly):
+                        return 0
+                    if self._trigger_private_if_hit(hwnd, lx, ly):
+                        return 0
                     if self._trigger_skydive_if_hit(hwnd, lx, ly):
                         return 0
                     if self._trigger_circle_if_hit(hwnd, lx, ly):
@@ -840,6 +898,12 @@ class _Win32PillBackend:
                     return 0
                 if cmd_id == CMD_PILL_SKYDIVE and self._on_skydive is not None:
                     self._dispatch_action(self._on_skydive)
+                    return 0
+                if cmd_id == CMD_PILL_MODE and self._on_mode_cycle is not None:
+                    self._dispatch_action(self._on_mode_cycle)
+                    return 0
+                if cmd_id == CMD_PILL_PRIVATE and self._on_private_toggle is not None:
+                    self._dispatch_action(self._on_private_toggle)
                     return 0
             if msg == WM_HOTKEY and wparam == self._HOTKEY_ID and self._on_hotkey is not None:
                 self._dispatch_action(self._on_hotkey)
@@ -1050,21 +1114,44 @@ class _Win32PillBackend:
         txt = (label or state.value.replace("_", " ").title())[:36]
         has_circle = self._on_circle is not None
         has_skydive = self._on_skydive is not None
+        has_mode = self._on_mode_cycle is not None
+        has_priv = self._on_private_toggle is not None
+        has_stop = active_stage or (
+            self._on_stop is not None
+            and (
+                has_mode
+                or has_priv
+                or self._execution_mode != "background"
+                or self._private_mode
+            )
+        )
+        extra_stage17 = (
+            (int(round(52 * dpi_scale)) if has_stop and not active_stage else 0)
+            + (int(round(54 * dpi_scale)) if has_mode else 0)
+            + (int(round(48 * dpi_scale)) if has_priv else 0)
+        )
         if input_visible:
             w = max(w_base, int(round(260 * dpi_scale)))
             h = max(h_base, int(round(42 * dpi_scale)))
         elif active_stage:
             extra_circle = int(round(58 * dpi_scale)) if has_circle else 0
             extra_sky = int(round(52 * dpi_scale)) if has_skydive else 0
-            est_w = int(round((112 + len(txt) * 7) * dpi_scale)) + extra_circle + extra_sky
+            est_w = (
+                int(round((112 + len(txt) * 7) * dpi_scale))
+                + extra_circle
+                + extra_sky
+                + extra_stage17
+            )
             w = max(
                 w_base,
-                min(int(round(460 * dpi_scale)), max(int(round(300 * dpi_scale)), est_w)),
+                min(int(round(580 * dpi_scale)), max(int(round(300 * dpi_scale)), est_w)),
             )
             h = max(h_base, int(round(38 * dpi_scale)))
         else:
-            extra_chips = (int(round(56 * dpi_scale)) if has_circle else 0) + (
-                int(round(50 * dpi_scale)) if has_skydive else 0
+            extra_chips = (
+                (int(round(56 * dpi_scale)) if has_circle else 0)
+                + (int(round(50 * dpi_scale)) if has_skydive else 0)
+                + extra_stage17
             )
             w = max(w_base, int(round((172 + extra_chips) if extra_chips else w_base)))
             h = h_base
@@ -1115,17 +1202,35 @@ class _Win32PillBackend:
             self._stop_rects.pop(hwnd, None)
             self._circle_rects.pop(hwnd, None)
             self._skydive_rects.pop(hwnd, None)
+            self._mode_rects.pop(hwnd, None)
+            self._private_rects.pop(hwnd, None)
         else:
             pad = max(4, int(round((6 if active_stage else 4) * dpi_scale)))
             right_edge = w
 
-            if active_stage:
+            if has_stop:
                 stop_w = max(46, int(round(50 * dpi_scale)))
                 sx1, sy1, sx2, sy2 = w - stop_w - pad, pad, w - pad, h - pad
                 self._stop_rects[hwnd] = (sx1, sy1, sx2, sy2)
                 right_edge = sx1
             else:
                 self._stop_rects.pop(hwnd, None)
+
+            if has_priv:
+                pw = max(40, int(round(44 * dpi_scale)))
+                px1, py1, px2, py2 = right_edge - pw - pad, pad, right_edge - pad, h - pad
+                self._private_rects[hwnd] = (px1, py1, px2, py2)
+                right_edge = px1
+            else:
+                self._private_rects.pop(hwnd, None)
+
+            if has_mode:
+                mw = max(46, int(round(50 * dpi_scale)))
+                mx1, my1, mx2, my2 = right_edge - mw - pad, pad, right_edge - pad, h - pad
+                self._mode_rects[hwnd] = (mx1, my1, mx2, my2)
+                right_edge = mx1
+            else:
+                self._mode_rects.pop(hwnd, None)
 
             if has_circle:
                 cw = max(50, int(round(54 * dpi_scale)))
@@ -1180,7 +1285,44 @@ class _Win32PillBackend:
                     font=font_chip,
                 )
 
-            if active_stage:
+            if has_mode:
+                mx1, my1, mx2, my2 = self._mode_rects[hwnd]
+                mode_r = max(4 * ss, ((my2 - my1) * ss) // 2)
+                mode_lbl = _MODE_CHIP_LABELS.get(self._execution_mode, "BG")
+                mode_active = self._execution_mode != "background"
+                draw.rounded_rectangle(
+                    (mx1 * ss, my1 * ss, mx2 * ss, my2 * ss),
+                    radius=mode_r,
+                    fill=_PILL_CHIP_BG_RGBA,
+                    outline=_PILL_ACTIVE_RGBA if mode_active else _PILL_BORDER_RGBA,
+                    width=ss,
+                )
+                draw.text(
+                    ((mx1 + 8) * ss, max(4 * ss, ((my1 + my2) * ss) // 2 - 7 * ss)),
+                    mode_lbl,
+                    fill=_PILL_ACTIVE_RGBA if mode_active else _PILL_TEXT_RGBA,
+                    font=font_chip,
+                )
+
+            if has_priv:
+                px1, py1, px2, py2 = self._private_rects[hwnd]
+                priv_r = max(4 * ss, ((py2 - py1) * ss) // 2)
+                priv_outline = (122, 201, 142, 255) if self._private_mode else _PILL_BORDER_RGBA
+                draw.rounded_rectangle(
+                    (px1 * ss, py1 * ss, px2 * ss, py2 * ss),
+                    radius=priv_r,
+                    fill=_PILL_CHIP_BG_RGBA,
+                    outline=priv_outline,
+                    width=ss,
+                )
+                draw.text(
+                    ((px1 + 8) * ss, max(4 * ss, ((py1 + py2) * ss) // 2 - 7 * ss)),
+                    "PRIV",
+                    fill=(122, 201, 142, 255) if self._private_mode else _PILL_TEXT_RGBA,
+                    font=font_chip,
+                )
+
+            if has_stop:
                 sx1, sy1, sx2, sy2 = self._stop_rects[hwnd]
                 stop_r = max(4 * ss, ((sy2 - sy1) * ss) // 2)
                 draw.rounded_rectangle(
@@ -1400,6 +1542,8 @@ class _Win32PillBackend:
         self._stop_rects.pop(hwnd, None)
         self._circle_rects.pop(hwnd, None)
         self._skydive_rects.pop(hwnd, None)
+        self._mode_rects.pop(hwnd, None)
+        self._private_rects.pop(hwnd, None)
         self._drag_origin.pop(hwnd, None)
         with self._lock:
             self._pending_render.pop(hwnd, None)
@@ -1450,6 +1594,8 @@ class PresencePill:
         on_stop: Callable[[], None] | None = None,
         on_circle: Callable[[], None] | None = None,
         on_skydive: Callable[[], None] | None = None,
+        on_mode_change: Callable[[str], None] | None = None,
+        on_private_toggle: Callable[[bool], None] | None = None,
     ) -> None:
         self._headless = headless or (not _IS_WIN and backend is None)
         self._backend: PillBackendProtocol = backend or (
@@ -1465,6 +1611,8 @@ class PresencePill:
         self._on_stop_cb = on_stop
         self._on_circle_cb = on_circle
         self._on_skydive_cb = on_skydive
+        self._on_mode_change_cb = on_mode_change
+        self._on_private_toggle_cb = on_private_toggle
 
         self._lock = threading.RLock()
         self._stop_event = threading.Event()
@@ -1475,6 +1623,9 @@ class PresencePill:
         self._mode_badge = ""
         self._skydive_badge = ""
         self._skydive_active = False
+        self._execution_mode = "background"
+        self._private_mode = False
+        self._private_app_hwnd: int | None = None
         self._tts_muted = False
         self._input_visible = False
         self._submitted_event = threading.Event()
@@ -1500,6 +1651,12 @@ class PresencePill:
                     set_skydive_fn = getattr(self._backend, "set_on_skydive", None)
                     if callable(set_skydive_fn):
                         set_skydive_fn(self._handle_skydive, hotkey=self._skydive_hotkey)
+                    set_mode_fn = getattr(self._backend, "set_on_mode_cycle", None)
+                    if callable(set_mode_fn):
+                        set_mode_fn(self.cycle_execution_mode)
+                    set_priv_fn = getattr(self._backend, "set_on_private_toggle", None)
+                    if callable(set_priv_fn):
+                        set_priv_fn(self.toggle_private_mode)
                     hwnd = self._backend.create_pill_window(
                         PILL_EX_STYLE_IDLE,
                         self._width,
@@ -1563,6 +1720,83 @@ class PresencePill:
             self._on_stop_cb()
         elif self._on_barge_in is not None:
             self._on_barge_in()
+
+    def trigger_stop(self) -> None:
+        """Programmatically invoke the Pill emergency STOP callback."""
+        self._handle_stop()
+
+    @property
+    def execution_mode(self) -> str:
+        """Current Pill execution mode (`background`, `guide`, `dry_run`, `drive`)."""
+        with self._lock:
+            return self._execution_mode
+
+    @property
+    def private_mode(self) -> bool:
+        """True while Single-App Private Mode lock is active on the Pill."""
+        with self._lock:
+            return self._private_mode
+
+    def _refresh_pill_display(self) -> None:
+        with self._lock:
+            hwnd = self._hwnd
+            st = self._state
+            lbl = self._label
+            input_vis = self._input_visible
+            badge = self._skydive_badge if self._skydive_active else self._mode_badge
+            mode_tag = f"[{_MODE_CHIP_LABELS.get(self._execution_mode, 'BG')}]"
+            priv_tag = "[PRIV]" if self._private_mode else ""
+        if hwnd and not input_vis:
+            eff_mode_tag = mode_tag if self._execution_mode != "background" else ""
+            parts = [p for p in (badge, eff_mode_tag, priv_tag, lbl) if p]
+            self._backend.render_pill(hwnd, st, " ".join(parts), False, 1.0)
+
+    def set_execution_mode(self, mode: str) -> str:
+        """Update execution mode on the Pill (`background`/`guide`/`dry_run`/`drive`)."""
+        norm = str(mode or "background").strip().lower().replace("-", "_")
+        if norm not in EXECUTION_MODE_ORDER:
+            norm = "background"
+        with self._lock:
+            self._execution_mode = norm
+        set_disp = getattr(self._backend, "set_execution_mode_display", None)
+        if callable(set_disp):
+            set_disp(norm)
+        self._refresh_pill_display()
+        return norm
+
+    def cycle_execution_mode(self) -> str:
+        """Cycle the Pill execution mode (`background` -> `guide` -> `dry_run` -> `drive`)."""
+        with self._lock:
+            idx = (
+                EXECUTION_MODE_ORDER.index(self._execution_mode)
+                if self._execution_mode in EXECUTION_MODE_ORDER
+                else 0
+            )
+            nxt = EXECUTION_MODE_ORDER[(idx + 1) % len(EXECUTION_MODE_ORDER)]
+        self.set_execution_mode(nxt)
+        if self._on_mode_change_cb is not None:
+            self._on_mode_change_cb(nxt)
+        return nxt
+
+    def set_private_mode(self, enabled: bool, *, hwnd: int | None = None) -> bool:
+        """Update Single-App Private Mode indicator on the Pill."""
+        with self._lock:
+            self._private_mode = bool(enabled)
+            self._private_app_hwnd = int(hwnd) if (enabled and hwnd and int(hwnd) > 0) else None
+        set_disp = getattr(self._backend, "set_private_mode_display", None)
+        if callable(set_disp):
+            set_disp(bool(enabled))
+        self._refresh_pill_display()
+        return bool(enabled)
+
+    def toggle_private_mode(self) -> bool:
+        """Toggle Private Mode on the Pill and notify callback."""
+        with self._lock:
+            nxt = not self._private_mode
+        self.set_private_mode(nxt)
+        if self._on_private_toggle_cb is not None:
+            self._on_private_toggle_cb(nxt)
+        return nxt
 
     def _handle_circle(self) -> None:
         if self._on_circle_cb is not None:

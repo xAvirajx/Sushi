@@ -10,7 +10,7 @@
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex, Weak};
 use std::thread::JoinHandle;
 
 use pyo3::prelude::*;
@@ -57,6 +57,35 @@ const WM_XBUTTONDOWN_U32: u32 = 0x020B;
 
 /// Global atomic abort flag flipped immediately on any physical takeover or Double-Esc abort.
 pub static ABORT_FLAG: AtomicBool = AtomicBool::new(false);
+
+static ACTIVE_GUARDS: LazyLock<Mutex<Vec<Weak<GuardState>>>> = LazyLock::new(|| Mutex::new(Vec::new()));
+
+fn register_guard_state(state: &Arc<GuardState>) {
+    if let Ok(mut list) = ACTIVE_GUARDS.lock() {
+        list.retain(|w| w.strong_count() > 0);
+        list.push(Arc::downgrade(state));
+    }
+}
+
+/// Atomically flip global `ABORT_FLAG` and flush all registered `NativeInputGuard` action queues.
+pub fn trigger_global_abort_rust() -> u64 {
+    ABORT_FLAG.store(true, Ordering::Release);
+    let mut flushed_total = 0u64;
+    if let Ok(mut list) = ACTIVE_GUARDS.lock() {
+        list.retain(|w| {
+            if let Some(st) = w.upgrade() {
+                let prev = st.flushed_count.load(Ordering::Acquire);
+                st.try_trip(REASON_MANUAL_ABORT, 0.0, None);
+                let after = st.flushed_count.load(Ordering::Acquire);
+                flushed_total += after.saturating_sub(prev);
+                true
+            } else {
+                false
+            }
+        });
+    }
+    flushed_total
+}
 
 #[derive(Clone, Debug)]
 struct QueuedAction {
@@ -569,13 +598,15 @@ impl NativeInputGuard {
         double_esc_window_ms: u64,
         require_extra_info: bool,
     ) -> Self {
+        let state = Arc::new(GuardState::new(
+            deadzone_px,
+            double_esc_only,
+            double_esc_window_ms,
+            require_extra_info,
+        ));
+        register_guard_state(&state);
         Self {
-            state: Arc::new(GuardState::new(
-                deadzone_px,
-                double_esc_only,
-                double_esc_window_ms,
-                require_extra_info,
-            )),
+            state,
             hook_thread: Mutex::new(None),
             dispatch_thread: Mutex::new(None),
         }
@@ -904,6 +935,12 @@ fn global_abort_flag_py() -> bool {
 }
 
 #[pyfunction]
+#[pyo3(name = "trigger_global_abort")]
+fn trigger_global_abort_py() -> u64 {
+    trigger_global_abort_rust()
+}
+
+#[pyfunction]
 #[pyo3(name = "reset_global_abort_flag")]
 fn reset_global_abort_flag_py() {
     ABORT_FLAG.store(false, Ordering::Release);
@@ -928,6 +965,7 @@ pub fn register_submodule(parent: &Bound<'_, PyModule>) -> PyResult<()> {
     sub.add("DEFAULT_DOUBLE_ESC_WINDOW_MS", DEFAULT_DOUBLE_ESC_WINDOW_MS)?;
     sub.add("MODIFIER_VKS", MODIFIER_VKS.to_vec())?;
     sub.add_function(wrap_pyfunction!(global_abort_flag_py, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(trigger_global_abort_py, &sub)?)?;
     sub.add_function(wrap_pyfunction!(reset_global_abort_flag_py, &sub)?)?;
     sub.add_function(wrap_pyfunction!(is_sushi_synthetic_event_py, &sub)?)?;
     for name in [

@@ -2667,6 +2667,34 @@ function applyPresenceStatus(status) {
   }
   syncTp7RecordLamp();
   syncVoiceCanvasLoop();
+
+  const execSwitch = document.getElementById("exec-mode-switch");
+  const execMode = String(status.execution_mode || "").toLowerCase();
+  if (execSwitch && execMode) {
+    if (execSwitch.dataset) execSwitch.dataset.execMode = execMode;
+    const modeMap = [
+      ["exec-mode-bg-btn", "background"],
+      ["exec-mode-guide-btn", "guide"],
+      ["exec-mode-dryrun-btn", "dry_run"],
+      ["exec-mode-drive-btn", "drive"],
+    ];
+    for (const [btnId, modeKey] of modeMap) {
+      const btnEl = document.getElementById(btnId);
+      if (!btnEl) continue;
+      const active = modeKey === execMode;
+      btnEl.classList.toggle("is-active", active);
+      btnEl.setAttribute("aria-pressed", active ? "true" : "false");
+    }
+  }
+
+  const privBtn = document.getElementById("private-mode-btn");
+  if (privBtn && typeof status.private_mode === "boolean") {
+    const privOn = status.private_mode;
+    privBtn.classList.toggle("is-active", privOn);
+    privBtn.setAttribute("aria-pressed", privOn ? "true" : "false");
+    const appTitle = status.private_app_title ? String(status.private_app_title).slice(0, 18) : "";
+    privBtn.textContent = privOn ? (appTitle ? `Private: ${appTitle}` : "Private ON") : "Private";
+  }
 }
 
 async function hydratePresenceStatus() {
@@ -2682,14 +2710,15 @@ async function hydratePresenceStatus() {
   }
 }
 
-async function postPresenceAction(action) {
+async function postPresenceAction(action, text = "") {
   showLiveVoiceError("");
   try {
+    const bodyPayload = text ? { action, text } : { action };
     const res = await fetch("/api/presence/action", {
       method: "POST",
       credentials: "same-origin",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ action }),
+      body: JSON.stringify(bodyPayload),
     });
     if (!res.ok) {
       const err = await res.json().catch(() => ({ detail: `Action '${action}' failed (${res.status})` }));
@@ -4011,6 +4040,9 @@ function connectWebSocket() {
       data.type === "skydive_overlay"
     ) {
       handleLiveVoiceEvent(data);
+    } else if (data.type === "emergency_stop") {
+      syncTurnActivityUi("IDLE", "");
+      hydratePresenceStatus();
     } else if (data.type === "error") {
       if (data.code === "live_voice_error" || data.code === "VISION_PRIVACY_BLOCKED" || data.code === "skydive_error") {
         handleLiveVoiceEvent(data);
@@ -5108,6 +5140,38 @@ function initCockpitShellControls() {
       postPresenceAction("circle_search");
     });
   }
+  const execModeBtns = [
+    ["exec-mode-bg-btn", "background"],
+    ["exec-mode-guide-btn", "guide"],
+    ["exec-mode-dryrun-btn", "dry_run"],
+    ["exec-mode-drive-btn", "drive"],
+  ];
+  for (const [btnId, modeVal] of execModeBtns) {
+    const btnEl = document.getElementById(btnId);
+    if (btnEl) {
+      btnEl.addEventListener("click", () => {
+        postPresenceAction("set_execution_mode", modeVal);
+      });
+    }
+  }
+  const privModeBtn = document.getElementById("private-mode-btn");
+  if (privModeBtn) {
+    privModeBtn.addEventListener("click", () => {
+      postPresenceAction("toggle_private_mode");
+    });
+  }
+  const emergencyStopBtn = document.getElementById("emergency-stop-btn");
+  if (emergencyStopBtn) {
+    emergencyStopBtn.addEventListener("click", async () => {
+      await fetch("/api/emergency-stop", {
+        method: "POST",
+        credentials: "same-origin",
+      }).catch(() => {});
+      triggerBargeIn();
+      syncTurnActivityUi("IDLE", "");
+      hydratePresenceStatus();
+    });
+  }
   const turnStopBtn = document.getElementById("turn-stop-btn");
   if (turnStopBtn) {
     turnStopBtn.addEventListener("click", async () => {
@@ -5822,7 +5886,70 @@ function renderSystemAudit(data) {
   }
 }
 
+function renderOutboundLog(data) {
+  const listEl = document.getElementById("outbound-log-list");
+  const countEl = document.getElementById("outbound-log-count-badge");
+  const entries = Array.isArray(data && data.entries) ? data.entries : [];
+  if (countEl) {
+    countEl.textContent = `${entries.length} / ${(data && data.max_entries) || 50}`;
+  }
+  if (!listEl) return;
+  listEl.textContent = "";
+  if (entries.length === 0) {
+    const emptyP = document.createElement("p");
+    emptyP.className = "brief-card-body mono";
+    emptyP.textContent = "No outbound model calls recorded yet in this session.";
+    listEl.appendChild(emptyP);
+    return;
+  }
+  for (const entry of entries) {
+    const card = document.createElement("article");
+    card.className = "outbound-log-card";
+    const row = document.createElement("div");
+    row.className = "outbound-log-row";
+    const infoCol = document.createElement("div");
+    infoCol.className = "cc-stack";
+
+    const meta = document.createElement("div");
+    meta.className = "outbound-log-meta";
+    const masked = Array.isArray(entry.masked_apps) && entry.masked_apps.length > 0
+      ? `masked:[${entry.masked_apps.join(",")}]`
+      : "masked:none";
+    const privTag = entry.private_mode ? "PRIV:ON" : "PRIV:OFF";
+    meta.textContent = `#${entry.seq || ""} ${String(entry.timestamp || "")} · ${String(entry.provider || "")}/${String(entry.model || "")} [${String(entry.role || "planner")}] · ${String(entry.execution_mode || "background")} · ${privTag} · ${masked} · UIA:${Number(entry.uia_control_count || 0)} pwd_redacted:${Number(entry.redacted_password_count || 0)}`;
+
+    const summary = document.createElement("p");
+    summary.className = "brief-card-body mono";
+    summary.textContent = String(entry.prompt_summary || "");
+    infoCol.append(meta, summary);
+    row.appendChild(infoCol);
+
+    const thumbUrl = String(entry.thumbnail_data_url || "");
+    if (thumbUrl.startsWith("data:image/")) {
+      const img = document.createElement("img");
+      img.className = "outbound-thumb";
+      img.alt = "Masked outbound thumbnail";
+      img.src = thumbUrl;
+      row.appendChild(img);
+    }
+    card.appendChild(row);
+    listEl.appendChild(card);
+  }
+}
+
+async function hydrateOutboundLog() {
+  try {
+    const res = await fetch("/api/outbound-log?limit=50", { credentials: "same-origin" });
+    if (!res.ok) return;
+    const data = await res.json();
+    renderOutboundLog(data);
+  } catch {
+    // Non-fatal offline
+  }
+}
+
 async function hydrateSystemAudit() {
+  hydrateOutboundLog();
   try {
     const res = await fetch("/api/system/audit", { credentials: "same-origin" });
     if (!res.ok) return;
@@ -5838,6 +5965,12 @@ function initSystemAuditControlCenter() {
   if (refreshBtn) {
     refreshBtn.addEventListener("click", () => {
       hydrateSystemAudit();
+    });
+  }
+  const outboundRefreshBtn = document.getElementById("outbound-log-refresh-btn");
+  if (outboundRefreshBtn) {
+    outboundRefreshBtn.addEventListener("click", () => {
+      hydrateOutboundLog();
     });
   }
 }

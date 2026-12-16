@@ -63,7 +63,9 @@ from sushi.body.desktop_tools import (
     is_desktop_action_intent,
     parse_tool_calls,
 )
+from sushi.body.executor import ActionExecutor
 from sushi.body.fast_path import FastPathError, FastPathRouter, OSHandlers
+from sushi.body.modes import ExecutionMode
 from sushi.body.proactive_monitor import ProactiveMonitor
 from sushi.body.safety import (
     ExecutionRequest,
@@ -104,6 +106,7 @@ from sushi.core.memory import (
     MemoryStore,
 )
 from sushi.core.memory_graph import EmbeddingProvider, MemoryExtractionWorker
+from sushi.core.outbound_log import OutboundPayloadLog
 from sushi.core.privacy_guard import PrivacyBlockedError, PrivacyRouterGuard
 from sushi.core.redaction import (
     collect_configured_secrets,
@@ -173,6 +176,7 @@ from sushi.server.auth import (
     verify_session_token,
 )
 from sushi.server.mobile_routes import create_mobile_router
+from sushi.ui.guide_hud import GuideHud
 from sushi.verification import (
     AttemptFeedback,
     AttemptOutcome,
@@ -904,6 +908,20 @@ def create_app(
     active_offline_stt = OfflineSttEngine(config=config, reaper=active_speech_reaper)
     presence_headless = (not config.tray_enabled) or (sys.platform != "win32")
     active_annotation_overlay = AnnotationOverlay(headless=presence_headless)
+    active_outbound_log = OutboundPayloadLog(secrets=collect_configured_secrets(config))
+    active_guide_hud = GuideHud(headless=presence_headless)
+    from sushi.vision.observer import DesktopObserver
+
+    active_observer = DesktopObserver(exclude_apps=config.exclude_apps)
+    with contextlib.suppress(Exception):
+        active_observer.set_exclude_apps(config.exclude_apps)
+    active_action_executor = ActionExecutor(
+        safety_gate=active_safety_gate,
+        observer=active_observer,
+        overlay=active_annotation_overlay,
+        guide_hud=active_guide_hud,
+        default_mode=ExecutionMode.BACKGROUND,
+    )
     silero_model_path = Path(config.data_dir) / "models" / "silero_vad.onnx"
     shared_vad_gate: SileroVadGate | None = None
     if silero_model_path.is_file():
@@ -1080,18 +1098,10 @@ def create_app(
         ).start()
 
     def _handle_double_esc_kill() -> None:
-        active_tts_engine.barge_in(reason="hotkey")
-        with contextlib.suppress(Exception):
-            active_annotation_overlay.clear_overlay()
+        _trigger_emergency_stop_sync(reason="double_esc")
 
         async def _kill_skydive() -> None:
-            sess = active_skydive_session or getattr(app.state, "skydive_session", None)
-            if sess is not None and sess.is_running:
-                await sess.emergency_kill(reason="double_esc")
-            presence_flags["skydive_active"] = False
-            presence_flags["skydive_state"] = "IDLE"
-            presence_flags["screen_share_active"] = False
-            _sync_skydive_pill_badge()
+            await _trigger_emergency_stop(reason="double_esc")
 
         _schedule_on_loop(_kill_skydive)
 
@@ -1110,15 +1120,42 @@ def create_app(
         _schedule_on_loop(lambda: _handle_live_control("barge_in"))
 
     def _handle_pill_stop() -> None:
+        _trigger_emergency_stop_sync(reason="pill_stop")
+
         async def _stop_all() -> None:
-            active_tts_engine.barge_in(reason="pill_stop")
-            await _abort_active_turn(None)
-            if active_skydive_session is not None and active_skydive_session.is_running:
-                await _handle_skydive_control("stop")
-            if presence_flags.get("live_voice_active"):
-                await _handle_live_control("barge_in")
+            await _trigger_emergency_stop(reason="pill_stop")
 
         _schedule_on_loop(_stop_all)
+
+    def _handle_pill_mode_change(mode: str) -> None:
+        updated = _set_execution_mode_state(mode)
+
+        async def _push_mode() -> None:
+            await _broadcast(
+                {
+                    "type": "presence_state",
+                    "execution_mode": updated,
+                    "private_mode": bool(presence_flags["private_mode"]),
+                    "private_app_hwnd": presence_flags["private_app_hwnd"],
+                }
+            )
+
+        _schedule_on_loop(_push_mode)
+
+    def _handle_pill_private_toggle(enabled: bool) -> None:
+        _set_private_mode_state(enabled)
+
+        async def _push_priv() -> None:
+            await _broadcast(
+                {
+                    "type": "presence_state",
+                    "execution_mode": str(presence_flags["execution_mode"]),
+                    "private_mode": bool(presence_flags["private_mode"]),
+                    "private_app_hwnd": presence_flags["private_app_hwnd"],
+                }
+            )
+
+        _schedule_on_loop(_push_priv)
 
     def _handle_tray_action(action: str) -> None:
         act = action.strip().lower()
@@ -1195,6 +1232,8 @@ def create_app(
         on_stop=_handle_pill_stop,
         on_circle=_trigger_circle_search,
         on_skydive=_trigger_skydive_toggle,
+        on_mode_change=_handle_pill_mode_change,
+        on_private_toggle=_handle_pill_private_toggle,
     )
     active_deck_launcher: DeckLauncherProtocol | None = deck_launcher or (
         DeckLauncher() if (not presence_headless and tray_controller is None) else None
@@ -1268,12 +1307,125 @@ def create_app(
         "speak_text_replies": bool(config.speak_text_replies),
         "tts_backend": str(config.tts_backend),
         "active_speech_worker": "none",
+        "execution_mode": ExecutionMode.BACKGROUND.value,
         "private_mode": False,
+        "private_app_hwnd": None,
+        "private_app_title": "",
+        "exclude_apps": list(config.exclude_apps),
         "skydive_active": False,
         "skydive_state": "IDLE",
         "skydive_input_mode": "voice",
         "skydive_silent_overlay": False,
     }
+
+    def _trigger_emergency_stop_sync(*, reason: str = "manual_abort") -> int:
+        flushed = 0
+        with contextlib.suppress(Exception):
+            import sushi_native
+
+            flushed += int(sushi_native.input_guard.trigger_global_abort() or 0)
+        with contextlib.suppress(Exception):
+            flushed += int(active_action_executor.trigger_takeover(reason=reason) or 0)
+        with contextlib.suppress(Exception):
+            active_guide_hud.clear()
+        with contextlib.suppress(Exception):
+            active_annotation_overlay.clear_overlay()
+        with contextlib.suppress(Exception):
+            tts_reason: Literal[
+                "vad_speech", "double_clap", "hotkey", "pill_stop", "gesture_stop"
+            ] = "pill_stop" if reason == "pill_stop" else "hotkey"
+            active_tts_engine.barge_in(reason=tts_reason)
+        return flushed
+
+    async def _trigger_emergency_stop(*, reason: str = "manual_abort") -> dict[str, Any]:
+        flushed = _trigger_emergency_stop_sync(reason=reason)
+        for tid in list(active_turn_tasks):
+            await _abort_active_turn(tid)
+        await _abort_active_turn(None)
+        skydive_running = bool(
+            active_skydive_session is not None
+            and getattr(active_skydive_session, "is_running", False)
+        )
+        if skydive_running and active_skydive_session is not None:
+            with contextlib.suppress(Exception):
+                await active_skydive_session.emergency_kill(reason=reason)
+            presence_flags["skydive_active"] = False
+            presence_flags["skydive_state"] = "IDLE"
+            presence_flags["screen_share_active"] = False
+            _sync_skydive_pill_badge()
+        if active_live_session is not None and (
+            getattr(active_live_session, "is_running", False)
+            or getattr(active_live_session, "is_offline_duplex_active", False)
+        ):
+            with contextlib.suppress(Exception):
+                await active_live_session.interrupt(reason=reason)
+        with contextlib.suppress(Exception):
+            active_tray.set_state(PresenceState.IDLE, "STOPPED")
+            active_pill.show_state(PresenceState.IDLE, "STOPPED")
+        await _broadcast(
+            {
+                "type": "emergency_stop",
+                "reason": reason,
+                "flushed_count": flushed,
+                "aborted": True,
+                "status": _current_presence_status(),
+            }
+        )
+        return {"ok": True, "aborted": True, "flushed_count": flushed}
+
+    def _set_execution_mode_state(raw_mode: str) -> str:
+        norm = raw_mode.strip().lower().replace("-", "_")
+        if norm not in {"background", "guide", "dry_run", "drive"}:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Unsupported execution mode '{raw_mode}'.",
+            )
+        mode_enum = ExecutionMode(norm)
+        presence_flags["execution_mode"] = mode_enum.value
+        active_action_executor._mode = mode_enum
+        if mode_enum == ExecutionMode.DRIVE:
+            active_guide_hud.show_drive_indicator(True)
+        elif mode_enum == ExecutionMode.BACKGROUND:
+            active_guide_hud.clear()
+        set_exec = getattr(active_pill, "set_execution_mode", None)
+        if callable(set_exec):
+            with contextlib.suppress(Exception):
+                set_exec(mode_enum.value)
+        return mode_enum.value
+
+    def _set_private_mode_state(
+        enabled: bool, *, hwnd: int | None = None, title: str = ""
+    ) -> None:
+        eff_enabled = bool(enabled)
+        eff_hwnd: int | None = int(hwnd) if (eff_enabled and hwnd and int(hwnd) > 0) else None
+        eff_title = title.strip()
+        if eff_enabled and eff_hwnd is None:
+            with contextlib.suppress(Exception):
+                import sushi_native
+
+                info = sushi_native.uia_tree.get_active_window_info(None)
+                if getattr(info, "hwnd", 0):
+                    eff_hwnd = int(info.hwnd)
+                    eff_title = eff_title or str(getattr(info, "title", "") or "")
+        presence_flags["private_mode"] = eff_enabled
+        presence_flags["private_app_hwnd"] = eff_hwnd
+        presence_flags["private_app_title"] = eff_title if eff_enabled else ""
+        active_observer.set_private_app_hwnd(eff_hwnd if eff_enabled else None)
+        with contextlib.suppress(Exception):
+            import sushi_native
+
+            sushi_native.uia_tree.set_private_app_hwnd(eff_hwnd if eff_enabled else None)
+            sushi_native.screen_streamer.set_private_app_hwnd(eff_hwnd if eff_enabled else None)
+        if active_live_session is not None:
+            with contextlib.suppress(Exception):
+                active_live_session.set_private_mode(eff_enabled)
+        if active_skydive_session is not None:
+            with contextlib.suppress(Exception):
+                active_skydive_session.set_private_mode(eff_enabled)
+        set_priv = getattr(active_pill, "set_private_mode", None)
+        if callable(set_priv):
+            with contextlib.suppress(Exception):
+                set_priv(eff_enabled, hwnd=eff_hwnd)
     pairing_state: dict[str, Any] = {
         "ticket": None,
         "expires_mono": 0.0,
@@ -1731,6 +1883,10 @@ def create_app(
         fastapi_app.state.tray_controller = active_tray
         fastapi_app.state.presence_pill = active_pill
         fastapi_app.state.annotation_overlay = active_annotation_overlay
+        fastapi_app.state.guide_hud = active_guide_hud
+        fastapi_app.state.outbound_log = active_outbound_log
+        fastapi_app.state.observer = active_observer
+        fastapi_app.state.action_executor = active_action_executor
         fastapi_app.state.double_esc_monitor = active_double_esc_monitor
         fastapi_app.state.red_modal = active_red_modal
         fastapi_app.state.speech_reaper = active_speech_reaper
@@ -1856,6 +2012,7 @@ def create_app(
             await _run_cleanup_step("skydive_session.stop", _stop_skydive_session)
             await _run_cleanup_step("double_esc_monitor.stop", active_double_esc_monitor.stop)
             await _run_cleanup_step("annotation_overlay.close", active_annotation_overlay.close)
+            await _run_cleanup_step("guide_hud.shutdown", active_guide_hud.shutdown)
             await _run_cleanup_step("live_session.stop", _stop_live_session)
             await _run_cleanup_step("tts_engine.unload", active_tts_engine.unload)
             await _run_cleanup_step("audio_bus.stop", active_audio_bus.stop)
@@ -1927,6 +2084,11 @@ def create_app(
     app.state.skill_loader = active_skill_loader
     app.state.tray_controller = active_tray
     app.state.presence_pill = active_pill
+    app.state.annotation_overlay = active_annotation_overlay
+    app.state.guide_hud = active_guide_hud
+    app.state.outbound_log = active_outbound_log
+    app.state.observer = active_observer
+    app.state.action_executor = active_action_executor
     app.state.circle_controller = active_circle_controller
     app.state.handle_pill_submit = _handle_pill_submit
     app.state.handle_pill_stop = _handle_pill_stop
@@ -2415,6 +2577,31 @@ def create_app(
                     )
 
                 turn_text = "".join(parts)
+                img_bytes_sent: bytes | None = None
+                img_fmt_sent = "png"
+                if images:
+                    first_img = images[0]
+                    with contextlib.suppress(Exception):
+                        img_bytes_sent = base64.b64decode(first_img.data_b64)
+                    img_fmt_sent = (
+                        "jpeg"
+                        if "jpeg" in first_img.mime_type
+                        else ("webp" if "webp" in first_img.mime_type else "png")
+                    )
+                active_outbound_log.record(
+                    provider=last_provider,
+                    model=last_model or last_provider,
+                    role="planner",
+                    execution_mode=str(presence_flags.get("execution_mode", "background")),
+                    private_mode=bool(presence_flags.get("private_mode", False)),
+                    private_app_hwnd=presence_flags.get("private_app_hwnd"),
+                    masked_apps=(),
+                    uia_control_count=0,
+                    redacted_password_count=0,
+                    prompt_summary=text,
+                    image_bytes=img_bytes_sent,
+                    image_format=img_fmt_sent,
+                )
                 if streaming_live:
                     if tts_chunker is not None and not presence_flags["tts_muted"]:
                         for sentence in tts_chunker.flush():
@@ -4326,6 +4513,11 @@ def create_app(
             "skydive_state": str(presence_flags["skydive_state"]),
             "skydive_input_mode": str(presence_flags["skydive_input_mode"]),
             "skydive_silent_overlay": bool(presence_flags["skydive_silent_overlay"]),
+            "execution_mode": str(presence_flags["execution_mode"]),
+            "private_mode": bool(presence_flags["private_mode"]),
+            "private_app_hwnd": presence_flags["private_app_hwnd"],
+            "private_app_title": str(presence_flags.get("private_app_title") or ""),
+            "exclude_apps": list(presence_flags.get("exclude_apps") or []),
             "tree_rss_mb": round(process_tree_rss_mb(process.pid), 2),
             "target_ram_mb": config.target_ram_mb,
             "max_ram_mb": config.max_ram_mb,
@@ -4502,6 +4694,50 @@ def create_app(
                 await active_live_session.interrupt(reason="pill_stop")
             active_tray.set_state(PresenceState.IDLE, "Ready")
             active_pill.show_state(PresenceState.IDLE, "Ready")
+        elif action == "set_execution_mode":
+            updated_mode = _set_execution_mode_state(payload.text)
+            await _broadcast(
+                {
+                    "type": "presence_state",
+                    "execution_mode": updated_mode,
+                    "private_mode": bool(presence_flags["private_mode"]),
+                    "private_app_hwnd": presence_flags["private_app_hwnd"],
+                }
+            )
+        elif action == "toggle_private_mode":
+            next_priv = not bool(presence_flags["private_mode"])
+            raw_hwnd = payload.text.strip()
+            parsed_hwnd = int(raw_hwnd) if raw_hwnd.isdigit() and int(raw_hwnd) > 0 else None
+            _set_private_mode_state(next_priv, hwnd=parsed_hwnd)
+            await _broadcast(
+                {
+                    "type": "presence_state",
+                    "execution_mode": str(presence_flags["execution_mode"]),
+                    "private_mode": bool(presence_flags["private_mode"]),
+                    "private_app_hwnd": presence_flags["private_app_hwnd"],
+                    "private_app_title": str(presence_flags.get("private_app_title") or ""),
+                }
+            )
+        elif action == "set_private_mode":
+            raw_val = payload.text.strip().lower()
+            if raw_val in {"0", "false", "off", "disable", "none"}:
+                _set_private_mode_state(False)
+            elif raw_val.isdigit() and int(raw_val) > 0:
+                _set_private_mode_state(True, hwnd=int(raw_val))
+            else:
+                _set_private_mode_state(True)
+            await _broadcast(
+                {
+                    "type": "presence_state",
+                    "execution_mode": str(presence_flags["execution_mode"]),
+                    "private_mode": bool(presence_flags["private_mode"]),
+                    "private_app_hwnd": presence_flags["private_app_hwnd"],
+                    "private_app_title": str(presence_flags.get("private_app_title") or ""),
+                }
+            )
+        elif action == "emergency_stop":
+            stop_res = await _trigger_emergency_stop(reason="presence_action")
+            return JSONResponse(stop_res)
         elif action == "show_pairing_code":
             ticket = _issue_pairing_ticket(ttl_s=120.0)
             status = _current_presence_status()
@@ -4524,6 +4760,25 @@ def create_app(
         else:
             raise HTTPException(status_code=400, detail=f"Unsupported presence action '{action}'.")
         return JSONResponse(_current_presence_status())
+
+    @app.get("/api/outbound-log")
+    async def get_outbound_log(request: Request, limit: int = 50) -> JSONResponse:
+        _require_cookie_or_bearer_auth(request)
+        bounded_limit = max(1, min(50, int(limit)))
+        entries = active_outbound_log.list_entries(limit=bounded_limit)
+        return JSONResponse(
+            {
+                "entries": entries,
+                "count": len(entries),
+                "max_entries": active_outbound_log.max_entries,
+            }
+        )
+
+    @app.post("/api/emergency-stop")
+    async def emergency_stop_endpoint(request: Request) -> JSONResponse:
+        _require_cookie_or_bearer_auth(request)
+        res = await _trigger_emergency_stop(reason="ui_stop")
+        return JSONResponse(res)
 
     @app.get("/api/settings/action-speed")
     async def get_action_speed_setting(request: Request) -> JSONResponse:

@@ -167,6 +167,7 @@ downscale_bgra_to_rgb_bytes = _native.downscale_bgra_to_rgb_bytes
 input_guard = _native.input_guard
 audio_dsp = _native.audio_dsp
 honeytoken = _native.honeytoken
+hud_overlay = _native.hud_overlay
 screen_streamer = _native.screen_streamer
 uia_actions = _native.uia_actions
 uia_tree = _native.uia_tree
@@ -180,6 +181,7 @@ __all__ = [
     "double_clap_detect_i16_bytes",
     "downscale_bgra_to_rgb_bytes",
     "honeytoken",
+    "hud_overlay",
     "input_guard",
     "is_injected_keyboard_flags",
     "is_injected_mouse_flags",

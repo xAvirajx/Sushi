@@ -82,6 +82,16 @@
           <span>Circle</span>
         </button>
 
+        <div id="exec-mode-switch" class="exec-mode-switch" role="group" aria-label="Execution mode" data-exec-mode="background">
+          <button id="exec-mode-bg-btn" type="button" class="seg-btn is-active" data-exec-mode="background" aria-pressed="true" title="Background observation">BG</button>
+          <button id="exec-mode-guide-btn" type="button" class="seg-btn" data-exec-mode="guide" aria-pressed="false" title="Guide overlay mode">Guide</button>
+          <button id="exec-mode-dryrun-btn" type="button" class="seg-btn" data-exec-mode="dry_run" aria-pressed="false" title="Dry-Run preview mode">Dry-Run</button>
+          <button id="exec-mode-drive-btn" type="button" class="seg-btn" data-exec-mode="drive" aria-pressed="false" title="Drive physical input mode">Drive</button>
+        </div>
+
+        <button id="private-mode-btn" type="button" class="btn-pill" aria-pressed="false" title="Toggle Single-App Private Mode">Private</button>
+        <button id="emergency-stop-btn" type="button" class="btn-pill emergency-stop-btn" title="Emergency STOP (aborts input &amp; flushes action queue)">STOP</button>
+
         <button id="theme-toggle-btn" type="button" class="btn-pill" title="Toggle theme (Alt+T)" aria-pressed="false">Dark</button>
         <button id="palette-open-btn" type="button" class="btn-pill btn-icon-label" title="Command Palette (Ctrl+K)">
           <span class="mono">⌘K</span>
@@ -637,6 +647,15 @@
             </div>
             <div id="system-oauth-pills" class="voice-status-strip"></div>
             <div id="system-mcp-list" class="cc-stack"></div>
+
+            <div class="cc-section-bar">
+              <span class="field-label">Outbound Payload Log (Last 50 Model Calls)</span>
+              <span id="outbound-log-count-badge" class="voice-badge">0 / 50</span>
+              <button id="outbound-log-refresh-btn" type="button" class="btn-pill">Refresh Log</button>
+            </div>
+            <div id="outbound-log-panel" class="cc-stack">
+              <div id="outbound-log-list" class="cc-stack"></div>
+            </div>
           </section>
         </div>
 

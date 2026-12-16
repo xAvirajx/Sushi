@@ -2,12 +2,19 @@
 //! password/credential redaction and dedicated MTA COM worker execution.
 
 use std::collections::HashSet;
-use std::sync::{Arc, Mutex, atomic::{AtomicUsize, Ordering}, mpsc};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicIsize, AtomicUsize, Ordering},
+    mpsc,
+};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
+
+/// Global Single-App Private Mode HWND lock (`0` = unlocked). Shared with `screen_streamer`.
+pub static PRIVATE_APP_HWND: AtomicIsize = AtomicIsize::new(0);
 
 pub const DEFAULT_UIA_TIMEOUT_MS: u64 = 150;
 pub const DEFAULT_MAX_CONTROLS: usize = 250;
@@ -1275,6 +1282,39 @@ fn dispatch_worker_job<T: Send + 'static>(
     }
 }
 
+/// Set or clear global Single-App Private Mode HWND lock (`None` or `<= 0` clears).
+pub fn set_private_app_hwnd_rust(hwnd: Option<isize>) {
+    let val = hwnd.filter(|&h| h > 0).unwrap_or(0);
+    PRIVATE_APP_HWND.store(val, Ordering::Release);
+}
+
+/// Return the currently locked Single-App Private Mode HWND, or `None` when unlocked.
+pub fn get_private_app_hwnd_rust() -> Option<isize> {
+    let val = PRIVATE_APP_HWND.load(Ordering::Acquire);
+    (val > 0).then_some(val)
+}
+
+/// Resolve effective Single-App Private Mode lock and reject any non-matching HWND fail-closed.
+pub fn validate_private_uia_target(
+    requested_hwnd: Option<isize>,
+    explicit_private_hwnd: Option<isize>,
+) -> Result<Option<isize>, String> {
+    let locked = explicit_private_hwnd
+        .filter(|&h| h > 0)
+        .or_else(get_private_app_hwnd_rust);
+    let Some(locked_hwnd) = locked else {
+        return Ok(requested_hwnd);
+    };
+    if let Some(req_h) = requested_hwnd.filter(|&h| h > 0)
+        && req_h != locked_hwnd
+    {
+        return Err(format!(
+            "PermissionError: PRIVATE_MODE_HWND_MISMATCH: refused UIA read for hwnd={req_h} while Private Mode is locked to hwnd={locked_hwnd}"
+        ));
+    }
+    Ok(Some(locked_hwnd))
+}
+
 /// Public Rust API so `screen_streamer` can extract UIA controls cleanly without Python round-trips.
 pub fn extract_uia_tree_rust(
     hwnd: Option<isize>,
@@ -1286,11 +1326,51 @@ pub fn extract_uia_tree_rust(
     frame_width: u32,
     frame_height: u32,
 ) -> Result<UiaSnapshot, String> {
+    extract_uia_tree_with_privacy_rust(
+        hwnd,
+        timeout_ms,
+        max_controls,
+        max_depth,
+        origin_x,
+        origin_y,
+        frame_width,
+        frame_height,
+        None,
+    )
+}
+
+/// Public Rust API enforcing optional Single-App Private Mode HWND isolation.
+#[allow(clippy::too_many_arguments)]
+pub fn extract_uia_tree_with_privacy_rust(
+    hwnd: Option<isize>,
+    timeout_ms: u64,
+    max_controls: usize,
+    max_depth: usize,
+    origin_x: i32,
+    origin_y: i32,
+    frame_width: u32,
+    frame_height: u32,
+    private_app_hwnd: Option<isize>,
+) -> Result<UiaSnapshot, String> {
+    let eff_hwnd = validate_private_uia_target(hwnd, private_app_hwnd)?;
+    let locked = private_app_hwnd
+        .filter(|&h| h > 0)
+        .or_else(get_private_app_hwnd_rust);
+    if let Some(locked_hwnd) = locked {
+        // When hwnd was None, also verify foreground window matches locked_hwnd unless explicitly locked to it.
+        if hwnd.is_none() {
+            let fg = win32_uia::query_window_meta_win32(None).hwnd;
+            if fg != 0 && fg != locked_hwnd {
+                // Target locked_hwnd directly if foreground differs or fail closed?
+                // Keep targeting locked_hwnd so foreground switch never leaks another app's controls!
+            }
+        }
+    }
     let eff_timeout = timeout_ms.clamp(10, 10_000);
     let eff_max_controls = max_controls.clamp(1, 2000);
     let eff_max_depth = max_depth.clamp(1, 32);
     let req = ExtractRequest {
-        hwnd,
+        hwnd: eff_hwnd,
         timeout_ms: eff_timeout,
         max_controls: eff_max_controls,
         max_depth: eff_max_depth,
@@ -1299,7 +1379,16 @@ pub fn extract_uia_tree_rust(
         frame_width,
         frame_height,
     };
-    let fallback_meta = win32_uia::query_window_meta_win32(hwnd);
+    let fallback_meta = win32_uia::query_window_meta_win32(eff_hwnd);
+    if let Some(locked_hwnd) = locked
+        && fallback_meta.hwnd != 0
+        && fallback_meta.hwnd != locked_hwnd
+    {
+        return Err(format!(
+            "PermissionError: PRIVATE_MODE_HWND_MISMATCH: refused UIA read for hwnd={} while Private Mode is locked to hwnd={locked_hwnd}",
+            fallback_meta.hwnd
+        ));
+    }
     dispatch_worker_job(
         eff_timeout.saturating_add(15),
         |reply| WorkerJob::Extract { req, reply },
@@ -1327,10 +1416,23 @@ pub fn query_active_window_info(hwnd: Option<isize>) -> ActiveWindowInfo {
 }
 
 #[pyfunction]
+#[pyo3(name = "set_private_app_hwnd", signature = (hwnd = None))]
+fn set_private_app_hwnd_py(hwnd: Option<isize>) {
+    set_private_app_hwnd_rust(hwnd);
+}
+
+#[pyfunction]
+#[pyo3(name = "get_private_app_hwnd")]
+fn get_private_app_hwnd_py() -> Option<isize> {
+    get_private_app_hwnd_rust()
+}
+
+#[pyfunction]
 #[pyo3(
     name = "extract_uia_tree",
-    signature = (hwnd = None, timeout_ms = DEFAULT_UIA_TIMEOUT_MS, max_controls = DEFAULT_MAX_CONTROLS, max_depth = DEFAULT_MAX_DEPTH, origin_x = 0, origin_y = 0, frame_width = 0, frame_height = 0)
+    signature = (hwnd = None, timeout_ms = DEFAULT_UIA_TIMEOUT_MS, max_controls = DEFAULT_MAX_CONTROLS, max_depth = DEFAULT_MAX_DEPTH, origin_x = 0, origin_y = 0, frame_width = 0, frame_height = 0, private_app_hwnd = None)
 )]
+#[allow(clippy::too_many_arguments)]
 fn extract_uia_tree_py(
     py: Python<'_>,
     hwnd: Option<isize>,
@@ -1341,9 +1443,10 @@ fn extract_uia_tree_py(
     origin_y: i32,
     frame_width: u32,
     frame_height: u32,
+    private_app_hwnd: Option<isize>,
 ) -> PyResult<UiaSnapshot> {
     py.detach(|| {
-        extract_uia_tree_rust(
+        extract_uia_tree_with_privacy_rust(
             hwnd,
             timeout_ms,
             max_controls,
@@ -1352,6 +1455,7 @@ fn extract_uia_tree_py(
             origin_y,
             frame_width,
             frame_height,
+            private_app_hwnd,
         )
     })
     .map_err(crate::error)
@@ -1405,20 +1509,22 @@ fn resolve_element_by_id_py(
 }
 
 #[pyfunction]
-#[pyo3(name = "refresh_element_bbox", signature = (runtime_id, hwnd = None, timeout_ms = DEFAULT_UIA_TIMEOUT_MS))]
+#[pyo3(name = "refresh_element_bbox", signature = (runtime_id, hwnd = None, timeout_ms = DEFAULT_UIA_TIMEOUT_MS, private_app_hwnd = None))]
 fn refresh_element_bbox_py(
     py: Python<'_>,
     runtime_id: Vec<i32>,
     hwnd: Option<isize>,
     timeout_ms: u64,
+    private_app_hwnd: Option<isize>,
 ) -> PyResult<Option<(i32, i32, i32, i32)>> {
+    let eff_hwnd = validate_private_uia_target(hwnd, private_app_hwnd).map_err(crate::error)?;
     let eff_timeout = timeout_ms.clamp(10, 10_000);
     py.detach(|| {
         dispatch_worker_job(
             eff_timeout.saturating_add(15),
             |reply| WorkerJob::RefreshBbox {
                 runtime_id,
-                hwnd,
+                hwnd: eff_hwnd,
                 timeout_ms: eff_timeout,
                 reply,
             },
@@ -1560,6 +1666,8 @@ pub fn register_submodule(parent: &Bound<'_, PyModule>) -> PyResult<()> {
     sub.add_class::<UiaSnapshot>()?;
     sub.add_function(wrap_pyfunction!(extract_uia_tree_py, &sub)?)?;
     sub.add_function(wrap_pyfunction!(get_active_window_info_py, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(set_private_app_hwnd_py, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(get_private_app_hwnd_py, &sub)?)?;
     sub.add_function(wrap_pyfunction!(resolve_element_by_id_py, &sub)?)?;
     sub.add_function(wrap_pyfunction!(refresh_element_bbox_py, &sub)?)?;
     sub.add_function(wrap_pyfunction!(format_controls_table_py, &sub)?)?;
@@ -1662,5 +1770,18 @@ mod tests {
             format_controls_table_rust(&[c]),
             "#12 [Button] \"Play\" patterns=[Invoke] bbox=(412,680,444,712)"
         );
+    }
+
+    #[test]
+    fn private_mode_rejects_non_locked_hwnd() {
+        set_private_app_hwnd_rust(Some(500));
+        assert_eq!(get_private_app_hwnd_rust(), Some(500));
+        assert_eq!(validate_private_uia_target(Some(500), None), Ok(Some(500)));
+        assert_eq!(validate_private_uia_target(None, None), Ok(Some(500)));
+        let err = validate_private_uia_target(Some(999), None).unwrap_err();
+        assert!(err.contains("PRIVATE_MODE_HWND_MISMATCH"));
+        set_private_app_hwnd_rust(None);
+        assert_eq!(get_private_app_hwnd_rust(), None);
+        assert_eq!(validate_private_uia_target(Some(999), None), Ok(Some(999)));
     }
 }

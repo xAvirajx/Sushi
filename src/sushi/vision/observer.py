@@ -130,6 +130,8 @@ class DesktopObservation:
     badge_rects: tuple[tuple[int, int, int, int, int], ...] = ()
     is_sensitive_window: bool = False
     privacy_redacted: bool = False
+    masked_apps: tuple[str, ...] = ()
+    redacted_password_count: int = 0
 
     def resolve_element_by_id(self, element_id: int) -> UiaControlRecord | None:
         """Fast sequential ID lookup matching SoM badges ``[1]``, ``[2]``, ..."""
@@ -499,6 +501,8 @@ class DesktopObserver:
         max_controls: int = DEFAULT_MAX_CONTROLS,
         respect_privacy: bool = True,
         raise_on_sensitive: bool = False,
+        exclude_apps: Sequence[str] | None = None,
+        private_app_hwnd: int | None = None,
     ) -> None:
         preset_key = preset.strip().lower()
         if preset_key not in ENCODING_PRESETS:
@@ -527,9 +531,37 @@ class DesktopObserver:
         self.max_controls = max(1, min(500, int(max_controls)))
         self.respect_privacy = bool(respect_privacy)
         self.raise_on_sensitive = bool(raise_on_sensitive)
+        self.exclude_apps: tuple[str, ...] = (
+            tuple(str(a).strip() for a in exclude_apps if str(a).strip())
+            if exclude_apps is not None
+            else ()
+        )
+        self.private_app_hwnd: int | None = (
+            int(private_app_hwnd) if private_app_hwnd and int(private_app_hwnd) > 0 else None
+        )
 
         self._streamer: Any = None
         self._last_hash: int | None = None
+
+    def set_private_app_hwnd(self, hwnd: int | None) -> None:
+        """Lock or unlock Single-App Private Mode HWND in both Python and Rust."""
+        self.private_app_hwnd = int(hwnd) if hwnd and int(hwnd) > 0 else None
+        native = _get_native_modules()
+        if native is not None:
+            uia_mod, ss_mod = native
+            if hasattr(uia_mod, "set_private_app_hwnd"):
+                uia_mod.set_private_app_hwnd(self.private_app_hwnd)
+            if hasattr(ss_mod, "set_private_app_hwnd"):
+                ss_mod.set_private_app_hwnd(self.private_app_hwnd)
+
+    def set_exclude_apps(self, apps: Sequence[str]) -> None:
+        """Configure excluded process/title patterns in both Python and Rust."""
+        self.exclude_apps = tuple(str(a).strip() for a in apps if str(a).strip())
+        native = _get_native_modules()
+        if native is not None:
+            _, ss_mod = native
+            if hasattr(ss_mod, "set_exclude_apps"):
+                ss_mod.set_exclude_apps(list(self.exclude_apps))
 
     def _get_native_streamer(self, screen_streamer_mod: Any) -> Any:
         if self._streamer is None:
@@ -575,6 +607,7 @@ class DesktopObserver:
                 return self._build_redacted_observation(ts, win_info, controls)
 
             streamer = self._get_native_streamer(ss_mod)
+            eff_excludes = list(self.exclude_apps) if self.exclude_apps else None
             if bgra_frame is not None:
                 bgra_bytes, fw, fh = bgra_frame
                 res = streamer.process_bgra_with_som(
@@ -586,6 +619,8 @@ class DesktopObserver:
                     quality=self.quality,
                     max_width=self.max_width,
                     max_height=self.max_height,
+                    exclude_apps=eff_excludes,
+                    private_app_hwnd=self.private_app_hwnd,
                 )
             else:
                 res = streamer.capture_with_som(
@@ -597,6 +632,8 @@ class DesktopObserver:
                     quality=self.quality,
                     max_width=self.max_width,
                     max_height=self.max_height,
+                    exclude_apps=eff_excludes,
+                    private_app_hwnd=self.private_app_hwnd,
                 )
 
             raw_frame = bytes(res.raw_frame_bytes)
@@ -617,6 +654,8 @@ class DesktopObserver:
                 for c in res.controls
             )
             self._last_hash = int(res.frame_hash)
+            masked_apps = tuple(str(x) for x in getattr(res, "masked_apps", ()) or ())
+            pw_redacted_count = sum(1 for c in ctrl_records if c.is_password)
             return DesktopObservation(
                 timestamp=ts,
                 window=win_info,
@@ -637,6 +676,8 @@ class DesktopObserver:
                 badge_rects=tuple(tuple(int(v) for v in r) for r in res.badge_rects),  # type: ignore[misc]
                 is_sensitive_window=is_sensitive,
                 privacy_redacted=False,
+                masked_apps=masked_apps,
+                redacted_password_count=pw_redacted_count,
             )
 
         # Pure-Python fallback when native extension is disabled or unavailable.
@@ -708,6 +749,8 @@ class DesktopObserver:
             badge_rects=badges,
             is_sensitive_window=is_sensitive,
             privacy_redacted=False,
+            masked_apps=(),
+            redacted_password_count=sum(1 for c in ctrl_records if c.is_password),
         )
 
     def zoom_region(

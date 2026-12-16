@@ -1,6 +1,7 @@
 //! Smart-diff Win32 GDI BitBlt screen capture + integer downscale + Rust JPEG/PNG/SoM encoder.
 
-use std::sync::{Mutex, MutexGuard};
+use std::collections::HashSet;
+use std::sync::{LazyLock, Mutex, MutexGuard};
 
 use jpeg_encoder::{ColorType, Encoder, SamplingFactor};
 use pyo3::prelude::*;
@@ -13,11 +14,430 @@ use crate::som_compositor::{
 };
 use crate::uia_tree::{
     DEFAULT_MAX_CONTROLS, DEFAULT_MAX_DEPTH, DEFAULT_UIA_TIMEOUT_MS, UiaControl, controls_from_py,
-    extract_uia_tree_rust, format_controls_table_rust, normalize_bbox,
+    extract_uia_tree_rust, format_controls_table_rust, get_private_app_hwnd_rust, normalize_bbox,
+    set_private_app_hwnd_rust,
 };
 
 const DEFAULT_HIGH_RES_W: usize = 1920;
 const DEFAULT_HIGH_RES_H: usize = 1080;
+
+pub const DEFAULT_EXCLUDED_APPS: &[&str] = &[
+    "KeePass.exe",
+    "KeePassXC.exe",
+    "Bitwarden.exe",
+    "1Password.exe",
+];
+
+// Deep Espresso (#15120F) in BGRA for solid opaque privacy masks
+const MASK_MATTE_BGRA: [u8; 4] = [15, 18, 21, 255];
+// Subtle Warm Taupe (#887E72) in BGRA for the "MASKED" tag
+const MASK_TAG_BGRA: [u8; 4] = [114, 126, 136, 255];
+
+static EXCLUDED_APPS: LazyLock<Mutex<Vec<String>>> = LazyLock::new(|| {
+    let mut apps: Vec<String> = DEFAULT_EXCLUDED_APPS
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+    if let Ok(raw) = std::env::var("SUSHI_EXCLUDE_APPS") {
+        for part in raw.split(',') {
+            let clean = part.trim();
+            if !clean.is_empty() && !apps.iter().any(|a| a.eq_ignore_ascii_case(clean)) {
+                apps.push(clean.to_string());
+            }
+        }
+    }
+    Mutex::new(apps)
+});
+
+pub fn set_exclude_apps_rust(apps: Vec<String>) {
+    let mut cleaned: Vec<String> = Vec::new();
+    for item in apps {
+        let t = item.trim();
+        if !t.is_empty() && !cleaned.iter().any(|a| a.eq_ignore_ascii_case(t)) {
+            cleaned.push(t.to_string());
+        }
+    }
+    if let Ok(mut guard) = EXCLUDED_APPS.lock() {
+        *guard = cleaned;
+    }
+}
+
+pub fn get_exclude_apps_rust() -> Vec<String> {
+    EXCLUDED_APPS
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_else(|_| DEFAULT_EXCLUDED_APPS.iter().map(|s| (*s).to_string()).collect())
+}
+
+/// Top-level window metadata in top-to-bottom Z-order for privacy masking.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PrivacyWindow {
+    pub hwnd: isize,
+    pub process_name: String,
+    pub title: String,
+    pub rect: (i32, i32, i32, i32),
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PrivacyMaskOutcome {
+    pub privacy_redacted: bool,
+    pub masked_apps: Vec<String>,
+}
+
+fn masked_glyph_bits(ch: char) -> Option<[u8; 7]> {
+    match ch {
+        'M' => Some([0b10001, 0b11011, 0b10101, 0b10001, 0b10001, 0b10001, 0b10001]),
+        'A' => Some([0b01110, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001]),
+        'S' => Some([0b01111, 0b10000, 0b10000, 0b01110, 0b00001, 0b00001, 0b11110]),
+        'K' => Some([0b10001, 0b10010, 0b10100, 0b11000, 0b10100, 0b10010, 0b10001]),
+        'E' => Some([0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b11111]),
+        'D' => Some([0b11110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b11110]),
+        _ => None,
+    }
+}
+
+fn clip_rect(r: (i32, i32, i32, i32), bounds: (i32, i32, i32, i32)) -> Option<(i32, i32, i32, i32)> {
+    let l = r.0.max(bounds.0);
+    let t = r.1.max(bounds.1);
+    let ri = r.2.min(bounds.2);
+    let b = r.3.min(bounds.3);
+    (ri > l && b > t).then_some((l, t, ri, b))
+}
+
+fn subtract_rect(r: (i32, i32, i32, i32), occ: (i32, i32, i32, i32)) -> Vec<(i32, i32, i32, i32)> {
+    let il = r.0.max(occ.0);
+    let it = r.1.max(occ.1);
+    let ir = r.2.min(occ.2);
+    let ib = r.3.min(occ.3);
+    if il >= ir || it >= ib {
+        return vec![r];
+    }
+    let mut out = Vec::with_capacity(4);
+    if it > r.1 {
+        out.push((r.0, r.1, r.2, it));
+    }
+    if ib < r.3 {
+        out.push((r.0, ib, r.2, r.3));
+    }
+    if il > r.0 {
+        out.push((r.0, it, il, ib));
+    }
+    if ir < r.2 {
+        out.push((ir, it, r.2, ib));
+    }
+    out
+}
+
+fn subtract_occluders(
+    target: (i32, i32, i32, i32),
+    occluders: &[(i32, i32, i32, i32)],
+) -> Vec<(i32, i32, i32, i32)> {
+    let mut pieces = vec![target];
+    for &occ in occluders {
+        if pieces.is_empty() {
+            break;
+        }
+        let mut next = Vec::with_capacity(pieces.len() * 2);
+        for p in pieces {
+            next.extend(subtract_rect(p, occ));
+            if next.len() >= 64 {
+                break;
+            }
+        }
+        pieces = next;
+    }
+    pieces
+}
+
+fn is_window_excluded(win: &PrivacyWindow, patterns: &[String]) -> bool {
+    let proc_low = win.process_name.to_ascii_lowercase();
+    let title_low = win.title.to_ascii_lowercase();
+    for pat in patterns {
+        let p = pat.trim().to_ascii_lowercase();
+        if p.is_empty() {
+            continue;
+        }
+        if (!proc_low.is_empty() && proc_low.contains(&p))
+            || (!title_low.is_empty() && title_low.contains(&p))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn paint_matte_mask_bgra(bgra: &mut [u8], w: usize, h: usize, rect: (i32, i32, i32, i32)) {
+    let Some((x0, y0, x1, y1)) = clip_rect(rect, (0, 0, w as i32, h as i32)) else {
+        return;
+    };
+    for y in y0..y1 {
+        let row_start = (y as usize * w + x0 as usize) * 4;
+        let row_end = (y as usize * w + x1 as usize) * 4;
+        for px in bgra[row_start..row_end].chunks_exact_mut(4) {
+            px.copy_from_slice(&MASK_MATTE_BGRA);
+        }
+    }
+    let rw = x1 - x0;
+    let rh = y1 - y0;
+    if rw >= 52 && rh >= 18 {
+        let label = "MASKED";
+        let text_w = (label.len() as i32) * 6 - 1;
+        let text_h = 7;
+        let start_x = x0 + (rw - text_w) / 2;
+        let start_y = y0 + (rh - text_h) / 2;
+        for (idx, ch) in label.chars().enumerate() {
+            if let Some(rows) = masked_glyph_bits(ch) {
+                let gx = start_x + (idx as i32) * 6;
+                for (dy, bits) in rows.iter().enumerate() {
+                    for dx in 0..5i32 {
+                        if (bits & (1u8 << (4 - dx))) != 0 {
+                            let px_x = gx + dx;
+                            let px_y = start_y + dy as i32;
+                            if px_x >= x0 && px_x < x1 && px_y >= y0 && px_y < y1 {
+                                let off = (px_y as usize * w + px_x as usize) * 4;
+                                bgra[off..off + 4].copy_from_slice(&MASK_TAG_BGRA);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Apply Exclusion List + Single-App Private Mode masks directly to raw BGRA pixels before encoding.
+pub fn apply_privacy_masks_to_bgra(
+    bgra: &mut [u8],
+    w: usize,
+    h: usize,
+    origin_x: i32,
+    origin_y: i32,
+    windows: &[PrivacyWindow],
+    exclude_patterns: &[String],
+    private_app_hwnd: Option<isize>,
+) -> PrivacyMaskOutcome {
+    let mut outcome = PrivacyMaskOutcome::default();
+    if w == 0 || h == 0 || bgra.len() != w * h * 4 {
+        return outcome;
+    }
+    let frame_bounds = (0i32, 0i32, w as i32, h as i32);
+    let to_frame = |r: (i32, i32, i32, i32)| {
+        clip_rect(
+            (r.0 - origin_x, r.1 - origin_y, r.2 - origin_x, r.3 - origin_y),
+            frame_bounds,
+        )
+    };
+
+    fn push_masked(list: &mut Vec<String>, name: String) {
+        if !name.is_empty() && !list.iter().any(|x| x == &name) {
+            list.push(name);
+        }
+    }
+
+    if let Some(locked_hwnd) = private_app_hwnd.filter(|&v| v > 0) {
+        let locked_win = windows.iter().find(|win| win.hwnd == locked_hwnd);
+        let locked_frame_rect = locked_win.and_then(|win| to_frame(win.rect));
+        match locked_frame_rect {
+            Some(lr) => {
+                for strip in subtract_rect(frame_bounds, lr) {
+                    paint_matte_mask_bgra(bgra, w, h, strip);
+                    outcome.privacy_redacted = true;
+                }
+            }
+            None => {
+                paint_matte_mask_bgra(bgra, w, h, frame_bounds);
+                outcome.privacy_redacted = true;
+            }
+        }
+        if outcome.privacy_redacted {
+            for win in windows {
+                if win.hwnd != locked_hwnd && to_frame(win.rect).is_some() {
+                    let label = if !win.process_name.is_empty() {
+                        win.process_name.clone()
+                    } else {
+                        win.title.clone()
+                    };
+                    push_masked(&mut outcome.masked_apps, label);
+                }
+            }
+            if outcome.masked_apps.is_empty() {
+                push_masked(&mut outcome.masked_apps, "OUTSIDE_PRIVATE_APP".to_string());
+            }
+        }
+    }
+
+    let mut occluders: Vec<(i32, i32, i32, i32)> = Vec::new();
+    for win in windows {
+        let Some(frect) = to_frame(win.rect) else {
+            continue;
+        };
+        if is_window_excluded(win, exclude_patterns) {
+            let visible = subtract_occluders(frect, &occluders);
+            if !visible.is_empty() {
+                for piece in visible {
+                    paint_matte_mask_bgra(bgra, w, h, piece);
+                }
+                outcome.privacy_redacted = true;
+                let label = if !win.process_name.is_empty() {
+                    win.process_name.clone()
+                } else {
+                    win.title.clone()
+                };
+                push_masked(&mut outcome.masked_apps, label);
+            }
+        }
+        occluders.push(frect);
+    }
+
+    outcome
+}
+
+#[cfg(windows)]
+fn enumerate_visible_windows_win32() -> Vec<PrivacyWindow> {
+    use core::ffi::c_void;
+    use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, RECT};
+    use windows::Win32::Graphics::Dwm::{
+        DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
+    };
+    use windows::Win32::System::Threading::{
+        OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+        QueryFullProcessImageNameW,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetClassNameW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
+        GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+    };
+    use windows::core::{BOOL, PWSTR};
+
+    struct EnumCtx {
+        windows: Vec<PrivacyWindow>,
+    }
+
+    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = unsafe { &mut *(lparam.0 as *mut EnumCtx) };
+        unsafe {
+            if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+                return BOOL(1);
+            }
+            let mut cloaked: u32 = 0;
+            if DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_CLOAKED,
+                &mut cloaked as *mut u32 as *mut c_void,
+                std::mem::size_of::<u32>() as u32,
+            )
+            .is_ok()
+                && cloaked != 0
+            {
+                return BOOL(1);
+            }
+
+            let mut cls_buf = [0u16; 64];
+            let cls_len = GetClassNameW(hwnd, &mut cls_buf);
+            if cls_len > 0 {
+                let cls_name = String::from_utf16_lossy(&cls_buf[..cls_len as usize]);
+                if cls_name.starts_with("Sushi") {
+                    return BOOL(1);
+                }
+            }
+
+            let mut rect = RECT::default();
+            let dwm_ok = DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_EXTENDED_FRAME_BOUNDS,
+                &mut rect as *mut RECT as *mut c_void,
+                std::mem::size_of::<RECT>() as u32,
+            )
+            .is_ok();
+            if !dwm_ok && GetWindowRect(hwnd, &mut rect).is_err() {
+                return BOOL(1);
+            }
+            if rect.right <= rect.left || rect.bottom <= rect.top {
+                return BOOL(1);
+            }
+
+            let mut pid = 0u32;
+            let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            let process_name = if pid != 0 {
+                if let Ok(hproc) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+                    let mut buf = [0u16; 512];
+                    let mut sz = buf.len() as u32;
+                    let ok = QueryFullProcessImageNameW(
+                        hproc,
+                        PROCESS_NAME_WIN32,
+                        PWSTR(buf.as_mut_ptr()),
+                        &mut sz,
+                    )
+                    .is_ok();
+                    let _ = CloseHandle(hproc);
+                    if ok && sz > 0 {
+                        let full = String::from_utf16_lossy(&buf[..sz as usize]);
+                        full.rsplit(['\\', '/']).next().unwrap_or("").to_string()
+                    } else {
+                        String::new()
+                    }
+                } else {
+                    String::new()
+                }
+            } else {
+                String::new()
+            };
+
+            let tlen = GetWindowTextLengthW(hwnd);
+            let title = if tlen > 0 {
+                let mut tbuf = vec![0u16; (tlen as usize) + 2];
+                let copied = GetWindowTextW(hwnd, &mut tbuf);
+                if copied > 0 {
+                    String::from_utf16_lossy(&tbuf[..copied as usize])
+                        .trim()
+                        .to_string()
+                } else {
+                    String::new()
+                }
+            } else {
+                String::new()
+            };
+
+            ctx.windows.push(PrivacyWindow {
+                hwnd: hwnd.0 as isize,
+                process_name,
+                title,
+                rect: (rect.left, rect.top, rect.right, rect.bottom),
+            });
+        }
+        BOOL(1)
+    }
+
+    let _dpi = DpiAwarenessGuard::per_monitor_v2();
+    let mut ctx = EnumCtx {
+        windows: Vec::with_capacity(64),
+    };
+    unsafe {
+        let _ = EnumWindows(Some(enum_proc), LPARAM(&mut ctx as *mut EnumCtx as isize));
+    }
+    ctx.windows
+}
+
+#[cfg(not(windows))]
+fn enumerate_visible_windows_win32() -> Vec<PrivacyWindow> {
+    Vec::new()
+}
+
+fn parse_privacy_windows_py(obj: &Bound<'_, PyAny>) -> PyResult<Vec<PrivacyWindow>> {
+    let mut out = Vec::new();
+    for item in obj.try_iter()? {
+        let item = item?;
+        let (hwnd, proc_name, title, rect): (isize, String, String, (i32, i32, i32, i32)) =
+            item.extract()?;
+        out.push(PrivacyWindow {
+            hwnd,
+            process_name: proc_name,
+            title,
+            rect,
+        });
+    }
+    Ok(out)
+}
 
 struct StreamerInner {
     cfg: [usize; 4], // [max_w, max_h, quality, max_bytes]
@@ -418,6 +838,8 @@ struct SomComposeConfig {
     quality: u8,
     has_prev: bool,
     prev_hash: u64,
+    masked_apps: Vec<String>,
+    privacy_redacted: bool,
 }
 
 struct SomComposeOutput {
@@ -435,6 +857,8 @@ struct SomComposeOutput {
     controls: Vec<UiaControl>,
     controls_text: String,
     badge_rects: Vec<(u32, i32, i32, i32, i32)>,
+    masked_apps: Vec<String>,
+    privacy_redacted: bool,
 }
 
 fn compose_som_on_bgra(
@@ -527,6 +951,8 @@ fn compose_som_on_bgra(
         controls,
         controls_text,
         badge_rects,
+        masked_apps: cfg.masked_apps.clone(),
+        privacy_redacted: cfg.privacy_redacted,
     })
 }
 
@@ -544,6 +970,8 @@ struct ZoomComposeOutput {
     controls: Vec<UiaControl>,
     controls_text: String,
     badge_rects: Vec<(u32, i32, i32, i32, i32)>,
+    masked_apps: Vec<String>,
+    privacy_redacted: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -617,6 +1045,8 @@ fn compose_zoom_from_crop_bgra(
         controls: filtered,
         controls_text,
         badge_rects,
+        masked_apps: Vec::new(),
+        privacy_redacted: false,
     })
 }
 
@@ -721,6 +1151,10 @@ pub struct SomCaptureResult {
     pub controls_text: String,
     #[pyo3(get)]
     pub badge_rects: Vec<(u32, i32, i32, i32, i32)>,
+    #[pyo3(get)]
+    pub masked_apps: Vec<String>,
+    #[pyo3(get)]
+    pub privacy_redacted: bool,
 }
 
 impl SomCaptureResult {
@@ -740,6 +1174,8 @@ impl SomCaptureResult {
             controls: out.controls,
             controls_text: out.controls_text,
             badge_rects: out.badge_rects,
+            masked_apps: out.masked_apps,
+            privacy_redacted: out.privacy_redacted,
         }
     }
 }
@@ -773,6 +1209,10 @@ pub struct ZoomRegionResult {
     pub controls_text: String,
     #[pyo3(get)]
     pub badge_rects: Vec<(u32, i32, i32, i32, i32)>,
+    #[pyo3(get)]
+    pub masked_apps: Vec<String>,
+    #[pyo3(get)]
+    pub privacy_redacted: bool,
 }
 
 impl ZoomRegionResult {
@@ -791,6 +1231,8 @@ impl ZoomRegionResult {
             controls: out.controls,
             controls_text: out.controls_text,
             badge_rects: out.badge_rects,
+            masked_apps: out.masked_apps,
+            privacy_redacted: out.privacy_redacted,
         }
     }
 }
@@ -933,7 +1375,7 @@ impl NativeScreenStreamer {
     }
 
     /// Capture the desktop and composite Set-of-Marks in memory without mutating screen pixels.
-    #[pyo3(signature = (controls = None, hwnd = None, timeout_ms = 150, max_controls = 250, image_format = None, quality = None, max_width = None, max_height = None))]
+    #[pyo3(signature = (controls = None, hwnd = None, timeout_ms = 150, max_controls = 250, image_format = None, quality = None, max_width = None, max_height = None, exclude_apps = None, private_app_hwnd = None))]
     #[allow(clippy::too_many_arguments)]
     fn capture_with_som(
         &self,
@@ -946,6 +1388,8 @@ impl NativeScreenStreamer {
         quality: Option<u8>,
         max_width: Option<usize>,
         max_height: Option<usize>,
+        exclude_apps: Option<Vec<String>>,
+        private_app_hwnd: Option<isize>,
     ) -> PyResult<SomCaptureResult> {
         let parsed_controls = match controls {
             Some(obj) if !obj.is_none() => Some(controls_from_py(obj)?),
@@ -959,6 +1403,10 @@ impl NativeScreenStreamer {
         let eff_q = quality.unwrap_or(def_q);
         let eff_w = max_width.unwrap_or(def_w);
         let eff_h = max_height.unwrap_or(def_h);
+        let eff_excludes = exclude_apps.unwrap_or_else(get_exclude_apps_rust);
+        let eff_private = private_app_hwnd
+            .filter(|&h| h > 0)
+            .or_else(get_private_app_hwnd_rust);
 
         let (has_prev, prev_hash) = {
             let g = self.lock_inner()?;
@@ -967,11 +1415,22 @@ impl NativeScreenStreamer {
 
         let out = py
             .detach(move || {
-                let cap = capture_desktop_bgra_region(None)?;
+                let mut cap = capture_desktop_bgra_region(None)?;
+                let windows = enumerate_visible_windows_win32();
+                let mask_outcome = apply_privacy_masks_to_bgra(
+                    &mut cap.bgra,
+                    cap.width,
+                    cap.height,
+                    cap.origin_x,
+                    cap.origin_y,
+                    &windows,
+                    &eff_excludes,
+                    eff_private,
+                );
                 let ctrls = match parsed_controls {
                     Some(c) => c,
                     None => {
-                        extract_uia_tree_rust(
+                        crate::uia_tree::extract_uia_tree_with_privacy_rust(
                             hwnd,
                             timeout_ms,
                             max_controls.clamp(1, 500),
@@ -980,6 +1439,7 @@ impl NativeScreenStreamer {
                             cap.origin_y,
                             cap.width as u32,
                             cap.height as u32,
+                            eff_private,
                         )
                         .map(|snap| snap.controls)?
                     }
@@ -993,6 +1453,8 @@ impl NativeScreenStreamer {
                     quality: eff_q,
                     has_prev,
                     prev_hash,
+                    masked_apps: mask_outcome.masked_apps,
+                    privacy_redacted: mask_outcome.privacy_redacted,
                 };
                 compose_som_on_bgra(&cap.bgra, cap.width, cap.height, ctrls, &cfg)
             })
@@ -1008,7 +1470,7 @@ impl NativeScreenStreamer {
     }
 
     /// Composite Set-of-Marks in memory over a supplied BGRA buffer and update stateful frame hash.
-    #[pyo3(signature = (bgra, width, height, controls, image_format = None, quality = None, max_width = None, max_height = None, origin_x = 0, origin_y = 0))]
+    #[pyo3(signature = (bgra, width, height, controls, image_format = None, quality = None, max_width = None, max_height = None, origin_x = 0, origin_y = 0, exclude_apps = None, private_app_hwnd = None, privacy_windows = None))]
     #[allow(clippy::too_many_arguments)]
     fn process_bgra_with_som(
         &self,
@@ -1023,8 +1485,15 @@ impl NativeScreenStreamer {
         max_height: Option<usize>,
         origin_x: i32,
         origin_y: i32,
+        exclude_apps: Option<Vec<String>>,
+        private_app_hwnd: Option<isize>,
+        privacy_windows: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<SomCaptureResult> {
         let parsed_controls = controls_from_py(controls)?;
+        let parsed_windows = match privacy_windows {
+            Some(obj) if !obj.is_none() => Some(parse_privacy_windows_py(obj)?),
+            _ => None,
+        };
         let (def_w, def_h, def_q) = *self
             .high_res_bounds
             .lock()
@@ -1033,6 +1502,10 @@ impl NativeScreenStreamer {
         let eff_q = quality.unwrap_or(def_q);
         let eff_w = max_width.unwrap_or(def_w);
         let eff_h = max_height.unwrap_or(def_h);
+        let eff_excludes = exclude_apps.unwrap_or_else(get_exclude_apps_rust);
+        let eff_private = private_app_hwnd
+            .filter(|&h| h > 0)
+            .or_else(get_private_app_hwnd_rust);
 
         let (has_prev, prev_hash) = {
             let g = self.lock_inner()?;
@@ -1041,6 +1514,25 @@ impl NativeScreenStreamer {
 
         let out = py
             .detach(|| {
+                let mut masked_bgra;
+                let (buf_ref, mask_outcome): (&[u8], PrivacyMaskOutcome) =
+                    if parsed_windows.is_some() || eff_private.is_some() {
+                        masked_bgra = bgra.to_vec();
+                        let wins = parsed_windows.unwrap_or_default();
+                        let outcome = apply_privacy_masks_to_bgra(
+                            &mut masked_bgra,
+                            width,
+                            height,
+                            origin_x,
+                            origin_y,
+                            &wins,
+                            &eff_excludes,
+                            eff_private,
+                        );
+                        (&masked_bgra, outcome)
+                    } else {
+                        (bgra, PrivacyMaskOutcome::default())
+                    };
                 let cfg = SomComposeConfig {
                     origin_x,
                     origin_y,
@@ -1050,8 +1542,10 @@ impl NativeScreenStreamer {
                     quality: eff_q,
                     has_prev,
                     prev_hash,
+                    masked_apps: mask_outcome.masked_apps,
+                    privacy_redacted: mask_outcome.privacy_redacted,
                 };
-                compose_som_on_bgra(bgra, width, height, parsed_controls, &cfg)
+                compose_som_on_bgra(buf_ref, width, height, parsed_controls, &cfg)
             })
             .map_err(crate::error)?;
 
@@ -1197,13 +1691,26 @@ fn zoom_region_impl(
     image_format: String,
     quality: u8,
 ) -> PyResult<ZoomRegionResult> {
+    let eff_excludes = get_exclude_apps_rust();
+    let eff_private = get_private_app_hwnd_rust();
     let out = py
         .detach(move || {
-            let cap = capture_desktop_bgra_region(Some((x, y, w, h)))?;
+            let mut cap = capture_desktop_bgra_region(Some((x, y, w, h)))?;
+            let windows = enumerate_visible_windows_win32();
+            let mask_outcome = apply_privacy_masks_to_bgra(
+                &mut cap.bgra,
+                cap.width,
+                cap.height,
+                cap.origin_x,
+                cap.origin_y,
+                &windows,
+                &eff_excludes,
+                eff_private,
+            );
             let ctrls = match parsed_controls {
                 Some(c) => c,
                 None if include_som => {
-                    extract_uia_tree_rust(
+                    crate::uia_tree::extract_uia_tree_with_privacy_rust(
                         hwnd,
                         timeout_ms,
                         DEFAULT_MAX_CONTROLS,
@@ -1212,12 +1719,13 @@ fn zoom_region_impl(
                         cap.origin_y,
                         cap.width as u32,
                         cap.height as u32,
+                        eff_private,
                     )
                     .map(|snap| snap.controls)?
                 }
                 None => Vec::new(),
             };
-            compose_zoom_from_crop_bgra(
+            let mut res = compose_zoom_from_crop_bgra(
                 &cap.bgra,
                 cap.origin_x,
                 cap.origin_y,
@@ -1229,7 +1737,10 @@ fn zoom_region_impl(
                 include_som,
                 &image_format,
                 quality,
-            )
+            )?;
+            res.masked_apps = mask_outcome.masked_apps;
+            res.privacy_redacted = mask_outcome.privacy_redacted;
+            Ok::<ZoomComposeOutput, String>(res)
         })
         .map_err(crate::error)?;
     Ok(ZoomRegionResult::from_output(py, out))
@@ -1238,7 +1749,7 @@ fn zoom_region_impl(
 #[pyfunction]
 #[pyo3(
     name = "capture_with_som",
-    signature = (controls = None, hwnd = None, timeout_ms = DEFAULT_UIA_TIMEOUT_MS, max_controls = DEFAULT_MAX_CONTROLS, image_format = "png", quality = 90, max_width = DEFAULT_HIGH_RES_W, max_height = DEFAULT_HIGH_RES_H)
+    signature = (controls = None, hwnd = None, timeout_ms = DEFAULT_UIA_TIMEOUT_MS, max_controls = DEFAULT_MAX_CONTROLS, image_format = "png", quality = 90, max_width = DEFAULT_HIGH_RES_W, max_height = DEFAULT_HIGH_RES_H, exclude_apps = None, private_app_hwnd = None)
 )]
 #[allow(clippy::too_many_arguments)]
 fn capture_with_som_py(
@@ -1251,19 +1762,36 @@ fn capture_with_som_py(
     quality: u8,
     max_width: usize,
     max_height: usize,
+    exclude_apps: Option<Vec<String>>,
+    private_app_hwnd: Option<isize>,
 ) -> PyResult<SomCaptureResult> {
     let parsed_controls = match controls {
         Some(obj) if !obj.is_none() => Some(controls_from_py(obj)?),
         _ => None,
     };
     let eff_fmt = image_format.to_string();
+    let eff_excludes = exclude_apps.unwrap_or_else(get_exclude_apps_rust);
+    let eff_private = private_app_hwnd
+        .filter(|&h| h > 0)
+        .or_else(get_private_app_hwnd_rust);
     let out = py
         .detach(move || {
-            let cap = capture_desktop_bgra_region(None)?;
+            let mut cap = capture_desktop_bgra_region(None)?;
+            let windows = enumerate_visible_windows_win32();
+            let mask_outcome = apply_privacy_masks_to_bgra(
+                &mut cap.bgra,
+                cap.width,
+                cap.height,
+                cap.origin_x,
+                cap.origin_y,
+                &windows,
+                &eff_excludes,
+                eff_private,
+            );
             let ctrls = match parsed_controls {
                 Some(c) => c,
                 None => {
-                    extract_uia_tree_rust(
+                    crate::uia_tree::extract_uia_tree_with_privacy_rust(
                         hwnd,
                         timeout_ms,
                         max_controls.clamp(1, 500),
@@ -1272,6 +1800,7 @@ fn capture_with_som_py(
                         cap.origin_y,
                         cap.width as u32,
                         cap.height as u32,
+                        eff_private,
                     )
                     .map(|snap| snap.controls)?
                 }
@@ -1285,6 +1814,8 @@ fn capture_with_som_py(
                 quality,
                 has_prev: false,
                 prev_hash: 0,
+                masked_apps: mask_outcome.masked_apps,
+                privacy_redacted: mask_outcome.privacy_redacted,
             };
             compose_som_on_bgra(&cap.bgra, cap.width, cap.height, ctrls, &cfg)
         })
@@ -1295,7 +1826,7 @@ fn capture_with_som_py(
 #[pyfunction]
 #[pyo3(
     name = "process_bgra_with_som",
-    signature = (bgra, width, height, controls, image_format = "png", quality = 90, max_width = DEFAULT_HIGH_RES_W, max_height = DEFAULT_HIGH_RES_H, origin_x = 0, origin_y = 0)
+    signature = (bgra, width, height, controls, image_format = "png", quality = 90, max_width = DEFAULT_HIGH_RES_W, max_height = DEFAULT_HIGH_RES_H, origin_x = 0, origin_y = 0, exclude_apps = None, private_app_hwnd = None, privacy_windows = None)
 )]
 #[allow(clippy::too_many_arguments)]
 fn process_bgra_with_som_py(
@@ -1310,10 +1841,40 @@ fn process_bgra_with_som_py(
     max_height: usize,
     origin_x: i32,
     origin_y: i32,
+    exclude_apps: Option<Vec<String>>,
+    private_app_hwnd: Option<isize>,
+    privacy_windows: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<SomCaptureResult> {
     let parsed_controls = controls_from_py(controls)?;
+    let parsed_windows = match privacy_windows {
+        Some(obj) if !obj.is_none() => Some(parse_privacy_windows_py(obj)?),
+        _ => None,
+    };
+    let eff_excludes = exclude_apps.unwrap_or_else(get_exclude_apps_rust);
+    let eff_private = private_app_hwnd
+        .filter(|&h| h > 0)
+        .or_else(get_private_app_hwnd_rust);
     let out = py
         .detach(|| {
+            let mut masked_bgra;
+            let (buf_ref, mask_outcome): (&[u8], PrivacyMaskOutcome) =
+                if parsed_windows.is_some() || eff_private.is_some() {
+                    masked_bgra = bgra.to_vec();
+                    let wins = parsed_windows.unwrap_or_default();
+                    let outcome = apply_privacy_masks_to_bgra(
+                        &mut masked_bgra,
+                        width,
+                        height,
+                        origin_x,
+                        origin_y,
+                        &wins,
+                        &eff_excludes,
+                        eff_private,
+                    );
+                    (&masked_bgra, outcome)
+                } else {
+                    (bgra, PrivacyMaskOutcome::default())
+                };
             let cfg = SomComposeConfig {
                 origin_x,
                 origin_y,
@@ -1323,8 +1884,10 @@ fn process_bgra_with_som_py(
                 quality,
                 has_prev: false,
                 prev_hash: 0,
+                masked_apps: mask_outcome.masked_apps,
+                privacy_redacted: mask_outcome.privacy_redacted,
             };
-            compose_som_on_bgra(bgra, width, height, parsed_controls, &cfg)
+            compose_som_on_bgra(buf_ref, width, height, parsed_controls, &cfg)
         })
         .map_err(crate::error)?;
     Ok(SomCaptureResult::from_output(py, out))
@@ -1429,6 +1992,30 @@ fn compute_frame_diff_pct_py(py: Python<'_>, bgra_a: &[u8], bgra_b: &[u8]) -> Py
         .map_err(crate::error)
 }
 
+#[pyfunction]
+#[pyo3(name = "set_exclude_apps", signature = (apps))]
+fn set_exclude_apps_py(apps: Vec<String>) {
+    set_exclude_apps_rust(apps);
+}
+
+#[pyfunction]
+#[pyo3(name = "get_exclude_apps")]
+fn get_exclude_apps_py() -> Vec<String> {
+    get_exclude_apps_rust()
+}
+
+#[pyfunction]
+#[pyo3(name = "set_private_app_hwnd", signature = (hwnd = None))]
+fn set_private_app_hwnd_py(hwnd: Option<isize>) {
+    set_private_app_hwnd_rust(hwnd);
+}
+
+#[pyfunction]
+#[pyo3(name = "get_private_app_hwnd")]
+fn get_private_app_hwnd_py() -> Option<isize> {
+    get_private_app_hwnd_rust()
+}
+
 pub fn register_submodule(parent: &Bound<'_, PyModule>) -> PyResult<()> {
     let sub = PyModule::new(parent.py(), "screen_streamer")?;
     sub.add_class::<NativeScreenStreamer>()?;
@@ -1440,6 +2027,10 @@ pub fn register_submodule(parent: &Bound<'_, PyModule>) -> PyResult<()> {
     sub.add_function(wrap_pyfunction!(zoom_region_bgra_py, &sub)?)?;
     sub.add_function(wrap_pyfunction!(compute_xxhash64_py, &sub)?)?;
     sub.add_function(wrap_pyfunction!(compute_frame_diff_pct_py, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(set_exclude_apps_py, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(get_exclude_apps_py, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(set_private_app_hwnd_py, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(get_private_app_hwnd_py, &sub)?)?;
     for name in [
         "compute_tile_block_hash_bgra",
         "downscale_bgra_to_rgb_bytes",
@@ -1486,5 +2077,72 @@ mod tests {
         ] {
             assert_eq!(fit_dimensions(sw, sh, 960, 540), (ew, eh));
         }
+    }
+
+    #[test]
+    fn exclusion_mask_respects_z_order_and_private_mode_masks_outside() {
+        let w = 120usize;
+        let h = 100usize;
+        let mut bgra = vec![0u8; w * h * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let idx = (y * w + x) * 4;
+                if (60..100).contains(&x) && (30..70).contains(&y) {
+                    bgra[idx..idx + 4].copy_from_slice(&[255, 0, 0, 255]); // Notepad foreground
+                } else if (10..80).contains(&x) && (10..80).contains(&y) {
+                    bgra[idx..idx + 4].copy_from_slice(&[0, 0, 255, 255]); // KeePass occluded
+                } else {
+                    bgra[idx..idx + 4].copy_from_slice(&[0, 255, 0, 255]);
+                }
+            }
+        }
+        let wins = vec![
+            PrivacyWindow {
+                hwnd: 1,
+                process_name: "notepad.exe".to_string(),
+                title: "Notes".to_string(),
+                rect: (60, 30, 100, 70),
+            },
+            PrivacyWindow {
+                hwnd: 2,
+                process_name: "KeePass.exe".to_string(),
+                title: "Vault".to_string(),
+                rect: (10, 10, 80, 80),
+            },
+        ];
+        let out = apply_privacy_masks_to_bgra(
+            &mut bgra,
+            w,
+            h,
+            0,
+            0,
+            &wins,
+            &["KeePass.exe".to_string()],
+            None,
+        );
+        assert!(out.privacy_redacted);
+        assert_eq!(out.masked_apps, vec!["KeePass.exe".to_string()]);
+        // Unoccluded KeePass pixel (20, 20) is masked
+        let kp_idx = (20 * w + 20) * 4;
+        assert_ne!(bgra[kp_idx + 2], 255);
+        // Occluded by Notepad (70, 50) remains blue
+        let np_idx = (50 * w + 70) * 4;
+        assert_eq!(&bgra[np_idx..np_idx + 4], &[255, 0, 0, 255]);
+
+        // Single-App Private Mode locks to Notepad (hwnd 1)
+        let mut priv_bgra = vec![255u8; w * h * 4];
+        let priv_out = apply_privacy_masks_to_bgra(
+            &mut priv_bgra,
+            w,
+            h,
+            0,
+            0,
+            &wins,
+            &[],
+            Some(1),
+        );
+        assert!(priv_out.privacy_redacted);
+        assert_eq!(&priv_bgra[(50 * w + 70) * 4..(50 * w + 70) * 4 + 4], &[255, 255, 255, 255]);
+        assert_eq!(&priv_bgra[(5 * w + 5) * 4..(5 * w + 5) * 4 + 4], &MASK_MATTE_BGRA);
     }
 }
