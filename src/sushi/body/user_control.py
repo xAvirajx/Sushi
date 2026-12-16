@@ -466,7 +466,10 @@ class UserControlMonitor:
             native_mod = _load_native_input_guard()
             if native_mod is not None:
                 try:
-                    guard = native_mod.NativeInputGuard(deadzone_px=self._deadzone_px)
+                    guard = native_mod.NativeInputGuard(
+                        deadzone_px=self._deadzone_px,
+                        require_extra_info=False,
+                    )
                     with self._state_lock:
                         exp_x, exp_y = self._expected_cursor
 
@@ -832,6 +835,7 @@ class GlobalDoubleEscMonitor:
                     DEFAULT_CURSOR_DEADZONE_PX,
                     True,
                     int(self._window_ms),
+                    False,
                 )
 
                 def _on_native_trip(reason: str, _delta: float) -> None:

@@ -377,7 +377,7 @@ pub fn should_include_control(
 }
 
 #[cfg(windows)]
-mod win32_uia {
+pub(crate) mod win32_uia {
     use super::*;
     use core::ffi::c_void;
     use windows::Win32::Foundation::{CloseHandle, HWND, RECT};
@@ -410,10 +410,10 @@ mod win32_uia {
     };
     use windows::core::{BSTR, Interface, PWSTR};
 
-    struct OwnedVariant(VARIANT);
+    pub(crate) struct OwnedVariant(pub(crate) VARIANT);
 
     impl OwnedVariant {
-        fn empty() -> Self {
+        pub(crate) fn empty() -> Self {
             Self(VARIANT::default())
         }
     }
@@ -440,10 +440,10 @@ mod win32_uia {
         }
     }
 
-    struct ComScope;
+    pub(crate) struct ComScope;
 
     impl ComScope {
-        fn init_mta() -> Result<Self, String> {
+        pub(crate) fn init_mta() -> Result<Self, String> {
             // SAFETY: Initializes MTA apartment on our dedicated UIA worker thread.
             let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
             if hr.is_err() && hr.0 != 0x0000_0001_u32 as i32 {
@@ -612,7 +612,7 @@ mod win32_uia {
         }
     }
 
-    fn make_i32_safearray_variant(items: &[i32]) -> Result<OwnedVariant, String> {
+    pub(crate) fn make_i32_safearray_variant(items: &[i32]) -> Result<OwnedVariant, String> {
         if items.is_empty() {
             return Err("ValueError: runtime_id cannot be empty".to_string());
         }
@@ -764,7 +764,7 @@ mod win32_uia {
         }
     }
 
-    fn create_uia_automation(timeout_ms: u64) -> Result<IUIAutomation, String> {
+    pub(crate) fn create_uia_automation(timeout_ms: u64) -> Result<IUIAutomation, String> {
         // SAFETY: Creating CUIAutomation8 (or fallback CUIAutomation) inside initialized MTA apartment.
         unsafe {
             let uia: IUIAutomation = CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)

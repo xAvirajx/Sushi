@@ -14,6 +14,7 @@ pub mod js;
 pub mod port;
 pub mod screen_streamer;
 pub mod som_compositor;
+pub mod uia_actions;
 pub mod uia_tree;
 
 /// mimalloc: faster than the system allocator per call, and batches on all cores do not
@@ -752,6 +753,7 @@ fn native_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     crate::audio_dsp::register_submodule(m)?;
     crate::honeytoken::register_submodule(m)?;
     crate::screen_streamer::register_submodule(m)?;
+    crate::uia_actions::register_submodule(m)?;
     crate::uia_tree::register_submodule(m)?;
     Ok(())
 }

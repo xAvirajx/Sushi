@@ -36,6 +36,7 @@ _INPUT_KEYBOARD = 1
 _KEYEVENTF_EXTENDEDKEY = 0x0001
 _KEYEVENTF_KEYUP = 0x0002
 _KEYEVENTF_UNICODE = 0x0004
+SUSHI_SYNTHETIC_EXTRA_INFO = 0x5355_5348
 _IGNORED_WINDOW_TITLES = frozenset({"Default IME", "MSCTFIME UI", "Program Manager"})
 
 _EXTENDED_VKS = frozenset({0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x2D, 0x2E, 0x5B, 0x5C})
@@ -571,7 +572,13 @@ def _force_hwnd_foreground(
     alt_release = _INPUT(
         type=_INPUT_KEYBOARD,
         union=_INPUT_UNION(
-            ki=_KEYBDINPUT(wVk=_VK_MENU, wScan=0, dwFlags=_KEYEVENTF_KEYUP, time=0, dwExtraInfo=0)
+            ki=_KEYBDINPUT(
+                wVk=_VK_MENU,
+                wScan=0,
+                dwFlags=_KEYEVENTF_KEYUP,
+                time=0,
+                dwExtraInfo=SUSHI_SYNTHETIC_EXTRA_INFO,
+            )
         ),
     )
     u32.SendInput(1, ctypes.byref(alt_release), ctypes.sizeof(_INPUT))
@@ -995,7 +1002,9 @@ def _default_win32_send_vk(vk: int, key_up: bool) -> None:
     inp = _INPUT(
         type=_INPUT_KEYBOARD,
         union=_INPUT_UNION(
-            ki=_KEYBDINPUT(wVk=vk, wScan=0, dwFlags=flags, time=0, dwExtraInfo=0)
+            ki=_KEYBDINPUT(
+                wVk=vk, wScan=0, dwFlags=flags, time=0, dwExtraInfo=SUSHI_SYNTHETIC_EXTRA_INFO
+            )
         ),
     )
     sent = int(user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(_INPUT)))
@@ -1013,7 +1022,13 @@ def _default_win32_send_unicode_char(code_unit: int, key_up: bool) -> None:
     inp = _INPUT(
         type=_INPUT_KEYBOARD,
         union=_INPUT_UNION(
-            ki=_KEYBDINPUT(wVk=0, wScan=code_unit, dwFlags=flags, time=0, dwExtraInfo=0)
+            ki=_KEYBDINPUT(
+                wVk=0,
+                wScan=code_unit,
+                dwFlags=flags,
+                time=0,
+                dwExtraInfo=SUSHI_SYNTHETIC_EXTRA_INFO,
+            )
         ),
     )
     sent = int(user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(_INPUT)))
@@ -1199,7 +1214,11 @@ def _default_win32_send_unicode_bulk(text: str) -> None:
                 type=_INPUT_KEYBOARD,
                 union=_INPUT_UNION(
                     ki=_KEYBDINPUT(
-                        wVk=0, wScan=code_unit, dwFlags=_KEYEVENTF_UNICODE, time=0, dwExtraInfo=0
+                        wVk=0,
+                        wScan=code_unit,
+                        dwFlags=_KEYEVENTF_UNICODE,
+                        time=0,
+                        dwExtraInfo=SUSHI_SYNTHETIC_EXTRA_INFO,
                     )
                 ),
             )
@@ -1213,7 +1232,7 @@ def _default_win32_send_unicode_bulk(text: str) -> None:
                         wScan=code_unit,
                         dwFlags=_KEYEVENTF_UNICODE | _KEYEVENTF_KEYUP,
                         time=0,
-                        dwExtraInfo=0,
+                        dwExtraInfo=SUSHI_SYNTHETIC_EXTRA_INFO,
                     )
                 ),
             )
@@ -1265,7 +1284,7 @@ def _default_win32_move_cursor(x: int, y: int) -> None:
                 mouseData=0,
                 dwFlags=_MOUSEEVENTF_MOVE | _MOUSEEVENTF_ABSOLUTE | _MOUSEEVENTF_VIRTUALDESK,
                 time=0,
-                dwExtraInfo=0,
+                dwExtraInfo=SUSHI_SYNTHETIC_EXTRA_INFO,
             )
         ),
     )
@@ -1287,8 +1306,18 @@ def _default_win32_mouse_button(button: str = "left") -> None:
         down_flag, up_flag = _MOUSEEVENTF_MIDDLEDOWN, _MOUSEEVENTF_MIDDLEUP
     else:
         down_flag, up_flag = _MOUSEEVENTF_LEFTDOWN, _MOUSEEVENTF_LEFTUP
-    down = _INPUT(type=_INPUT_MOUSE, union=_INPUT_UNION(mi=_MOUSEINPUT(dwFlags=down_flag)))
-    up = _INPUT(type=_INPUT_MOUSE, union=_INPUT_UNION(mi=_MOUSEINPUT(dwFlags=up_flag)))
+    down = _INPUT(
+        type=_INPUT_MOUSE,
+        union=_INPUT_UNION(
+            mi=_MOUSEINPUT(dwFlags=down_flag, dwExtraInfo=SUSHI_SYNTHETIC_EXTRA_INFO)
+        ),
+    )
+    up = _INPUT(
+        type=_INPUT_MOUSE,
+        union=_INPUT_UNION(
+            mi=_MOUSEINPUT(dwFlags=up_flag, dwExtraInfo=SUSHI_SYNTHETIC_EXTRA_INFO)
+        ),
+    )
     arr = (_INPUT * 2)(down, up)
     sent = int(user32.SendInput(2, ctypes.byref(arr), ctypes.sizeof(_INPUT)))
     if sent != 2:
