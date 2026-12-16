@@ -2901,7 +2901,17 @@ function handleLiveVoiceEvent(data) {
   } else if (data.type === "skydive_overlay") {
     handleSkydiveOverlay(data);
   } else if (evType === "error" && (data.code === "live_voice_error" || data.code === "VISION_PRIVACY_BLOCKED" || data.code === "skydive_error")) {
-    showLiveVoiceError(data.message || "Live voice error");
+    const errMsg = data.message || "Live voice error";
+    showLiveVoiceError(errMsg);
+    if (data.code === "skydive_error") {
+      updateGlanceStrip(errMsg, errMsg, "ERROR");
+      const card = document.getElementById("skydive-overlay-card");
+      const textEl = document.getElementById("skydive-overlay-text");
+      if (card && textEl) {
+        textEl.textContent = errMsg;
+        card.classList.remove("hidden");
+      }
+    }
     if (data.code === "VISION_PRIVACY_BLOCKED") {
       applyPresenceStatus({ screen_share: false });
     }
@@ -3149,6 +3159,13 @@ function stopLiveMicCapture() {
     liveVoiceAnalyser = null;
   }
   liveVoiceTimeDomainBuf = null;
+  if (liveVoiceWs && liveVoiceWs.readyState === WebSocket.OPEN) {
+    try {
+      liveVoiceWs.send(JSON.stringify({ type: "mic_lease", action: "release" }));
+    } catch {
+      // Ignore socket send errors
+    }
+  }
   if (liveVoiceStream) {
     try {
       liveVoiceStream.getTracks().forEach((t) => t.stop());
@@ -3187,6 +3204,9 @@ async function startLiveMicCapture() {
     return;
   }
   try {
+    if (liveVoiceWs && liveVoiceWs.readyState === WebSocket.OPEN) {
+      liveVoiceWs.send(JSON.stringify({ type: "mic_lease", action: "acquire" }));
+    }
     const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
     const ctx = new AudioCtx();
     const source = ctx.createMediaStreamSource(stream);

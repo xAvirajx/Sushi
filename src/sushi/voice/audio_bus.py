@@ -246,12 +246,19 @@ class AudioBus:
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
         self._external_capture_active = False
+        self._browser_mic_last_at = -1e9
         self._wake_queue: queue.Queue[bytes | None] = queue.Queue(maxsize=64)
         self._wake_cond = threading.Condition()
         self._wake_outstanding = 0
         self._wake_thread: threading.Thread | None = None
         self._active_cancel_event: asyncio.Event | None = None
         self._barge_lock = threading.Lock()
+        self._lease_lock = threading.Lock()
+        self._lease_cond = threading.Condition(self._lease_lock)
+        self._lease_owners: set[str] = set()
+        self._capture_stream_active = False
+        self._capture_pause_hooks: list[Callable[[], None]] = []
+        self._own_active_stream: Any = None
 
     @property
     def mode(self) -> AudioBusMode:
@@ -273,6 +280,123 @@ class AudioBus:
     def set_external_capture_active(self, active: bool) -> None:
         """Mark capture as fed externally (e.g. shared VoiceWakeWorker stream)."""
         self._external_capture_active = bool(active)
+
+    def note_browser_mic_frame(self) -> None:
+        """Record recent binary audio from browser WebSocket to avoid double VAD feeds."""
+        self._browser_mic_last_at = self._clock()
+
+    def clear_browser_mic(self) -> None:
+        """Clear browser microphone override when WebSocket disconnects."""
+        self._browser_mic_last_at = -1e9
+
+    def is_browser_mic_active(self, ttl_s: float = 2.0) -> bool:
+        """True while browser `/ws/live-voice` is actively streaming PCM frames."""
+        return (self._clock() - self._browser_mic_last_at) <= max(0.2, float(ttl_s))
+
+    @property
+    def is_mic_leased(self) -> bool:
+        """True while an exclusive mic lease (Live Voice, Skydive, or browser) is active."""
+        with self._lease_lock:
+            return bool(self._lease_owners)
+
+    @property
+    def mic_lease_owners(self) -> frozenset[str]:
+        """Snapshot of active microphone lease owners."""
+        with self._lease_lock:
+            return frozenset(self._lease_owners)
+
+    def register_capture_pauser(self, pause_fn: Callable[[], None]) -> None:
+        """Register an external capture stream pauser (e.g. `VoiceWakeWorker`)."""
+        with self._lease_lock:
+            if pause_fn not in self._capture_pause_hooks:
+                self._capture_pause_hooks.append(pause_fn)
+
+    def unregister_capture_pauser(self, pause_fn: Callable[[], None]) -> None:
+        """Remove a previously registered external capture stream pauser."""
+        with self._lease_lock, contextlib.suppress(ValueError):
+            self._capture_pause_hooks.remove(pause_fn)
+
+    def notify_capture_acquired(self) -> None:
+        """Mark hardware capture stream handle as open."""
+        with self._lease_cond:
+            self._capture_stream_active = True
+
+    def notify_capture_released(self) -> None:
+        """Mark hardware capture stream handle as closed and wake lease waiters."""
+        with self._lease_cond:
+            self._capture_stream_active = False
+            self._lease_cond.notify_all()
+
+    def _on_own_stream_open(self, stream: Any) -> None:
+        self._own_active_stream = stream
+        if stream is not None:
+            self.notify_capture_acquired()
+        else:
+            self.notify_capture_released()
+
+    def _abort_own_stream(self) -> None:
+        stream = self._own_active_stream
+        if stream is None:
+            return
+        abort_fn = getattr(stream, "abort", None)
+        stop_fn = getattr(stream, "stop", None)
+        if callable(abort_fn):
+            with contextlib.suppress(Exception):
+                abort_fn()
+        elif callable(stop_fn):
+            with contextlib.suppress(Exception):
+                stop_fn()
+
+    def acquire_mic_lease(self, owner: str, *, wait_release_timeout_s: float = 2.0) -> bool:
+        """Pause passive `clap_vad` capture and wait until its MME handle closes."""
+        clean_owner = owner.strip() or "external"
+        with self._lease_cond:
+            self._lease_owners.add(clean_owner)
+            hooks = list(self._capture_pause_hooks)
+        self._abort_own_stream()
+        for hook in hooks:
+            with contextlib.suppress(Exception):
+                hook()
+        deadline = time.monotonic() + max(0.0, float(wait_release_timeout_s))
+        with self._lease_cond:
+            while self._capture_stream_active:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    return False
+                self._lease_cond.wait(timeout=min(0.05, remaining))
+            return True
+
+    def release_mic_lease(self, owner: str) -> None:
+        """Release a microphone lease and allow `clap_vad` capture to resume."""
+        clean_owner = owner.strip() or "external"
+        with self._lease_cond:
+            self._lease_owners.discard(clean_owner)
+            self._lease_cond.notify_all()
+
+    @contextlib.contextmanager
+    def mic_lease(
+        self, owner: str, *, wait_release_timeout_s: float = 2.0
+    ) -> Any:
+        """Context manager acquiring and deterministically releasing an exclusive mic lease."""
+        self.acquire_mic_lease(owner, wait_release_timeout_s=wait_release_timeout_s)
+        try:
+            yield
+        finally:
+            self.release_mic_lease(owner)
+
+    def wait_while_mic_leased(
+        self,
+        stop_event: threading.Event | None = None,
+        *,
+        poll_s: float = 0.05,
+    ) -> bool:
+        """Block capture thread cleanly while any exclusive mic lease is held."""
+        while not (stop_event is not None and stop_event.is_set()):
+            with self._lease_cond:
+                if not self._lease_owners:
+                    return True
+                self._lease_cond.wait(timeout=max(0.01, float(poll_s)))
+        return False
 
     def _drain_wake_queue_locked(self) -> None:
         while True:
@@ -481,6 +605,11 @@ class AudioBus:
     def _run_loop(self) -> None:
         attempt = 0
         while not self._stop_event.is_set():
+            if self.is_mic_leased:
+                attempt = 0
+                if not self.wait_while_mic_leased(self._stop_event):
+                    break
+                continue
             try:
                 source = (
                     self._block_source()
@@ -491,18 +620,22 @@ class AudioBus:
                         max_seconds=None,
                         device=self._device,
                         stop_event=self._stop_event,
+                        on_stream_open=self._on_own_stream_open,
                     )
                 )
                 for blk in source:
-                    if self._stop_event.is_set():
+                    if self._stop_event.is_set() or self.is_mic_leased:
                         break
                     attempt = 0
                     self.process_input_block(blk)
-                if self._block_source is not None:
+                if self._block_source is not None and not self.is_mic_leased:
                     break
             except Exception as exc:
                 if self._stop_event.is_set():
                     break
+                if self.is_mic_leased:
+                    attempt = 0
+                    continue
                 delay = min(15.0, float(2**min(attempt, 4)))
                 attempt += 1
                 logger.warning("audio_bus.mic_loop_error delay_s=%.1f err=%s", delay, exc)
@@ -522,6 +655,10 @@ class AudioBus:
     async def stop(self) -> None:
         """Stop mic capture, wake worker, and close playback output cleanly."""
         self._stop_event.set()
+        self._abort_own_stream()
+        with self._lease_cond:
+            self._lease_owners.clear()
+            self._lease_cond.notify_all()
         self._external_capture_active = False
         with self._wake_cond:
             self._drain_wake_queue_locked()

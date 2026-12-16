@@ -132,7 +132,7 @@ _TIER1_RED = frozenset(
 )
 
 _TIER2_GREEN = frozenset({"list_apps", "get_desktop_state", "uia_tree", "screenshot"})
-_TIER2_YELLOW = frozenset({"click", "type", "scroll", "hotkey"})
+_TIER2_YELLOW = frozenset({"click", "double_click", "move_mouse", "type", "scroll", "hotkey"})
 _TIER2_RED = frozenset({"elevated_uac", "os_settings", "terminal_input"})
 
 _TIER3_GREEN = frozenset({"vision_inspect", "vision_read", "analyze_screenshot"})

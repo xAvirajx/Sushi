@@ -154,7 +154,7 @@ _WORKSPACE_SCOPE_FILLER_RE = re.compile(
 )
 _COMPOUND_AND_RE = re.compile(r"\band\b", re.IGNORECASE)
 _PLAY_ON_SPOTIFY_RE = re.compile(
-    r"^play\s+(.+?)\s+(?:on|in)\s+spotify$", re.IGNORECASE
+    r"^play\s+(.+?)\s+(?:on|in|from|via|using)\s+spotify$", re.IGNORECASE
 )
 _PLAY_SONG_SUFFIX_RE = re.compile(
     r"^play\s+(.+?)\s+(?:song|track)$", re.IGNORECASE
@@ -342,7 +342,9 @@ def _extract_spotify_query(normalized: str) -> str | None:
     candidate: str | None = None
     explicit_spotify = False
     if m := _PLAY_ON_SPOTIFY_RE.fullmatch(normalized):
-        candidate = m.group(1).strip()
+        candidate = re.sub(
+            r"\s+(?:song|track)$", "", m.group(1).strip(), flags=re.IGNORECASE
+        ).strip()
         explicit_spotify = True
     elif (m := _PLAY_SONG_SUFFIX_RE.fullmatch(normalized)) or (
         m := _PLAY_GENERAL_RE.fullmatch(normalized)
@@ -359,7 +361,8 @@ def _extract_spotify_query(normalized: str) -> str | None:
         stripped = label_m.group(1).strip()
         if stripped:
             candidate = stripped
-    return candidate or None
+    cleaned_candidate = " ".join(candidate.replace("+", " ").split())
+    return cleaned_candidate or None
 
 
 def _format_number(val: float) -> str:

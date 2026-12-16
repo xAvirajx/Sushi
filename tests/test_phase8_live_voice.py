@@ -807,6 +807,8 @@ async def test_live_voice_genai_adapter_feed_text_goaway_cancellation_and_durati
 
     class _FakeSdkSession:
         async def send_realtime_input(self, **kw: Any) -> None:
+            if len(kw) != 1:
+                raise ValueError(f"Only one argument can be set, got {len(kw)}: {list(kw)}")
             sent_calls.append(("realtime", kw))
 
         async def send_tool_response(self, **kw: Any) -> None:
@@ -872,7 +874,12 @@ async def test_live_voice_genai_adapter_feed_text_goaway_cancellation_and_durati
                 function_responses=[{"id": "1", "name": "get_volume", "response": {"ok": True}}]
             )
             await adapted.send_client_content(turns="resume", turn_complete=False)
-    assert len(sent_calls) == 3
+    realtime_calls = [kw for typ, kw in sent_calls if typ == "realtime"]
+    # duplex=True (automatic VAD) omits activity_start/end and keeps audio_stream_end
+    assert len(realtime_calls) == 4
+    assert all(len(kw) == 1 for kw in realtime_calls)
+    assert not any("activity_start" in kw or "activity_end" in kw for kw in realtime_calls)
+    assert len(sent_calls) == 6
 
     # 3. feed_text PrivacyRouterGuard, tool_call_cancellation, GoAway & max_duration_s
     mem = _make_memory(tmp_path)

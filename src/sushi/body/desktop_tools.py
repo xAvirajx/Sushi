@@ -69,7 +69,8 @@ DESKTOP_TOOL_DECLARATIONS: tuple[str, ...] = (
     '{"tool":"<name>","args":{...}} or {"tools":[{"tool":"<name>","args":{...}},...]}. '
     "Tools: launch_app{app}, focus_window{title}, list_windows{}, "
     "hotkey{keys,window_title}, type{text,target,window_title}, "
-    "click{label,x,y,window_title}, scroll{direction,amount,window_title}, "
+    "click{label,x,y,window_title}, double_click{label,x,y,window_title}, "
+    "move_mouse{x,y,speed,window_title}, scroll{direction,amount,window_title}, "
     "get_desktop_state{}, wait{seconds}, get_volume{}, set_volume{level}, mute{}, unmute{}, "
     "read_clipboard{}, write_clipboard{text}, create_workspace_item{name,kind,folder,content}, "
     "delete_file{path}, run_shell{engine,command}, none{reason}.",
@@ -99,6 +100,8 @@ ALLOWED_DESKTOP_TOOLS: frozenset[str] = frozenset(
         "run_shell",
         "get_desktop_state",
         "click",
+        "double_click",
+        "move_mouse",
         "type",
         "scroll",
         "hotkey",
@@ -516,7 +519,15 @@ class DesktopToolDispatcher:
                     safety_tier=res.safety_tier,
                 )
 
-            if name in {"get_desktop_state", "click", "type", "scroll", "hotkey"}:
+            if name in {
+                "get_desktop_state",
+                "click",
+                "double_click",
+                "move_mouse",
+                "type",
+                "scroll",
+                "hotkey",
+            }:
                 res = await self._cua.execute(
                     UiaAction(
                         tool_name=name,

@@ -18,6 +18,7 @@ from sushi.presence.pill import (
     _BITMAPINFO,
     _BITMAPINFOHEADER,
     _BLENDFUNCTION,
+    _PAINTSTRUCT,
     _WNDCLASSEXW,
     AC_SRC_ALPHA,
     AC_SRC_OVER,
@@ -43,9 +44,13 @@ OVERLAY_EX_STYLE = (
 )
 
 _WM_DESTROY = 0x0002
+_WM_PAINT = 0x000F
+_WM_SETCURSOR = 0x0020
 _WM_NCHITTEST = 0x0084
 _WM_APP_QUIT = 0x8031
 _HTTRANSPARENT = -1
+_HTCLIENT = 1
+_IDC_ARROW = 32512
 _GWL_EXSTYLE = -20
 _MONITOR_DEFAULTTOPRIMARY = 0x00000001
 _MDT_EFFECTIVE_DPI = 0
@@ -228,6 +233,18 @@ class _Win32AnnotationOverlayBackend:
         u32.TranslateMessage.restype = wintypes.BOOL
         u32.DispatchMessageW.argtypes = [ctypes.POINTER(wintypes.MSG)]
         u32.DispatchMessageW.restype = ctypes.c_ssize_t
+        if hasattr(u32, "LoadCursorW"):
+            u32.LoadCursorW.argtypes = [wintypes.HMODULE, ctypes.c_void_p]
+            u32.LoadCursorW.restype = wintypes.HANDLE
+        if hasattr(u32, "SetCursor"):
+            u32.SetCursor.argtypes = [wintypes.HANDLE]
+            u32.SetCursor.restype = wintypes.HANDLE
+        if hasattr(u32, "BeginPaint"):
+            u32.BeginPaint.argtypes = [wintypes.HWND, ctypes.POINTER(_PAINTSTRUCT)]
+            u32.BeginPaint.restype = wintypes.HDC
+        if hasattr(u32, "EndPaint"):
+            u32.EndPaint.argtypes = [wintypes.HWND, ctypes.POINTER(_PAINTSTRUCT)]
+            u32.EndPaint.restype = wintypes.BOOL
         u32.SetWindowDisplayAffinity.argtypes = [wintypes.HWND, wintypes.DWORD]
         u32.SetWindowDisplayAffinity.restype = wintypes.BOOL
         u32.SetWindowLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_ssize_t]
@@ -319,9 +336,34 @@ class _Win32AnnotationOverlayBackend:
                 ctypes.c_ssize_t, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM
             )
 
+            load_cur = getattr(self._u32, "LoadCursorW", None)
+            set_cur = getattr(self._u32, "SetCursor", None)
+            arrow_cursor = (
+                int(load_cur(None, ctypes.c_void_p(_IDC_ARROW)) or 0)
+                if callable(load_cur)
+                else 0
+            )
+
             def _wndproc(hwnd: int, msg: int, wparam: int, lparam: int) -> int:
                 if msg == _WM_NCHITTEST:
                     return _HTTRANSPARENT
+                if (
+                    msg == _WM_SETCURSOR
+                    and (lparam & 0xFFFF) == _HTCLIENT
+                    and arrow_cursor
+                    and callable(set_cur)
+                ):
+                    set_cur(arrow_cursor)
+                    return 1
+                if msg == _WM_PAINT:
+                    begin_fn = getattr(self._u32, "BeginPaint", None)
+                    end_fn = getattr(self._u32, "EndPaint", None)
+                    if callable(begin_fn) and callable(end_fn):
+                        ps = _PAINTSTRUCT()
+                        hdc = begin_fn(hwnd, ctypes.byref(ps))
+                        if hdc:
+                            end_fn(hwnd, ctypes.byref(ps))
+                        return 0
                 if msg == _WM_APP_QUIT:
                     self._u32.DestroyWindow(hwnd)
                     return 0
@@ -335,6 +377,7 @@ class _Win32AnnotationOverlayBackend:
             wc.cbSize = ctypes.sizeof(_WNDCLASSEXW)
             wc.lpfnWndProc = self._wndproc_ref
             wc.hInstance = hinst
+            wc.hCursor = arrow_cursor
             wc.lpszClassName = cls_name
             self._u32.RegisterClassExW(ctypes.byref(wc))
 

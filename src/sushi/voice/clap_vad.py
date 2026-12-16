@@ -689,6 +689,81 @@ def _resample_mono_int16(
     return cast(np.ndarray, np.clip(np.round(interp_f32), -32768, 32767).astype(np.int16))
 
 
+def _pick_wasapi_default_input() -> tuple[int, str, float] | None:
+    """Return `(device_idx, name, default_sr)` for Windows WASAPI shared-mode input if available."""
+    query_apis = getattr(sd, "query_hostapis", None)
+    if not callable(query_apis):
+        return None
+    try:
+        hostapis = query_apis()
+    except Exception:
+        return None
+    for api in hostapis or ():
+        if not isinstance(api, dict):
+            continue
+        if "wasapi" not in str(api.get("name") or "").lower():
+            continue
+        raw_idx = api.get("default_input_device")
+        if raw_idx is None:
+            continue
+        try:
+            dev_idx = int(raw_idx)
+        except (TypeError, ValueError):
+            continue
+        if dev_idx < 0:
+            continue
+        try:
+            info = sd.query_devices(dev_idx, kind="input")
+        except Exception as exc:
+            logger.debug("clap_vad.wasapi_query_skipped dev=%s err=%s", dev_idx, exc)
+            continue
+        if isinstance(info, dict):
+            reported_idx = info.get("index")
+            if reported_idx is not None and int(reported_idx) != dev_idx:
+                continue
+            return (
+                dev_idx,
+                str(info.get("name") or f"wasapi-{dev_idx}"),
+                float(info.get("default_samplerate") or 48_000.0),
+            )
+    return None
+
+
+def _probe_device_settings(
+    resolved_device: int | str | None,
+    default_sr: float,
+    target_rate: int,
+) -> tuple[int, int] | None:
+    candidates: list[int] = []
+    for sr in (round(default_sr), 48_000, 44_100, target_rate, 16_000):
+        if sr > 0 and sr not in candidates:
+            candidates.append(sr)
+    check_fn = getattr(sd, "check_input_settings", None)
+    if not callable(check_fn):
+        return (candidates[0] if candidates else target_rate), 1
+    for ch in (1, 2):
+        for sr in candidates:
+            try:
+                if resolved_device is not None:
+                    check_fn(
+                        device=resolved_device,
+                        samplerate=sr,
+                        channels=ch,
+                        dtype="int16",
+                    )
+                else:
+                    check_fn(samplerate=sr, channels=ch, dtype="int16")
+                return sr, ch
+            except Exception as exc:
+                logger.debug(
+                    "clap_vad.sample_rate_probe_failed sr=%s ch=%s err=%s",
+                    sr,
+                    ch,
+                    exc,
+                )
+    return None
+
+
 def select_input_stream_params_ex(
     target_rate: int = SAMPLE_RATE,
     device: int | str | None = None,
@@ -697,6 +772,14 @@ def select_input_stream_params_ex(
     dev_name = "default"
     default_sr = float(target_rate)
     resolved_device: int | str | None = device
+
+    if device is None:
+        wasapi = _pick_wasapi_default_input()
+        if wasapi is not None:
+            w_idx, w_name, w_sr = wasapi
+            probed = _probe_device_settings(w_idx, w_sr, target_rate)
+            if probed is not None:
+                return probed[0], w_idx, w_name, w_sr, probed[1]
 
     try:
         info = sd.query_devices(device, kind="input")
@@ -721,36 +804,12 @@ def select_input_stream_params_ex(
         except Exception as list_exc:
             logger.debug("clap_vad.query_devices_note err=%s", list_exc)
 
-    candidates: list[int] = []
-    for sr in (round(default_sr), 48_000, 44_100, target_rate, 16_000):
-        if sr > 0 and sr not in candidates:
-            candidates.append(sr)
+    probed = _probe_device_settings(resolved_device, default_sr, target_rate)
+    if probed is not None:
+        return probed[0], resolved_device, dev_name, default_sr, probed[1]
 
-    check_fn = getattr(sd, "check_input_settings", None)
-    if callable(check_fn):
-        for ch in (1, 2):
-            for sr in candidates:
-                try:
-                    if resolved_device is not None:
-                        check_fn(
-                            device=resolved_device,
-                            samplerate=sr,
-                            channels=ch,
-                            dtype="int16",
-                        )
-                    else:
-                        check_fn(samplerate=sr, channels=ch, dtype="int16")
-                    return sr, resolved_device, dev_name, default_sr, ch
-                except Exception as exc:
-                    logger.debug(
-                        "clap_vad.sample_rate_probe_failed sr=%s ch=%s err=%s",
-                        sr,
-                        ch,
-                        exc,
-                    )
-                    continue
-
-    return candidates[0] if candidates else target_rate, resolved_device, dev_name, default_sr, 1
+    fallback_sr = round(default_sr) if default_sr > 0 else target_rate
+    return fallback_sr, resolved_device, dev_name, default_sr, 1
 
 
 def select_input_stream_params(
@@ -981,6 +1040,58 @@ def run_mic_diagnostic(
     return 0
 
 
+def summarize_probe_blocks(
+    blocks: Iterable[np.ndarray],
+    *,
+    device_name: str,
+    native_rate: int,
+    channels: int,
+    peak_min: float | None = None,
+    rms_ratio: float | None = None,
+    source: str = "direct_input",
+) -> dict[str, Any]:
+    """Summarize RMS, peak, noise floor, and clap telemetry from captured PCM blocks."""
+    eff_peak = peak_min if peak_min is not None else CLAP_PEAK_MIN
+    eff_ratio = rms_ratio if rms_ratio is not None else CLAP_RMS_RATIO
+    detector = DoubleClapDetector(peak_min=eff_peak, rms_ratio=eff_ratio)
+    peaks: list[float] = []
+    rms_vals: list[float] = []
+    floors: list[float] = []
+    candidates = 0
+    wakes = 0
+    for blk in blocks:
+        tel = detector.process_block_with_telemetry(blk)
+        peaks.append(tel.peak)
+        rms_vals.append(tel.rms)
+        floors.append(tel.noise_floor)
+        if tel.candidate:
+            candidates += 1
+        if tel.wake_event is not None:
+            wakes += 1
+
+    max_peak = max(peaks) if peaks else 0.0
+    avg_rms = (sum(rms_vals) / len(rms_vals)) if rms_vals else 0.0
+    floor = max(float(np.median(floors)) if floors else 1e-4, 1e-4)
+    snr = round(max_peak / floor, 2)
+    return {
+        "ok": True,
+        "source": source,
+        "device_name": device_name,
+        "native_rate": native_rate,
+        "channels": channels,
+        "rms": round(avg_rms, 5),
+        "peak": round(max_peak, 5),
+        "noise_floor": round(floor, 5),
+        "snr_ratio": snr,
+        "clap_candidates": candidates,
+        "double_clap_wakes": wakes,
+        "clap_peak_min": eff_peak,
+        "clap_rms_ratio": eff_ratio,
+        "recommended_peak_min": eff_peak,
+        "recommended_rms_ratio": eff_ratio,
+    }
+
+
 def run_mic_probe(
     *,
     duration_s: float = 0.75,
@@ -1012,26 +1123,14 @@ def run_mic_probe(
             "recommended_rms_ratio": eff_ratio,
         }
 
-    detector = DoubleClapDetector(peak_min=eff_peak, rms_ratio=eff_ratio)
-    peaks: list[float] = []
-    rms_vals: list[float] = []
-    floors: list[float] = []
-    candidates = 0
-    wakes = 0
     try:
-        for blk in iter_microphone_blocks(
-            max_seconds=max(0.15, float(duration_s)),
-            device=selected_dev,
-            max_reconnects=0,
-        ):
-            tel = detector.process_block_with_telemetry(blk)
-            peaks.append(tel.peak)
-            rms_vals.append(tel.rms)
-            floors.append(tel.noise_floor)
-            if tel.candidate:
-                candidates += 1
-            if tel.wake_event is not None:
-                wakes += 1
+        blocks = list(
+            iter_microphone_blocks(
+                max_seconds=max(0.15, float(duration_s)),
+                device=selected_dev,
+                max_reconnects=0,
+            )
+        )
     except AudioDeviceUnavailableError as exc:
         return {
             "ok": False,
@@ -1049,26 +1148,18 @@ def run_mic_probe(
             "recommended_rms_ratio": eff_ratio,
         }
 
-    max_peak = max(peaks) if peaks else 0.0
-    avg_rms = (sum(rms_vals) / len(rms_vals)) if rms_vals else 0.0
-    floor = max(float(np.median(floors)) if floors else 1e-4, 1e-4)
-    snr = round(max_peak / floor, 2)
-    return {
-        "ok": True,
-        "device_name": dev_name,
-        "native_rate": native_rate,
-        "channels": channels,
-        "rms": round(avg_rms, 5),
-        "peak": round(max_peak, 5),
-        "noise_floor": round(floor, 5),
-        "snr_ratio": snr,
-        "clap_candidates": candidates,
-        "double_clap_wakes": wakes,
-        "clap_peak_min": eff_peak,
-        "clap_rms_ratio": eff_ratio,
-        "recommended_peak_min": eff_peak,
-        "recommended_rms_ratio": eff_ratio,
-    }
+    return summarize_probe_blocks(
+        blocks,
+        device_name=dev_name,
+        native_rate=native_rate,
+        channels=channels,
+        peak_min=eff_peak,
+        rms_ratio=eff_ratio,
+        source="direct_input",
+    )
+
+
+_ORIG_RUN_MIC_PROBE = run_mic_probe
 
 
 class VoiceWakeWorker:
@@ -1114,6 +1205,25 @@ class VoiceWakeWorker:
     def _set_active_stream(self, stream: Any) -> None:
         with self._stream_lock:
             self._active_stream = stream
+        if self._audio_bus is not None:
+            if stream is not None:
+                self._audio_bus.notify_capture_acquired()
+            else:
+                self._audio_bus.notify_capture_released()
+
+    def abort_active_stream(self) -> None:
+        """Abort the active `sd.InputStream` so a mic lease can take over cleanly."""
+        with self._stream_lock:
+            stream = self._active_stream
+        if stream is not None:
+            abort_fn = getattr(stream, "abort", None)
+            stop_fn = getattr(stream, "stop", None)
+            if callable(abort_fn):
+                with contextlib.suppress(Exception):
+                    abort_fn()
+            elif callable(stop_fn):
+                with contextlib.suppress(Exception):
+                    stop_fn()
 
     @property
     def is_running(self) -> bool:
@@ -1243,8 +1353,14 @@ class VoiceWakeWorker:
         reprobe_attempt = 0
         if self._audio_bus is not None:
             self._audio_bus.set_external_capture_active(True)
+            self._audio_bus.register_capture_pauser(self.abort_active_stream)
         try:
             while not self._stop_event.is_set():
+                if self._audio_bus is not None and self._audio_bus.is_mic_leased:
+                    reprobe_attempt = 0
+                    if not self._audio_bus.wait_while_mic_leased(self._stop_event):
+                        break
+                    continue
                 try:
                     blocks = iter_microphone_blocks(
                         max_seconds=None,
@@ -1254,6 +1370,8 @@ class VoiceWakeWorker:
                     )
                     for blk in blocks:
                         if self._stop_event.is_set():
+                            break
+                        if self._audio_bus is not None and self._audio_bus.is_mic_leased:
                             break
                         reprobe_attempt = 0
                         if self._audio_bus is not None:
@@ -1321,6 +1439,9 @@ class VoiceWakeWorker:
                 except AudioDeviceUnavailableError as exc:
                     if self._stop_event.is_set():
                         break
+                    if self._audio_bus is not None and self._audio_bus.is_mic_leased:
+                        reprobe_attempt = 0
+                        continue
                     delay, reprobe_attempt = self._wait_retry_backoff(reprobe_attempt)
                     if reprobe_attempt == 1:
                         logger.warning(
@@ -1339,12 +1460,17 @@ class VoiceWakeWorker:
                 except Exception:
                     if self._stop_event.is_set():
                         break
+                    if self._audio_bus is not None and self._audio_bus.is_mic_leased:
+                        reprobe_attempt = 0
+                        continue
                     delay, reprobe_attempt = self._wait_retry_backoff(reprobe_attempt)
                     logger.exception("voice_wake.loop_error_retrying delay_s=%.2f", delay)
                     if delay > 0:
                         self._stop_event.wait(delay)
         finally:
             if self._audio_bus is not None:
+                self._audio_bus.unregister_capture_pauser(self.abort_active_stream)
+                self._audio_bus.notify_capture_released()
                 self._audio_bus.set_external_capture_active(False)
 
     def start(self) -> None:

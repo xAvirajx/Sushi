@@ -250,7 +250,7 @@ async def test_spotify_path_b_gsmtc_verification_and_enter_nudge_and_honest_fail
     assert res.playing is True
     assert launched == ["spotify:track:4cOdK2wGLETKBW3PvgPWqT"]
     assert len(nudges) >= 1
-    assert "Playing: Bby Wow" in res.format_reply()
+    assert res.format_reply() == "Playing Bby Wow by Artist X on Spotify."
 
     # Offline / unresolved -> falls back to spotify:search:<query> and reports honestly
     launched.clear()
@@ -270,7 +270,9 @@ async def test_spotify_path_b_gsmtc_verification_and_enter_nudge_and_honest_fail
     assert res_fail.playing is False
     assert launched == ["spotify:search:Bby%20Wow"]
     reply_low = res_fail.format_reply().lower()
-    assert "could not be confirmed" in reply_low or "paused" in reply_low
+    assert "spotify:" not in reply_low
+    assert "+" not in reply_low
+    assert "couldn't start playback" in reply_low or "press play" in reply_low
 
 
 async def test_spotify_control_uses_gsmtc_and_suppresses_synthetic_sendinput(
@@ -340,7 +342,8 @@ async def test_spotify_nudge_handles_sendinput_uipi_failure_gracefully(
     )
     res = await ctrl.play("Bby Wow")
     assert res.playing is False
-    assert "could not be confirmed" in res.format_reply().lower()
+    assert "spotify:" not in res.format_reply().lower()
+    assert "couldn't start playback" in res.format_reply().lower()
 
 
 def test_ws_play_bby_wow_song_executes_tier0_with_zero_llm_calls(tmp_path: Path) -> None:
@@ -403,7 +406,7 @@ def test_ws_play_bby_wow_song_executes_tier0_with_zero_llm_calls(tmp_path: Path)
             chunk, done = frames[0], frames[1]
             assert chunk["type"] == "assistant_chunk"
             assert chunk["provider"] == "fast_path"
-            assert "Playing: Bby Wow" in chunk["delta"]
+            assert "Playing Bby Wow by Verified Artist on Spotify." in chunk["delta"]
             assert done["type"] == "assistant_done"
             assert done["provider"] == "fast_path"
     finally:

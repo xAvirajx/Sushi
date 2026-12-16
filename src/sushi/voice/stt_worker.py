@@ -9,6 +9,33 @@ import sys
 from typing import Any
 
 
+def _patch_pyav_open_compat() -> None:
+    """Drop `metadata_errors` kwarg removed in PyAV 19 when called by faster-whisper 1.2.1."""
+    try:
+        import av
+    except Exception:
+        return
+    orig_open = av.open
+    if getattr(orig_open, "_sushi_pyav19_patched", False):
+        return
+
+    def _compat_open(*args: Any, **kwargs: Any) -> Any:
+        try:
+            return orig_open(*args, **kwargs)
+        except TypeError as exc:
+            if "metadata_errors" in str(exc) and "metadata_errors" in kwargs:
+                cleaned = dict(kwargs)
+                cleaned.pop("metadata_errors", None)
+                return orig_open(*args, **cleaned)
+            raise
+
+    setattr(_compat_open, "_sushi_pyav19_patched", True)  # noqa: B010
+    av.open = _compat_open
+
+
+_patch_pyav_open_compat()
+
+
 def main() -> int:
     """Serve JSON-lines WAV transcription requests until stdin closes."""
     from faster_whisper import WhisperModel

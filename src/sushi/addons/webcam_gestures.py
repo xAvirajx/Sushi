@@ -92,8 +92,13 @@ def _default_foreground_title() -> str:
         return ""
     try:
         import ctypes
+        from ctypes import wintypes
 
         u32 = ctypes.windll.user32
+        u32.GetForegroundWindow.argtypes = []
+        u32.GetForegroundWindow.restype = wintypes.HWND
+        u32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+        u32.GetWindowTextW.restype = ctypes.c_int
         hwnd = u32.GetForegroundWindow()
         if not hwnd:
             return ""

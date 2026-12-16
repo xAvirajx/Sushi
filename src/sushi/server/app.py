@@ -597,6 +597,7 @@ def create_app(
     gesture_controller: WebcamGestureController | None = None,
     split_dispatcher: SplitRpcDispatcher | None = None,
     wake_worker: Any | None = None,
+    audio_bus: Any | None = None,
     tts_engine: Any | None = None,
     tray_controller: TrayControllerProtocol | None = None,
     presence_pill: PresencePillProtocol | None = None,
@@ -711,6 +712,12 @@ def create_app(
 
     async def _on_physical_user_control(ev: UserControlEvent) -> None:
         active_safety_gate.record_user_control(ev)
+        sky_sess = active_skydive_session or getattr(app.state, "skydive_session", None)
+        if sky_sess is not None and getattr(sky_sess, "is_running", False):
+            steer_fn = getattr(sky_sess, "steer", None)
+            if callable(steer_fn):
+                with contextlib.suppress(Exception):
+                    await steer_fn(reason="user_control")
         await _broadcast(
             {
                 "type": "user_control_changed",
@@ -1061,8 +1068,10 @@ def create_app(
 
     def _trigger_circle_search() -> None:
         def _worker() -> None:
-            with contextlib.suppress(Exception):
+            try:
                 active_circle_controller.trigger()
+            except Exception as exc:
+                logger.exception("circle_search.trigger_failed err=%s", exc)
 
         threading.Thread(
             target=_worker,
@@ -1212,7 +1221,7 @@ def create_app(
         ):
             _schedule_on_loop(lambda: active_live_session.interrupt(reason="double_clap"))
 
-    active_audio_bus: AudioBus = AudioBus(
+    active_audio_bus: AudioBus = audio_bus or AudioBus(
         device=config.resolved_mic_device,
         detector=DoubleClapDetector(
             peak_min=config.clap_peak_min,
@@ -1319,6 +1328,65 @@ def create_app(
             else:
                 set_sky("", active=False)
 
+    async def _voice_agent_fallback(spoken_text: str) -> str:
+        chunks: list[str] = []
+        async for ev in _stream_chat_turn(
+            session_id="voice",
+            text=spoken_text,
+            profile=TaskProfile.FAST,
+        ):
+            if ev["type"] == "assistant_done":
+                return str(ev["full_text"])
+            if ev["type"] == "assistant_chunk":
+                chunks.append(str(ev["delta"]))
+            elif ev["type"] == "error":
+                return str(ev["message"])
+        return "".join(chunks)
+
+    async def _run_non_contending_mic_probe(duration_s: float = 0.6) -> dict[str, Any]:
+        from sushi.voice import clap_vad as _clap_mod
+
+        if (
+            active_audio_bus.is_running
+            and _clap_mod.run_mic_probe is getattr(_clap_mod, "_ORIG_RUN_MIC_PROBE", None)
+        ):
+            import numpy as _np
+
+            blocks: list[_np.ndarray] = []
+            deadline = time.monotonic() + max(0.15, float(duration_s))
+
+            async def _drain() -> None:
+                async for chunk in active_audio_bus.subscribe_mic("mic_probe"):
+                    arr = _np.frombuffer(chunk, dtype=_np.int16)
+                    if arr.size:
+                        blocks.append(arr)
+                    if time.monotonic() >= deadline or len(blocks) >= 24:
+                        break
+
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(_drain(), timeout=max(0.3, float(duration_s) + 0.25))
+            return _clap_mod.summarize_probe_blocks(
+                blocks,
+                device_name=detected_mic_device,
+                native_rate=_clap_mod.SAMPLE_RATE,
+                channels=1,
+                peak_min=config.clap_peak_min,
+                rms_ratio=config.clap_rms_ratio,
+                source="audio_bus_shared",
+            )
+
+        await asyncio.to_thread(active_audio_bus.acquire_mic_lease, "mic_probe")
+        try:
+            return await asyncio.to_thread(
+                _clap_mod.run_mic_probe,
+                duration_s=duration_s,
+                device=config.resolved_mic_device,
+                peak_min=config.clap_peak_min,
+                rms_ratio=config.clap_rms_ratio,
+            )
+        finally:
+            active_audio_bus.release_mic_lease("mic_probe")
+
     async def _get_or_start_skydive_session() -> Any:
         nonlocal active_skydive_session
         if active_live_session is not None:
@@ -1346,6 +1414,7 @@ def create_app(
                 vad_gate=shared_vad_gate,
                 offline_stt=active_offline_stt,
                 offline_tts=active_tts_engine,
+                offline_reply_fn=_voice_agent_fallback,
                 fast_path_router=fast_path_router,
                 overlay_handler=active_annotation_overlay.handle_tool_action,
                 on_event=_handle_skydive_event,
@@ -1504,6 +1573,7 @@ def create_app(
                 vad_gate=shared_vad_gate,
                 offline_stt=active_offline_stt,
                 offline_tts=active_tts_engine,
+                offline_reply_fn=_voice_agent_fallback,
                 on_event=_handle_live_event,
             )
             app.state.live_session = active_live_session
@@ -1612,21 +1682,6 @@ def create_app(
         raise ValueError(f"Unsupported live_voice_control action '{action}'.")
     if active_wake_worker is None and config.wake_enabled:
         from sushi.voice.wispr_bridge import WisprBridge
-
-        async def _voice_agent_fallback(spoken_text: str) -> str:
-            chunks: list[str] = []
-            async for ev in _stream_chat_turn(
-                session_id="voice",
-                text=spoken_text,
-                profile=TaskProfile.FAST,
-            ):
-                if ev["type"] == "assistant_done":
-                    return str(ev["full_text"])
-                if ev["type"] == "assistant_chunk":
-                    chunks.append(str(ev["delta"]))
-                elif ev["type"] == "error":
-                    return str(ev["message"])
-            return "".join(chunks)
 
         voice_bridge = WisprBridge(
             config=config,
@@ -1853,6 +1908,7 @@ def create_app(
     app_holder.append(app)
     app.state.wake_drain_worker = wake_drain_worker
     app.state.wake_worker = active_wake_worker
+    app.state.audio_bus = active_audio_bus
     app.state.safety_gate = active_safety_gate
     app.state.fast_path = fast_path_router
     app.state.cua_bridge = active_cua_bridge
@@ -4343,16 +4399,37 @@ def create_app(
         action = payload.action.strip().lower()
         if action == "toggle_wake":
             presence_flags["wake_enabled"] = not bool(presence_flags["wake_enabled"])
-        elif action == "toggle_skydive":
-            await _handle_skydive_control("toggle")
-        elif action == "start_skydive":
-            await _handle_skydive_control("start")
-        elif action == "stop_skydive":
-            await _handle_skydive_control("stop")
-        elif action == "toggle_skydive_input_mode":
-            await _handle_skydive_control("toggle_input_mode")
-        elif action == "toggle_skydive_silent_overlay":
-            await _handle_skydive_control("toggle_silent_overlay")
+        elif action in {
+            "toggle_skydive",
+            "start_skydive",
+            "stop_skydive",
+            "toggle_skydive_input_mode",
+            "toggle_skydive_silent_overlay",
+        }:
+            sky_map = {
+                "toggle_skydive": "toggle",
+                "start_skydive": "start",
+                "stop_skydive": "stop",
+                "toggle_skydive_input_mode": "toggle_input_mode",
+                "toggle_skydive_silent_overlay": "toggle_silent_overlay",
+            }
+            try:
+                await _handle_skydive_control(sky_map[action])
+            except HTTPException:
+                raise
+            except (ValueError, PrivacyBlockedError, PermissionError) as exc:
+                raise HTTPException(
+                    status_code=400, detail=redact_secrets(str(exc), config=config)
+                ) from exc
+            except Exception as exc:
+                logger.warning(
+                    "presence_action.skydive_failed action=%s err=%s",
+                    action,
+                    redact_secrets(str(exc), config=config),
+                )
+                raise HTTPException(
+                    status_code=503, detail=redact_secrets(str(exc), config=config)
+                ) from exc
         elif action == "toggle_live":
             if active_live_session is not None and (
                 active_live_session.is_running or active_live_session.is_offline_duplex_active
@@ -4361,13 +4438,21 @@ def create_app(
             else:
                 await voice_mode_controller.start_live_duplex(source="presence_action")
         elif action == "start_one_shot":
+            await asyncio.to_thread(active_audio_bus.acquire_mic_lease, "browser_one_shot")
             await voice_mode_controller.start_one_shot(source="presence_action")
         elif action == "stop_one_shot":
-            await voice_mode_controller.finish_one_shot()
+            try:
+                await voice_mode_controller.finish_one_shot()
+            finally:
+                active_audio_bus.release_mic_lease("browser_one_shot")
         elif action == "toggle_one_shot":
             if voice_mode_controller.mode == VoiceMode.ONE_SHOT:
-                await voice_mode_controller.finish_one_shot()
+                try:
+                    await voice_mode_controller.finish_one_shot()
+                finally:
+                    active_audio_bus.release_mic_lease("browser_one_shot")
             else:
+                await asyncio.to_thread(active_audio_bus.acquire_mic_lease, "browser_one_shot")
                 await voice_mode_controller.start_one_shot(source="presence_action")
         elif action == "toggle_screen_share":
             if presence_flags["private_mode"]:
@@ -4390,15 +4475,7 @@ def create_app(
                 presence_flags["speak_text_replies"]
             )
         elif action == "mic_test":
-            from sushi.voice import clap_vad as _clap_mod
-
-            probe = await asyncio.to_thread(
-                _clap_mod.run_mic_probe,
-                duration_s=0.6,
-                device=config.resolved_mic_device,
-                peak_min=config.clap_peak_min,
-                rms_ratio=config.clap_rms_ratio,
-            )
+            probe = await _run_non_contending_mic_probe(duration_s=0.6)
             if probe.get("device_name"):
                 presence_flags["mic_device"] = str(probe["device_name"])
             status = _current_presence_status()
@@ -4790,15 +4867,7 @@ def create_app(
     @app.post("/api/voice/mic-test")
     async def voice_mic_test(request: Request) -> JSONResponse:
         _require_cookie_or_bearer_auth(request)
-        from sushi.voice import clap_vad as _clap_mod
-
-        probe = await asyncio.to_thread(
-            _clap_mod.run_mic_probe,
-            duration_s=0.6,
-            device=config.resolved_mic_device,
-            peak_min=config.clap_peak_min,
-            rms_ratio=config.clap_rms_ratio,
-        )
+        probe = await _run_non_contending_mic_probe(duration_s=0.6)
         if probe.get("device_name"):
             presence_flags["mic_device"] = str(probe["device_name"])
         return JSONResponse(probe)
@@ -5067,10 +5136,38 @@ def create_app(
                     break
                 raw_bytes = ws_msg.get("bytes")
                 if isinstance(raw_bytes, (bytes, bytearray)) and raw_bytes:
-                    if active_skydive_session is not None and active_skydive_session.is_running:
-                        await active_skydive_session.feed_audio_pcm(bytes(raw_bytes))
-                    elif active_live_session is not None and active_live_session.is_running:
-                        await active_live_session.feed_audio_pcm(bytes(raw_bytes))
+                    if "browser_mic" not in active_audio_bus.mic_lease_owners:
+                        await asyncio.to_thread(
+                            active_audio_bus.acquire_mic_lease,
+                            "browser_mic",
+                            wait_release_timeout_s=0.1,
+                        )
+                    active_audio_bus.note_browser_mic_frame()
+                    sky_sess = active_skydive_session or getattr(
+                        app.state, "skydive_session", None
+                    )
+                    live_sess = active_live_session or getattr(
+                        app.state, "live_session", None
+                    )
+                    try:
+                        if sky_sess is not None and sky_sess.is_running:
+                            await sky_sess.feed_audio_pcm(bytes(raw_bytes))
+                        elif live_sess is not None and live_sess.is_running:
+                            await live_sess.feed_audio_pcm(bytes(raw_bytes))
+                    except Exception as exc:
+                        logger.warning(
+                            "live_voice.ws_audio_feed_failed err=%s",
+                            redact_secrets(str(exc), config=config),
+                        )
+                        await _send_ws_json(
+                            websocket,
+                            {
+                                "type": "error",
+                                "code": "live_voice_error",
+                                "message": redact_secrets(str(exc), config=config),
+                                "details": {},
+                            },
+                        )
                     continue
                 raw_text = ws_msg.get("text")
                 if not isinstance(raw_text, str):
@@ -5093,6 +5190,27 @@ def create_app(
                 msg_type = msg.get("type")
                 if msg_type == "ping":
                     await _send_ws_json(websocket, {"type": "pong"})
+                elif msg_type == "mic_lease":
+                    lease_act = str(msg.get("action") or "acquire").strip().lower()
+                    if lease_act == "acquire":
+                        released = await asyncio.to_thread(
+                            active_audio_bus.acquire_mic_lease, "browser_mic"
+                        )
+                        await _send_ws_json(
+                            websocket,
+                            {
+                                "type": "mic_lease",
+                                "leased": True,
+                                "released_hardware": released,
+                            },
+                        )
+                    else:
+                        active_audio_bus.clear_browser_mic()
+                        active_audio_bus.release_mic_lease("browser_mic")
+                        await _send_ws_json(
+                            websocket,
+                            {"type": "mic_lease", "leased": False},
+                        )
                 elif msg_type == "live_voice_control":
                     try:
                         await _handle_live_control(str(msg.get("action") or ""))
@@ -5106,6 +5224,18 @@ def create_app(
                                 "details": {},
                             },
                         )
+                    except Exception as exc:
+                        safe_err = redact_secrets(str(exc), config=config)
+                        logger.warning("ws_live_voice.control_failed err=%s", safe_err)
+                        await _send_ws_json(
+                            websocket,
+                            {
+                                "type": "error",
+                                "code": "live_voice_error",
+                                "message": safe_err,
+                                "details": {},
+                            },
+                        )
                 elif msg_type == "skydive_control":
                     try:
                         await _handle_skydive_control(str(msg.get("action") or ""))
@@ -5116,6 +5246,18 @@ def create_app(
                                 "type": "error",
                                 "code": "skydive_error",
                                 "message": redact_secrets(str(exc), config=config),
+                                "details": {},
+                            },
+                        )
+                    except Exception as exc:
+                        safe_err = redact_secrets(str(exc), config=config)
+                        logger.warning("ws_live_voice.skydive_control_failed err=%s", safe_err)
+                        await _send_ws_json(
+                            websocket,
+                            {
+                                "type": "error",
+                                "code": "skydive_error",
+                                "message": safe_err,
                                 "details": {},
                             },
                         )
@@ -5151,6 +5293,8 @@ def create_app(
         except (WebSocketDisconnect, RuntimeError):
             logger.debug("ws_live_voice.disconnected ip=%s", ip)
         finally:
+            active_audio_bus.clear_browser_mic()
+            active_audio_bus.release_mic_lease("browser_mic")
             active_sockets.discard(websocket)
             socket_locks.pop(websocket, None)
 
@@ -5285,6 +5429,18 @@ def create_app(
                                 "details": {},
                             },
                         )
+                    except Exception as exc:
+                        safe_err = redact_secrets(str(exc), config=config)
+                        logger.warning("ws.live_voice_control_failed err=%s", safe_err)
+                        await _send_ws_json(
+                            websocket,
+                            {
+                                "type": "error",
+                                "code": "live_voice_error",
+                                "message": safe_err,
+                                "details": {},
+                            },
+                        )
                     continue
 
                 if msg_type == "skydive_control":
@@ -5297,6 +5453,18 @@ def create_app(
                                 "type": "error",
                                 "code": "skydive_error",
                                 "message": redact_secrets(str(exc), config=config),
+                                "details": {},
+                            },
+                        )
+                    except Exception as exc:
+                        safe_err = redact_secrets(str(exc), config=config)
+                        logger.warning("ws.skydive_control_failed err=%s", safe_err)
+                        await _send_ws_json(
+                            websocket,
+                            {
+                                "type": "error",
+                                "code": "skydive_error",
+                                "message": safe_err,
                                 "details": {},
                             },
                         )
@@ -5476,6 +5644,7 @@ def create_app(
         except (WebSocketDisconnect, RuntimeError):
             logger.debug("ws.disconnected ip=%s", ip)
         finally:
+            active_audio_bus.clear_browser_mic()
             active_sockets.discard(websocket)
             socket_locks.pop(websocket, None)
             to_cancel = [

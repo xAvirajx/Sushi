@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import difflib
 import logging
 import os
 import re
@@ -11,15 +12,18 @@ import sys
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, cast
 from urllib.parse import quote
 
 import httpx
 
 from sushi.body.os_primitives import (
     OSPrimitiveError,
+    click_mouse_win32,
     focus_window_by_title,
+    launch_allowlisted_app,
     send_win32_hotkey,
+    send_win32_text,
 )
 from sushi.body.user_control import UserControlMonitor
 
@@ -43,29 +47,168 @@ def validate_spotify_uri(uri: str) -> str:
 
 def build_spotify_search_uri(query: str) -> str:
     """Build a safe percent-encoded `spotify:search:` URI from a track query."""
-    cleaned = " ".join(query.strip().split())
+    cleaned = " ".join(query.replace("+", " ").strip().split())
     if not cleaned:
         raise ValueError("Spotify query cannot be empty.")
     return f"spotify:search:{quote(cleaned, safe='')}"
 
 
+_SPLIT_BY_ARTIST_RE = re.compile(r"^(.+?)\s+\bby\s+(.+)$", re.IGNORECASE)
+_NOISE_TOKENS = frozenset({"by", "on", "the", "a", "an", "song", "track", "music", "spotify"})
+
+
+def _split_song_and_artist(query: str) -> tuple[str, str]:
+    cleaned = " ".join(query.strip().split())
+    if m := _SPLIT_BY_ARTIST_RE.fullmatch(cleaned):
+        song = m.group(1).strip()
+        artist = m.group(2).strip()
+        if song and artist:
+            return song, artist
+    return cleaned, ""
+
+
 def _normalize_tokens(text: str) -> set[str]:
-    return {tok for tok in re.findall(r"[a-z0-9]+", text.casefold()) if len(tok) >= 2}
+    return {
+        tok
+        for tok in re.findall(r"[a-z0-9]+", text.casefold())
+        if len(tok) >= 2 and tok not in _NOISE_TOKENS
+    }
+
+
+def _consonant_skeleton(word: str) -> str:
+    return re.sub(r"[aeiou]", "", word.casefold())
+
+
+def _token_matches(q_tok: str, hay_tokens: set[str]) -> bool:
+    if q_tok in hay_tokens:
+        return True
+    q_skel = _consonant_skeleton(q_tok)
+    for h_tok in hay_tokens:
+        if q_skel and len(q_skel) >= 3 and q_skel == _consonant_skeleton(h_tok):
+            return True
+        if (
+            len(q_tok) >= 4
+            and len(h_tok) >= 4
+            and difflib.SequenceMatcher(None, q_tok, h_tok).ratio() >= 0.78
+        ):
+            return True
+    return False
+
+
+def _metadata_matches_request(query: str, title: str, artist: str) -> bool:
+    """Strictly verify title + explicitly requested artist against a candidate track."""
+    req_song, req_artist = _split_song_and_artist(query)
+    if not req_song.strip() or not title.strip():
+        return False
+
+    if req_artist:
+        art_q_tokens = _normalize_tokens(req_artist)
+        art_c_tokens = _normalize_tokens(artist)
+        if art_q_tokens and (
+            not art_c_tokens
+            or not all(_token_matches(tok, art_c_tokens) for tok in art_q_tokens)
+        ):
+            return False
+
+    song_q_tokens = _normalize_tokens(req_song)
+    title_c_tokens = _normalize_tokens(title)
+    both_c_tokens = title_c_tokens | _normalize_tokens(artist)
+    if not song_q_tokens or not both_c_tokens:
+        return False
+
+    req_song_low = req_song.casefold()
+    if req_song_low in title.casefold():
+        return True
+
+    title_hits = sum(1 for tok in song_q_tokens if _token_matches(tok, title_c_tokens))
+    min_needed = (
+        len(song_q_tokens)
+        if len(song_q_tokens) <= 2
+        else max(2, (len(song_q_tokens) * 2 + 2) // 3)
+    )
+    if title_hits >= min_needed:
+        return True
+    both_hits = sum(1 for tok in song_q_tokens if _token_matches(tok, both_c_tokens))
+    return both_hits >= len(song_q_tokens)
 
 
 def _title_matches(query: str, title: str, artist: str) -> bool:
-    q_clean = " ".join(query.strip().casefold().split())
-    haystack = f"{title} {artist}".casefold()
-    if not q_clean or not title.strip():
-        return False
-    if q_clean in haystack:
-        return True
-    q_tokens = _normalize_tokens(q_clean)
-    h_tokens = _normalize_tokens(haystack)
-    if not q_tokens or not h_tokens:
-        return False
-    overlap = len(q_tokens & h_tokens)
-    return overlap >= max(1, (len(q_tokens) + 1) // 2)
+    return _metadata_matches_request(query, title, artist)
+
+
+def _find_spotify_play_button_coords() -> tuple[int, int] | None:
+    """Best-effort UI Automation lookup for the Top Result Play button inside Spotify Desktop."""
+    if not _IS_WIN:
+        return None
+    try:
+        import comtypes as _comtypes_mod
+        import comtypes.client  # noqa: F401
+
+        com_mod: Any = _comtypes_mod
+        com_mod.CoInitialize()
+        try:
+            com_mod.client.GetModule("UIAutomationCore.dll")
+            from comtypes.gen.UIAutomationCore import CUIAutomation, IUIAutomation
+        except ImportError:
+            from comtypes.gen.UIAutomationClient import CUIAutomation, IUIAutomation
+
+        uia = com_mod.CoCreateInstance(
+            CUIAutomation._reg_clsid_,
+            interface=IUIAutomation,
+            clsctx=com_mod.CLSCTX_INPROC_SERVER,
+        )
+        root = uia.GetRootElement()
+        # 50032 = Window, 50000 = Button, PropertyId 30003 = ControlType
+        win_cond = uia.CreatePropertyCondition(30003, 50032)
+        wins = root.FindAll(2, win_cond)  # TreeScope_Children = 2
+        spotify_win = None
+        for i in range(int(wins.Length)):
+            w = wins.GetElement(i)
+            name = str(w.CurrentName or "")
+            if "spotify" in name.casefold():
+                spotify_win = w
+                break
+        if spotify_win is None:
+            return None
+        win_rect = spotify_win.CurrentBoundingRectangle
+        btn_cond = uia.CreatePropertyCondition(30003, 50000)
+        btns = spotify_win.FindAll(4, btn_cond)  # TreeScope_Descendants = 4
+        candidates: list[tuple[int, int, int]] = []
+        for i in range(int(btns.Length)):
+            btn = btns.GetElement(i)
+            bname = str(btn.CurrentName or "").strip().casefold()
+            if not bname or "play" not in bname:
+                continue
+            if any(
+                skip in bname
+                for skip in ("queue", "now playing", "playlist", "next", "previous", "autoplay")
+            ):
+                continue
+            rc = btn.CurrentBoundingRectangle
+            bw = int(rc.right) - int(rc.left)
+            bh = int(rc.bottom) - int(rc.top)
+            if bw <= 4 or bh <= 4 or bw > 220 or bh > 220:
+                continue
+            cx = int(rc.left) + bw // 2
+            cy = int(rc.top) + bh // 2
+            # Exclude bottom transport bar so we click the search result play button
+            if cy >= int(win_rect.bottom) - 96 or cy <= int(win_rect.top) + 64:
+                continue
+            # Prefer topmost/leftmost search result play button
+            score = cy * 2 + cx
+            candidates.append((score, cx, cy))
+        if candidates:
+            candidates.sort()
+            _, cx, cy = candidates[0]
+            return (cx, cy)
+    except Exception as exc:
+        logger.debug("spotify_fast.uia_play_lookup_skipped err=%s", exc)
+    finally:
+        with contextlib.suppress(Exception):
+            import comtypes as _comtypes_mod
+
+            cast(Any, _comtypes_mod).CoUninitialize()
+    return None
 
 
 @dataclass(frozen=True, slots=True)
@@ -97,15 +240,23 @@ class SpotifyPlayResult:
     detail: str = ""
 
     def format_reply(self) -> str:
-        """Format an honest, grounded user reply (never claims Playing unless verified)."""
+        """Format a concise, natural user reply without raw URIs or internal telemetry."""
+        clean_title = (self.title or "").strip()
+        clean_artist = (self.artist or "").strip()
+        label = (
+            f"{clean_title} by {clean_artist}"
+            if clean_title
+            and clean_artist
+            and clean_artist.casefold() not in clean_title.casefold()
+            else (clean_title or "that song")
+        )
         if self.playing:
-            label = f"{self.title} — {self.artist}" if self.artist else self.title
-            return f"Playing: {label} ({self.elapsed_ms:.0f} ms)."
-        status_note = f"status={self.status}" if self.status else "no active playback"
-        extra = f" — {self.detail}" if self.detail else ""
+            if self.mode == "gsmtc_resume":
+                return f"Resumed {clean_title or label} on Spotify."
+            return f"Playing {label} on Spotify."
         return (
-            f"Opened Spotify for '{self.title or self.uri}' ({self.uri}), "
-            f"but playback could not be confirmed within 3.0s ({status_note}{extra})."
+            f"I opened Spotify and searched for {label}, "
+            "but couldn't start playback automatically — you can press Play or tell me to click it."
         )
 
 
@@ -206,6 +357,7 @@ class SpotifyFastController:
         gsmtc_probe_fn: Callable[[], Awaitable[PlaybackState | None]] | None = None,
         gsmtc_control_fn: Callable[[str], Awaitable[bool]] | None = None,
         nudge_playback_fn: Callable[[str], bool] | None = None,
+        gui_play_fn: Callable[[str], bool] | None = None,
         sleep_fn: Callable[[float], Awaitable[None]] | None = None,
         clock_fn: Callable[[], float] | None = None,
         user_control_monitor: UserControlMonitor | None = None,
@@ -219,11 +371,13 @@ class SpotifyFastController:
         self._refresh_token = refresh_token.strip()
         self._owns_client = http_client is None
         self._http_client = http_client
+        self._has_custom_launch_uri = launch_uri_fn is not None
         self._launch_uri_fn = launch_uri_fn or _default_launch_spotify_uri
         self._resolve_track_fn = resolve_track_fn
         self._gsmtc_probe_fn = gsmtc_probe_fn or _default_gsmtc_probe
         self._gsmtc_control_fn = gsmtc_control_fn or _default_gsmtc_control
         self._nudge_playback_fn = nudge_playback_fn
+        self._gui_play_fn = gui_play_fn
         self._sleep = sleep_fn or asyncio.sleep
         self._clock = clock_fn or time.perf_counter
         self._user_control_monitor = user_control_monitor
@@ -307,69 +461,76 @@ class SpotifyFastController:
         token = await self._get_web_api_token(require_user_scope=False)
         if not token:
             return (None, "", "")
+        req_song, req_artist = _split_song_and_artist(query)
+        clean_term = f"{req_song} {req_artist}".strip() or query
         try:
             client = self._get_client()
             resp = await client.get(
                 "https://api.spotify.com/v1/search",
-                params={"q": query, "type": "track", "limit": "1"},
+                params={"q": clean_term, "type": "track", "limit": "5"},
                 headers={"Authorization": f"Bearer {token}"},
                 timeout=self._resolve_timeout_s,
             )
             if resp.status_code >= 400:
                 return (None, "", "")
             items = resp.json().get("tracks", {}).get("items", [])
-            if not items:
-                return (None, "", "")
-            top = items[0]
-            uri = str(top.get("uri") or "")
-            name = str(top.get("name") or "")
-            artists = top.get("artists") or []
-            artist = str(artists[0].get("name") or "") if artists else ""
-            if uri:
-                return (validate_spotify_uri(uri), name, artist)
+            for item in items:
+                uri = str(item.get("uri") or "")
+                name = str(item.get("name") or "")
+                artists = item.get("artists") or []
+                artist = ", ".join(str(a.get("name") or "") for a in artists if a.get("name"))
+                if uri and _metadata_matches_request(query, name, artist):
+                    return (validate_spotify_uri(uri), name, artist)
         except (httpx.HTTPError, ValueError, KeyError, IndexError) as exc:
             logger.debug("spotify_fast.web_search_failed err=%s", exc)
         return (None, "", "")
 
     async def _refine_query_metadata(self, query: str) -> tuple[str, str]:
-        """Lightweight <800ms public metadata lookup to sharpen search text when offline/free."""
+        """Lightweight <800ms public metadata lookup to validate song+artist when Free."""
+        req_song, req_artist = _split_song_and_artist(query)
+        clean_term = f"{req_song} {req_artist}".strip() or query
         try:
             client = self._get_client()
             resp = await client.get(
                 "https://itunes.apple.com/search",
-                params={"term": query, "media": "music", "entity": "song", "limit": "1"},
+                params={"term": clean_term, "media": "music", "entity": "song", "limit": "5"},
                 timeout=self._resolve_timeout_s,
             )
             if resp.status_code == 200:
                 results = resp.json().get("results", [])
-                if results:
-                    row = results[0]
+                for row in results:
                     title = str(row.get("trackName") or "").strip()
                     artist = str(row.get("artistName") or "").strip()
-                    return (title, artist)
+                    if _metadata_matches_request(query, title, artist):
+                        return (title, artist)
         except (httpx.HTTPError, ValueError, KeyError, IndexError) as exc:
             logger.debug("spotify_fast.metadata_lookup_skipped err=%s", exc)
         return ("", "")
 
     async def _resolve_track_uri(self, query: str) -> tuple[str, str, str]:
+        req_song, req_artist = _split_song_and_artist(query)
+        clean_fallback = f"{req_song} {req_artist}".strip() or query
+
         if self._resolve_track_fn is not None:
             try:
                 async with asyncio.timeout(self._resolve_timeout_s):
                     uri, title, artist = await self._resolve_track_fn(query)
                 if uri:
-                    return (validate_spotify_uri(uri), title or query, artist)
+                    return (validate_spotify_uri(uri), title or req_song, artist or req_artist)
             except (TimeoutError, ValueError, RuntimeError) as exc:
                 logger.debug("spotify_fast.custom_resolver_fallback err=%s", exc)
-            return (build_spotify_search_uri(query), query, "")
+            return (build_spotify_search_uri(clean_fallback), req_song, req_artist)
 
         if self._has_client_creds:
             uri, title, artist = await self._search_web_api(query)
             if uri:
-                return (uri, title or query, artist)
+                return (uri, title or req_song, artist or req_artist)
 
         meta_title, meta_artist = await self._refine_query_metadata(query)
-        search_text = f"{meta_title} {meta_artist}".strip() if meta_title else query
-        return (build_spotify_search_uri(search_text), meta_title or query, meta_artist)
+        if meta_title:
+            search_text = f"{meta_title} {meta_artist}".strip()
+            return (build_spotify_search_uri(search_text), meta_title, meta_artist)
+        return (build_spotify_search_uri(clean_fallback), req_song, req_artist)
 
     async def _play_web_api(self, track_uri: str) -> tuple[bool, int, str]:
         token = await self._get_web_api_token(require_user_scope=True)
@@ -428,24 +589,101 @@ class SpotifyFastController:
         else:
             self._launch_uri_fn(validated)
 
+    def _gui_search_and_play_sync(self, search_text: str) -> bool:
+        """Focus Spotify Desktop, search cleanly with Ctrl+K (no +), and play Top Result."""
+        if not _IS_WIN:
+            return False
+        clean_query = " ".join(search_text.replace("+", " ").split())
+        if not clean_query:
+            return False
+
+        def _act() -> bool:
+            try:
+                try:
+                    focus_window_by_title("Spotify")
+                except OSPrimitiveError:
+                    launch_allowlisted_app("spotify")
+                    for _ in range(12):
+                        time.sleep(0.25)
+                        try:
+                            focus_window_by_title("Spotify")
+                            break
+                        except OSPrimitiveError:
+                            continue
+                    else:
+                        return False
+
+                send_win32_hotkey("ctrl+k")
+                time.sleep(0.15)
+                send_win32_hotkey("ctrl+a")
+                time.sleep(0.05)
+                send_win32_text(clean_query)
+                time.sleep(0.85)
+                coords = _find_spotify_play_button_coords()
+                if coords is not None:
+                    on_exp = (
+                        self._user_control_monitor.set_expected_cursor
+                        if self._user_control_monitor is not None
+                        else None
+                    )
+                    click_mouse_win32(coords[0], coords[1], on_expected_cursor=on_exp)
+                else:
+                    send_win32_hotkey("shift+enter")
+                return True
+            except OSPrimitiveError as exc:
+                logger.warning("spotify_fast.gui_search_play_failed err=%s", exc)
+                return False
+
+        mon = self._user_control_monitor
+        if mon is not None:
+            with mon.suppress_synthetic_input():
+                return _act()
+        return _act()
+
     async def play(self, query: str) -> SpotifyPlayResult:
-        """Play `query` via Web API (Premium) or Windows URI + GSMTC verification (Free)."""
-        cleaned = " ".join(query.strip().split())
+        """Play `query` via GSMTC resume, Web API (Premium), or Windows GUI/URI + GSMTC."""
+        cleaned = " ".join(query.replace("+", " ").strip().split())
         if not cleaned:
             raise ValueError("Cannot play an empty song query.")
         started = self._clock()
+        req_song, req_artist = _split_song_and_artist(cleaned)
+
+        # Common-sense pre-check: resume paused track directly via GSMTC if it already matches
+        pre_state = await self._gsmtc_probe_fn()
+        pre_matched_paused = bool(
+            pre_state is not None
+            and not pre_state.is_playing
+            and pre_state.title
+            and _title_matches(cleaned, pre_state.title, pre_state.artist)
+        )
+        if pre_matched_paused and pre_state is not None and await self._gsmtc_control_fn("resume"):
+            for _ in range(8):
+                cur_state = await self._gsmtc_probe_fn()
+                if cur_state is not None and cur_state.is_playing:
+                    elapsed_ms = max(0.0, (self._clock() - started) * 1000.0)
+                    return SpotifyPlayResult(
+                        ok=True,
+                        playing=True,
+                        title=cur_state.title or pre_state.title,
+                        artist=cur_state.artist or pre_state.artist,
+                        uri="",
+                        mode="gsmtc_resume",
+                        elapsed_ms=elapsed_ms,
+                        status=cur_state.status,
+                    )
+                await self._sleep(min(0.12, self._poll_interval_s))
 
         resolved_uri: str | None = None
-        resolved_title = cleaned
-        resolved_artist = ""
+        resolved_title = req_song
+        resolved_artist = req_artist
 
         # Path A: Spotify Web API when configured and tier allows Premium attempt
         if self._tier != "free" and self._has_user_creds:
             api_uri, api_title, api_artist = await self._search_web_api(cleaned)
             if api_uri:
                 resolved_uri = api_uri
-                resolved_title = api_title or cleaned
-                resolved_artist = api_artist
+                resolved_title = api_title or req_song
+                resolved_artist = api_artist or req_artist
                 ok, status_code, detail = await self._play_web_api(api_uri)
                 if ok:
                     elapsed_ms = max(0.0, (self._clock() - started) * 1000.0)
@@ -473,11 +711,29 @@ class SpotifyFastController:
                         detail=detail,
                     )
 
-        # Path B: Zero-API-key / Free default (URI shell launch + GSMTC verification)
+        # Path B: Zero-API-key / Free default (GUI search+play on live Windows, or URI fallback)
         if resolved_uri is None:
             resolved_uri, resolved_title, resolved_artist = await self._resolve_track_uri(cleaned)
 
-        await self._launch_uri(resolved_uri)
+        clean_gui_query = " ".join(
+            f"{resolved_title or req_song} {resolved_artist or req_artist}".split()
+        )
+        gui_used = False
+        if (
+            self._gui_play_fn is not None
+            or (
+                _IS_WIN
+                and not self._has_custom_launch_uri
+                and not resolved_uri.startswith("spotify:track:")
+            )
+        ):
+            gui_used = (
+                self._gui_play_fn(clean_gui_query)
+                if self._gui_play_fn is not None
+                else await asyncio.to_thread(self._gui_search_and_play_sync, clean_gui_query)
+            )
+        if not gui_used:
+            await self._launch_uri(resolved_uri)
 
         deadline = self._clock() + self._verify_timeout_s
         last_state: PlaybackState | None = None
@@ -491,8 +747,7 @@ class SpotifyFastController:
                 last_state = state
                 if state.is_playing and (
                     _title_matches(cleaned, state.title, state.artist)
-                    or _title_matches(resolved_title, state.title, state.artist)
-                    or (resolved_uri.startswith("spotify:track:") and bool(state.title))
+                    or _title_matches(clean_gui_query, state.title, state.artist)
                 ):
                     elapsed_ms = max(0.0, (self._clock() - started) * 1000.0)
                     return SpotifyPlayResult(
@@ -501,21 +756,22 @@ class SpotifyFastController:
                         title=state.title or resolved_title,
                         artist=state.artist or resolved_artist,
                         uri=resolved_uri,
-                        mode="uri_gsmtc",
+                        mode="gui_gsmtc" if gui_used else "uri_gsmtc",
                         elapsed_ms=elapsed_ms,
                         status=state.status,
                     )
 
             poll_count += 1
-            if not nudged_enter and poll_count >= 2:
+            nudge_threshold = 1 if pre_matched_paused else 2
+            if not nudged_enter and poll_count >= nudge_threshold:
                 nudged_enter = True
                 if state is not None and (
                     _title_matches(cleaned, state.title, state.artist)
-                    or _title_matches(resolved_title, state.title, state.artist)
+                    or _title_matches(clean_gui_query, state.title, state.artist)
                 ):
                     if not await self._nudge_playback("gsmtc_play"):
                         await self._nudge_playback("enter")
-                else:
+                elif not gui_used:
                     await self._nudge_playback("enter")
             elif not nudged_media and poll_count >= 5:
                 nudged_media = True
@@ -529,10 +785,10 @@ class SpotifyFastController:
         return SpotifyPlayResult(
             ok=False,
             playing=False,
-            title=(last_state.title if last_state and last_state.title else resolved_title),
-            artist=(last_state.artist if last_state and last_state.artist else resolved_artist),
+            title=resolved_title,
+            artist=resolved_artist,
             uri=resolved_uri,
-            mode="uri_gsmtc",
+            mode="gui_gsmtc" if gui_used else "uri_gsmtc",
             elapsed_ms=elapsed_ms,
             status=last_state.status if last_state is not None else "Unavailable",
         )

@@ -236,37 +236,57 @@ def _live_tool_schemas() -> list[dict[str, Any]]:
 class _GenaiSessionAdapter:
     """Adapts `google.genai.live.AsyncSession` to `LiveTransportProtocol`."""
 
-    def __init__(self, sdk_session: Any, types_mod: Any) -> None:
+    def __init__(
+        self,
+        sdk_session: Any,
+        types_mod: Any,
+        *,
+        automatic_vad: bool = True,
+    ) -> None:
         self._sdk = sdk_session
         self._types = types_mod
+        self._automatic_vad = bool(automatic_vad)
 
     async def send_realtime_input(self, **kwargs: Any) -> None:
-        sdk_kwargs: dict[str, Any] = {}
+        # google-genai AsyncSession.send_realtime_input strictly enforces 1 field per call,
+        # and Gemini Live rejects activity_start/end when automatic VAD is enabled or
+        # audio_stream_end when automatic VAD is disabled.
+        pending: list[tuple[str, Any]] = []
         if "audio" in kwargs and kwargs["audio"] is not None:
             raw = kwargs["audio"]
-            if isinstance(raw, Mapping):
-                sdk_kwargs["audio"] = self._types.Blob(
-                    data=raw["data"], mime_type=str(raw.get("mime_type", "audio/pcm;rate=16000"))
+            val = (
+                self._types.Blob(
+                    data=raw["data"],
+                    mime_type=str(raw.get("mime_type", "audio/pcm;rate=16000")),
                 )
-            else:
-                sdk_kwargs["audio"] = raw
+                if isinstance(raw, Mapping)
+                else raw
+            )
+            pending.append(("audio", val))
         if "video" in kwargs and kwargs["video"] is not None:
             raw = kwargs["video"]
-            if isinstance(raw, Mapping):
-                sdk_kwargs["video"] = self._types.Blob(
-                    data=raw["data"], mime_type=str(raw.get("mime_type", "image/jpeg"))
+            val = (
+                self._types.Blob(
+                    data=raw["data"],
+                    mime_type=str(raw.get("mime_type", "image/jpeg")),
                 )
-            else:
-                sdk_kwargs["video"] = raw
+                if isinstance(raw, Mapping)
+                else raw
+            )
+            pending.append(("video", val))
         if "text" in kwargs and kwargs["text"] is not None:
-            sdk_kwargs["text"] = str(kwargs["text"])
-        if "audio_stream_end" in kwargs and kwargs["audio_stream_end"] is not None:
-            sdk_kwargs["audio_stream_end"] = bool(kwargs["audio_stream_end"])
-        if "activity_start" in kwargs and kwargs["activity_start"] is not None:
-            sdk_kwargs["activity_start"] = self._types.ActivityStart()
-        if "activity_end" in kwargs and kwargs["activity_end"] is not None:
-            sdk_kwargs["activity_end"] = self._types.ActivityEnd()
-        await self._sdk.send_realtime_input(**sdk_kwargs)
+            pending.append(("text", str(kwargs["text"])))
+        if self._automatic_vad:
+            if kwargs.get("audio_stream_end") is not None:
+                pending.append(("audio_stream_end", bool(kwargs["audio_stream_end"])))
+        else:
+            if kwargs.get("activity_start") is not None:
+                pending.append(("activity_start", self._types.ActivityStart()))
+            if kwargs.get("activity_end") is not None:
+                pending.append(("activity_end", self._types.ActivityEnd()))
+        for field_name, field_val in pending:
+            if field_val is not None:
+                await self._sdk.send_realtime_input(**{field_name: field_val})
 
     async def send_tool_response(self, *, function_responses: Any) -> None:
         converted = [
@@ -347,15 +367,42 @@ async def _default_genai_connect(
         ),
         "tools": [types.Tool(function_declarations=decls)],
     }
-    if live_config.get("proactive_video") and hasattr(types, "ProactivityConfig"):
+    model_lower = str(model).lower()
+    use_proactive_video = bool(live_config.get("proactive_video")) and (
+        "3.8-live" not in model_lower
+    )
+    if use_proactive_video and hasattr(types, "ProactivityConfig"):
         cfg_kwargs["proactivity"] = types.ProactivityConfig(proactive_video=True)
     sdk_cfg = types.LiveConnectConfig(**cfg_kwargs)
     client_kwargs: dict[str, Any] = {"api_key": api_key}
-    if live_config.get("api_version"):
-        client_kwargs["http_options"] = {"api_version": str(live_config["api_version"])}
+    api_version = str(live_config.get("api_version") or "v1beta")
+    if not use_proactive_video and api_version == "v1alpha":
+        api_version = "v1beta"
+    client_kwargs["http_options"] = {"api_version": api_version}
     client = genai.Client(**client_kwargs)
-    async with client.aio.live.connect(model=model, config=sdk_cfg) as sdk_session:
-        yield _GenaiSessionAdapter(sdk_session, types)
+    try:
+        async with client.aio.live.connect(model=model, config=sdk_cfg) as sdk_session:
+            yield _GenaiSessionAdapter(sdk_session, types, automatic_vad=duplex)
+            return
+    except Exception as exc:
+        err_l = str(exc).lower()
+        if "proactivity" in cfg_kwargs and (
+            "proactiv" in err_l or "1007" in err_l or "invalid" in err_l
+        ):
+            logger.warning(
+                "live_voice.proactive_video_unsupported_retrying model=%s err=%s",
+                model,
+                exc,
+            )
+            fallback_kwargs = dict(cfg_kwargs)
+            fallback_kwargs.pop("proactivity", None)
+            fallback_cfg = types.LiveConnectConfig(**fallback_kwargs)
+            async with client.aio.live.connect(
+                model=model, config=fallback_cfg
+            ) as sdk_session:
+                yield _GenaiSessionAdapter(sdk_session, types, automatic_vad=duplex)
+                return
+        raise
 
 
 def _encode_bounded_jpeg_image(img: Any) -> bytes:
@@ -396,8 +443,15 @@ def _get_foreground_window_title() -> str:
         return ""
     with contextlib.suppress(Exception):
         import ctypes
+        from ctypes import wintypes
 
         u32 = ctypes.windll.user32
+        u32.GetForegroundWindow.argtypes = []
+        u32.GetForegroundWindow.restype = wintypes.HWND
+        u32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+        u32.GetWindowTextLengthW.restype = ctypes.c_int
+        u32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+        u32.GetWindowTextW.restype = ctypes.c_int
         fg = u32.GetForegroundWindow()
         if fg:
             ln = int(u32.GetWindowTextLengthW(fg))
@@ -554,6 +608,8 @@ class LiveVoiceSession:
         self._last_frame_sha256 = ""
         self._last_frame_sent_at = -1e9
         self._rolling_history: deque[str] = deque(maxlen=12)
+        self._in_tx_buf: list[str] = []
+        self._out_tx_buf: list[str] = []
 
         self._transport: LiveTransportProtocol | None = None
         self._session_cm: AbstractAsyncContextManager[LiveTransportProtocol] | None = None
@@ -789,6 +845,8 @@ class LiveVoiceSession:
         self._is_speaking = False
         self._play_cancel.set()
         self._clear_output_buffer()
+        self._in_tx_buf.clear()
+        self._out_tx_buf.clear()
         self._out_notify.set()
         current = asyncio.current_task()
         to_cancel = [t for t in list(self._tasks) if t is not current and not t.done()]
@@ -827,6 +885,14 @@ class LiveVoiceSession:
         short_max = int(getattr(self._vad_gate, "_short_command_max_blocks", 31))
         speak_task: asyncio.Task[None] | None = None
 
+        def _on_speak_done(done_task: asyncio.Task[None]) -> None:
+            if done_task.cancelled():
+                return
+            with contextlib.suppress(Exception):
+                exc = done_task.exception()
+                if exc is not None:
+                    logger.warning("live_voice.offline_tts_turn_failed err=%s", exc)
+
         async def _speak_reply(reply_text: str) -> None:
             if self._offline_tts is None or not reply_text:
                 return
@@ -836,6 +902,10 @@ class LiveVoiceSession:
             self._sync_presence(PresenceState.SPEAKING, "[LIVE JARVIS]")
             try:
                 await self._offline_tts.speak(reply_text, cancel_event=cancel_ev)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning("live_voice.offline_tts_speak_failed err=%s", exc)
             finally:
                 self._is_speaking = False
                 if self._offline_tts_cancel is cancel_ev:
@@ -916,11 +986,17 @@ class LiveVoiceSession:
                         speak_task.cancel()
                         with contextlib.suppress(asyncio.CancelledError, Exception):
                             await speak_task
-                    reply = (
-                        await self._offline_reply_fn(text)
-                        if self._offline_reply_fn is not None
-                        else f"Offline echo: {text}"
-                    )
+                    try:
+                        reply = (
+                            await self._offline_reply_fn(text)
+                            if self._offline_reply_fn is not None
+                            else f"Offline echo: {text}"
+                        )
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        logger.warning("live_voice.offline_reply_failed err=%s", exc)
+                        reply = f"Local fallback error: {redact_secrets(str(exc))}"
                     await self._emit(
                         {
                             "type": "live_voice_transcript",
@@ -933,6 +1009,7 @@ class LiveVoiceSession:
                     speak_task = asyncio.create_task(
                         _speak_reply(reply), name="sushi-offline-tts-turn"
                     )
+                    speak_task.add_done_callback(_on_speak_done)
         except asyncio.CancelledError:
             raise
         finally:
@@ -1008,7 +1085,22 @@ class LiveVoiceSession:
             if speech_active:
                 await self.interrupt(reason="vad_speech")
 
-        if not self._session_cfg.duplex:
+        if self._session_cfg.duplex:
+            # Server-side automatic VAD is enabled (disabled=False):
+            # emit audio_stream_end=True when speech stops/pauses; NEVER activity_start/end.
+            if speech_active:
+                self._vad_speaking = True
+                self._vad_hangover = DEFAULT_VAD_HANGOVER_BLOCKS
+            elif self._vad_speaking:
+                if self._vad_hangover > 0:
+                    self._vad_hangover -= 1
+                else:
+                    self._vad_speaking = False
+                    await transport.send_realtime_input(audio_stream_end=True)
+                    return
+        else:
+            # Manual client-side VAD (disabled=True):
+            # emit activity_start / activity_end only; NEVER audio_stream_end.
             if speech_active:
                 if not self._vad_speaking:
                     self._vad_speaking = True
@@ -1019,7 +1111,7 @@ class LiveVoiceSession:
                     self._vad_hangover -= 1
                 else:
                     self._vad_speaking = False
-                    await transport.send_realtime_input(activity_end={}, audio_stream_end=True)
+                    await transport.send_realtime_input(activity_end={})
                     return
             else:
                 return
@@ -1111,7 +1203,12 @@ class LiveVoiceSession:
         self._play_cancel.set()
         self._clear_output_buffer()
         ev = self._audio_bus.trigger_barge_in(reason, cancel_event=self._play_cancel)
-        if reason != "vad_speech" and self._transport is not None and self._running:
+        if (
+            reason != "vad_speech"
+            and not self._session_cfg.duplex
+            and self._transport is not None
+            and self._running
+        ):
             with contextlib.suppress(Exception):
                 await self._transport.send_realtime_input(activity_start={})
         if self._offline_tts_cancel is not None:
@@ -1131,16 +1228,27 @@ class LiveVoiceSession:
         return ev
 
     async def _mic_subscribe_loop(self) -> None:
+        is_browser_active = getattr(self._audio_bus, "is_browser_mic_active", None)
         try:
             async for chunk in self._audio_bus.subscribe_mic("gemini_live"):
                 if not self._running:
                     break
+                if callable(is_browser_active) and is_browser_active():
+                    continue
                 if self._audio_bus.is_running:
                     await self.feed_audio_pcm(chunk)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            logger.debug("live_voice.mic_loop_stopped err=%s", exc)
+            logger.warning("live_voice.mic_loop_stopped err=%s", exc)
+            await self._emit(
+                {
+                    "type": "error",
+                    "code": "live_voice_error",
+                    "message": redact_secrets(str(exc)),
+                    "details": {},
+                }
+            )
 
     async def _screen_share_loop(self) -> None:
         interval = 1.0 / min(1.0, max(0.1, self._session_cfg.screen_fps))
@@ -1247,7 +1355,15 @@ class LiveVoiceSession:
     @staticmethod
     def _tool_tier_level(name: str) -> int:
         low = name.strip().lower()
-        if low in {"get_desktop_state", "click", "type", "scroll", "hotkey"}:
+        if low in {
+            "get_desktop_state",
+            "click",
+            "double_click",
+            "move_mouse",
+            "type",
+            "scroll",
+            "hotkey",
+        }:
             return 2
         return 0
 
@@ -1419,6 +1535,8 @@ class LiveVoiceSession:
             interrupted = getattr(content, "interrupted", False) is True
             turn_complete = bool(getattr(content, "turn_complete", False))
             if interrupted:
+                self._in_tx_buf.clear()
+                self._out_tx_buf.clear()
                 await self.interrupt(reason="vad_speech")
                 self._suppress_turn_audio = False
 
@@ -1434,30 +1552,72 @@ class LiveVoiceSession:
                 self._suppress_turn_audio = False
 
             in_tx = getattr(content, "input_transcription", None)
-            if in_tx is not None and getattr(in_tx, "text", None):
-                txt = str(in_tx.text)
-                self._rolling_history.append(f"User: {txt}")
-                await self._emit(
-                    {
-                        "type": "live_voice_transcript",
-                        "role": "user",
-                        "text": txt,
-                        "final": bool(getattr(content, "turn_complete", False)),
-                    }
-                )
+            in_txt = str(in_tx.text) if in_tx is not None and getattr(in_tx, "text", None) else ""
+            if in_txt:
+                self._in_tx_buf.append(in_txt)
+                if not turn_complete:
+                    await self._emit(
+                        {
+                            "type": "live_voice_transcript",
+                            "role": "user",
+                            "text": in_txt,
+                            "final": False,
+                        }
+                    )
 
             out_tx = getattr(content, "output_transcription", None)
-            if out_tx is not None and getattr(out_tx, "text", None):
-                txt = str(out_tx.text)
-                self._rolling_history.append(f"Sushi: {txt}")
-                await self._emit(
-                    {
-                        "type": "live_voice_transcript",
-                        "role": "assistant",
-                        "text": txt,
-                        "final": bool(getattr(content, "turn_complete", False)),
-                    }
-                )
+            out_txt = (
+                str(out_tx.text) if out_tx is not None and getattr(out_tx, "text", None) else ""
+            )
+            if out_txt:
+                if self._in_tx_buf:
+                    final_in = "".join(self._in_tx_buf)
+                    self._in_tx_buf.clear()
+                    self._rolling_history.append(f"User: {final_in}")
+                    await self._emit(
+                        {
+                            "type": "live_voice_transcript",
+                            "role": "user",
+                            "text": final_in,
+                            "final": True,
+                        }
+                    )
+                self._out_tx_buf.append(out_txt)
+                if not turn_complete:
+                    await self._emit(
+                        {
+                            "type": "live_voice_transcript",
+                            "role": "assistant",
+                            "text": out_txt,
+                            "final": False,
+                        }
+                    )
+
+            if turn_complete:
+                if self._in_tx_buf:
+                    final_in = "".join(self._in_tx_buf)
+                    self._in_tx_buf.clear()
+                    self._rolling_history.append(f"User: {final_in}")
+                    await self._emit(
+                        {
+                            "type": "live_voice_transcript",
+                            "role": "user",
+                            "text": final_in,
+                            "final": True,
+                        }
+                    )
+                if self._out_tx_buf:
+                    final_out = "".join(self._out_tx_buf)
+                    self._out_tx_buf.clear()
+                    self._rolling_history.append(f"Sushi: {final_out}")
+                    await self._emit(
+                        {
+                            "type": "live_voice_transcript",
+                            "role": "assistant",
+                            "text": final_out,
+                            "final": True,
+                        }
+                    )
 
         tool_call = getattr(msg, "tool_call", None)
         if tool_call is not None:
@@ -1558,6 +1718,8 @@ class LiveVoiceSession:
         if self._offline_tts_cancel is not None:
             self._offline_tts_cancel.set()
         self._clear_output_buffer()
+        self._in_tx_buf.clear()
+        self._out_tx_buf.clear()
         self._out_notify.set()
 
         if self._offline_duplex_task is not None:

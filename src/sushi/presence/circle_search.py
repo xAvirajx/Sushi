@@ -58,10 +58,193 @@ logger = logging.getLogger(__name__)
 
 _IS_WIN = sys.platform == "win32"
 
+WM_NCHITTEST = 0x0084
+WM_SETCURSOR = 0x0020
 WM_RBUTTONUP = 0x0205
 WM_COMMAND = 0x0111
 WM_APP_CIRCLE_DISMISS = 0x8021
 EN_CHANGE = 0x0300
+_HTCLIENT = 1
+_IDC_ARROW = 32512
+_IDC_CROSS = 32515
+
+
+def _bind_circle_win32_types(u32: Any, g32: Any, k32: Any) -> None:
+    """Bind explicit 64-bit ctypes argtypes/restype on user32, gdi32, and kernel32."""
+    if hasattr(k32, "GetModuleHandleW"):
+        k32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
+        k32.GetModuleHandleW.restype = wintypes.HMODULE
+    if hasattr(u32, "GetSystemMetrics"):
+        u32.GetSystemMetrics.argtypes = [ctypes.c_int]
+        u32.GetSystemMetrics.restype = ctypes.c_int
+    if hasattr(u32, "GetCursorPos"):
+        u32.GetCursorPos.argtypes = [ctypes.POINTER(wintypes.POINT)]
+        u32.GetCursorPos.restype = wintypes.BOOL
+    if hasattr(u32, "GetDC"):
+        u32.GetDC.argtypes = [wintypes.HWND]
+        u32.GetDC.restype = wintypes.HDC
+    if hasattr(u32, "ReleaseDC"):
+        u32.ReleaseDC.argtypes = [wintypes.HWND, wintypes.HDC]
+        u32.ReleaseDC.restype = ctypes.c_int
+    if hasattr(u32, "LoadCursorW"):
+        u32.LoadCursorW.argtypes = [wintypes.HMODULE, ctypes.c_void_p]
+        u32.LoadCursorW.restype = wintypes.HANDLE
+    if hasattr(u32, "SetCursor"):
+        u32.SetCursor.argtypes = [wintypes.HANDLE]
+        u32.SetCursor.restype = wintypes.HANDLE
+    if hasattr(u32, "RegisterClassExW"):
+        u32.RegisterClassExW.argtypes = [ctypes.c_void_p]
+        u32.RegisterClassExW.restype = wintypes.ATOM
+    if hasattr(u32, "UnregisterClassW"):
+        u32.UnregisterClassW.argtypes = [wintypes.LPCWSTR, wintypes.HMODULE]
+        u32.UnregisterClassW.restype = wintypes.BOOL
+    if hasattr(u32, "CreateWindowExW"):
+        u32.CreateWindowExW.argtypes = [
+            wintypes.DWORD,
+            wintypes.LPCWSTR,
+            wintypes.LPCWSTR,
+            wintypes.DWORD,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            wintypes.HWND,
+            wintypes.HMENU,
+            wintypes.HMODULE,
+            wintypes.LPVOID,
+        ]
+        u32.CreateWindowExW.restype = wintypes.HWND
+    if hasattr(u32, "DefWindowProcW"):
+        u32.DefWindowProcW.argtypes = [
+            wintypes.HWND,
+            wintypes.UINT,
+            wintypes.WPARAM,
+            wintypes.LPARAM,
+        ]
+        u32.DefWindowProcW.restype = ctypes.c_ssize_t
+    if hasattr(u32, "UpdateLayeredWindow"):
+        u32.UpdateLayeredWindow.argtypes = [
+            wintypes.HWND,
+            wintypes.HDC,
+            ctypes.POINTER(wintypes.POINT),
+            ctypes.POINTER(wintypes.SIZE),
+            wintypes.HDC,
+            ctypes.POINTER(wintypes.POINT),
+            wintypes.DWORD,
+            ctypes.POINTER(_BLENDFUNCTION),
+            wintypes.DWORD,
+        ]
+        u32.UpdateLayeredWindow.restype = wintypes.BOOL
+    if hasattr(u32, "SetLayeredWindowAttributes"):
+        u32.SetLayeredWindowAttributes.argtypes = [
+            wintypes.HWND,
+            wintypes.DWORD,
+            wintypes.BYTE,
+            wintypes.DWORD,
+        ]
+        u32.SetLayeredWindowAttributes.restype = wintypes.BOOL
+    if hasattr(u32, "ShowWindow"):
+        u32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+        u32.ShowWindow.restype = wintypes.BOOL
+    if hasattr(u32, "SetForegroundWindow"):
+        u32.SetForegroundWindow.argtypes = [wintypes.HWND]
+        u32.SetForegroundWindow.restype = wintypes.BOOL
+    if hasattr(u32, "SetFocus"):
+        u32.SetFocus.argtypes = [wintypes.HWND]
+        u32.SetFocus.restype = wintypes.HWND
+    if hasattr(u32, "SetCapture"):
+        u32.SetCapture.argtypes = [wintypes.HWND]
+        u32.SetCapture.restype = wintypes.HWND
+    if hasattr(u32, "ReleaseCapture"):
+        u32.ReleaseCapture.argtypes = []
+        u32.ReleaseCapture.restype = wintypes.BOOL
+    if hasattr(u32, "BeginPaint"):
+        u32.BeginPaint.argtypes = [wintypes.HWND, ctypes.POINTER(_PAINTSTRUCT)]
+        u32.BeginPaint.restype = wintypes.HDC
+    if hasattr(u32, "EndPaint"):
+        u32.EndPaint.argtypes = [wintypes.HWND, ctypes.POINTER(_PAINTSTRUCT)]
+        u32.EndPaint.restype = wintypes.BOOL
+    if hasattr(u32, "DestroyWindow"):
+        u32.DestroyWindow.argtypes = [wintypes.HWND]
+        u32.DestroyWindow.restype = wintypes.BOOL
+    if hasattr(u32, "PostMessageW"):
+        u32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+        u32.PostMessageW.restype = wintypes.BOOL
+    if hasattr(u32, "PostQuitMessage"):
+        u32.PostQuitMessage.argtypes = [ctypes.c_int]
+        u32.PostQuitMessage.restype = None
+    if hasattr(u32, "GetWindowTextLengthW"):
+        u32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+        u32.GetWindowTextLengthW.restype = ctypes.c_int
+    if hasattr(u32, "GetWindowTextW"):
+        u32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+        u32.GetWindowTextW.restype = ctypes.c_int
+    if hasattr(u32, "GetMessageW"):
+        u32.GetMessageW.argtypes = [
+            ctypes.POINTER(wintypes.MSG),
+            wintypes.HWND,
+            wintypes.UINT,
+            wintypes.UINT,
+        ]
+        u32.GetMessageW.restype = ctypes.c_int
+    if hasattr(u32, "TranslateMessage"):
+        u32.TranslateMessage.argtypes = [ctypes.POINTER(wintypes.MSG)]
+        u32.TranslateMessage.restype = wintypes.BOOL
+    if hasattr(u32, "DispatchMessageW"):
+        u32.DispatchMessageW.argtypes = [ctypes.POINTER(wintypes.MSG)]
+        u32.DispatchMessageW.restype = ctypes.c_ssize_t
+    if hasattr(u32, "SetWindowDisplayAffinity"):
+        u32.SetWindowDisplayAffinity.argtypes = [wintypes.HWND, wintypes.DWORD]
+        u32.SetWindowDisplayAffinity.restype = wintypes.BOOL
+    if hasattr(g32, "CreateCompatibleDC"):
+        g32.CreateCompatibleDC.argtypes = [wintypes.HDC]
+        g32.CreateCompatibleDC.restype = wintypes.HDC
+    if hasattr(g32, "DeleteDC"):
+        g32.DeleteDC.argtypes = [wintypes.HDC]
+        g32.DeleteDC.restype = wintypes.BOOL
+    if hasattr(g32, "CreateCompatibleBitmap"):
+        g32.CreateCompatibleBitmap.argtypes = [wintypes.HDC, ctypes.c_int, ctypes.c_int]
+        g32.CreateCompatibleBitmap.restype = wintypes.HBITMAP
+    if hasattr(g32, "CreateDIBSection"):
+        g32.CreateDIBSection.argtypes = [
+            wintypes.HDC,
+            ctypes.POINTER(_BITMAPINFO),
+            wintypes.UINT,
+            ctypes.POINTER(ctypes.c_void_p),
+            wintypes.HANDLE,
+            wintypes.DWORD,
+        ]
+        g32.CreateDIBSection.restype = wintypes.HBITMAP
+    if hasattr(g32, "SelectObject"):
+        g32.SelectObject.argtypes = [wintypes.HDC, wintypes.HGDIOBJ]
+        g32.SelectObject.restype = wintypes.HGDIOBJ
+    if hasattr(g32, "BitBlt"):
+        g32.BitBlt.argtypes = [
+            wintypes.HDC,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            wintypes.HDC,
+            ctypes.c_int,
+            ctypes.c_int,
+            wintypes.DWORD,
+        ]
+        g32.BitBlt.restype = wintypes.BOOL
+    if hasattr(g32, "GetDIBits"):
+        g32.GetDIBits.argtypes = [
+            wintypes.HDC,
+            wintypes.HBITMAP,
+            wintypes.UINT,
+            wintypes.UINT,
+            ctypes.c_void_p,
+            ctypes.POINTER(_BITMAPINFO),
+            wintypes.UINT,
+        ]
+        g32.GetDIBits.restype = ctypes.c_int
+    if hasattr(g32, "DeleteObject"):
+        g32.DeleteObject.argtypes = [wintypes.HGDIOBJ]
+        g32.DeleteObject.restype = wintypes.BOOL
 
 _DIM_OVERLAY_RGBA: tuple[int, int, int, int] = (21, 18, 15, 71)       # rgba(21,18,15,0.28)
 _STROKE_OUTER_RGBA: tuple[int, int, int, int] = (234, 177, 67, 255)   # #EAB143 Amber Ochre
@@ -225,8 +408,8 @@ def _capture_active_monitor_image() -> tuple[Any, tuple[int, int, int, int]]:
 
     u32 = ctypes.windll.user32
     g32 = ctypes.windll.gdi32
-    u32.GetSystemMetrics.argtypes = [ctypes.c_int]
-    u32.GetSystemMetrics.restype = ctypes.c_int
+    k32 = ctypes.windll.kernel32
+    _bind_circle_win32_types(u32, g32, k32)
 
     mon_left = int(u32.GetSystemMetrics(76) or 0)  # SM_XVIRTUALSCREEN
     mon_top = int(u32.GetSystemMetrics(77) or 0)   # SM_YVIRTUALSCREEN
@@ -379,6 +562,7 @@ class _Win32CircleOverlayBackend:
         self._u32 = ctypes.windll.user32
         self._g32 = ctypes.windll.gdi32
         self._k32 = ctypes.windll.kernel32
+        _bind_circle_win32_types(self._u32, self._g32, self._k32)
         self._wndproc_ref: Any = None
         self._prompt_wndproc_ref: Any = None
         self._last_premul: bytes | None = None
@@ -464,8 +648,26 @@ class _Win32CircleOverlayBackend:
             finally:
                 frame.close()
 
+        load_cur = getattr(self._u32, "LoadCursorW", None)
+        set_cur = getattr(self._u32, "SetCursor", None)
+        cross_cursor = (
+            int(load_cur(None, ctypes.c_void_p(_IDC_CROSS)) or 0)
+            if callable(load_cur)
+            else 0
+        )
+
         def _wndproc(hwnd: int, msg: int, wparam: int, lparam: int) -> int:
             nonlocal drawing, cancelled, completed
+            if msg == WM_NCHITTEST:
+                return _HTCLIENT
+            if (
+                msg == WM_SETCURSOR
+                and (lparam & 0xFFFF) == _HTCLIENT
+                and cross_cursor
+                and callable(set_cur)
+            ):
+                set_cur(cross_cursor)
+                return 1
             if msg == WM_LBUTTONDOWN:
                 lx = ctypes.c_short(lparam & 0xFFFF).value
                 ly = ctypes.c_short((lparam >> 16) & 0xFFFF).value
@@ -517,6 +719,7 @@ class _Win32CircleOverlayBackend:
         wc.cbSize = ctypes.sizeof(_WNDCLASSEXW)
         wc.lpfnWndProc = self._wndproc_ref
         wc.hInstance = hinst
+        wc.hCursor = cross_cursor
         wc.lpszClassName = cls_name
         self._u32.RegisterClassExW(ctypes.byref(wc))
 
@@ -619,8 +822,35 @@ class _Win32CircleOverlayBackend:
             if hwnd:
                 self._u32.PostMessageW(hwnd, WM_CLOSE, 0, 0)
 
+        load_cur = getattr(self._u32, "LoadCursorW", None)
+        set_cur = getattr(self._u32, "SetCursor", None)
+        arrow_cursor = (
+            int(load_cur(None, ctypes.c_void_p(_IDC_ARROW)) or 0)
+            if callable(load_cur)
+            else 0
+        )
+
         def _wndproc(cur_hwnd: int, msg: int, wparam: int, lparam: int) -> int:
             nonlocal user_interacted
+            if msg == WM_NCHITTEST:
+                return _HTCLIENT
+            if (
+                msg == WM_SETCURSOR
+                and (lparam & 0xFFFF) == _HTCLIENT
+                and arrow_cursor
+                and callable(set_cur)
+            ):
+                set_cur(arrow_cursor)
+                return 1
+            if msg == WM_PAINT:
+                begin_fn = getattr(self._u32, "BeginPaint", None)
+                end_fn = getattr(self._u32, "EndPaint", None)
+                if callable(begin_fn) and callable(end_fn):
+                    ps = _PAINTSTRUCT()
+                    hdc = begin_fn(cur_hwnd, ctypes.byref(ps))
+                    if hdc:
+                        end_fn(cur_hwnd, ctypes.byref(ps))
+                    return 0
             if msg == WM_LBUTTONDOWN:
                 user_interacted = True
                 _cancel_timer()
@@ -663,6 +893,7 @@ class _Win32CircleOverlayBackend:
         wc.cbSize = ctypes.sizeof(_WNDCLASSEXW)
         wc.lpfnWndProc = self._prompt_wndproc_ref
         wc.hInstance = hinst
+        wc.hCursor = arrow_cursor
         wc.lpszClassName = cls_name
         self._u32.RegisterClassExW(ctypes.byref(wc))
 

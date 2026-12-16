@@ -234,6 +234,24 @@ _BUILTIN_TOOL_SCHEMAS: tuple[ToolSchema, ...] = (
         parameters={"label": "control label", "x": "optional int", "y": "optional int"},
     ),
     ToolSchema(
+        name="double_click",
+        tier_level=2,
+        safety_tier=SafetyTier.YELLOW,
+        read_only=False,
+        keywords=("desktop", "double_click", "click", "mouse"),
+        summary="desktop, double_click: glide cursor and double-click coordinate or control.",
+        parameters={"label": "control label", "x": "optional int", "y": "optional int"},
+    ),
+    ToolSchema(
+        name="move_mouse",
+        tier_level=2,
+        safety_tier=SafetyTier.YELLOW,
+        read_only=False,
+        keywords=("desktop", "move_mouse", "cursor", "hover"),
+        summary="desktop, move_mouse: smoothly move cursor to coordinate.",
+        parameters={"x": "int", "y": "int", "speed": "optional deliberate|normal|instant"},
+    ),
+    ToolSchema(
         name="type",
         tier_level=2,
         safety_tier=SafetyTier.YELLOW,
@@ -400,14 +418,55 @@ def _default_get_cursor_pos() -> tuple[int, int]:
     return (int(pt.x), int(pt.y))
 
 
-def _default_win32_mouse_click(x: int, y: int) -> str:
+def _default_win32_mouse_click(
+    x: int,
+    y: int,
+    *,
+    on_expected_cursor: Callable[[int, int], None] | None = None,
+) -> str:
     if not _IS_WIN:
         raise OSPrimitiveError(
             "UNSUPPORTED_PLATFORM", "Win32 mouse click is only available on Windows."
         )
     from sushi.body.os_primitives import click_mouse_win32
 
-    return click_mouse_win32(int(x), int(y))
+    return click_mouse_win32(int(x), int(y), on_expected_cursor=on_expected_cursor)
+
+
+def _default_win32_mouse_double_click(
+    x: int,
+    y: int,
+    *,
+    speed: str | None = None,
+    on_expected_cursor: Callable[[int, int], None] | None = None,
+) -> str:
+    if not _IS_WIN:
+        raise OSPrimitiveError(
+            "UNSUPPORTED_PLATFORM", "Win32 mouse double-click is only available on Windows."
+        )
+    from sushi.body.os_primitives import double_click_mouse_win32
+
+    return double_click_mouse_win32(
+        int(x), int(y), speed=speed, on_expected_cursor=on_expected_cursor
+    )
+
+
+def _default_win32_mouse_move(
+    x: int,
+    y: int,
+    *,
+    speed: str | None = None,
+    on_expected_cursor: Callable[[int, int], None] | None = None,
+) -> str:
+    if not _IS_WIN:
+        raise OSPrimitiveError(
+            "UNSUPPORTED_PLATFORM", "Win32 mouse move is only available on Windows."
+        )
+    from sushi.body.os_primitives import move_mouse_win32
+
+    return move_mouse_win32(
+        int(x), int(y), speed=speed, on_expected_cursor=on_expected_cursor
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -477,6 +536,7 @@ class CuaMcpBridge:
         self._win32_keyboard_fallback = win32_keyboard_fallback
         self._cursor_pos_fn = cursor_pos_fn or _default_get_cursor_pos
         self._cursor_probe_fn = cursor_probe_fn
+        self._has_custom_mouse_click = win32_mouse_click_fn is not None
         self._win32_mouse_click_fn = win32_mouse_click_fn or _default_win32_mouse_click
         self._auto_probe_cua = (
             (
@@ -643,7 +703,14 @@ class CuaMcpBridge:
 
     def _ensure_foreground_target(self, action: UiaAction) -> None:
         """Focus requested target window/HWND before sending Tier 2 GUI input."""
-        if action.tool_name not in {"click", "type", "scroll", "hotkey"}:
+        if action.tool_name not in {
+            "click",
+            "double_click",
+            "move_mouse",
+            "type",
+            "scroll",
+            "hotkey",
+        }:
             return
         activator = self._force_foreground or _force_hwnd_foreground
         window_title = str(
@@ -668,7 +735,7 @@ class CuaMcpBridge:
             if k not in {"window_title", "target_window", "hwnd"}
         }
         next_cursor: tuple[int, int] | None = None
-        if action.tool_name == "click":
+        if action.tool_name in {"click", "double_click", "move_mouse"}:
             raw_cx = driver_args.get("x")
             raw_cy = driver_args.get("y")
             if (
@@ -733,8 +800,16 @@ class CuaMcpBridge:
                             await self._evict_bridge(driver)
                         errors[driver] = str(exc)
 
-            if self._win32_keyboard_fallback and action.tool_name in {"click", "hotkey", "type"}:
-                if action.tool_name == "click":
+            if (
+                self._win32_keyboard_fallback
+                and action.tool_name in {"click", "double_click", "move_mouse", "hotkey", "type"}
+            ):
+                on_expected = (
+                    self._user_control_monitor.set_expected_cursor
+                    if self._user_control_monitor is not None
+                    else None
+                )
+                if action.tool_name in {"click", "double_click", "move_mouse"}:
                     raw_x = driver_args.get("x")
                     raw_y = driver_args.get("y")
                     if (
@@ -743,15 +818,46 @@ class CuaMcpBridge:
                         and isinstance(raw_y, int)
                         and not isinstance(raw_y, bool)
                     ):
-                        msg = await asyncio.to_thread(self._win32_mouse_click_fn, raw_x, raw_y)
+                        raw_speed = driver_args.get("speed")
+                        speed_arg = (
+                            str(raw_speed)
+                            if isinstance(raw_speed, str) and raw_speed.strip()
+                            else None
+                        )
+                        if action.tool_name == "move_mouse":
+                            msg = await asyncio.to_thread(
+                                _default_win32_mouse_move,
+                                raw_x,
+                                raw_y,
+                                speed=speed_arg,
+                                on_expected_cursor=on_expected,
+                            )
+                        elif action.tool_name == "double_click":
+                            msg = await asyncio.to_thread(
+                                _default_win32_mouse_double_click,
+                                raw_x,
+                                raw_y,
+                                speed=speed_arg,
+                                on_expected_cursor=on_expected,
+                            )
+                        elif not self._has_custom_mouse_click:
+                            msg = await asyncio.to_thread(
+                                _default_win32_mouse_click,
+                                raw_x,
+                                raw_y,
+                                on_expected_cursor=on_expected,
+                            )
+                        else:
+                            msg = await asyncio.to_thread(self._win32_mouse_click_fn, raw_x, raw_y)
                         return {
                             "driver": "win32-sendinput",
-                            "tool": "click",
+                            "tool": action.tool_name,
                             "content": [msg],
                             "ok": True,
                         }
                     raise BridgeUnavailableError(
-                        "Invalid Win32 fallback click coordinates; expected non-bool integers.",
+                        f"Invalid Win32 fallback {action.tool_name} coordinates; "
+                        "expected non-bool integers.",
                         details={"args": driver_args},
                     )
                 if action.tool_name == "hotkey":

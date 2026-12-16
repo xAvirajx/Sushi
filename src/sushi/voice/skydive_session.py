@@ -158,7 +158,7 @@ def _skydive_tool_schemas() -> list[dict[str, Any]]:
         {"name": "get_desktop_state", "description": "Inspect visible Windows desktop UIA state."},
         {
             "name": "click",
-            "description": "Click a UI element by label or normalized coordinates.",
+            "description": "Click a UI element by label or screen coordinates.",
             "parameters": {
                 "type": "OBJECT",
                 "properties": {
@@ -167,6 +167,33 @@ def _skydive_tool_schemas() -> list[dict[str, Any]]:
                     "y": {"type": "INTEGER"},
                     "window_title": {"type": "STRING"},
                 },
+            },
+        },
+        {
+            "name": "double_click",
+            "description": "Double-click a UI element or screen coordinates.",
+            "parameters": {
+                "type": "OBJECT",
+                "properties": {
+                    "label": {"type": "STRING"},
+                    "x": {"type": "INTEGER"},
+                    "y": {"type": "INTEGER"},
+                    "window_title": {"type": "STRING"},
+                },
+            },
+        },
+        {
+            "name": "move_mouse",
+            "description": "Smoothly move cursor to screen coordinates (x, y).",
+            "parameters": {
+                "type": "OBJECT",
+                "properties": {
+                    "x": {"type": "INTEGER"},
+                    "y": {"type": "INTEGER"},
+                    "speed": {"type": "STRING"},
+                    "window_title": {"type": "STRING"},
+                },
+                "required": ["x", "y"],
             },
         },
         {
@@ -1101,6 +1128,8 @@ class SkydiveSession(LiveVoiceSession):
             interrupted = getattr(content, "interrupted", False) is True
             turn_complete = bool(getattr(content, "turn_complete", False))
             if interrupted:
+                self._in_tx_buf.clear()
+                self._out_tx_buf.clear()
                 await self.interrupt(reason="vad_speech")
                 self._suppress_turn_audio = False
 
@@ -1141,36 +1170,84 @@ class SkydiveSession(LiveVoiceSession):
                 self._suppress_turn_audio = False
 
             in_tx = getattr(content, "input_transcription", None)
-            if in_tx is not None and getattr(in_tx, "text", None):
-                txt = str(in_tx.text)
-                self._rolling_history.append(f"User: {txt}")
-                await self._emit(
-                    {
-                        "type": "live_voice_transcript",
-                        "role": "user",
-                        "text": txt,
-                        "final": turn_complete,
-                    }
-                )
+            in_txt = str(in_tx.text) if in_tx is not None and getattr(in_tx, "text", None) else ""
+            if in_txt:
+                self._in_tx_buf.append(in_txt)
+                if not turn_complete:
+                    await self._emit(
+                        {
+                            "type": "live_voice_transcript",
+                            "role": "user",
+                            "text": in_txt,
+                            "final": False,
+                        }
+                    )
 
             out_tx = getattr(content, "output_transcription", None)
-            if out_tx is not None and getattr(out_tx, "text", None):
-                txt = str(out_tx.text)
-                self._rolling_history.append(f"Sushi: {txt}")
-                if self._silent_overlay_reply:
-                    await self._emit_overlay_action(
-                        "show_overlay_text",
-                        {"text": txt, "position": "top-center"},
+            out_txt = (
+                str(out_tx.text) if out_tx is not None and getattr(out_tx, "text", None) else ""
+            )
+            if out_txt:
+                if self._in_tx_buf:
+                    final_in = "".join(self._in_tx_buf)
+                    self._in_tx_buf.clear()
+                    self._rolling_history.append(f"User: {final_in}")
+                    await self._emit(
+                        {
+                            "type": "live_voice_transcript",
+                            "role": "user",
+                            "text": final_in,
+                            "final": True,
+                        }
                     )
-                await self._emit(
-                    {
-                        "type": "live_voice_transcript",
-                        "role": "assistant",
-                        "text": txt,
-                        "final": turn_complete,
-                        "silent_overlay": self._silent_overlay_reply,
-                    }
-                )
+                self._out_tx_buf.append(out_txt)
+                if not turn_complete:
+                    if self._silent_overlay_reply:
+                        await self._emit_overlay_action(
+                            "show_overlay_text",
+                            {"text": out_txt, "position": "top-center"},
+                        )
+                    await self._emit(
+                        {
+                            "type": "live_voice_transcript",
+                            "role": "assistant",
+                            "text": out_txt,
+                            "final": False,
+                            "silent_overlay": self._silent_overlay_reply,
+                        }
+                    )
+
+            if turn_complete:
+                if self._in_tx_buf:
+                    final_in = "".join(self._in_tx_buf)
+                    self._in_tx_buf.clear()
+                    self._rolling_history.append(f"User: {final_in}")
+                    await self._emit(
+                        {
+                            "type": "live_voice_transcript",
+                            "role": "user",
+                            "text": final_in,
+                            "final": True,
+                        }
+                    )
+                if self._out_tx_buf:
+                    final_out = "".join(self._out_tx_buf)
+                    self._out_tx_buf.clear()
+                    self._rolling_history.append(f"Sushi: {final_out}")
+                    if self._silent_overlay_reply:
+                        await self._emit_overlay_action(
+                            "show_overlay_text",
+                            {"text": final_out, "position": "top-center"},
+                        )
+                    await self._emit(
+                        {
+                            "type": "live_voice_transcript",
+                            "role": "assistant",
+                            "text": final_out,
+                            "final": True,
+                            "silent_overlay": self._silent_overlay_reply,
+                        }
+                    )
 
         tool_call = getattr(msg, "tool_call", None)
         if tool_call is not None:

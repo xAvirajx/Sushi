@@ -189,6 +189,13 @@ def _configure_win32_apis() -> tuple[Any, Any]:
         user32.RegisterClipboardFormatW.restype = wintypes.UINT
         user32.IsClipboardFormatAvailable.argtypes = [wintypes.UINT]
         user32.IsClipboardFormatAvailable.restype = wintypes.BOOL
+        user32.GetCursorPos.argtypes = [ctypes.POINTER(wintypes.POINT)]
+        user32.GetCursorPos.restype = wintypes.BOOL
+        user32.GetSystemMetrics.argtypes = [ctypes.c_int]
+        user32.GetSystemMetrics.restype = ctypes.c_int
+        if hasattr(user32, "LockWorkStation"):
+            user32.LockWorkStation.argtypes = []
+            user32.LockWorkStation.restype = wintypes.BOOL
         kernel32.GetCurrentThreadId.argtypes = []
         kernel32.GetCurrentThreadId.restype = wintypes.DWORD
         kernel32.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
@@ -734,7 +741,8 @@ def lock_workstation(*, lock_fn: Callable[[], int] | None = None) -> bool:
             raise OSPrimitiveError(
                 "UNSUPPORTED_PLATFORM", "Workstation lock is only available on Windows."
             )
-        lock_fn = ctypes.windll.user32.LockWorkStation
+        user32, _k32 = _configure_win32_apis()
+        lock_fn = user32.LockWorkStation
 
     try:
         result = int(lock_fn())
@@ -1120,6 +1128,13 @@ ACTION_SPEED_PROFILES: dict[ActionSpeed, ActionSpeedProfile] = {
 
 _ACTION_SPEED_LOCK = threading.Lock()
 _active_action_speed: ActionSpeed = "normal"
+_ACTION_SPEED_ALIASES: dict[str, ActionSpeed] = {
+    "deliberate": "deliberate",
+    "normal": "normal",
+    "balanced": "normal",
+    "instant": "instant",
+    "fast": "instant",
+}
 
 _INPUT_MOUSE = 0
 _MOUSEEVENTF_MOVE = 0x0001
@@ -1143,16 +1158,20 @@ def get_action_speed() -> ActionSpeed:
         return _active_action_speed
 
 
-def set_action_speed(speed: str) -> ActionSpeed:
-    """Live-switch `SUSHI_ACTION_SPEED` (`deliberate`, `normal`, or `instant`)."""
-    global _active_action_speed
+def _normalize_action_speed(speed: str) -> ActionSpeed:
     norm = speed.strip().lower()
-    if norm not in ACTION_SPEED_PROFILES:
-        raise OSPrimitiveError(
-            "INVALID_ACTION_SPEED",
-            f"Unsupported action speed '{speed}'. Expected deliberate, normal, or instant.",
-        )
-    typed: ActionSpeed = norm  # noqa: ERA001
+    if norm in _ACTION_SPEED_ALIASES:
+        return _ACTION_SPEED_ALIASES[norm]
+    raise OSPrimitiveError(
+        "INVALID_ACTION_SPEED",
+        f"Unsupported action speed '{speed}'. Expected deliberate, normal, or instant.",
+    )
+
+
+def set_action_speed(speed: str) -> ActionSpeed:
+    """Live-switch `SUSHI_ACTION_SPEED` (`deliberate`, `normal`/`balanced`, or `instant`/`fast`)."""
+    global _active_action_speed
+    typed = _normalize_action_speed(speed)
     with _ACTION_SPEED_LOCK:
         _active_action_speed = typed
     return typed
@@ -1162,13 +1181,7 @@ def get_action_speed_profile(speed: str | None = None) -> ActionSpeedProfile:
     """Resolve `ActionSpeedProfile` for an explicit or active global speed."""
     if speed is None:
         return ACTION_SPEED_PROFILES[get_action_speed()]
-    norm = speed.strip().lower()
-    if norm not in ACTION_SPEED_PROFILES:
-        raise OSPrimitiveError(
-            "INVALID_ACTION_SPEED",
-            f"Unsupported action speed '{speed}'. Expected deliberate, normal, or instant.",
-        )
-    return ACTION_SPEED_PROFILES[norm]
+    return ACTION_SPEED_PROFILES[_normalize_action_speed(speed)]
 
 
 def _default_win32_send_unicode_bulk(text: str) -> None:
@@ -1218,9 +1231,7 @@ def _default_win32_send_unicode_bulk(text: str) -> None:
 def _default_get_cursor_pos() -> tuple[int, int]:
     if not _IS_WIN:
         return (0, 0)
-    u32 = ctypes.windll.user32
-    u32.GetCursorPos.argtypes = [ctypes.POINTER(wintypes.POINT)]
-    u32.GetCursorPos.restype = wintypes.BOOL
+    u32, _k32 = _configure_win32_apis()
     pt = wintypes.POINT()
     if not u32.GetCursorPos(ctypes.byref(pt)):
         return (0, 0)
@@ -1347,3 +1358,33 @@ def click_mouse_win32(
     clicker = click_fn or _default_win32_mouse_button
     clicker(button)
     return f"Clicked ({int(x)}, {int(y)}) via Win32 SendInput."
+
+
+def double_click_mouse_win32(
+    x: int,
+    y: int,
+    *,
+    button: str = "left",
+    speed: str | None = None,
+    start_pos: tuple[int, int] | None = None,
+    move_fn: Callable[[int, int], None] | None = None,
+    click_fn: Callable[[str], None] | None = None,
+    sleep_fn: Callable[[float], None] | None = None,
+    on_expected_cursor: Callable[[int, int], None] | None = None,
+) -> str:
+    """Glide smoothly to `(x, y)` and double-click via Win32 `SendInput`."""
+    move_mouse_win32(
+        x,
+        y,
+        speed=speed,
+        start_pos=start_pos,
+        move_fn=move_fn,
+        sleep_fn=sleep_fn,
+        on_expected_cursor=on_expected_cursor,
+    )
+    clicker = click_fn or _default_win32_mouse_button
+    sleeper = sleep_fn or time.sleep
+    clicker(button)
+    sleeper(0.05)
+    clicker(button)
+    return f"Double-clicked ({int(x)}, {int(y)}) via Win32 SendInput."

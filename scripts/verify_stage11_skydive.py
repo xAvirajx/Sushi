@@ -6,6 +6,7 @@ import argparse
 import asyncio
 import contextlib
 import gc
+import io
 import json
 import os
 import socket
@@ -152,6 +153,47 @@ def run_capture_benchmarks(frames: int = 300) -> dict[str, Any]:
     return {"python": py_data["results"], "rust": rs_data["results"]}
 
 
+def _overlay_bbox_contains_amber_circle(
+    jpeg_bytes: bytes,
+    *,
+    cx: int = 180,
+    cy: int = 975,
+    radius: int = 32,
+    screen_w: int = 1920,
+    screen_h: int = 1080,
+) -> bool:
+    """Return True if captured desktop frame contains `#EAB143` circle pixels in overlay bbox."""
+    from PIL import Image
+
+    from sushi.presence.annotation_overlay import map_normalized_coord
+
+    with Image.open(io.BytesIO(jpeg_bytes)) as raw_img:
+        img = raw_img.convert("RGB")
+        try:
+            px_cx, px_cy = map_normalized_coord(cx, cy, width=img.width, height=img.height)
+            scale_r = max(4, round(radius * (img.height / max(1, screen_h))))
+            pad = max(6, round(10 * (img.height / max(1, screen_h))))
+            x0 = max(0, px_cx - scale_r - pad)
+            y0 = max(0, px_cy - scale_r - pad)
+            x1 = min(img.width, px_cx + scale_r + pad)
+            y1 = min(img.height, px_cy + scale_r + pad)
+            crop = img.crop((x0, y0, max(x0 + 1, x1), max(y0 + 1, y1)))
+            try:
+                pixels = (
+                    crop.get_flattened_data()
+                    if hasattr(crop, "get_flattened_data")
+                    else crop.getdata()
+                )
+                for r, g, b in pixels:
+                    if abs(r - 234) <= 28 and abs(g - 177) <= 28 and abs(b - 67) <= 28:
+                        return True
+                return False
+            finally:
+                crop.close()
+        finally:
+            img.close()
+
+
 async def run_coach_mode_e2e() -> dict[str, Any]:
     """Verify Coach Mode click-through circle, WDA capture exclusion, and Double-Esc kill."""
     import sushi_native
@@ -270,10 +312,22 @@ async def run_coach_mode_e2e() -> dict[str, Any]:
             assert wda_excluded is True, "WDA_EXCLUDEFROMCAPTURE must be active on Win32 overlay"
 
             await asyncio.sleep(0.15)
-            # Capture while circle is rendered -> must be None (overlay excluded from capture!)
+            # Capture while circle is rendered:
+            # WDA_EXCLUDEFROMCAPTURE must keep overlay bbox clear
+            _ox, _oy, mon_w, mon_h, _dpi = overlay._backend.get_monitor_metrics()
             during_overlay_capture = streamer.capture_if_changed()
-            assert during_overlay_capture is None, (
-                "Coach circle appeared in captured desktop frame!"
+            leaked_amber = False
+            if during_overlay_capture is not None:
+                leaked_amber = _overlay_bbox_contains_amber_circle(
+                    during_overlay_capture,
+                    cx=180,
+                    cy=975,
+                    radius=32,
+                    screen_w=mon_w,
+                    screen_h=mon_h,
+                )
+            assert not leaked_amber, (
+                "Coach circle (#EAB143) appeared inside captured desktop overlay bbox!"
             )
 
             # Trigger Double-Esc (< 800ms) -> circle disappears & Skydive halts -> IDLE in <30ms
@@ -295,7 +349,7 @@ async def run_coach_mode_e2e() -> dict[str, Any]:
             return {
                 "passed": True,
                 "wda_excluded": wda_excluded,
-                "overlay_invisible_to_capture": during_overlay_capture is None,
+                "overlay_invisible_to_capture": not leaked_amber,
                 "double_esc_kill_ms": round(kill_ms[0], 3),
                 "baseline_jpeg_kb": round(len(baseline_jpeg) / 1024.0, 2),
             }

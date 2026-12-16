@@ -36,6 +36,10 @@ WM_DESTROY = 0x0002
 WM_PAINT = 0x000F
 WM_CLOSE = 0x0010
 WM_KILLFOCUS = 0x0008
+WM_SETCURSOR = 0x0020
+WM_NCHITTEST = 0x0084
+_HTCLIENT = 1
+_IDC_ARROW = 32512
 WM_KEYDOWN = 0x0100
 WM_KEYUP = 0x0101
 WM_SYSKEYDOWN = 0x0104
@@ -594,6 +598,12 @@ class _Win32RedModalBackend:
                 wintypes.HWND, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.UINT
             ]
             u32.MessageBoxW.restype = ctypes.c_int
+        if hasattr(u32, "LoadCursorW"):
+            u32.LoadCursorW.argtypes = [wintypes.HMODULE, ctypes.c_void_p]
+            u32.LoadCursorW.restype = wintypes.HANDLE
+        if hasattr(u32, "SetCursor"):
+            u32.SetCursor.argtypes = [wintypes.HANDLE]
+            u32.SetCursor.restype = wintypes.HANDLE
         if hasattr(k32, "GetModuleHandleW"):
             k32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
             k32.GetModuleHandleW.restype = wintypes.HMODULE
@@ -846,6 +856,14 @@ class _Win32RedModalBackend:
             return bool(callable(anc_fn) and int(anc_fn(target_hwnd, GA_ROOT) or 0) == q_hwnd)
 
         def _wndproc(hwnd: int, msg: int, wparam: int, lparam: int) -> int:
+            if (
+                msg == 0x0020  # WM_SETCURSOR
+                and (lparam & 0xFFFF) == 1  # HTCLIENT
+                and arrow_cursor
+                and callable(getattr(u32, "SetCursor", None))
+            ):
+                u32.SetCursor(arrow_cursor)
+                return 1
             if msg == WM_PAINT:
                 self._paint_quarantine_ui(hwnd, active_desc, controller)
                 return 0
@@ -900,11 +918,16 @@ class _Win32RedModalBackend:
                 return 0
             return int(u32.DefWindowProcW(hwnd, msg, wparam, lparam))
 
+        load_cur = getattr(u32, "LoadCursorW", None)
+        arrow_cursor = (
+            int(load_cur(None, ctypes.c_void_p(_IDC_ARROW)) or 0) if callable(load_cur) else 0
+        )
         self._wndproc_ref = _WNDPROC_TYPE(_wndproc)
         wc = _WNDCLASSEXW()
         wc.cbSize = ctypes.sizeof(_WNDCLASSEXW)
         wc.lpfnWndProc = self._wndproc_ref
         wc.hInstance = hinst
+        wc.hCursor = arrow_cursor
         wc.lpszClassName = cls_name
         u32.RegisterClassExW(ctypes.byref(wc))
 

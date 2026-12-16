@@ -49,8 +49,13 @@ _KEYEVENTF_KEYUP = 0x0002
 WM_DESTROY = 0x0002
 WM_CLOSE = 0x0010
 WM_PAINT = 0x000F
+WM_SETCURSOR = 0x0020
 WM_MOUSEACTIVATE = 0x0021
+WM_NCHITTEST = 0x0084
 WM_HOTKEY = 0x0312
+_HTCLIENT = 1
+_IDC_ARROW = 32512
+_PILL_BG_COLORREF = 0x000F1215  # #15120F Deep Espresso in COLORREF (0x00BBGGRR)
 WM_DPICHANGED = 0x02E0
 WM_MOUSEMOVE = 0x0200
 WM_LBUTTONDOWN = 0x0201
@@ -60,6 +65,10 @@ WM_KEYDOWN = 0x0100
 WM_APP_PILL_RENDER = 0x8011
 WM_APP_PILL_NOACTIVATE = 0x8012
 WM_APP_PILL_CLEAR_EDIT = 0x8013
+WM_COMMAND = 0x0111
+CMD_PILL_STOP = 1001
+CMD_PILL_CIRCLE = 1002
+CMD_PILL_SKYDIVE = 1003
 MA_NOACTIVATE = 3
 
 LWA_ALPHA = 0x00000002
@@ -423,7 +432,9 @@ class _Win32PillBackend:
         self._last_surface: dict[int, tuple[int, int, bytes]] = {}
         self._stop_rects: dict[int, tuple[int, int, int, int]] = {}
         self._circle_rects: dict[int, tuple[int, int, int, int]] = {}
+        self._skydive_rects: dict[int, tuple[int, int, int, int]] = {}
         self._drag_origin: dict[int, tuple[int, int, int, int, bool]] = {}
+        self._arrow_cursor: int = 0
         self._noactivate = True
         self._idle_redraw_hz = 0
         self._width = 180
@@ -471,33 +482,69 @@ class _Win32PillBackend:
         """Return active inline `[Circle]` hit-test rectangle `(x1, y1, x2, y2)` or None."""
         return self._circle_rects.get(hwnd)
 
-    def hit_test_stop(self, hwnd: int, x: int, y: int) -> bool:
-        """Return True when client coordinate `(x, y)` lies inside the inline `[STOP]` button."""
-        rect = self._stop_rects.get(hwnd)
+    def get_skydive_rect(
+        self, hwnd: int
+    ) -> tuple[int, int, int, int] | None:
+        """Return inline `[Sky]` hit-test rectangle `(x1, y1, x2, y2)` or None."""
+        return self._skydive_rects.get(hwnd)
+
+    def _dispatch_action(self, cb: Callable[[], None] | None) -> None:
+        """Invoke pill callbacks without blocking the Win32 GetMessageW/DispatchMessageW loop."""
+        if cb is None:
+            return
+        if not self._pumping_loop:
+            cb()
+            return
+
+        def _runner() -> None:
+            try:
+                cb()
+            except Exception as exc:
+                logger.warning("pill.action_callback_failed err=%s", exc)
+
+        threading.Thread(target=_runner, name="sushi-pill-action", daemon=True).start()
+
+    @staticmethod
+    def _rect_contains(rect: tuple[int, int, int, int] | None, x: int, y: int) -> bool:
         if rect is None:
             return False
         x1, y1, x2, y2 = rect
         return x1 <= x <= x2 and y1 <= y <= y2
+
+    def hit_test_stop(self, hwnd: int, x: int, y: int) -> bool:
+        """Return True when client coordinate `(x, y)` lies inside the inline `[STOP]` button."""
+        return self._rect_contains(self._stop_rects.get(hwnd), x, y)
 
     def hit_test_circle(self, hwnd: int, x: int, y: int) -> bool:
         """Return True when client coordinate `(x, y)` lies inside the inline `[Circle]` button."""
-        rect = self._circle_rects.get(hwnd)
-        if rect is None:
-            return False
-        x1, y1, x2, y2 = rect
-        return x1 <= x <= x2 and y1 <= y <= y2
+        return self._rect_contains(self._circle_rects.get(hwnd), x, y)
+
+    def hit_test_skydive(self, hwnd: int, x: int, y: int) -> bool:
+        """Return True when client coordinate `(x, y)` lies inside the inline `[Sky]` button."""
+        return self._rect_contains(self._skydive_rects.get(hwnd), x, y)
+
+    def _is_on_action_chip(self, hwnd: int, x: int, y: int) -> bool:
+        return (
+            self.hit_test_stop(hwnd, x, y)
+            or self.hit_test_circle(hwnd, x, y)
+            or self.hit_test_skydive(hwnd, x, y)
+        )
 
     def _trigger_stop_if_hit(self, hwnd: int, x: int, y: int) -> bool:
         if self.hit_test_stop(hwnd, x, y):
-            if self._on_stop is not None:
-                self._on_stop()
+            self._dispatch_action(self._on_stop)
             return True
         return False
 
     def _trigger_circle_if_hit(self, hwnd: int, x: int, y: int) -> bool:
         if self.hit_test_circle(hwnd, x, y):
-            if self._on_circle is not None:
-                self._on_circle()
+            self._dispatch_action(self._on_circle)
+            return True
+        return False
+
+    def _trigger_skydive_if_hit(self, hwnd: int, x: int, y: int) -> bool:
+        if self.hit_test_skydive(hwnd, x, y):
+            self._dispatch_action(self._on_skydive)
             return True
         return False
 
@@ -589,6 +636,21 @@ class _Win32PillBackend:
                 wintypes.DWORD,
             ]
             g32.BitBlt.restype = wintypes.BOOL
+        if hasattr(u32, "LoadCursorW"):
+            u32.LoadCursorW.argtypes = [wintypes.HMODULE, ctypes.c_void_p]
+            u32.LoadCursorW.restype = wintypes.HANDLE
+        if hasattr(u32, "SetCursor"):
+            u32.SetCursor.argtypes = [wintypes.HANDLE]
+            u32.SetCursor.restype = wintypes.HANDLE
+        if hasattr(u32, "FillRect"):
+            u32.FillRect.argtypes = [wintypes.HDC, ctypes.POINTER(wintypes.RECT), wintypes.HBRUSH]
+            u32.FillRect.restype = ctypes.c_int
+        if hasattr(g32, "CreateSolidBrush"):
+            g32.CreateSolidBrush.argtypes = [wintypes.DWORD]
+            g32.CreateSolidBrush.restype = wintypes.HBRUSH
+        if hasattr(u32, "GetClientRect"):
+            u32.GetClientRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+            u32.GetClientRect.restype = wintypes.BOOL
         u32.SetForegroundWindow.argtypes = [wintypes.HWND]
         u32.SetForegroundWindow.restype = wintypes.BOOL
         u32.SetFocus.argtypes = [wintypes.HWND]
@@ -734,10 +796,20 @@ class _Win32PillBackend:
         cls_name = f"{self._CLASS_NAME}_{self._ui_thread_ident}"
 
         def _wndproc(hwnd: int, msg: int, wparam: int, lparam: int) -> int:
+            if msg == WM_NCHITTEST:
+                return _HTCLIENT
+            if msg == WM_SETCURSOR:
+                set_cur = getattr(self._u32, "SetCursor", None)
+                if (lparam & 0xFFFF) == _HTCLIENT and self._arrow_cursor and callable(set_cur):
+                    set_cur(self._arrow_cursor)
+                    return 1
             if msg == WM_MOUSEACTIVATE and self._noactivate:
                 return MA_NOACTIVATE
             if msg == WM_LBUTTONDOWN:
-                self._begin_non_modal_drag(hwnd)
+                lx = ctypes.c_short(lparam & 0xFFFF).value
+                ly = ctypes.c_short((lparam >> 16) & 0xFFFF).value
+                if not self._is_on_action_chip(hwnd, lx, ly):
+                    self._begin_non_modal_drag(hwnd)
                 return 0
             if msg == WM_MOUSEMOVE:
                 self._update_non_modal_drag(hwnd)
@@ -749,30 +821,42 @@ class _Win32PillBackend:
                     ly = ctypes.c_short((lparam >> 16) & 0xFFFF).value
                     if self._trigger_stop_if_hit(hwnd, lx, ly):
                         return 0
+                    if self._trigger_skydive_if_hit(hwnd, lx, ly):
+                        return 0
                     if self._trigger_circle_if_hit(hwnd, lx, ly):
                         return 0
-                    if self._on_click is not None:
-                        self._on_click()
+                    self._dispatch_action(self._on_click)
                 return 0
             if msg == WM_CAPTURECHANGED:
                 self._end_non_modal_drag(hwnd)
                 return 0
+            if msg == WM_COMMAND:
+                cmd_id = wparam & 0xFFFF
+                if cmd_id == CMD_PILL_STOP and self._on_stop is not None:
+                    self._dispatch_action(self._on_stop)
+                    return 0
+                if cmd_id == CMD_PILL_CIRCLE and self._on_circle is not None:
+                    self._dispatch_action(self._on_circle)
+                    return 0
+                if cmd_id == CMD_PILL_SKYDIVE and self._on_skydive is not None:
+                    self._dispatch_action(self._on_skydive)
+                    return 0
             if msg == WM_HOTKEY and wparam == self._HOTKEY_ID and self._on_hotkey is not None:
-                self._on_hotkey()
+                self._dispatch_action(self._on_hotkey)
                 return 0
             if (
                 msg == WM_HOTKEY
                 and wparam == self._CIRCLE_HOTKEY_ID
                 and self._on_circle is not None
             ):
-                self._on_circle()
+                self._dispatch_action(self._on_circle)
                 return 0
             if (
                 msg == WM_HOTKEY
                 and wparam == self._SKYDIVE_HOTKEY_ID
                 and self._on_skydive is not None
             ):
-                self._on_skydive()
+                self._dispatch_action(self._on_skydive)
                 return 0
             if msg == WM_PAINT:
                 self._paint_cached_surface(hwnd)
@@ -805,11 +889,16 @@ class _Win32PillBackend:
                 return 0
             return int(self._u32.DefWindowProcW(hwnd, msg, wparam, lparam))
 
+        load_cur = getattr(self._u32, "LoadCursorW", None)
+        self._arrow_cursor = (
+            int(load_cur(None, ctypes.c_void_p(_IDC_ARROW)) or 0) if callable(load_cur) else 0
+        )
         self._wndproc_ref = _WNDPROC_TYPE(_wndproc)
         wc = _WNDCLASSEXW()
         wc.cbSize = ctypes.sizeof(_WNDCLASSEXW)
         wc.lpfnWndProc = self._wndproc_ref
         wc.hInstance = hinst
+        wc.hCursor = self._arrow_cursor
         wc.lpszClassName = cls_name
         self._u32.RegisterClassExW(ctypes.byref(wc))
 
@@ -886,17 +975,30 @@ class _Win32PillBackend:
         surf = self._last_surface.get(hwnd)
         begin_fn = getattr(self._u32, "BeginPaint", None)
         end_fn = getattr(self._u32, "EndPaint", None)
-        if surf is None or not callable(begin_fn) or not callable(end_fn) or not hasattr(
-            self._g32, "BitBlt"
-        ):
+        if not callable(begin_fn) or not callable(end_fn):
             return
         ps = _PAINTSTRUCT()
         hdc = begin_fn(hwnd, ctypes.byref(ps))
         if not hdc:
             return
         try:
-            w, h, premul = surf
-            self._blit_premul_to_dc(hdc, w, h, premul)
+            if surf is not None and hasattr(self._g32, "BitBlt"):
+                w, h, premul = surf
+                self._blit_premul_to_dc(hdc, w, h, premul)
+            else:
+                fill_fn = getattr(self._u32, "FillRect", None)
+                brush_fn = getattr(self._g32, "CreateSolidBrush", None)
+                del_fn = getattr(self._g32, "DeleteObject", None)
+                get_rc = getattr(self._u32, "GetClientRect", None)
+                if callable(fill_fn) and callable(brush_fn):
+                    rc = wintypes.RECT(0, 0, self._width, self._height)
+                    if callable(get_rc):
+                        get_rc(hwnd, ctypes.byref(rc))
+                    br = brush_fn(_PILL_BG_COLORREF)
+                    if br:
+                        fill_fn(hdc, ctypes.byref(rc), br)
+                        if callable(del_fn):
+                            del_fn(br)
         finally:
             end_fn(hwnd, ctypes.byref(ps))
 
@@ -947,19 +1049,24 @@ class _Win32PillBackend:
         )
         txt = (label or state.value.replace("_", " ").title())[:36]
         has_circle = self._on_circle is not None
+        has_skydive = self._on_skydive is not None
         if input_visible:
             w = max(w_base, int(round(260 * dpi_scale)))
             h = max(h_base, int(round(42 * dpi_scale)))
         elif active_stage:
             extra_circle = int(round(58 * dpi_scale)) if has_circle else 0
-            est_w = int(round((112 + len(txt) * 7) * dpi_scale)) + extra_circle
+            extra_sky = int(round(52 * dpi_scale)) if has_skydive else 0
+            est_w = int(round((112 + len(txt) * 7) * dpi_scale)) + extra_circle + extra_sky
             w = max(
                 w_base,
-                min(int(round(420 * dpi_scale)), max(int(round(300 * dpi_scale)), est_w)),
+                min(int(round(460 * dpi_scale)), max(int(round(300 * dpi_scale)), est_w)),
             )
             h = max(h_base, int(round(38 * dpi_scale)))
         else:
-            w = max(w_base, int(round(228 * dpi_scale))) if has_circle else w_base
+            extra_chips = (int(round(56 * dpi_scale)) if has_circle else 0) + (
+                int(round(50 * dpi_scale)) if has_skydive else 0
+            )
+            w = max(w_base, int(round((172 + extra_chips) if extra_chips else w_base)))
             h = h_base
 
         # 2x supersampled RGBA canvas for crisp anti-aliased capsule corners
@@ -1004,29 +1111,57 @@ class _Win32PillBackend:
         font_chip = _load_pill_font(max(10, int(round(11 * dpi_scale))) * ss)
         text_y = max(4 * ss, sh // 2 - int(round(7 * dpi_scale * ss)))
 
-        if active_stage:
-            stop_w = max(46, int(round(50 * dpi_scale)))
-            pad = max(5, int(round(6 * dpi_scale)))
-            sx1 = w - stop_w - pad
-            sy1 = pad
-            sx2 = w - pad
-            sy2 = h - pad
-            self._stop_rects[hwnd] = (sx1, sy1, sx2, sy2)
+        if input_visible:
+            self._stop_rects.pop(hwnd, None)
+            self._circle_rects.pop(hwnd, None)
+            self._skydive_rects.pop(hwnd, None)
+        else:
+            pad = max(4, int(round((6 if active_stage else 4) * dpi_scale)))
+            right_edge = w
 
-            right_edge = sx1
+            if active_stage:
+                stop_w = max(46, int(round(50 * dpi_scale)))
+                sx1, sy1, sx2, sy2 = w - stop_w - pad, pad, w - pad, h - pad
+                self._stop_rects[hwnd] = (sx1, sy1, sx2, sy2)
+                right_edge = sx1
+            else:
+                self._stop_rects.pop(hwnd, None)
+
             if has_circle:
                 cw = max(50, int(round(54 * dpi_scale)))
-                cx1 = sx1 - cw - pad
-                cy1 = pad
-                cx2 = sx1 - pad
-                cy2 = h - pad
+                cx1, cy1, cx2, cy2 = right_edge - cw - pad, pad, right_edge - pad, h - pad
                 self._circle_rects[hwnd] = (cx1, cy1, cx2, cy2)
                 right_edge = cx1
             else:
                 self._circle_rects.pop(hwnd, None)
 
-            max_chars = max(8, (right_edge - (text_x // ss) - 8) // 6)
+            if has_skydive:
+                sw_chip = max(42, int(round(46 * dpi_scale)))
+                kx1, ky1, kx2, ky2 = right_edge - sw_chip - pad, pad, right_edge - pad, h - pad
+                self._skydive_rects[hwnd] = (kx1, ky1, kx2, ky2)
+                right_edge = kx1
+            else:
+                self._skydive_rects.pop(hwnd, None)
+
+            max_chars = max(6, (right_edge - (text_x // ss) - 6) // 6)
             draw.text((text_x, text_y), txt[:max_chars], fill=_PILL_TEXT_RGBA, font=font_main)
+
+            if has_skydive:
+                kx1, ky1, kx2, ky2 = self._skydive_rects[hwnd]
+                sky_r = max(4 * ss, ((ky2 - ky1) * ss) // 2)
+                draw.rounded_rectangle(
+                    (kx1 * ss, ky1 * ss, kx2 * ss, ky2 * ss),
+                    radius=sky_r,
+                    fill=_PILL_CHIP_BG_RGBA,
+                    outline=_PILL_ACTIVE_RGBA,
+                    width=ss,
+                )
+                draw.text(
+                    ((kx1 + 10) * ss, max(4 * ss, ((ky1 + ky2) * ss) // 2 - 7 * ss)),
+                    "Sky",
+                    fill=_PILL_ACTIVE_RGBA,
+                    font=font_chip,
+                )
 
             if has_circle:
                 cx1, cy1, cx2, cy2 = self._circle_rects[hwnd]
@@ -1045,56 +1180,22 @@ class _Win32PillBackend:
                     font=font_chip,
                 )
 
-            stop_r = max(4 * ss, ((sy2 - sy1) * ss) // 2)
-            draw.rounded_rectangle(
-                (sx1 * ss, sy1 * ss, sx2 * ss, sy2 * ss),
-                radius=stop_r,
-                fill=_PILL_STOP_BG_RGBA,
-                outline=_PILL_STOP_BORDER_RGBA,
-                width=ss,
-            )
-            draw.text(
-                ((sx1 + 10) * ss, max(4 * ss, ((sy1 + sy2) * ss) // 2 - 7 * ss)),
-                "STOP",
-                fill=_PILL_STOP_BORDER_RGBA,
-                font=font_chip,
-            )
-        else:
-            self._stop_rects.pop(hwnd, None)
-            if not input_visible and has_circle:
-                cw = max(50, int(round(54 * dpi_scale)))
-                cpad = max(4, int(round(4 * dpi_scale)))
-                cx1 = w - cw - cpad
-                cy1 = cpad
-                cx2 = w - cpad
-                cy2 = h - cpad
-                max_chars = max(6, (cx1 - (text_x // ss) - 6) // 6)
-                draw.text((text_x, text_y), txt[:max_chars], fill=_PILL_TEXT_RGBA, font=font_main)
-                chip_r = max(4 * ss, ((cy2 - cy1) * ss) // 2)
+            if active_stage:
+                sx1, sy1, sx2, sy2 = self._stop_rects[hwnd]
+                stop_r = max(4 * ss, ((sy2 - sy1) * ss) // 2)
                 draw.rounded_rectangle(
-                    (cx1 * ss, cy1 * ss, cx2 * ss, cy2 * ss),
-                    radius=chip_r,
-                    fill=_PILL_CHIP_BG_RGBA,
-                    outline=_PILL_ACTIVE_RGBA,
+                    (sx1 * ss, sy1 * ss, sx2 * ss, sy2 * ss),
+                    radius=stop_r,
+                    fill=_PILL_STOP_BG_RGBA,
+                    outline=_PILL_STOP_BORDER_RGBA,
                     width=ss,
                 )
                 draw.text(
-                    ((cx1 + 10) * ss, max(4 * ss, ((cy1 + cy2) * ss) // 2 - 7 * ss)),
-                    "Circle",
-                    fill=_PILL_ACTIVE_RGBA,
+                    ((sx1 + 10) * ss, max(4 * ss, ((sy1 + sy2) * ss) // 2 - 7 * ss)),
+                    "STOP",
+                    fill=_PILL_STOP_BORDER_RGBA,
                     font=font_chip,
                 )
-                self._circle_rects[hwnd] = (cx1, cy1, cx2, cy2)
-            else:
-                self._circle_rects.pop(hwnd, None)
-                if not input_visible:
-                    max_chars = max(8, (w - (text_x // ss) - 8) // 6)
-                    draw.text(
-                        (text_x, text_y),
-                        txt[:max_chars],
-                        fill=_PILL_TEXT_RGBA,
-                        font=font_main,
-                    )
 
         img = img_hi.resize((w, h), Image.Resampling.LANCZOS)
         if state in (PresenceState.IDLE, PresenceState.OFFLINE_ERROR):
@@ -1272,11 +1373,20 @@ class _Win32PillBackend:
                 if res <= 0:
                     break
                 if msg.message == WM_KEYDOWN and msg.hwnd == edit_hwnd:
-                    if msg.wParam == VK_RETURN and self._on_submit is not None:
-                        self._on_submit(self.get_edit_text(hwnd))
+                    submit_cb = self._on_submit
+                    if msg.wParam == VK_RETURN and submit_cb is not None:
+                        txt_val = self.get_edit_text(hwnd)
+
+                        def _submit_txt(
+                            t_val: str = txt_val,
+                            cb: Callable[[str], None] = submit_cb,
+                        ) -> None:
+                            cb(t_val)
+
+                        self._dispatch_action(_submit_txt)
                         continue
                     if msg.wParam == VK_ESCAPE and self._on_escape is not None:
-                        self._on_escape()
+                        self._dispatch_action(self._on_escape)
                         continue
                 self._u32.TranslateMessage(ctypes.byref(msg))
                 self._u32.DispatchMessageW(ctypes.byref(msg))
@@ -1289,6 +1399,7 @@ class _Win32PillBackend:
         self._last_surface.pop(hwnd, None)
         self._stop_rects.pop(hwnd, None)
         self._circle_rects.pop(hwnd, None)
+        self._skydive_rects.pop(hwnd, None)
         self._drag_origin.pop(hwnd, None)
         with self._lock:
             self._pending_render.pop(hwnd, None)
