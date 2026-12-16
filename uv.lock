@@ -2466,7 +2466,7 @@ requires-dist = [
     { name = "httpx", specifier = ">=0.29.0" },
     { name = "keyring", specifier = ">=25.0.0" },
     { name = "kokoro-onnx", marker = "extra == 'kokoro'", specifier = ">=0.6.1" },
-    { name = "mcp", specifier = ">=2.3.0" },
+    { name = "mcp", specifier = "==2.3.0" },
     { name = "miniaudio", specifier = ">=1.73" },
     { name = "mss", specifier = ">=10.0.0" },
     { name = "mypy", marker = "extra == 'dev'", specifier = ">=1.13.0" },

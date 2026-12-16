@@ -864,6 +864,158 @@ class SafetyGate:
                 )
         return self.resolve_approval(request_id, decision=decision)
 
+    def _build_pending_gui_confirmation(
+        self,
+        context: GuiControlContext,
+        assessment: GuiIrreversibilityAssessment,
+        *,
+        mode: str,
+        effective_ttl: float,
+    ) -> tuple[
+        ApprovalRecord,
+        PendingConfirmation,
+        CanonicalApprovalDescriptor,
+        str,
+        str,
+        ExecutionRequest,
+        dict[str, Any],
+    ]:
+        category = assessment.category or GuiRiskCategory.SYSTEM_SECURITY
+        safe_args: dict[str, Any] = {
+            "action_name": context.action_name,
+            "control_name": context.control_name,
+            "control_type": context.control_type,
+            "automation_id": context.automation_id,
+            "is_password": context.is_password,
+            "window_title": context.window_title,
+            "process_name": context.process_name,
+            "mode": mode,
+        }
+        record = self._memory.create_pending_approval(
+            session_id=context.session_id,
+            tier="red",
+            action=f"gui:{context.action_name}",
+            summary=assessment.prompt,
+            details={
+                "tier_level": 2,
+                "source": f"gui_{mode}",
+                "category": category.value,
+                "target_app": assessment.target_app,
+                "control_label": assessment.control_label,
+                "reason": assessment.reason,
+                "args": safe_args,
+                "reversible": False,
+            },
+            ttl_seconds=effective_ttl,
+        )
+        pending = PendingConfirmation(
+            request_id=record.request_id,
+            state=ConfirmationState.PENDING_CONFIRMATION,
+            category=category,
+            target_app=assessment.target_app,
+            control_label=assessment.control_label,
+            reason=assessment.reason,
+            prompt=assessment.prompt,
+            mode=mode,
+            created_at=self._now_fn().isoformat(),
+            expires_at=record.expires_at,
+        )
+        nonce = secrets.token_hex(16)
+        descriptor = build_canonical_approval_descriptor(
+            request_id=record.request_id,
+            action=record.action,
+            resolved_args=safe_args,
+            details=record.details,
+            session_id=context.session_id,
+            nonce=nonce,
+            expires_at=record.expires_at,
+        )
+        issued_digest = compute_approval_digest(descriptor)
+        digest_prefix = format_digest_prefix(issued_digest)
+        with self._descriptor_lock:
+            self._pending_descriptors[record.request_id] = (descriptor, issued_digest, nonce)
+            self._pending_confirmations[record.request_id] = pending
+            self._record_confirmation_history(
+                record.request_id, ConfirmationState.PENDING_CONFIRMATION
+            )
+        req = ExecutionRequest(
+            tool_name=record.action,
+            tier_level=2,
+            args=safe_args,
+            session_id=context.session_id,
+            source=f"gui_{mode}",
+            summary=assessment.prompt,
+        )
+        card_payload: dict[str, Any] = {
+            **pending.to_payload(),
+            "session_id": record.session_id,
+            "tier": record.tier,
+            "action": record.action,
+            "summary": assessment.prompt,
+            "details": record.details,
+            "approval_digest": issued_digest,
+            "digest_prefix": digest_prefix,
+            "nonce": nonce,
+        }
+        return (record, pending, descriptor, issued_digest, nonce, req, card_payload)
+
+    async def stage_gui_confirmation(
+        self,
+        context: GuiControlContext,
+        *,
+        assessment: GuiIrreversibilityAssessment | None = None,
+        mode: str = "background",
+        timeout_s: float | None = None,
+        on_confirmation_prompt: Callable[[dict[str, Any]], Awaitable[None] | None] | None = None,
+    ) -> dict[str, Any]:
+        """Stage a non-blocking `PENDING_CONFIRMATION` card for external callers (e.g. MCP)."""
+        if self._user_control_active:
+            from sushi.body.user_control import UserControlInterruptError
+
+            raise UserControlInterruptError(
+                "USER_CONTROL active: automated execution halted until user resumes control.",
+                event=self._last_user_control_event,
+            )
+        safe_payload = "[REDACTED]" if context.is_password else context.payload_text
+        self.enforce_no_honeytokens(
+            {
+                "action": context.action_name,
+                "control_name": context.control_name,
+                "window_title": context.window_title,
+                "payload": safe_payload,
+            },
+            source=f"gui_input:{context.action_name}",
+        )
+        eff_assess = assessment or self.classify_gui_action(context)
+        if not eff_assess.is_irreversible:
+            raise SafetyError(
+                "NOT_IRREVERSIBLE",
+                f"Action '{context.action_name}' does not require Red confirmation.",
+            )
+        effective_ttl = (
+            self._gui_confirmation_timeout_s if timeout_s is None else max(0.01, float(timeout_s))
+        )
+        record, _pending, _descriptor, _digest, _nonce, _req, card_payload = (
+            self._build_pending_gui_confirmation(
+                context,
+                eff_assess,
+                mode=mode,
+                effective_ttl=effective_ttl,
+            )
+        )
+        try:
+            await self._emit(on_confirmation_prompt, card_payload)
+            await self._emit(self._on_approval_request, card_payload)
+            await self._emit(self._on_toast, eff_assess.prompt, SafetyTier.RED)
+        except Exception:
+            self._memory.expire_approval(record.request_id)
+            self._record_confirmation_history(record.request_id, ConfirmationState.DENIED)
+            with self._descriptor_lock:
+                self._pending_descriptors.pop(record.request_id, None)
+                self._pending_confirmations.pop(record.request_id, None)
+            raise
+        return card_payload
+
     async def gate_gui_action(
         self,
         context: GuiControlContext,
@@ -917,64 +1069,14 @@ class SafetyGate:
         effective_ttl = (
             self._gui_confirmation_timeout_s if timeout_s is None else max(0.01, float(timeout_s))
         )
-        safe_args: dict[str, Any] = {
-            "action_name": context.action_name,
-            "control_name": context.control_name,
-            "control_type": context.control_type,
-            "automation_id": context.automation_id,
-            "is_password": context.is_password,
-            "window_title": context.window_title,
-            "process_name": context.process_name,
-            "mode": mode,
-        }
-        record = self._memory.create_pending_approval(
-            session_id=context.session_id,
-            tier="red",
-            action=f"gui:{context.action_name}",
-            summary=assessment.prompt,
-            details={
-                "tier_level": 2,
-                "source": f"gui_{mode}",
-                "category": assessment.category.value,
-                "target_app": assessment.target_app,
-                "control_label": assessment.control_label,
-                "reason": assessment.reason,
-                "args": safe_args,
-                "reversible": False,
-            },
-            ttl_seconds=effective_ttl,
-        )
-        pending = PendingConfirmation(
-            request_id=record.request_id,
-            state=ConfirmationState.PENDING_CONFIRMATION,
-            category=assessment.category,
-            target_app=assessment.target_app,
-            control_label=assessment.control_label,
-            reason=assessment.reason,
-            prompt=assessment.prompt,
-            mode=mode,
-            created_at=self._now_fn().isoformat(),
-            expires_at=record.expires_at,
-        )
-        nonce = secrets.token_hex(16)
-        descriptor = build_canonical_approval_descriptor(
-            request_id=record.request_id,
-            action=record.action,
-            resolved_args=safe_args,
-            details=record.details,
-            session_id=context.session_id,
-            nonce=nonce,
-            expires_at=record.expires_at,
-        )
-        issued_digest = compute_approval_digest(descriptor)
-        digest_prefix = format_digest_prefix(issued_digest)
-        with self._descriptor_lock:
-            self._pending_descriptors[record.request_id] = (descriptor, issued_digest, nonce)
-            self._pending_confirmations[record.request_id] = pending
-            self._record_confirmation_history(
-                record.request_id, ConfirmationState.PENDING_CONFIRMATION
+        record, _pending, descriptor, issued_digest, nonce, req, card_payload = (
+            self._build_pending_gui_confirmation(
+                context,
+                assessment,
+                mode=mode,
+                effective_ttl=effective_ttl,
             )
-
+        )
         loop = asyncio.get_running_loop()
         wait_event = asyncio.Event()
         self._pending_events[record.request_id] = (loop, wait_event)
@@ -983,26 +1085,6 @@ class SafetyGate:
             self._pending_tasks[record.request_id] = cur_task
         for waiter in list(self._pending_created_waiters):
             waiter.set()
-
-        req = ExecutionRequest(
-            tool_name=record.action,
-            tier_level=2,
-            args=safe_args,
-            session_id=context.session_id,
-            source=f"gui_{mode}",
-            summary=assessment.prompt,
-        )
-        card_payload: dict[str, Any] = {
-            **pending.to_payload(),
-            "session_id": record.session_id,
-            "tier": record.tier,
-            "action": record.action,
-            "summary": assessment.prompt,
-            "details": record.details,
-            "approval_digest": issued_digest,
-            "digest_prefix": digest_prefix,
-            "nonce": nonce,
-        }
         try:
             try:
                 await self._emit(on_confirmation_prompt, card_payload)
@@ -1291,20 +1373,26 @@ class SafetyGate:
                 logger.debug("safety_gate.close_wake_skipped err=%s", exc)
 
     def _handle_approval_event(self, record: ApprovalRecord) -> None:
-        entry = self._pending_events.get(record.request_id)
-        if entry is None:
-            return
-        loop, event = entry
-        self._resolved_records[record.request_id] = record
         with self._descriptor_lock:
             pending = self._pending_confirmations.get(record.request_id)
             if pending is not None:
                 if record.status == "approved":
-                    pending.state = ConfirmationState.APPROVED
+                    new_state = ConfirmationState.APPROVED
                 elif record.status == "expired":
-                    pending.state = ConfirmationState.TIMED_OUT
+                    new_state = ConfirmationState.TIMED_OUT
                 else:
-                    pending.state = ConfirmationState.DENIED
+                    new_state = ConfirmationState.DENIED
+                pending.state = new_state
+                self._record_confirmation_history(record.request_id, new_state)
+        entry = self._pending_events.get(record.request_id)
+        if entry is None:
+            if record.status != "pending":
+                with self._descriptor_lock:
+                    self._pending_confirmations.pop(record.request_id, None)
+                    self._pending_descriptors.pop(record.request_id, None)
+            return
+        loop, event = entry
+        self._resolved_records[record.request_id] = record
         try:
             running = asyncio.get_running_loop()
         except RuntimeError:

@@ -250,6 +250,52 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Path to .env configuration file (default: .env).",
     )
 
+    mcp_parser = subparsers.add_parser(
+        "mcp",
+        help="Run the Stage 18 `sushi mcp` Desktop Control MCP server (stdio or Streamable HTTP).",
+    )
+    mcp_parser.add_argument(
+        "--transport",
+        choices=("stdio", "http"),
+        default="stdio",
+        help="MCP transport mode (default: stdio).",
+    )
+    mcp_parser.add_argument(
+        "--host",
+        default=None,
+        help="HTTP bind host (default: 127.0.0.1; loopback-only unless --allow-non-loopback).",
+    )
+    mcp_parser.add_argument(
+        "--port",
+        type=int,
+        default=None,
+        help="HTTP bind port (default: 8766).",
+    )
+    mcp_parser.add_argument(
+        "--allow-non-loopback",
+        action="store_true",
+        help="Explicitly allow binding HTTP transport to a non-loopback address (with warning).",
+    )
+    mcp_parser.add_argument(
+        "--allow-drive",
+        action="store_true",
+        default=None,
+        help=(
+            "Allow external MCP clients to request DRIVE mode "
+            "(default: SUSHI_MCP_ALLOW_DRIVE=false)."
+        ),
+    )
+    mcp_parser.add_argument(
+        "--headless",
+        action="store_true",
+        help="Force headless Guide HUD (useful for CI/non-desktop tests).",
+    )
+    mcp_parser.add_argument(
+        "--env-file",
+        default=".env",
+        help="Path to .env configuration file (default: .env).",
+    )
+
     mcp_os_parser = subparsers.add_parser(
         "mcp-os",
         help="Run the thin `sushi-os-mcp` FastMCP/MCPServer stdio server over os_primitives.",
@@ -433,6 +479,38 @@ def main(argv: Sequence[str] | None = None) -> int:
                 dim_display=bool(args.dim_display),
                 lock_on_exit=lock_on_exit,
                 summary=str(args.summary),
+            )
+        )
+
+    if args.command == "mcp":
+        import asyncio
+
+        from sushi.mcp_server.security import validate_bind_host
+        from sushi.mcp_server.server import run_mcp_cli
+
+        cfg = load_config(env_file=args.env_file)
+        host = args.host or cfg.mcp_host
+        port = int(args.port or cfg.mcp_port)
+        allow_non_loopback = bool(getattr(args, "allow_non_loopback", False))
+        if args.transport == "http":
+            try:
+                validate_bind_host(host, allow_non_loopback=allow_non_loopback)
+            except ValueError as exc:
+                parser.error(str(exc))
+        allow_drive = (
+            bool(args.allow_drive)
+            if getattr(args, "allow_drive", None) is not None
+            else cfg.mcp_allow_drive
+        )
+        return asyncio.run(
+            run_mcp_cli(
+                cfg,
+                transport=str(args.transport),
+                host=host,
+                port=port,
+                allow_non_loopback=allow_non_loopback,
+                allow_drive=allow_drive,
+                headless=bool(getattr(args, "headless", False)),
             )
         )
 

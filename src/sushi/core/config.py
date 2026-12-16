@@ -40,6 +40,8 @@ DEFAULT_TARGET_RAM_MB = 1024
 DEFAULT_MAX_RAM_MB = 1536
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8090
+DEFAULT_MCP_HOST = "127.0.0.1"
+DEFAULT_MCP_PORT = 8766
 PINNED_SIDEPANEL_EXTENSION_ID = "gnpgmfhdlkepjppdkkjiieabkoibnhdb"
 
 ERGO_DEFAULT_MODEL = "global.amazon.ergo-1.0"
@@ -418,6 +420,12 @@ class SushiConfig:
     # Stage 17: Rust Private Mode & App Exclusion Masking
     exclude_apps: tuple[str, ...] = DEFAULT_EXCLUDE_APPS
 
+    # Stage 18: `sushi mcp` Desktop Control Server
+    mcp_host: str = DEFAULT_MCP_HOST
+    mcp_port: int = DEFAULT_MCP_PORT
+    mcp_token: str = ""
+    mcp_allow_drive: bool = False
+
     @property
     def local_webhook_secret(self) -> str:
         """Alias for `local_trigger_secret` (`SUSHI_LOCAL_WEBHOOK_SECRET`)."""
@@ -496,6 +504,8 @@ class SushiConfig:
             )
         if not (1 <= self.port <= 65535):
             raise ConfigError(f"SUSHI_PORT={self.port} must be between 1 and 65535.")
+        if not (1 <= self.mcp_port <= 65535):
+            raise ConfigError(f"SUSHI_MCP_PORT={self.mcp_port} must be between 1 and 65535.")
         if self.relay_drain_interval_s < 1:
             raise ConfigError("SUSHI_RELAY_DRAIN_INTERVAL_S must be >= 1.")
         if self.mode == SushiMode.HYBRID:
@@ -1176,6 +1186,16 @@ def load_config(
             field_name="SUSHI_OVERNIGHT_MAX_TODOS",
         ),
         exclude_apps=merge_exclude_apps(get("SUSHI_EXCLUDE_APPS", "")),
+        mcp_host=get("SUSHI_MCP_HOST", DEFAULT_MCP_HOST).strip() or DEFAULT_MCP_HOST,
+        mcp_port=_parse_int(
+            get("SUSHI_MCP_PORT", str(DEFAULT_MCP_PORT)),
+            field_name="SUSHI_MCP_PORT",
+        ),
+        mcp_token=get("SUSHI_MCP_TOKEN", ""),
+        mcp_allow_drive=_parse_bool(
+            get("SUSHI_MCP_ALLOW_DRIVE", "false"),
+            field_name="SUSHI_MCP_ALLOW_DRIVE",
+        ),
     )
     cfg.validate()
     return cfg

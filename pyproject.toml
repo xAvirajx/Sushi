@@ -15,7 +15,7 @@ dependencies = [
     "google-genai>=3.7.0",
     "httpx>=0.29.0",
     "keyring>=25.0.0",
-    "mcp>=2.3.0",
+    "mcp==2.3.0",
     "miniaudio>=1.73",
     "mss>=10.0.0",
     "numpy>=2.5.5",
