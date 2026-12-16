@@ -1,13 +1,13 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
-from datetime import datetime, timezone
 import json
-from pathlib import Path
 import re
 import subprocess
 import time
-from typing import Callable
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
 
 from agy_accounts import (
     clear_account_quota_exhausted,
@@ -23,7 +23,10 @@ from agy_accounts import (
 QUOTA_PATTERNS = [
     re.compile(r"\bresource_exhausted\b", re.IGNORECASE),
     re.compile(r"\bquota[\s_-]*(exceeded|exhausted|limit|reached|depleted)\b", re.IGNORECASE),
-    re.compile(r"\b(daily|hourly|usage|rate)[\s_-]*limit[\s_-]*(exceeded|reached|hit)\b", re.IGNORECASE),
+    re.compile(
+        r"\b(daily|hourly|usage|rate)[\s_-]*limit[\s_-]*(exceeded|reached|hit)\b",
+        re.IGNORECASE,
+    ),
     re.compile(r"\btoo many requests\b", re.IGNORECASE),
     re.compile(r"\b(http|status|code)[\s:=]*429\b", re.IGNORECASE),
     re.compile(r"\binsufficient[\s_-]*quota\b", re.IGNORECASE),
@@ -115,7 +118,9 @@ def classify_agy_result(returncode: int, stdout: str, stderr: str) -> AgyOutcome
     agy_err = extract_agy_error_json(stderr)
 
     conv_id = data.get("conversation_id") if isinstance(data, dict) else None
-    status = str(data.get("status")).upper() if isinstance(data, dict) and data.get("status") else None
+    status = (
+        str(data.get("status")).upper() if isinstance(data, dict) and data.get("status") else None
+    )
     response_text = str(data.get("response", "")) if isinstance(data, dict) else ""
 
     # Hard rule: a clean SUCCESS exit is NEVER a quota/auth failure, regardless of response wording.
@@ -224,7 +229,7 @@ def parse_reset_delay_seconds(
     otherwise return default_s.
     """
     text = error_text or ""
-    now_utc = datetime.now(timezone.utc)
+    now_utc = datetime.now(UTC)
 
     for match in ISO_TIMESTAMP_RE.finditer(text):
         raw_ts = match.group(1)
@@ -409,7 +414,10 @@ def _wait_until_any_account_refreshes(
                 emit("[agy-runner] Live account quota REFRESHED! Resuming stage.")
                 return "<live-default>"
             if probe.kind == "AUTH_ERROR":
-                emit(f"[agy-runner] Live account returned AUTH_ERROR during probe: {probe.error_summary}")
+                emit(
+                    "[agy-runner] Live account returned AUTH_ERROR during probe: "
+                    f"{probe.error_summary}"
+                )
                 return None
             if probe.kind == "QUOTA_EXCEEDED":
                 delay_s, src = parse_reset_delay_seconds(
@@ -525,8 +533,8 @@ def run_agy_with_account_failover(
     Runs agy via build_cmd(resume_conversation_id).
     - Clean SUCCESS (exit=0, status=SUCCESS) is never misclassified as quota/auth.
     - Retries timeouts on the same account resuming the existing conversation.
-    - On QUOTA_EXCEEDED, records cooldown, switches to the next ready account (acc1 -> acc2 -> acc3),
-      and reruns from the current workspace state.
+    - On QUOTA_EXCEEDED, records cooldown, switches to the next ready account
+      (acc1 -> acc2 -> acc3), and reruns from the current workspace state.
     - When ALL accounts are quota-exhausted and wait_for_quota_refresh=True, sleeps with
       heartbeat logs, probes accounts when due, and resumes automatically once quota refreshes.
     """
@@ -545,7 +553,7 @@ def run_agy_with_account_failover(
         saved_accounts = get_ordered_accounts()
         active_account = get_active_account_name() or "<live-default>"
 
-        # If the currently active account is already known to be in cooldown (e.g. from a previous stage),
+        # If the active account is already known to be in cooldown (e.g. from a previous stage),
         # switch to a ready account or wait for refresh before launching a full agy turn.
         if (
             saved_accounts
@@ -585,7 +593,9 @@ def run_agy_with_account_failover(
                         conversation_id=None,
                         status="ERROR",
                         response_text="",
-                        error_summary="All accounts exhausted or auth-failed and wait limit reached.",
+                        error_summary=(
+                            "All accounts exhausted or auth-failed and wait limit reached."
+                        ),
                         should_rotate_account=True,
                         retryable_same_account=False,
                     )
@@ -611,8 +621,16 @@ def run_agy_with_account_failover(
             )
             outcome = classify_agy_result(proc.returncode, proc.stdout, proc.stderr)
         except subprocess.TimeoutExpired as exc:
-            out_s = exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
-            err_s = exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
+            out_s = (
+                exc.stdout.decode("utf-8", errors="replace")
+                if isinstance(exc.stdout, bytes)
+                else (exc.stdout or "")
+            )
+            err_s = (
+                exc.stderr.decode("utf-8", errors="replace")
+                if isinstance(exc.stderr, bytes)
+                else (exc.stderr or "")
+            )
             proc = subprocess.CompletedProcess(
                 args=cmd, returncode=124, stdout=out_s, stderr=err_s
             )
@@ -620,7 +638,9 @@ def run_agy_with_account_failover(
             outcome = AgyOutcome(
                 kind="TIMEOUT",
                 returncode=124,
-                conversation_id=parsed.get("conversation_id") if isinstance(parsed, dict) else resume_conv,
+                conversation_id=(
+                    parsed.get("conversation_id") if isinstance(parsed, dict) else resume_conv
+                ),
                 status="TIMEOUT",
                 response_text="",
                 error_summary=f"subprocess timeout after {timeout_s}s",
@@ -691,11 +711,12 @@ def run_agy_with_account_failover(
             next_acc = rotate_to_ready_account(exclude=auth_failed_accounts)
             if next_acc is not None:
                 _emit(
-                    f"[agy-runner] Switched away from auth-failed '{active_account}' to '{next_acc}'."
+                    f"[agy-runner] Switched away from auth-failed '{active_account}' "
+                    f"to '{next_acc}'."
                 )
                 continue
 
-            # If other accounts are merely in quota cooldown (not auth-failed), wait for them to refresh.
+            # If other accounts are in quota cooldown (not auth-failed), wait for them to refresh.
             if wait_for_quota_refresh and saved_accounts:
                 due, earliest = get_due_or_earliest_quota_accounts(exclude=auth_failed_accounts)
                 if due or earliest is not None:

@@ -491,6 +491,7 @@ async def run_accelerated_soak(
         app_secret="soak-runner-secret-123",
         data_dir=data_dir,
         config_dir=cfg_dir,
+        speak_text_replies=False,
     )
     memory = MemoryStore(data_dir=data_dir, config_dir=cfg_dir, root_dir=root_dir)
     http_mock = httpx.AsyncClient(
@@ -542,6 +543,7 @@ async def run_accelerated_soak(
                     cycle=-1,
                     wal_churn_writes=wal_churn_writes,
                 )
+            await asyncio.sleep(0.02)
             gc.collect()
 
             pid = os.getpid()
@@ -595,6 +597,7 @@ async def run_accelerated_soak(
             await asyncio.wait_for(server_task, timeout=5.0)
         await http_mock.aclose()
         memory.close()
+        gc.collect()
         if tmp_ctx is not None:
             tmp_ctx.cleanup()
 
@@ -625,7 +628,8 @@ async def run_live_soak(
             "from sushi.core.config import SushiConfig\n"
             "from sushi.server.app import create_app\n"
             f"cfg = SushiConfig(data_dir={repr(str(data_dir))}, "
-            f"config_dir={repr(str(cfg_dir))}, app_secret={repr(app_secret)})\n"
+            f"config_dir={repr(str(cfg_dir))}, app_secret={repr(app_secret)}, "
+            "speak_text_replies=False)\n"
             "app = create_app(cfg)\n"
             f"uvicorn.run(app, host='127.0.0.1', port={port}, log_level='warning')\n"
         )

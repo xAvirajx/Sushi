@@ -11,7 +11,9 @@ from typing import Any
 import pytest
 
 
-def _spawn_win32_uia_test_window() -> tuple[int, threading.Event, threading.Thread]:
+def _spawn_win32_uia_test_window(
+    *, activate: bool = True
+) -> tuple[int, threading.Event, threading.Thread]:
     """Create a real Win32 window with Button, normal Edit, and ES_PASSWORD Edit."""
     u32 = ctypes.windll.user32
     k32 = ctypes.windll.kernel32
@@ -25,7 +27,14 @@ def _spawn_win32_uia_test_window() -> tuple[int, threading.Event, threading.Thre
         ws_visible = 0x10000000
         ws_child = 0x40000000
         ws_tabstop = 0x00010000
+        ws_ex_noactivate = 0x08000000
         es_password = 0x0020
+        sw_shownoactivate = 4
+        swp_nosize = 0x0001
+        swp_nomove = 0x0002
+        swp_noactivate = 0x0010
+        hwnd_bottom = 1
+        qs_allinput = 0x04FF
         wm_close = 0x0010
         wm_destroy = 0x0002
 
@@ -99,6 +108,28 @@ def _spawn_win32_uia_test_window() -> tuple[int, threading.Event, threading.Thre
         u32.TranslateMessage.argtypes = [ctypes.POINTER(wintypes.MSG)]
         u32.DispatchMessageW.argtypes = [ctypes.POINTER(wintypes.MSG)]
         u32.DispatchMessageW.restype = ctypes.c_ssize_t
+        u32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+        u32.ShowWindow.restype = wintypes.BOOL
+        u32.UpdateWindow.argtypes = [wintypes.HWND]
+        u32.UpdateWindow.restype = wintypes.BOOL
+        u32.SetWindowPos.argtypes = [
+            wintypes.HWND,
+            wintypes.HWND,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            wintypes.UINT,
+        ]
+        u32.SetWindowPos.restype = wintypes.BOOL
+        u32.MsgWaitForMultipleObjects.argtypes = [
+            wintypes.DWORD,
+            ctypes.c_void_p,
+            wintypes.BOOL,
+            wintypes.DWORD,
+            wintypes.DWORD,
+        ]
+        u32.MsgWaitForMultipleObjects.restype = wintypes.DWORD
         k32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
         k32.GetModuleHandleW.restype = wintypes.HMODULE
 
@@ -112,12 +143,14 @@ def _spawn_win32_uia_test_window() -> tuple[int, threading.Event, threading.Thre
         wc.lpszClassName = cls_name
         u32.RegisterClassExW(ctypes.byref(wc))
 
+        ex_style = 0 if activate else ws_ex_noactivate
+        top_style = ws_overlappedwindow | ws_visible if activate else ws_overlappedwindow
         hwnd = int(
             u32.CreateWindowExW(
-                0,
+                ex_style,
                 cls_name,
                 "Sushi UIA Test Window",
-                ws_overlappedwindow | ws_visible,
+                top_style,
                 40,
                 40,
                 480,
@@ -172,10 +205,21 @@ def _spawn_win32_uia_test_window() -> tuple[int, threading.Event, threading.Thre
                 hinst,
                 None,
             )
+            if not activate:
+                u32.ShowWindow(hwnd, sw_shownoactivate)
+                u32.SetWindowPos(
+                    hwnd, hwnd_bottom, 0, 0, 0, 0, swp_nomove | swp_nosize | swp_noactivate
+                )
+            u32.UpdateWindow(hwnd)
+
+        msg = wintypes.MSG()
+        while u32.PeekMessageW(ctypes.byref(msg), None, 0, 0, 1):
+            u32.TranslateMessage(ctypes.byref(msg))
+            u32.DispatchMessageW(ctypes.byref(msg))
+
         hwnd_box[0] = hwnd
         ready.set()
 
-        msg = wintypes.MSG()
         while not stop.is_set():
             while u32.PeekMessageW(ctypes.byref(msg), None, 0, 0, 1):
                 if msg.message == 0x0012:  # WM_QUIT
@@ -183,10 +227,11 @@ def _spawn_win32_uia_test_window() -> tuple[int, threading.Event, threading.Thre
                     break
                 u32.TranslateMessage(ctypes.byref(msg))
                 u32.DispatchMessageW(ctypes.byref(msg))
-            stop.wait(0.01)
+            if not stop.is_set():
+                u32.MsgWaitForMultipleObjects(0, None, False, 10, qs_allinput)
 
         if hwnd:
-            u32.PostMessageW(hwnd, wm_close, 0, 0)
+            u32.DestroyWindow(hwnd)
             while u32.PeekMessageW(ctypes.byref(msg), None, 0, 0, 1):
                 u32.TranslateMessage(ctypes.byref(msg))
                 u32.DispatchMessageW(ctypes.byref(msg))
@@ -324,6 +369,43 @@ def test_live_win32_uia_extraction_password_redaction_and_refresh() -> None:
         refreshed = mod.refresh_element_bbox(play_btn.runtime_id, hwnd=hwnd, timeout_ms=1000)
         assert refreshed is not None
         assert all(abs(a - b_) <= 2 for a, b_ in zip(refreshed, play_btn.bbox_screen, strict=True))
+    finally:
+        stop.set()
+        thread.join(timeout=2.0)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows UIA COM requires Windows")
+def test_live_win32_uia_extraction_background_non_foreground_window() -> None:
+    """Ensure extract_uia_tree enumerates child controls on non-foreground Win32 windows."""
+    import sushi_native
+
+    u32 = ctypes.windll.user32
+    u32.GetForegroundWindow.restype = wintypes.HWND
+    mod = sushi_native.uia_tree
+    hwnd, stop, thread = _spawn_win32_uia_test_window(activate=False)
+    try:
+        fg_hwnd = int(u32.GetForegroundWindow() or 0)
+        assert fg_hwnd != hwnd
+        snap = mod.extract_uia_tree(
+            hwnd=hwnd,
+            timeout_ms=1500,
+            max_controls=250,
+            frame_width=1920,
+            frame_height=1080,
+            origin_x=0,
+            origin_y=0,
+        )
+        assert snap.hwnd == hwnd
+        assert snap.timed_out is False
+        assert len(snap.controls) >= 3
+        play_btn: Any = next(
+            (c for c in snap.controls if c.control_type == "Button" and c.name == "Play"),
+            None,
+        )
+        assert play_btn is not None
+        edits = [c for c in snap.controls if c.control_type == "Edit"]
+        assert len(edits) >= 2
+        assert any(c.is_password and c.value == "[REDACTED]" for c in edits)
     finally:
         stop.set()
         thread.join(timeout=2.0)

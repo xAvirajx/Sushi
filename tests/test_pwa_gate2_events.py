@@ -347,6 +347,8 @@ vm.runInNewContext(code, sandbox);
         [node_bin],
         input=harness,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         capture_output=True,
         shell=False,
         check=False,

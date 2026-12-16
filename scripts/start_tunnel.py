@@ -113,7 +113,8 @@ def _print_banner(
     relay_url: str = "",
     funnel: bool = False,
 ) -> None:
-    print(f"\n[sushi-tunnel] Provider: {provider}{' (Funnel)' if funnel else ' (Private Tailnet Serve)'}")
+    mode_label = " (Funnel)" if funnel else " (Private Tailnet Serve)"
+    print(f"\n[sushi-tunnel] Provider: {provider}{mode_label}")
     if funnel:
         print(
             "[sushi-tunnel] WARNING: Public Tailscale Funnel is enabled — "

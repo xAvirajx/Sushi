@@ -4,7 +4,7 @@
 use std::collections::HashSet;
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicIsize, AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering},
     mpsc,
 };
 use std::thread;
@@ -1196,6 +1196,17 @@ enum WorkerJob {
 
 struct WorkerHandle {
     tx: mpsc::Sender<WorkerJob>,
+    orphaned: Arc<AtomicBool>,
+}
+
+struct OrphanWorkerGuard(Arc<AtomicBool>);
+
+impl Drop for OrphanWorkerGuard {
+    fn drop(&mut self) {
+        if self.0.load(Ordering::Acquire) {
+            ORPHAN_WORKERS.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
 }
 
 static WORKER_SLOT: Mutex<Option<WorkerHandle>> = Mutex::new(None);
@@ -1203,9 +1214,12 @@ static ORPHAN_WORKERS: AtomicUsize = AtomicUsize::new(0);
 
 fn spawn_uia_worker() -> Result<WorkerHandle, String> {
     let (tx, rx) = mpsc::channel::<WorkerJob>();
+    let orphaned = Arc::new(AtomicBool::new(false));
+    let orphaned_worker = Arc::clone(&orphaned);
     thread::Builder::new()
         .name("sushi-uia-mta".to_string())
         .spawn(move || {
+            let _orphan_guard = OrphanWorkerGuard(Arc::clone(&orphaned_worker));
             while let Ok(job) = rx.recv() {
                 match job {
                     WorkerJob::Extract { req, reply } => {
@@ -1222,10 +1236,13 @@ fn spawn_uia_worker() -> Result<WorkerHandle, String> {
                         ));
                     }
                 }
+                if orphaned_worker.load(Ordering::Acquire) {
+                    break;
+                }
             }
         })
         .map_err(|e| format!("Failed to spawn UIA worker thread: {e}"))?;
-    Ok(WorkerHandle { tx })
+    Ok(WorkerHandle { tx, orphaned })
 }
 
 fn dispatch_worker_job<T: Send + 'static>(
@@ -1261,10 +1278,9 @@ fn dispatch_worker_job<T: Send + 'static>(
         Err(mpsc::RecvTimeoutError::Timeout) => {
             // Detach potentially wedged COM worker so future queries never block behind it.
             if let Ok(mut guard) = WORKER_SLOT.lock()
-                && guard.take().is_some()
+                && let Some(handle) = guard.take()
             {
-                let tracker = Arc::new(());
-                let _ = tracker;
+                handle.orphaned.store(true, Ordering::Release);
                 ORPHAN_WORKERS.fetch_add(1, Ordering::AcqRel);
             }
             if fail_with_timeout_value {
@@ -1390,7 +1406,7 @@ pub fn extract_uia_tree_with_privacy_rust(
         ));
     }
     dispatch_worker_job(
-        eff_timeout.saturating_add(15),
+        eff_timeout.saturating_add(75),
         |reply| WorkerJob::Extract { req, reply },
         || UiaSnapshot {
             hwnd: fallback_meta.hwnd,
@@ -1521,7 +1537,7 @@ fn refresh_element_bbox_py(
     let eff_timeout = timeout_ms.clamp(10, 10_000);
     py.detach(|| {
         dispatch_worker_job(
-            eff_timeout.saturating_add(15),
+            eff_timeout.saturating_add(75),
             |reply| WorkerJob::RefreshBbox {
                 runtime_id,
                 hwnd: eff_hwnd,

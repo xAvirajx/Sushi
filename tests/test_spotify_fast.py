@@ -240,6 +240,7 @@ async def test_spotify_path_b_gsmtc_verification_and_enter_nudge_and_honest_fail
         resolve_track_fn=fake_resolve,
         launch_uri_fn=lambda u: launched.append(u),
         gsmtc_probe_fn=probe,
+        gsmtc_control_fn=lambda _action: asyncio.sleep(0, result=False),
         nudge_playback_fn=lambda kind: nudges.append(kind) or True,
         sleep_fn=lambda _s: asyncio.sleep(0),
         verify_timeout_s=1.0,
@@ -261,6 +262,7 @@ async def test_spotify_path_b_gsmtc_verification_and_enter_nudge_and_honest_fail
         gsmtc_probe_fn=lambda: asyncio.sleep(
             0, result=PlaybackState(status="Stopped", title="", artist="", app_id="Spotify")
         ),
+        gsmtc_control_fn=lambda _action: asyncio.sleep(0, result=False),
         nudge_playback_fn=lambda _kind: False,
         sleep_fn=lambda _s: asyncio.sleep(0),
         verify_timeout_s=0.3,

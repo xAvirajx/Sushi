@@ -3,16 +3,16 @@ from __future__ import annotations
 import argparse
 import base64
 import ctypes
-from ctypes import wintypes
-from datetime import datetime
 import hashlib
 import json
 import os
-from pathlib import Path
 import re
 import subprocess
 import sys
 import time
+from ctypes import wintypes
+from datetime import datetime
+from pathlib import Path
 from typing import Any
 
 if sys.platform != "win32":
@@ -220,7 +220,11 @@ def _extract_email_and_refresh_from_bytes(raw: bytes) -> tuple[str | None, str |
                         if isinstance(val, str) and "@" in val and email_found is None:
                             email_found = val
                     id_token = parsed.get("id_token") or parsed.get("idToken")
-                    if isinstance(id_token, str) and id_token.count(".") == 2 and email_found is None:
+                    if (
+                        isinstance(id_token, str)
+                        and id_token.count(".") == 2
+                        and email_found is None
+                    ):
                         try:
                             payload_b64 = id_token.split(".")[1]
                             padding = "=" * (-len(payload_b64) % 4)
@@ -436,7 +440,7 @@ def is_account_in_quota_cooldown(name: str, now: float | None = None) -> bool:
 
 
 def sync_active_account() -> None:
-    """Persist refreshed OAuth credentials from Windows Credential Manager back to the active profile."""
+    """Persist refreshed OAuth creds from Windows Credential Manager back to the active profile."""
     manifest = _load_manifest()
     active = manifest.get("active")
     if not active:
@@ -569,7 +573,9 @@ def list_accounts() -> list[dict[str, Any]]:
                 "is_live": is_live,
                 "target_name": storage_label,
                 "in_cooldown": in_cooldown,
-                "next_check_at": float(next_check) if isinstance(next_check, (int, float)) else None,
+                "next_check_at": (
+                    float(next_check) if isinstance(next_check, (int, float)) else None
+                ),
             }
         )
 
@@ -769,15 +775,20 @@ def verify_accounts(*, probe: bool = False, model: str = "gemini-4-hydrogen-low"
                 first_ok = name
             print(f"PROBE PASS:    {name:<10}  {row['email_hint']:<32} -> OK")
         elif outcome.kind == "QUOTA_EXCEEDED":
-            print(f"PROBE QUOTA:   {name:<10}  {row['email_hint']:<32} -> currently exhausted (will auto-wait)")
+            print(
+                f"PROBE QUOTA:   {name:<10}  {row['email_hint']:<32} "
+                "-> currently exhausted (will auto-wait)"
+            )
         elif outcome.kind == "AUTH_ERROR":
             auth_failures += 1
             print(
-                f"PROBE AUTHERR: {name:<10}  {row['email_hint']:<32} -> {outcome.error_summary[:180]}"
+                f"PROBE AUTHERR: {name:<10}  {row['email_hint']:<32} "
+                f"-> {outcome.error_summary[:180]}"
             )
         else:
             print(
-                f"PROBE OTHER:   {name:<10}  {row['email_hint']:<32} -> {outcome.kind}: {outcome.error_summary[:180]}"
+                f"PROBE OTHER:   {name:<10}  {row['email_hint']:<32} "
+                f"-> {outcome.kind}: {outcome.error_summary[:180]}"
             )
 
     restore_target = first_ok or original_active or rows[0]["name"]
@@ -808,8 +819,15 @@ def main() -> int:
     p_rot = sub.add_parser("rotate", help="Switch to the next ready account profile")
     p_rot.add_argument("--tried", default="", help="Comma-separated profile names to skip")
 
-    p_ver = sub.add_parser("verify", help="Verify all saved accounts are distinct and optionally probe live auth")
-    p_ver.add_argument("--probe", action="store_true", help="Run a live 1-word agy probe on every saved account")
+    p_ver = sub.add_parser(
+        "verify",
+        help="Verify all saved accounts are distinct and optionally probe live auth",
+    )
+    p_ver.add_argument(
+        "--probe",
+        action="store_true",
+        help="Run a live 1-word agy probe on every saved account",
+    )
     p_ver.add_argument("--model", default="gemini-4-hydrogen-low", help="Model to use for --probe")
 
     sub.add_parser("reset-quota", help="Clear saved quota cooldown timers for all accounts")
@@ -845,7 +863,8 @@ def main() -> int:
             else:
                 q_status = "READY"
             print(
-                f"{marker}  {row['name']:<10}  {q_status:<30}  {row['email_hint']:<32}  [{row['target_name']}]"
+                f"{marker}  {row['name']:<10}  {q_status:<30}  "
+                f"{row['email_hint']:<32}  [{row['target_name']}]"
             )
         return 0
 

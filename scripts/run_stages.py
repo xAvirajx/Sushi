@@ -16,6 +16,7 @@ from typing import Any
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from agy_error_guard import classify_agy_result, run_agy_with_account_failover  # noqa: E402, F401
 
+
 def _append_agy_failover_log(msg: str) -> None:
     try:
         log_dir = Path(__file__).resolve().parent.parent / 'stages' / 'logs'
@@ -622,10 +623,10 @@ def main(argv: list[str] | None = None) -> int:
                     cwd=Path(__file__).resolve().parent.parent,
                     timeout_s=1800,
                     max_same_account_retries=2,
-                    wait_for_quota_refresh=True,     # Wait instead of stopping when all 3 accounts hit quota
-                    quota_poll_interval_s=900.0,     # Fallback probe every 15m if API gives no reset time
-                    heartbeat_interval_s=300.0,      # Print live countdown every 5m
-                    max_quota_wait_s=None,           # None = wait as long as needed until quota refreshes
+                    wait_for_quota_refresh=True,  # Wait when all 3 accounts hit quota
+                    quota_poll_interval_s=900.0,  # Fallback probe every 15m if no reset time
+                    heartbeat_interval_s=300.0,  # Print live countdown every 5m
+                    max_quota_wait_s=None,  # Wait as long as needed until quota refreshes
                     probe_timeout_s=90,
                     on_log=_append_agy_failover_log,
                 )
