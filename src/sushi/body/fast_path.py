@@ -24,6 +24,7 @@ from sushi.body.os_primitives import (
     launch_allowlisted_app,
     lock_workstation,
     run_shell_command,
+    scroll_mouse_win32,
     set_action_speed,
     set_master_volume,
     set_mute,
@@ -188,6 +189,14 @@ _MEDIA_PREV_RE = re.compile(
     r"^(?:prev|previous|last)(?:\s+(?:the|this))?\s+(?:track|song|music)$",
     re.IGNORECASE,
 )
+_SCROLL_RE = re.compile(
+    r"^scroll\s+(up|down|left|right)(?:\s+(\d{1,3}))?$",
+    re.IGNORECASE,
+)
+_STOP_RE = re.compile(
+    r"^(?:stop(?:\s+now)?|abort|halt|cancel|ruko)$",
+    re.IGNORECASE,
+)
 _MEDIA_CONTROL_SPECS: tuple[tuple[re.Pattern[str], str, str, str], ...] = (
     (_MEDIA_PAUSE_RE, "pause", "media_pause", "Pause media playback"),
     (_MEDIA_RESUME_RE, "resume", "media_resume", "Resume media playback"),
@@ -244,6 +253,8 @@ class OSHandlers:
     run_shell_fn: Callable[[str, str], str] | None = None
     spotify_play_fn: Callable[[str], Awaitable[str] | str] | None = None
     media_control_fn: Callable[[str], Awaitable[str] | str] | None = None
+    scroll_fn: Callable[[str, int], str] = scroll_mouse_win32
+    stop_fn: Callable[[], str] | None = None
 
 
 class TimerManager:
@@ -635,6 +646,23 @@ class FastPathRouter:
                 start_ns=start_ns,
             )
 
+        if _STOP_RE.fullmatch(normalized):
+            stop_fn = self._handlers.stop_fn or (lambda: "Stopped active execution.")
+            tier, stop_msg = await self._run_gated(
+                tool_name="stop",
+                args={},
+                session_id=session_id,
+                summary="Stop active actions",
+                fn=stop_fn,
+            )
+            return self._result(
+                matched=True,
+                intent="stop",
+                tier=tier,
+                reply=str(stop_msg),
+                start_ns=start_ns,
+            )
+
         # --- Yellow Reversible Media & Local System Intents (Audit-Logged + Non-Blocking Toast) ---
         for pattern, action, intent_name, summary in _MEDIA_CONTROL_SPECS:
             if pattern.fullmatch(normalized):
@@ -690,6 +718,32 @@ class FastPathRouter:
                 tier=tier,
                 reply=str(msg),
                 data={"query": spotify_query},
+                start_ns=start_ns,
+            )
+
+        scroll_match = _SCROLL_RE.fullmatch(normalized)
+        if scroll_match:
+            direction = scroll_match.group(1).strip().lower()
+            amount = max(1, min(100, int(scroll_match.group(2) or "3")))
+            scroll_fn = self._handlers.scroll_fn
+            exec_scroll: Callable[[], Any] = (
+                (lambda: asyncio.to_thread(scroll_fn, direction, amount))
+                if scroll_fn is scroll_mouse_win32
+                else (lambda: scroll_fn(direction, amount))
+            )
+            tier, scroll_msg = await self._run_gated(
+                tool_name="scroll",
+                args={"direction": direction, "amount": amount},
+                session_id=session_id,
+                summary=f"Scroll {direction} ({amount})",
+                fn=exec_scroll,
+            )
+            return self._result(
+                matched=True,
+                intent="scroll",
+                tier=tier,
+                reply=str(scroll_msg),
+                data={"direction": direction, "amount": amount},
                 start_ns=start_ns,
             )
 

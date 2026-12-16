@@ -48,6 +48,9 @@ ERGO_MIN_OUTPUT_TOKENS = 8192
 ERGO_MAX_OUTPUT_TOKENS_CAP = 32_768
 ERGO_DEFAULT_REASONING_EFFORT = "low"
 _AWS_REGION_RE = re.compile(r"^[a-z0-9-]+$")
+SUPPORTED_STT_MODELS: frozenset[str] = frozenset(
+    {"tiny.en", "base.en", "small.en", "medium", "tiny", "base", "small", "medium.en"}
+)
 
 BANNED_PROVIDERS: tuple[str, ...] = (
     "github",
@@ -203,8 +206,26 @@ class SushiConfig:
 
     # Verified Late-2026 Free LLM Stack
     gemini_api_key: str = ""
+    gemini_api_key_2: str = ""
+    gemini_api_key_3: str = ""
     primary_model: str = "gemini-3.8-flash"
     reasoning_model: str = "gemini-2.5-pro"
+
+    # Stage 16: Two-Brain Multi-Provider Router & Per-Role Configuration
+    voice_provider: str = "gemini"
+    voice_model: str = "gemini-3.8-live"
+    planner_provider: str = "agy"
+    planner_model: str = "gemini-4-hydrogen"
+    decision_provider: str = "local"
+    decision_model: str = "heuristic"
+    agy_accounts: tuple[str, ...] = ("acct1", "acct2", "acct3")
+    anthropic_api_key: str = ""
+    anthropic_model: str = "claude-sonnet-4-5"
+    anthropic_base_url: str = "https://api.anthropic.com"
+    openai_api_key: str = ""
+    openai_compat_base_url: str = ""
+    openai_compat_model: str = "gpt-4.1-mini"
+    stt_model: str = "tiny.en"
 
     groq_api_key: str = ""
     groq_fast_model: str = "openai/gpt-oss-120b"
@@ -544,6 +565,11 @@ class SushiConfig:
         for field_name, model_value in (
             ("primary_model", self.primary_model),
             ("reasoning_model", self.reasoning_model),
+            ("voice_model", self.voice_model),
+            ("planner_model", self.planner_model),
+            ("decision_model", self.decision_model),
+            ("anthropic_model", self.anthropic_model),
+            ("openai_compat_model", self.openai_compat_model),
             ("groq_fast_model", self.groq_fast_model),
             ("groq_critic_model", self.groq_critic_model),
             ("groq_stt_model", self.groq_stt_model),
@@ -555,6 +581,47 @@ class SushiConfig:
             if not model_value.strip():
                 raise ConfigError(f"Configured {field_name} cannot be empty.")
             validate_model_allowed(model_value)
+
+        allowed_role_providers = {
+            "agy",
+            "gemini",
+            "anthropic",
+            "openai",
+            "openrouter",
+            "ollama",
+            "lmstudio",
+            "openai_compat",
+            "demo",
+        }
+        for role_field, prov_val, allow_local in (
+            ("voice_provider", self.voice_provider, False),
+            ("planner_provider", self.planner_provider, False),
+            ("decision_provider", self.decision_provider, True),
+        ):
+            norm_prov = prov_val.strip().lower()
+            validate_model_allowed("", provider=norm_prov)
+            valid_set = allowed_role_providers | ({"local"} if allow_local else set())
+            if norm_prov not in valid_set:
+                raise ConfigError(
+                    f"Invalid {role_field}='{prov_val}'. "
+                    f"Expected one of: {', '.join(sorted(valid_set))}."
+                )
+
+        if self.anthropic_base_url.strip():
+            parsed_anth = urlparse(self.anthropic_base_url.strip())
+            if parsed_anth.scheme.lower() not in {"http", "https"} or not parsed_anth.netloc:
+                raise ConfigError("SUSHI_ANTHROPIC_BASE_URL must be a valid http/https URL.")
+        if self.openai_compat_base_url.strip():
+            parsed_oai = urlparse(self.openai_compat_base_url.strip())
+            if parsed_oai.scheme.lower() not in {"http", "https"} or not parsed_oai.netloc:
+                raise ConfigError("SUSHI_OPENAI_COMPAT_BASE_URL must be a valid http/https URL.")
+        if not self.stt_model.strip():
+            raise ConfigError("SUSHI_STT_MODEL cannot be empty.")
+        if self.stt_model.strip() not in SUPPORTED_STT_MODELS:
+            supported = ", ".join(sorted(SUPPORTED_STT_MODELS))
+            raise ConfigError(
+                f"Unsupported SUSHI_STT_MODEL='{self.stt_model}'. Expected one of: {supported}."
+            )
 
         region_norm = self.bedrock_region.strip().lower()
         if not region_norm or not _AWS_REGION_RE.fullmatch(region_norm):
@@ -757,8 +824,31 @@ def load_config(
         port=_parse_int(get("SUSHI_PORT", str(DEFAULT_PORT)), field_name="SUSHI_PORT"),
         app_secret=get("SUSHI_APP_SECRET", ""),
         gemini_api_key=get("GEMINI_API_KEY", ""),
+        gemini_api_key_2=get("GEMINI_API_KEY_2", ""),
+        gemini_api_key_3=get("GEMINI_API_KEY_3", ""),
         primary_model=get("SUSHI_PRIMARY_MODEL", "gemini-3.8-flash"),
         reasoning_model=get("SUSHI_REASONING_MODEL", "gemini-2.5-pro"),
+        voice_provider=get("SUSHI_VOICE_PROVIDER", "gemini").lower(),
+        voice_model=get_alias("SUSHI_VOICE_MODEL", "SUSHI_LIVE_MODEL", "gemini-3.8-live"),
+        planner_provider=get("SUSHI_PLANNER_PROVIDER", "agy").lower(),
+        planner_model=get("SUSHI_PLANNER_MODEL", "gemini-4-hydrogen"),
+        decision_provider=get("SUSHI_DECISION_PROVIDER", "local").lower(),
+        decision_model=get("SUSHI_DECISION_MODEL", "heuristic"),
+        agy_accounts=tuple(
+            a.strip().lower()
+            for a in get("SUSHI_AGY_ACCOUNTS", "acct1,acct2,acct3").split(",")
+            if a.strip()
+        )
+        or ("acct1", "acct2", "acct3"),
+        anthropic_api_key=get("ANTHROPIC_API_KEY", ""),
+        anthropic_model=get("SUSHI_ANTHROPIC_MODEL", "claude-sonnet-4-5"),
+        anthropic_base_url=get("SUSHI_ANTHROPIC_BASE_URL", "https://api.anthropic.com").rstrip(
+            "/"
+        ),
+        openai_api_key=get("OPENAI_API_KEY", ""),
+        openai_compat_base_url=get("SUSHI_OPENAI_COMPAT_BASE_URL", "").rstrip("/"),
+        openai_compat_model=get("SUSHI_OPENAI_COMPAT_MODEL", "gpt-4.1-mini"),
+        stt_model=get("SUSHI_STT_MODEL", "tiny.en"),
         groq_api_key=get("GROQ_API_KEY", ""),
         groq_fast_model=get("SUSHI_GROQ_FAST_MODEL", "openai/gpt-oss-120b"),
         groq_critic_model=get("SUSHI_GROQ_CRITIC_MODEL", "qwen/qwen3.8-27b"),

@@ -466,6 +466,10 @@ class OfflineDemoSink:
         self.os_events.append(("click", (x, y, kwargs)))
         return f"Demo clicked ({x}, {y})"
 
+    def mouse_scroll(self, direction: str, amount: int) -> str:
+        self.os_events.append(("scroll", (direction, amount)))
+        return f"Demo scrolled {direction} {amount}"
+
 
 __all__ = [
     "ActionExecutionResult",

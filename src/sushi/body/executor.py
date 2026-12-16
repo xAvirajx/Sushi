@@ -32,6 +32,7 @@ from sushi.body.os_primitives import (
     click_mouse_win32,
     double_click_mouse_win32,
     move_mouse_win32,
+    scroll_mouse_win32,
     send_win32_hotkey,
     send_win32_text,
 )
@@ -235,6 +236,7 @@ class ActionExecutor:
         mouse_move_fn: Callable[..., Any] | None = None,
         mouse_click_fn: Callable[..., Any] | None = None,
         mouse_double_click_fn: Callable[..., Any] | None = None,
+        mouse_scroll_fn: Callable[..., Any] | None = None,
         type_text_fn: Callable[..., Any] | None = None,
         hotkey_fn: Callable[..., Any] | None = None,
         overlay: AnnotationOverlay | None = None,
@@ -259,6 +261,7 @@ class ActionExecutor:
         self._mouse_move_fn = mouse_move_fn or move_mouse_win32
         self._mouse_click_fn = mouse_click_fn or click_mouse_win32
         self._mouse_double_click_fn = mouse_double_click_fn or double_click_mouse_win32
+        self._mouse_scroll_fn = mouse_scroll_fn or scroll_mouse_win32
         self._type_text_fn = type_text_fn or send_win32_text
         self._hotkey_fn = hotkey_fn or send_win32_hotkey
         self._overlay = overlay
@@ -785,6 +788,30 @@ class ActionExecutor:
                 resolution=target,
             )
 
+        if act == "click" and action.button.strip().lower() != "left" and not is_demo:
+            unsup = BackgroundUnsupportedResult(
+                reason=(
+                    f"Mouse button '{action.button}' is not supported via background UIA "
+                    "InvokePattern; offer elevation to DRIVE."
+                ),
+                error_code="PatternUnsupported",
+                suggested_mode=ExecutionMode.DRIVE,
+                elevation_offered=True,
+                target_id=action.target_id,
+                control_name=target.control_name,
+                control_type=target.control_type,
+                supported_patterns=target.supported_patterns,
+            )
+            return ActionExecutionResult(
+                ok=False,
+                mode=out_mode,
+                action_type=act,
+                error_code="PatternUnsupported",
+                message=unsup.reason,
+                unsupported=unsup,
+                resolution=target,
+            )
+
         required_pat = self._required_pattern_for_action(act)
         if (
             target.control is not None
@@ -1007,6 +1034,8 @@ class ActionExecutor:
             if self._is_aborted():
                 raise UserControlInterruptError("Takeover detected before DRIVE SendInput.")
             if is_demo:
+                if act == "scroll":
+                    return self._demo_sink.mouse_scroll(action.direction, action.amount)
                 pt = target.click_point or (0, 0)
                 return self._demo_sink.mouse_click(pt[0], pt[1], speed=os_speed)
 
@@ -1067,6 +1096,10 @@ class ActionExecutor:
                 return self._type_text_fn(action.value, speed=os_speed)
             if act == "hotkey":
                 return self._hotkey_fn(action.keys)
+            if act == "scroll":
+                if is_demo:
+                    return self._demo_sink.mouse_scroll(action.direction, action.amount)
+                return self._mouse_scroll_fn(action.direction, action.amount)
             raise ValueError(f"Unsupported DRIVE action_type '{act}'.")
 
         async def _gated_drive() -> Any:
@@ -1092,6 +1125,7 @@ class ActionExecutor:
         action: DesktopAction,
         *,
         mode: ExecutionMode | None = None,
+        observation: DesktopObservation | None = None,
     ) -> ActionExecutionResult:
         """Execute a single `DesktopAction` strictly under the selected `ExecutionMode`."""
         self._capture_loop()
@@ -1104,7 +1138,7 @@ class ActionExecutor:
                 event=self._gate.last_user_control_event,
             )
 
-        obs = await self._get_observation(eff_mode)
+        obs = observation if observation is not None else await self._get_observation(eff_mode)
         target = await self._resolve_target(action, obs, mode=eff_mode)
 
         if eff_mode == ExecutionMode.DRY_RUN:

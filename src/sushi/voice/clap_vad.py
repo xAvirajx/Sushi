@@ -600,15 +600,21 @@ class SileroVadGate:
         return float(prob_arr[0])
 
     def capture_speech(
-        self, chunks: Iterable[np.ndarray], *, max_wait_s: float | None = None
+        self,
+        chunks: Iterable[np.ndarray],
+        *,
+        max_wait_s: float | None = None,
+        on_partial_wav: Callable[[bytes], None] | None = None,
+        partial_interval_blocks: int = 16,
     ) -> bytes | None:
-        """Segment speech from `chunks` in cut-at-pauses mode with adaptive endpointing."""
+        """Segment speech from `chunks` in cut-at-pauses mode with optional partial WAV hooks."""
         self.reset()
         wait_cap = (
             self._max_wait_blocks
             if max_wait_s is None
             else max(1, round(max_wait_s * self._sample_rate / BLOCK_SAMPLES))
         )
+        partial_stride = max(1, int(partial_interval_blocks))
         speech_started = False
         waited_blocks = 0
         speech_blocks = 0
@@ -639,6 +645,14 @@ class SileroVadGate:
             if prob >= self._threshold:
                 speech_blocks += 1
                 silence_blocks = 0
+                if (
+                    on_partial_wav is not None
+                    and speech_blocks % partial_stride == 0
+                    and captured
+                ):
+                    on_partial_wav(
+                        pcm_to_wav_bytes(np.concatenate(captured), sample_rate=self._sample_rate)
+                    )
             else:
                 silence_blocks += 1
 

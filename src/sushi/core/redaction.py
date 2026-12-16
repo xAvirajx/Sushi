@@ -42,6 +42,10 @@ SAFE_CHILD_ENV_KEYS: frozenset[str] = frozenset(
 _CONFIG_SECRET_ATTRS: tuple[str, ...] = (
     "app_secret",
     "gemini_api_key",
+    "gemini_api_key_2",
+    "gemini_api_key_3",
+    "anthropic_api_key",
+    "openai_api_key",
     "groq_api_key",
     "openrouter_api_key",
     "nvidia_nim_api_key",

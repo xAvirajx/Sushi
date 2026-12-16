@@ -1159,8 +1159,11 @@ _MOUSEEVENTF_RIGHTDOWN = 0x0008
 _MOUSEEVENTF_RIGHTUP = 0x0010
 _MOUSEEVENTF_MIDDLEDOWN = 0x0020
 _MOUSEEVENTF_MIDDLEUP = 0x0040
+_MOUSEEVENTF_WHEEL = 0x0800
+_MOUSEEVENTF_HWHEEL = 0x1000
 _MOUSEEVENTF_VIRTUALDESK = 0x4000
 _MOUSEEVENTF_ABSOLUTE = 0x8000
+_WHEEL_DELTA = 120
 _SM_XVIRTUALSCREEN = 76
 _SM_YVIRTUALSCREEN = 77
 _SM_CXVIRTUALSCREEN = 78
@@ -1417,3 +1420,58 @@ def double_click_mouse_win32(
     sleeper(0.05)
     clicker(button)
     return f"Double-clicked ({int(x)}, {int(y)}) via Win32 SendInput."
+
+
+def _default_win32_scroll_wheel(direction: str, amount: int) -> None:
+    if not _IS_WIN:
+        raise OSPrimitiveError(
+            "UNSUPPORTED_PLATFORM", "Win32 mouse scroll is only available on Windows."
+        )
+    user32, _k32 = _configure_win32_apis()
+    dir_low = direction.strip().lower()
+    notches = max(1, min(100, int(amount)))
+    if dir_low == "up":
+        flags, delta = _MOUSEEVENTF_WHEEL, notches * _WHEEL_DELTA
+    elif dir_low == "down":
+        flags, delta = _MOUSEEVENTF_WHEEL, -notches * _WHEEL_DELTA
+    elif dir_low == "right":
+        flags, delta = _MOUSEEVENTF_HWHEEL, notches * _WHEEL_DELTA
+    elif dir_low == "left":
+        flags, delta = _MOUSEEVENTF_HWHEEL, -notches * _WHEEL_DELTA
+    else:
+        raise OSPrimitiveError(
+            "INVALID_SCROLL_DIRECTION",
+            f"Unsupported scroll direction '{direction}'; expected up, down, left, or right.",
+        )
+    inp = _INPUT(
+        type=_INPUT_MOUSE,
+        union=_INPUT_UNION(
+            mi=_MOUSEINPUT(
+                mouseData=wintypes.DWORD(delta & 0xFFFFFFFF),
+                dwFlags=flags,
+                dwExtraInfo=SUSHI_SYNTHETIC_EXTRA_INFO,
+            )
+        ),
+    )
+    sent = int(user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(_INPUT)))
+    if sent != 1:
+        raise OSPrimitiveError("SENDINPUT_FAILED", f"Win32 mouse scroll {dir_low} failed.")
+
+
+def scroll_mouse_win32(
+    direction: str,
+    amount: int = 3,
+    *,
+    scroll_fn: Callable[[str, int], None] | None = None,
+) -> str:
+    """Scroll mouse wheel (`up|down|left|right`) via Win32 `SendInput`."""
+    dir_low = direction.strip().lower()
+    if dir_low not in {"up", "down", "left", "right"}:
+        raise OSPrimitiveError(
+            "INVALID_SCROLL_DIRECTION",
+            f"Unsupported scroll direction '{direction}'; expected up, down, left, or right.",
+        )
+    notches = max(1, min(100, int(amount)))
+    scroller = scroll_fn or _default_win32_scroll_wheel
+    scroller(dir_low, notches)
+    return f"Scrolled {dir_low} by {notches} via Win32 SendInput."

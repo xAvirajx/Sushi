@@ -57,15 +57,18 @@ def reap_all_active_speech_workers() -> None:
             reaper.kill_all_sync()
 
 
-def _default_spawn_worker(kind: SpeechWorkerKind) -> subprocess.Popen[bytes]:
+def _default_spawn_worker(
+    kind: SpeechWorkerKind, *, stt_model: str = "tiny.en"
+) -> subprocess.Popen[bytes]:
     module = "sushi.voice.stt_worker" if kind == SpeechWorkerKind.STT else "sushi.voice.tts_worker"
+    extra_env = {"SUSHI_STT_MODEL": stt_model} if kind == SpeechWorkerKind.STT else None
     return subprocess.Popen(
         [sys.executable, "-m", module],
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         shell=False,
-        env=scrub_child_env(),
+        env=scrub_child_env(extra_allowed=extra_env),
     )
 
 
@@ -76,11 +79,15 @@ class IdleModelReaper:
         self,
         *,
         idle_ttl_s: float = 75.0,
+        stt_model: str = "tiny.en",
         process_factory: Callable[[SpeechWorkerKind], Any] | None = None,
         kill_fn: Callable[[int], bool] | None = None,
     ) -> None:
         self._idle_ttl_s = max(0.01, float(idle_ttl_s))
-        self._process_factory = process_factory or _default_spawn_worker
+        self._stt_model = stt_model.strip() or "tiny.en"
+        self._process_factory = process_factory or (
+            lambda kind: _default_spawn_worker(kind, stt_model=self._stt_model)
+        )
         self._kill_fn = kill_fn or kill_proc_tree
         self._lock = asyncio.Lock()
         self._active_kind = SpeechWorkerKind.NONE
