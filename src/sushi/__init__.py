@@ -372,6 +372,49 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Inbox operation to perform.",
     )
     inbox_parser.add_argument("--env-file", default=".env", help="Path to .env config file.")
+
+    doctor_parser = subparsers.add_parser(
+        "doctor",
+        help="Run one-shot Windows 10 preflight diagnostics.",
+    )
+    doctor_parser.add_argument(
+        "--env-file",
+        default=".env",
+        help="Path to .env configuration file (default: .env).",
+    )
+    doctor_parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit structured JSON output.",
+    )
+
+    replay_parser = subparsers.add_parser(
+        "replay",
+        help="Inspect timing and accuracy from local `runs/*.jsonl` telemetry.",
+    )
+    replay_parser.add_argument(
+        "run_id",
+        nargs="?",
+        default=None,
+        help="Run ID, stem, or path to inspect (omit when using --latest or --compare).",
+    )
+    replay_parser.add_argument(
+        "--latest",
+        action="store_true",
+        help="Inspect the most recent recorded run.",
+    )
+    replay_parser.add_argument(
+        "--compare",
+        nargs=2,
+        metavar=("RUN_A", "RUN_B"),
+        default=None,
+        help="Diff latency and accuracy between two recorded runs.",
+    )
+    replay_parser.add_argument(
+        "--runs-dir",
+        default="runs",
+        help="Directory containing JSONL run logs (default: runs).",
+    )
     return parser
 
 
@@ -703,6 +746,27 @@ def main(argv: Sequence[str] | None = None) -> int:
             return asyncio.run(_poll())
         finally:
             mem.close()
+
+    if args.command == "doctor":
+        from sushi.cli.doctor import run_doctor_cli
+
+        return run_doctor_cli(
+            env_file=args.env_file,
+            as_json=bool(getattr(args, "json", False)),
+        )
+
+    if args.command == "replay":
+        from sushi.cli.replay import run_replay_cli
+
+        compare_pair: tuple[str, str] | None = None
+        if getattr(args, "compare", None):
+            compare_pair = (str(args.compare[0]), str(args.compare[1]))
+        return run_replay_cli(
+            run_id=getattr(args, "run_id", None),
+            latest=bool(getattr(args, "latest", False)),
+            compare=compare_pair,
+            runs_dir=str(getattr(args, "runs_dir", "runs")),
+        )
 
     parser.print_help()
     return 0
