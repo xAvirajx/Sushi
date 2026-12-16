@@ -46,6 +46,7 @@ _WM_DESTROY = 0x0002
 _WM_NCHITTEST = 0x0084
 _WM_APP_QUIT = 0x8031
 _HTTRANSPARENT = -1
+_GWL_EXSTYLE = -20
 _MONITOR_DEFAULTTOPRIMARY = 0x00000001
 _MDT_EFFECTIVE_DPI = 0
 
@@ -229,6 +230,8 @@ class _Win32AnnotationOverlayBackend:
         u32.DispatchMessageW.restype = ctypes.c_ssize_t
         u32.SetWindowDisplayAffinity.argtypes = [wintypes.HWND, wintypes.DWORD]
         u32.SetWindowDisplayAffinity.restype = wintypes.BOOL
+        u32.SetWindowLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_ssize_t]
+        u32.SetWindowLongPtrW.restype = ctypes.c_ssize_t
         u32.UpdateLayeredWindow.argtypes = [
             wintypes.HWND,
             wintypes.HDC,
@@ -335,9 +338,10 @@ class _Win32AnnotationOverlayBackend:
             wc.lpszClassName = cls_name
             self._u32.RegisterClassExW(ctypes.byref(wc))
 
+            initial_ex_style = int(ex_style) & ~WS_EX_LAYERED
             hwnd = int(
                 self._u32.CreateWindowExW(
-                    ex_style,
+                    initial_ex_style,
                     cls_name,
                     "SushiAnnotationOverlay",
                     WS_POPUP,
@@ -354,7 +358,10 @@ class _Win32AnnotationOverlayBackend:
             hwnd_box[0] = hwnd
             self._hwnd = hwnd
             if hwnd:
+                # Set WDA_EXCLUDEFROMCAPTURE before enabling WS_EX_LAYERED for Win10/11 DWM.
                 wda_box[0] = bool(self._u32.SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE))
+                if int(ex_style) & WS_EX_LAYERED:
+                    self._u32.SetWindowLongPtrW(hwnd, _GWL_EXSTYLE, int(ex_style))
             ready.set()
             if not hwnd:
                 return

@@ -1,9 +1,9 @@
 {
   "unit": "src/sushi/native_core.py",
   "files": 1,
-  "fingerprint": "858c58fbc1b48ca8",
+  "fingerprint": "8f0ecdc91d816038",
   "file_sha256": {
-    "src/sushi/native_core.py": "03b96f3ed8f677c67b1d7482b045e06455be5b08f5915dcdf6ca5fe4d5610a2c"
+    "src/sushi/native_core.py": "bfd0022fb11fe0b104af0fd532cf7c94a9f781eceeda88e969c9c96db9683aa1"
   },
   "closure": 2,
   "loosened": {
@@ -21,41 +21,42 @@
     "LC_MESSAGES": null,
     "LANG": null
   },
-  "cases": 1187,
-  "cases_hash": "38e08e13dc34bf4d",
+  "cases": 1644,
+  "cases_hash": "bc1d004525804793",
   "coverage": {
-    "lines": 393,
-    "reached": 123,
+    "lines": 567,
+    "reached": 224,
     "files": [
       {
         "file": "src/sushi/native_core.py",
-        "lines": 393,
-        "reached": 123,
-        "missed": "107, 142-150, 157-158, 162, 165-167, 170-177, 180, 183-185, 190-197, 219-221, 223-258, 264-267, 269-284, 287-296, 298-307, 309-310, 322-330, 332-333, 350-357, 359-378, 381-426, 432-453, 455-477, 480, 494-501, 503-516"
+        "lines": 567,
+        "reached": 224,
+        "missed": "108, 143-151, 158-159, 163, 166-168, 171-178, 181, 184-186, 191-198, 220-222, 224-259, 265-268, 270-285, 288-297, 299-308, 310-311, 323-331, 333-334, 351-358, 360-379, 382-427, 433-454, 456-478, 481, 495-502, 504-517, 566-575, 580, 593, 633-639, 651, 653, 655-673, 676, 690-695, 698, 700-704, 707, 709-711, 713-720, 723-725, 728, 731-734"
       }
     ]
   },
-  "generated": 1187,
+  "generated": 1644,
   "dropped": 0,
   "inapplicable": 0,
   "explored": [],
   "sources": true,
   "runtime": {
-    "program": "python3",
+    "program": "python",
     "version": "Python 3.14.7"
   },
   "invocation": {
     "args": [
       "record",
-      "rust/sushi_native",
+      "D:\\Sushi V2\\rust\\sushi_native",
       "--from-tests",
       "--",
-      ".venv\\Scripts\\python.exe",
+      "D:\\Sushi V2\\.venv\\Scripts\\python.exe",
       "-m",
       "pytest",
       "tests/test_user_control_ll_hooks.py",
       "tests/test_voice_wake.py",
       "tests/test_stage5_native.py",
+      "tests/test_stage11_screen_streamer.py",
       "-q"
     ],
     "cwd": "../.."

@@ -8,6 +8,7 @@ import hashlib
 import inspect
 import io
 import logging
+import os
 from collections import deque
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
@@ -45,7 +46,7 @@ logger = logging.getLogger(__name__)
 
 SKYDIVE_MAX_WIDTH = 960
 SKYDIVE_MAX_HEIGHT = 540
-SKYDIVE_MAX_JPEG_BYTES = 256 * 1024
+SKYDIVE_MAX_JPEG_BYTES = 60 * 1024
 SKYDIVE_MAX_SESSION_DURATION_S = 7200.0  # 2-hour resumption-backed continuous session
 SKYDIVE_DEFAULT_MAX_RECONNECTS = 12
 SKYDIVE_OVERLAY_TOOLS: frozenset[str] = frozenset(
@@ -350,29 +351,15 @@ def _compute_perceptual_block_hash(img: Any) -> str:
 
 def _encode_skydive_jpeg(img: Any) -> bytes:
     """Resize PIL image to fit within 960x540 and encode bounded JPEG in memory."""
-    from PIL import Image
+    from sushi.native_core import encode_rgb_jpeg_bounded
 
-    rgb = img.convert("RGB")
-    try:
-        if rgb.width > SKYDIVE_MAX_WIDTH or rgb.height > SKYDIVE_MAX_HEIGHT:
-            rgb.thumbnail((SKYDIVE_MAX_WIDTH, SKYDIVE_MAX_HEIGHT), Image.Resampling.BILINEAR)
-        data = b""
-        while True:
-            for quality in (78, 62, 48):
-                out = io.BytesIO()
-                rgb.save(out, format="JPEG", quality=quality, optimize=True)
-                data = out.getvalue()
-                if len(data) <= SKYDIVE_MAX_JPEG_BYTES:
-                    return data
-            cur_w, cur_h = rgb.size
-            if cur_w <= 160 or cur_h <= 90:
-                return data
-            rgb = rgb.resize(
-                (max(1, int(round(cur_w * 0.75))), max(1, int(round(cur_h * 0.75)))),
-                Image.Resampling.BILINEAR,
-            )
-    finally:
-        rgb.close()
+    return encode_rgb_jpeg_bounded(
+        img,
+        max_width=SKYDIVE_MAX_WIDTH,
+        max_height=SKYDIVE_MAX_HEIGHT,
+        quality=78,
+        max_jpeg_bytes=SKYDIVE_MAX_JPEG_BYTES,
+    )
 
 
 def _prepare_skydive_frame(raw_frame: bytes | Any) -> tuple[bytes, str]:
@@ -389,6 +376,92 @@ def _prepare_skydive_frame(raw_frame: bytes | Any) -> tuple[bytes, str]:
     return jpeg_bytes, block_hash
 
 
+def _load_native_screen_streamer() -> Any | None:
+    """Return `sushi_native.screen_streamer` when compiled and not disabled."""
+    if os.environ.get("SUSHI_DISABLE_RUST_NATIVE") == "1":
+        return None
+    try:
+        import sushi_native
+
+        return getattr(sushi_native, "screen_streamer", None)
+    except ImportError:
+        return None
+
+
+class SkydiveScreenStreamer:
+    """Smart-diff 1 FPS screen streamer backed by Rust GDI BitBlt with Python fallback."""
+
+    def __init__(
+        self,
+        *,
+        max_width: int = SKYDIVE_MAX_WIDTH,
+        max_height: int = SKYDIVE_MAX_HEIGHT,
+        quality: int = 72,
+        max_jpeg_bytes: int = SKYDIVE_MAX_JPEG_BYTES,
+        use_native: bool | None = None,
+    ) -> None:
+        from sushi.native_core import _PureScreenStreamerFallback
+
+        self._native: Any | None = None
+        if use_native is not False:
+            mod = _load_native_screen_streamer()
+            cls = getattr(mod, "NativeScreenStreamer", None) if mod is not None else None
+            if cls is not None:
+                self._native = cls(
+                    max_width=max_width,
+                    max_height=max_height,
+                    quality=quality,
+                    max_jpeg_bytes=max_jpeg_bytes,
+                )
+        self._fallback = (
+            _PureScreenStreamerFallback(
+                max_width=max_width,
+                max_height=max_height,
+                quality=quality,
+                max_jpeg_bytes=max_jpeg_bytes,
+            )
+            if self._native is None
+            else None
+        )
+
+    @property
+    def uses_native(self) -> bool:
+        """True when backed by compiled Rust `NativeScreenStreamer`."""
+        return self._native is not None
+
+    def capture_if_changed(self) -> bytes | None:
+        """Capture primary screen and return bounded JPEG bytes only when pixels changed."""
+        if self._native is not None:
+            raw = self._native.capture_if_changed()
+            return bytes(raw) if raw is not None else None
+        assert self._fallback is not None
+        return self._fallback.capture_if_changed()
+
+    def process_bgra_if_changed(self, bgra: bytes, width: int, height: int) -> bytes | None:
+        """Diff + downscale + JPEG-encode a BGRA frame; returns None when unchanged."""
+        if self._native is not None:
+            raw = self._native.process_bgra_if_changed(bgra, width, height)
+            return bytes(raw) if raw is not None else None
+        assert self._fallback is not None
+        return self._fallback.process_bgra_if_changed(bgra, width, height)
+
+    def reset(self) -> None:
+        """Clear previous frame hash so the next capture emits a fresh JPEG."""
+        if self._native is not None:
+            self._native.reset()
+        elif self._fallback is not None:
+            self._fallback.reset()
+
+    def close(self) -> None:
+        """Release native GDI or fallback `mss` resources."""
+        if self._native is not None:
+            with contextlib.suppress(Exception):
+                self._native.close()
+        elif self._fallback is not None:
+            with contextlib.suppress(Exception):
+                self._fallback.close()
+
+
 def _default_skydive_capture() -> tuple[bytes, str]:
     """Capture active monitor directly to bounded <=960x540 in-memory JPEG + privacy title."""
     import mss
@@ -403,6 +476,9 @@ def _default_skydive_capture() -> tuple[bytes, str]:
         return _encode_skydive_jpeg(img), title
     finally:
         img.close()
+
+
+_ORIG_DEFAULT_SKYDIVE_CAPTURE = _default_skydive_capture
 
 
 @dataclass(slots=True)
@@ -432,6 +508,7 @@ class SkydiveSession(LiveVoiceSession):
         connect_factory: ConnectFactory | None = None,
         vad_gate: SileroVadGate | None = None,
         screen_capture_fn: Callable[[], tuple[bytes, str]] | None = None,
+        screen_streamer: Any | None = None,
         offline_stt: OfflineSttEngineProtocol | None = None,
         offline_tts: _FallbackTtsProtocol | None = None,
         offline_reply_fn: Callable[[str], Awaitable[str]] | None = None,
@@ -461,6 +538,9 @@ class SkydiveSession(LiveVoiceSession):
             on_output_audio=on_output_audio,
             clock=clock,
         )
+        self._custom_screen_capture = screen_capture_fn is not None
+        self._screen_streamer = screen_streamer
+        self._owns_screen_streamer = False
         self._skydive_cfg = SkydiveSessionConfig.from_sushi_config(config)
         self._session_cfg = self._skydive_cfg
         self._fast_path_router = fast_path_router
@@ -619,6 +699,9 @@ class SkydiveSession(LiveVoiceSession):
         self._last_block_hash = ""
         self._last_frame_sha256 = ""
         self._last_frame_sent_at = -1e9
+        if self._screen_streamer is not None:
+            with contextlib.suppress(Exception):
+                self._screen_streamer.reset()
         self._pending_actions.clear()
         self._active_action = None
         while not self._action_queue.empty():
@@ -645,6 +728,12 @@ class SkydiveSession(LiveVoiceSession):
         self._queue_worker_task = None
         self._privacy_paused = False
         self._last_block_hash = ""
+        if self._screen_streamer is not None:
+            with contextlib.suppress(Exception):
+                if self._owns_screen_streamer:
+                    self._screen_streamer.close()
+                else:
+                    self._screen_streamer.reset()
         await super().stop()
         self._set_skydive_state(SkydiveState.IDLE, "Ready")
 
@@ -699,30 +788,44 @@ class SkydiveSession(LiveVoiceSession):
             if (now - self._last_frame_sent_at) < min_interval:
                 return False
 
+            use_fast_streamer = (
+                self._screen_streamer is not None
+                or (
+                    not self._custom_screen_capture
+                    and _default_skydive_capture is _ORIG_DEFAULT_SKYDIVE_CAPTURE
+                )
+            )
+            if use_fast_streamer:
+                window_title = await asyncio.to_thread(_select_screen_privacy_title)
+                if window_title and (
+                    _SENSITIVE_WINDOW_RE.search(window_title)
+                    or self._privacy_guard.scan_text(window_title).sensitive
+                ):
+                    await self._handle_privacy_pause(window_title)
+                    return False
+
+                if self._privacy_paused:
+                    self._privacy_paused = False
+                    self._set_skydive_state(self._skydive_state, "Skydive Watching")
+
+                if self._screen_streamer is None:
+                    self._screen_streamer = SkydiveScreenStreamer()
+                    self._owns_screen_streamer = True
+                jpeg_opt = await asyncio.to_thread(self._screen_streamer.capture_if_changed)
+                if jpeg_opt is None:
+                    return False
+                self._last_frame_sent_at = now
+                await transport.send_realtime_input(
+                    video={"data": jpeg_opt, "mime_type": "image/jpeg"}
+                )
+                return True
+
             raw_frame, window_title = await asyncio.to_thread(self._screen_capture_fn)
             if window_title and (
                 _SENSITIVE_WINDOW_RE.search(window_title)
                 or self._privacy_guard.scan_text(window_title).sensitive
             ):
-                was_paused = self._privacy_paused
-                self._privacy_paused = True
-                safe_title = redact_secrets(
-                    self._privacy_guard.scan_text(window_title).redacted_text
-                )
-                if not was_paused:
-                    await self._emit(
-                        {
-                            "type": "error",
-                            "code": "VISION_PRIVACY_BLOCKED",
-                            "message": (
-                                f"Skydive screen stream paused on sensitive window '{safe_title}'."
-                            ),
-                            "details": {"window_title": safe_title, "paused": True},
-                        }
-                    )
-                    self._set_skydive_state(
-                        self._skydive_state, f"Privacy Paused ({safe_title[:18]})"
-                    )
+                await self._handle_privacy_pause(window_title)
                 return False
 
             if self._privacy_paused:
@@ -741,6 +844,27 @@ class SkydiveSession(LiveVoiceSession):
                 video={"data": jpeg_bytes, "mime_type": "image/jpeg"}
             )
             return True
+
+    async def _handle_privacy_pause(self, window_title: str) -> None:
+        was_paused = self._privacy_paused
+        self._privacy_paused = True
+        safe_title = redact_secrets(
+            self._privacy_guard.scan_text(window_title).redacted_text
+        )
+        if not was_paused:
+            await self._emit(
+                {
+                    "type": "error",
+                    "code": "VISION_PRIVACY_BLOCKED",
+                    "message": (
+                        f"Skydive screen stream paused on sensitive window '{safe_title}'."
+                    ),
+                    "details": {"window_title": safe_title, "paused": True},
+                }
+            )
+            self._set_skydive_state(
+                self._skydive_state, f"Privacy Paused ({safe_title[:18]})"
+            )
 
     def _enqueue_output_pcm(self, chunk: bytes) -> None:
         if self._silent_overlay_reply:
@@ -1159,10 +1283,12 @@ class SkydiveSession(LiveVoiceSession):
 
 __all__ = [
     "SKYDIVE_MAX_HEIGHT",
+    "SKYDIVE_MAX_JPEG_BYTES",
     "SKYDIVE_MAX_SESSION_DURATION_S",
     "SKYDIVE_MAX_WIDTH",
     "SKYDIVE_OVERLAY_TOOLS",
     "SkydiveInputMode",
+    "SkydiveScreenStreamer",
     "SkydiveSession",
     "SkydiveSessionConfig",
     "SkydiveState",

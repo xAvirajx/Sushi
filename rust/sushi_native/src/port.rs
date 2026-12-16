@@ -256,3 +256,139 @@ pub fn double_clap_detect_i16_bytes(
         cooldown_s,
     )
 }
+
+const TILE_COLS: usize = 32;
+const TILE_ROWS: usize = 18;
+const FNV1A_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV1A_PRIME: u64 = 0x0100_0000_01b3;
+
+#[inline]
+fn bgra_luma(bgra: &[u8], i: usize) -> u32 {
+    (77 * u32::from(bgra[i + 2]) + 150 * u32::from(bgra[i + 1]) + 29 * u32::from(bgra[i])) >> 8
+}
+
+#[inline]
+fn axis_interp(d: usize, dst_len: usize, src_len: usize) -> (usize, usize, u32) {
+    if dst_len <= 1 || src_len <= 1 {
+        return (0, 0, 0);
+    }
+    let pos_fp = (d * (src_len - 1) * 256) / (dst_len - 1);
+    let i0 = pos_fp >> 8;
+    (i0, (i0 + 1).min(src_len - 1), (pos_fp & 0xFF) as u32)
+}
+
+/// Compute 64-bit FNV-1a tile-block diff hash from top-down BGRA slice.
+pub(crate) fn compute_tile_block_hash_u64(bgra: &[u8], width: usize, height: usize) -> u64 {
+    let need = width.saturating_mul(height).saturating_mul(4);
+    if width == 0 || height == 0 || width > 16384 || height > 16384 || bgra.len() < need {
+        return 0;
+    }
+    let xs: Vec<(usize, usize)> = (0..TILE_COLS)
+        .map(|tx| ((tx * 4 + 1) * width / 128, (tx * 4 + 3) * width / 128))
+        .collect();
+    let mut h = FNV1A_OFFSET;
+    for ty in 0..TILE_ROWS {
+        let row0 = ((ty * 4 + 1) * height / 72) * width;
+        let row1 = ((ty * 4 + 3) * height / 72) * width;
+        for &(x0, x1) in &xs {
+            let sum = bgra_luma(bgra, (row0 + x0) * 4)
+                + bgra_luma(bgra, (row0 + x1) * 4)
+                + bgra_luma(bgra, (row1 + x0) * 4)
+                + bgra_luma(bgra, (row1 + x1) * 4);
+            h = (h ^ u64::from((sum >> 4) as u8)).wrapping_mul(FNV1A_PRIME);
+        }
+    }
+    h
+}
+
+/// Port of `compute_tile_block_hash_bgra` (`src/sushi/native_core.py`).
+pub fn compute_tile_block_hash_bgra(
+    bgra: Vec<u8>,
+    width: i64,
+    height: i64,
+) -> Result<Vec<u8>, String> {
+    if width <= 0 || height <= 0 || width > 16384 || height > 16384 {
+        return Ok(vec![0u8; 8]);
+    }
+    Ok(
+        compute_tile_block_hash_u64(&bgra, width as usize, height as usize)
+            .to_le_bytes()
+            .to_vec(),
+    )
+}
+
+/// Downscale top-down BGRA into reusable `rgb_out` buffer via 8-bit integer bilinear.
+pub(crate) fn downscale_bgra_to_rgb_into(
+    bgra: &[u8],
+    src_w: usize,
+    src_h: usize,
+    dst_w: usize,
+    dst_h: usize,
+    rgb_out: &mut Vec<u8>,
+) -> Result<(), String> {
+    rgb_out.clear();
+    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
+        return Ok(());
+    }
+    if src_w > 16384 || src_h > 16384 || dst_w > 4096 || dst_h > 4096 {
+        return Err("ValueError: Image dimensions exceed maximum bounds".to_string());
+    }
+    let need = src_w * src_h * 4;
+    if bgra.len() < need {
+        return Err(format!(
+            "ValueError: bgra buffer too small: {} < {need}",
+            bgra.len()
+        ));
+    }
+    rgb_out.resize(dst_w * dst_h * 3, 0);
+    let x_map: Vec<(usize, usize, u32)> = (0..dst_w)
+        .map(|dx| {
+            let (x0, x1, wx) = axis_interp(dx, dst_w, src_w);
+            (x0 * 4, x1 * 4, wx)
+        })
+        .collect();
+    let row_stride = src_w * 4;
+    for (dy, dst_row) in rgb_out.chunks_exact_mut(dst_w * 3).enumerate() {
+        let (y0, y1, wy) = axis_interp(dy, dst_h, src_h);
+        let iwy = 256 - wy;
+        let row0 = &bgra[y0 * row_stride..(y0 + 1) * row_stride];
+        let row1 = &bgra[y1 * row_stride..(y1 + 1) * row_stride];
+        let (dst_chunks, _) = dst_row.as_chunks_mut::<3>();
+        for (&(x0_4, x1_4, wx), dst_px) in x_map.iter().zip(dst_chunks.iter_mut()) {
+            let iwx = 256 - wx;
+            let (w00, w10, w01, w11) = (iwx * iwy, wx * iwy, iwx * wy, wx * wy);
+            for (c, out_c) in dst_px.iter_mut().enumerate() {
+                let sc = 2 - c;
+                let v = u32::from(row0[x0_4 + sc]) * w00
+                    + u32::from(row0[x1_4 + sc]) * w10
+                    + u32::from(row1[x0_4 + sc]) * w01
+                    + u32::from(row1[x1_4 + sc]) * w11;
+                *out_c = (v >> 16) as u8;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Port of `downscale_bgra_to_rgb_bytes` (`src/sushi/native_core.py`).
+pub fn downscale_bgra_to_rgb_bytes(
+    bgra: Vec<u8>,
+    src_w: i64,
+    src_h: i64,
+    dst_w: i64,
+    dst_h: i64,
+) -> Result<Vec<u8>, String> {
+    if src_w <= 0 || src_h <= 0 || dst_w <= 0 || dst_h <= 0 {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    downscale_bgra_to_rgb_into(
+        &bgra,
+        src_w as usize,
+        src_h as usize,
+        dst_w as usize,
+        dst_h as usize,
+        &mut out,
+    )?;
+    Ok(out)
+}

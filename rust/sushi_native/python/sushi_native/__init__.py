@@ -162,20 +162,26 @@ resample_mono_i16_bytes = _native.resample_mono_i16_bytes
 scan_honeytokens_plain = _native.scan_honeytokens_plain
 compute_block_stats_i16_bytes = _native.compute_block_stats_i16_bytes
 double_clap_detect_i16_bytes = _native.double_clap_detect_i16_bytes
+compute_tile_block_hash_bgra = _native.compute_tile_block_hash_bgra
+downscale_bgra_to_rgb_bytes = _native.downscale_bgra_to_rgb_bytes
 input_guard = _native.input_guard
 audio_dsp = _native.audio_dsp
 honeytoken = _native.honeytoken
+screen_streamer = _native.screen_streamer
 
 __all__ = [
     "audio_dsp",
     "classify_ll_keyboard_event",
     "classify_ll_mouse_event",
     "compute_block_stats_i16_bytes",
+    "compute_tile_block_hash_bgra",
     "double_clap_detect_i16_bytes",
+    "downscale_bgra_to_rgb_bytes",
     "honeytoken",
     "input_guard",
     "is_injected_keyboard_flags",
     "is_injected_mouse_flags",
     "resample_mono_i16_bytes",
     "scan_honeytokens_plain",
+    "screen_streamer",
 ]

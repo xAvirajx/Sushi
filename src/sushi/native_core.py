@@ -6,6 +6,7 @@ import cmath
 import math
 import struct
 from collections import deque
+from typing import Any
 
 LLKHF_INJECTED = 0x10
 LLKHF_LOWER_IL_INJECTED = 0x02
@@ -514,3 +515,220 @@ def double_clap_detect_i16_bytes(
     if tail_ev is not None:
         events.append(tail_ev)
     return events
+
+
+_TILE_COLS = 32
+_TILE_ROWS = 18
+_FNV1A_OFFSET = 0xCBF29CE484222325
+_FNV1A_PRIME = 0x100000001B3
+
+
+def compute_tile_block_hash_bgra(bgra: bytes, width: int, height: int) -> bytes:
+    """Compute a 64-bit (8-byte LE) FNV-1a hash over 32x18 6-bit quantized BGRA luma tiles."""
+    if width <= 0 or height <= 0 or width > 16384 or height > 16384:
+        return b"\x00" * 8
+    need = width * height * 4
+    if len(bgra) < need:
+        return b"\x00" * 8
+    xs = [((tx * 4 + 1) * width // 128, (tx * 4 + 3) * width // 128) for tx in range(_TILE_COLS)]
+    ys = [((ty * 4 + 1) * height // 72, (ty * 4 + 3) * height // 72) for ty in range(_TILE_ROWS)]
+    h = _FNV1A_OFFSET
+    for y0, y1 in ys:
+        row0 = y0 * width
+        row1 = y1 * width
+        for x0, x1 in xs:
+            i0 = (row0 + x0) * 4
+            i1 = (row0 + x1) * 4
+            i2 = (row1 + x0) * 4
+            i3 = (row1 + x1) * 4
+            l0 = (77 * bgra[i0 + 2] + 150 * bgra[i0 + 1] + 29 * bgra[i0]) >> 8
+            l1 = (77 * bgra[i1 + 2] + 150 * bgra[i1 + 1] + 29 * bgra[i1]) >> 8
+            l2 = (77 * bgra[i2 + 2] + 150 * bgra[i2 + 1] + 29 * bgra[i2]) >> 8
+            l3 = (77 * bgra[i3 + 2] + 150 * bgra[i3 + 1] + 29 * bgra[i3]) >> 8
+            q = ((l0 + l1 + l2 + l3) >> 2) >> 2
+            h = ((h ^ q) * _FNV1A_PRIME) & 0xFFFFFFFFFFFFFFFF
+    return h.to_bytes(8, "little")
+
+
+def downscale_bgra_to_rgb_bytes(
+    bgra: bytes, src_w: int, src_h: int, dst_w: int, dst_h: int
+) -> bytes:
+    """Downscale/convert top-down BGRA bytes to tightly packed RGB24 bytes via 8-bit bilinear."""
+    if src_w <= 0 or src_h <= 0 or dst_w <= 0 or dst_h <= 0:
+        return b""
+    if src_w > 16384 or src_h > 16384 or dst_w > 4096 or dst_h > 4096:
+        raise ValueError("Image dimensions exceed maximum bounds")
+    need = src_w * src_h * 4
+    if len(bgra) < need:
+        raise ValueError(f"bgra buffer too small: {len(bgra)} < {need}")
+
+    if src_w == dst_w and src_h == dst_h:
+        out = bytearray(dst_w * dst_h * 3)
+        si = 0
+        di = 0
+        for _ in range(dst_w * dst_h):
+            out[di] = bgra[si + 2]
+            out[di + 1] = bgra[si + 1]
+            out[di + 2] = bgra[si]
+            si += 4
+            di += 3
+        return bytes(out)
+
+    x_map: list[tuple[int, int, int]] = []
+    for dx in range(dst_w):
+        if dst_w == 1 or src_w == 1:
+            x0, x1, wx = 0, 0, 0
+        else:
+            pos_fp = (dx * (src_w - 1) * 256) // (dst_w - 1)
+            x0 = pos_fp >> 8
+            wx = pos_fp & 0xFF
+            x1 = x0 + 1 if x0 + 1 < src_w else x0
+        x_map.append((x0 * 4, x1 * 4, wx))
+
+    out = bytearray(dst_w * dst_h * 3)
+    di = 0
+    row_stride = src_w * 4
+    for dy in range(dst_h):
+        if dst_h == 1 or src_h == 1:
+            y0, y1, wy = 0, 0, 0
+        else:
+            pos_fp = (dy * (src_h - 1) * 256) // (dst_h - 1)
+            y0 = pos_fp >> 8
+            wy = pos_fp & 0xFF
+            y1 = y0 + 1 if y0 + 1 < src_h else y0
+        iwy = 256 - wy
+        r0_off = y0 * row_stride
+        r1_off = y1 * row_stride
+        for x0_4, x1_4, wx in x_map:
+            iwx = 256 - wx
+            w00 = iwx * iwy
+            w10 = wx * iwy
+            w01 = iwx * wy
+            w11 = wx * wy
+            p00 = r0_off + x0_4
+            p10 = r0_off + x1_4
+            p01 = r1_off + x0_4
+            p11 = r1_off + x1_4
+            out[di] = (
+                bgra[p00 + 2] * w00
+                + bgra[p10 + 2] * w10
+                + bgra[p01 + 2] * w01
+                + bgra[p11 + 2] * w11
+            ) >> 16
+            out[di + 1] = (
+                bgra[p00 + 1] * w00
+                + bgra[p10 + 1] * w10
+                + bgra[p01 + 1] * w01
+                + bgra[p11 + 1] * w11
+            ) >> 16
+            out[di + 2] = (
+                bgra[p00] * w00 + bgra[p10] * w10 + bgra[p01] * w01 + bgra[p11] * w11
+            ) >> 16
+            di += 3
+    return bytes(out)
+
+
+def fit_skydive_dimensions(src_w: int, src_h: int, max_w: int, max_h: int) -> tuple[int, int]:
+    """Compute aspect-preserving dimensions fitting within `(max_w, max_h)`."""
+    if src_w <= 0 or src_h <= 0 or max_w <= 0 or max_h <= 0:
+        return (0, 0)
+    if src_w <= max_w and src_h <= max_h:
+        return (src_w, src_h)
+    if src_w * max_h >= src_h * max_w:
+        return (max_w, max(1, min(max_h, (src_h * max_w + src_w // 2) // src_w)))
+    return (max(1, min(max_w, (src_w * max_h + src_h // 2) // src_h)), max_h)
+
+
+def encode_rgb_jpeg_bounded(
+    rgb_img: Any,
+    *,
+    max_width: int = 960,
+    max_height: int = 540,
+    quality: int = 72,
+    max_jpeg_bytes: int = 60 * 1024,
+) -> bytes:
+    """Resize PIL RGB image to <=max_width x max_height and encode JPEG <=max_jpeg_bytes."""
+    import io
+
+    from PIL import Image
+
+    rgb = rgb_img.convert("RGB")
+    try:
+        if rgb.width > max_width or rgb.height > max_height:
+            dw, dh = fit_skydive_dimensions(rgb.width, rgb.height, max_width, max_height)
+            rgb = rgb.resize((dw, dh), Image.Resampling.BILINEAR)
+        data = b""
+        while True:
+            for q in (quality, 56, 42, 30):
+                out = io.BytesIO()
+                rgb.save(out, format="JPEG", quality=q, optimize=True)
+                data = out.getvalue()
+                if len(data) <= max_jpeg_bytes:
+                    return data
+            cur_w, cur_h = rgb.size
+            if cur_w <= 160 or cur_h <= 90:
+                return data
+            rgb = rgb.resize(
+                (max(160, (cur_w * 3) // 4), max(90, (cur_h * 3) // 4)),
+                Image.Resampling.BILINEAR,
+            )
+    finally:
+        rgb.close()
+
+
+class _PureScreenStreamerFallback:
+    """Pure-Python smart-diff BGRA->JPEG fallback when `sushi_native` is absent."""
+
+    def __init__(
+        self,
+        *,
+        max_width: int = 960,
+        max_height: int = 540,
+        quality: int = 72,
+        max_jpeg_bytes: int = 60 * 1024,
+    ) -> None:
+        self._max_width = max(160, min(1920, int(max_width)))
+        self._max_height = max(90, min(1080, int(max_height)))
+        self._quality = max(20, min(95, int(quality)))
+        self._max_jpeg_bytes = max(8 * 1024, min(512 * 1024, int(max_jpeg_bytes)))
+        self._last_hash: bytes = b""
+        self._sct: Any | None = None
+
+    def capture_if_changed(self) -> bytes | None:
+        import mss
+
+        if self._sct is None:
+            self._sct = mss.mss()
+        mon = self._sct.monitors[1] if len(self._sct.monitors) > 1 else self._sct.monitors[0]
+        grab = self._sct.grab(mon)
+        return self.process_bgra_if_changed(bytes(grab.bgra), grab.width, grab.height)
+
+    def process_bgra_if_changed(self, bgra: bytes, width: int, height: int) -> bytes | None:
+        from PIL import Image
+
+        tile_hash = compute_tile_block_hash_bgra(bgra, width, height)
+        if self._last_hash and tile_hash == self._last_hash:
+            return None
+
+        img = Image.frombytes("RGB", (width, height), bgra, "raw", "BGRX")
+        try:
+            data = encode_rgb_jpeg_bounded(
+                img,
+                max_width=self._max_width,
+                max_height=self._max_height,
+                quality=self._quality,
+                max_jpeg_bytes=self._max_jpeg_bytes,
+            )
+        finally:
+            img.close()
+        self._last_hash = tile_hash
+        return data
+
+    def reset(self) -> None:
+        self._last_hash = b""
+
+    def close(self) -> None:
+        self._last_hash = b""
+        if self._sct is not None:
+            self._sct.close()
+            self._sct = None

@@ -12,6 +12,7 @@ pub mod honeytoken;
 pub mod input_guard;
 pub mod js;
 pub mod port;
+pub mod screen_streamer;
 
 /// mimalloc: faster than the system allocator per call, and batches on all cores do not
 /// serialize on it.
@@ -675,6 +676,56 @@ fn double_clap_detect_i16_bytes_py(
     .and_then(|v| crate::pyconv::ToPy::into_py(v, py))
 }
 
+fn compute_tile_block_hash_bgra_inner(
+    bgra: Bound<'_, PyAny>,
+    width: i64,
+    height: i64,
+) -> Result<Vec<u8>, String> {
+    let bgra: Vec<u8> = crate::pyconv::FromPy::from_py(&bgra)?;
+    port::compute_tile_block_hash_bgra(bgra, width, height)
+}
+
+/// `compute_tile_block_hash_bgra`.
+#[pyfunction]
+#[pyo3(name = "compute_tile_block_hash_bgra", signature = (bgra, width, height))]
+fn compute_tile_block_hash_bgra_py(
+    py: Python<'_>,
+    bgra: Bound<'_, PyAny>,
+    width: i64,
+    height: i64,
+) -> PyResult<Py<PyAny>> {
+    compute_tile_block_hash_bgra_inner(bgra, width, height)
+        .map_err(crate::error)
+        .and_then(|v| crate::pyconv::ToPy::into_py(v, py))
+}
+
+fn downscale_bgra_to_rgb_bytes_inner(
+    bgra: Bound<'_, PyAny>,
+    src_w: i64,
+    src_h: i64,
+    dst_w: i64,
+    dst_h: i64,
+) -> Result<Vec<u8>, String> {
+    let bgra: Vec<u8> = crate::pyconv::FromPy::from_py(&bgra)?;
+    port::downscale_bgra_to_rgb_bytes(bgra, src_w, src_h, dst_w, dst_h)
+}
+
+/// `downscale_bgra_to_rgb_bytes`.
+#[pyfunction]
+#[pyo3(name = "downscale_bgra_to_rgb_bytes", signature = (bgra, src_w, src_h, dst_w, dst_h))]
+fn downscale_bgra_to_rgb_bytes_py(
+    py: Python<'_>,
+    bgra: Bound<'_, PyAny>,
+    src_w: i64,
+    src_h: i64,
+    dst_w: i64,
+    dst_h: i64,
+) -> PyResult<Py<PyAny>> {
+    downscale_bgra_to_rgb_bytes_inner(bgra, src_w, src_h, dst_w, dst_h)
+        .map_err(crate::error)
+        .and_then(|v| crate::pyconv::ToPy::into_py(v, py))
+}
+
 #[cfg(feature = "python-module")]
 #[pymodule]
 #[pyo3(name = "_native")]
@@ -693,8 +744,11 @@ fn native_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
         m
     )?)?;
     m.add_function(wrap_pyfunction!(crate::double_clap_detect_i16_bytes_py, m)?)?;
+    m.add_function(wrap_pyfunction!(crate::compute_tile_block_hash_bgra_py, m)?)?;
+    m.add_function(wrap_pyfunction!(crate::downscale_bgra_to_rgb_bytes_py, m)?)?;
     crate::input_guard::register_submodule(m)?;
     crate::audio_dsp::register_submodule(m)?;
     crate::honeytoken::register_submodule(m)?;
+    crate::screen_streamer::register_submodule(m)?;
     Ok(())
 }
