@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 import os
 import re
@@ -137,6 +138,53 @@ def is_indian_sender_number(raw: str) -> bool:
     if digits.startswith("+91") or digits.startswith("0091"):
         return True
     return digits.startswith("91") and len(digits) == 12 and digits.isdigit()
+
+
+@dataclass(frozen=True, slots=True)
+class OverflowProviderConfig:
+    """Configurable ₹0 OpenAI-compatible overflow provider triggered only on Gemini 429."""
+
+    name: str
+    base_url: str
+    model: str
+    api_key: str = ""
+    enabled: bool = True
+    supports_vision: bool = False
+    extra_headers: tuple[tuple[str, str], ...] = ()
+
+
+def _parse_overflow_providers(raw: str) -> tuple[OverflowProviderConfig, ...]:
+    cleaned = raw.strip()
+    if not cleaned:
+        return ()
+    try:
+        parsed = json.loads(cleaned)
+    except ValueError as exc:
+        raise ConfigError(f"Invalid SUSHI_OVERFLOW_PROVIDERS JSON: {exc}") from exc
+    if not isinstance(parsed, list):
+        raise ConfigError("SUSHI_OVERFLOW_PROVIDERS must be a JSON array.")
+    specs: list[OverflowProviderConfig] = []
+    for idx, item in enumerate(parsed):
+        if not isinstance(item, dict):
+            raise ConfigError(f"SUSHI_OVERFLOW_PROVIDERS[{idx}] must be an object.")
+        raw_headers = item.get("extra_headers") or {}
+        if not isinstance(raw_headers, dict):
+            raise ConfigError(f"SUSHI_OVERFLOW_PROVIDERS[{idx}].extra_headers must be an object.")
+        headers_tuple = tuple(
+            (str(k), str(v)) for k, v in raw_headers.items() if str(k).strip()
+        )
+        specs.append(
+            OverflowProviderConfig(
+                name=str(item.get("name", "")).strip(),
+                base_url=str(item.get("base_url", "")).strip(),
+                model=str(item.get("model", "")).strip(),
+                api_key=str(item.get("api_key", "")).strip(),
+                enabled=bool(item.get("enabled", True)),
+                supports_vision=bool(item.get("supports_vision", False)),
+                extra_headers=headers_tuple,
+            )
+        )
+    return tuple(specs)
 
 
 @dataclass(frozen=True, slots=True)
@@ -320,6 +368,11 @@ class SushiConfig:
     spotify_client_id: str = ""
     spotify_client_secret: str = ""
     spotify_refresh_token: str = ""
+
+    # Stage 12: ₹0 Free-Tier Overflow Registry & Bounded Overnight Digest
+    overflow_providers: tuple[OverflowProviderConfig, ...] = ()
+    overnight_digest_enabled: bool = False
+    overnight_max_todos: int = 5
 
     @property
     def local_webhook_secret(self) -> str:
@@ -635,6 +688,19 @@ class SushiConfig:
             raise ConfigError(
                 f"Invalid SPOTIFY_TIER='{self.spotify_tier}'. Expected one of: auto, free, premium."
             )
+        if self.overnight_max_todos < 1:
+            raise ConfigError("SUSHI_OVERNIGHT_MAX_TODOS must be >= 1.")
+        for idx, ov in enumerate(self.overflow_providers):
+            if not ov.name.strip():
+                raise ConfigError(f"overflow_providers[{idx}].name cannot be empty.")
+            if not ov.model.strip():
+                raise ConfigError(f"overflow_providers[{idx}].model cannot be empty.")
+            validate_model_allowed(ov.model, provider=ov.name)
+            parsed_ov = urlparse(ov.base_url.strip())
+            if parsed_ov.scheme.lower() not in {"http", "https"} or not parsed_ov.netloc:
+                raise ConfigError(
+                    f"overflow_providers[{idx}].base_url must be a valid http/https URL."
+                )
 
 
 def load_config(
@@ -986,6 +1052,15 @@ def load_config(
         ),
         spotify_refresh_token=get_alias(
             "SPOTIFY_REFRESH_TOKEN", "SUSHI_SPOTIFY_REFRESH_TOKEN", ""
+        ),
+        overflow_providers=_parse_overflow_providers(get("SUSHI_OVERFLOW_PROVIDERS", "")),
+        overnight_digest_enabled=_parse_bool(
+            get("SUSHI_OVERNIGHT_DIGEST_ENABLED", "false"),
+            field_name="SUSHI_OVERNIGHT_DIGEST_ENABLED",
+        ),
+        overnight_max_todos=_parse_int(
+            get("SUSHI_OVERNIGHT_MAX_TODOS", "5"),
+            field_name="SUSHI_OVERNIGHT_MAX_TODOS",
         ),
     )
     cfg.validate()

@@ -122,6 +122,18 @@ class MorningBriefAssembler:
             task_lines.append(f"  - [{rec.action}] {sanitize_untrusted_text(rec.summary)}")
         sections.append("## Pending Tasks\n" + "\n".join(task_lines))
 
+        # 3b. Latest Overnight Digest (if present in SQLite)
+        latest_digest = self._memory.get_latest_morning_digest()
+        if latest_digest is not None:
+            digest_lines = [
+                f"- Date: {latest_digest.digest_date} "
+                f"(completed={latest_digest.completed_count}, "
+                f"blocked={latest_digest.blocked_count}, "
+                f"failed={latest_digest.failed_count})",
+                sanitize_untrusted_text(latest_digest.summary_markdown[:1200]),
+            ]
+            sections.append("## Overnight Digest\n" + "\n".join(digest_lines))
+
         # 4. System health
         proc = psutil.Process()
         rss_mb = round(proc.memory_info().rss / (1024 * 1024), 2)

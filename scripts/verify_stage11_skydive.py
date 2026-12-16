@@ -172,7 +172,7 @@ async def run_coach_mode_e2e() -> dict[str, Any]:
         mem = _make_memory(tmp_path)
         gate = SafetyGate(mem)
         cfg = SushiConfig(
-            gemini_api_key="AIzaStage11CoachKey123456",
+            gemini_api_key="verify-stage11-coach-key",
             data_dir=tmp_path / "data",
             config_dir=tmp_path / "config",
         )
@@ -324,7 +324,7 @@ async def run_act_while_speaking_and_redirect_e2e() -> dict[str, Any]:
         mem = _make_memory(tmp_path)
         gate = SafetyGate(mem)
         cfg = SushiConfig(
-            gemini_api_key="AIzaStage11SteerKey123456",
+            gemini_api_key="verify-stage11-steer-key",
             data_dir=tmp_path / "data",
             config_dir=tmp_path / "config",
         )
@@ -532,7 +532,7 @@ async def run_resumption_soak_and_rss_test(duration_s: float = 135.0) -> dict[st
         mem = _make_memory(tmp_path / "skydive")
         gate = SafetyGate(mem)
         cfg = SushiConfig(
-            gemini_api_key="AIzaStage11SoakKey123456",
+            gemini_api_key="verify-stage11-soak-key",
             data_dir=tmp_path / "skydive" / "data",
             config_dir=tmp_path / "skydive" / "config",
             live_screen_fps=1.0,

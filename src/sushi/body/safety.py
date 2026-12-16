@@ -70,6 +70,9 @@ _TIER0_GREEN = frozenset(
         "coach_text",
         "coach_clear",
         "set_action_speed",
+        "overnight_read",
+        "overnight_research",
+        "overnight_draft",
     }
 )
 _TIER0_YELLOW = frozenset(

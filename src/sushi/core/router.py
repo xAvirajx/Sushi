@@ -18,7 +18,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 import httpx
 
-from sushi.core.config import SushiConfig, validate_model_allowed
+from sushi.core.config import OverflowProviderConfig, SushiConfig, validate_model_allowed
 from sushi.core.privacy_guard import PrivacyBlockedError, PrivacyRouterGuard
 from sushi.core.redaction import redact_secrets
 
@@ -244,6 +244,30 @@ class _Candidate:
     model: str
     api_key: str
     extra: str = ""
+    is_overflow: bool = False
+    extra_headers: tuple[tuple[str, str], ...] = ()
+
+
+class OverflowProviderRegistry:
+    """Configurable ₹0 OpenAI-compatible overflow registry triggered only on Gemini 429."""
+
+    def __init__(self, initial: Sequence[OverflowProviderConfig] = ()) -> None:
+        self._specs: list[OverflowProviderConfig] = []
+        for spec in initial:
+            self.register(spec)
+
+    def register(self, spec: OverflowProviderConfig) -> None:
+        validate_model_allowed(spec.model, provider=spec.name)
+        self._specs = [s for s in self._specs if s.name != spec.name]
+        self._specs.append(spec)
+
+    def unregister(self, name: str) -> bool:
+        before = len(self._specs)
+        self._specs = [s for s in self._specs if s.name != name]
+        return len(self._specs) < before
+
+    def list_enabled(self) -> list[OverflowProviderConfig]:
+        return [s for s in self._specs if s.enabled]
 
 
 class _CandidateAttemptError(Exception):
@@ -459,6 +483,8 @@ class LLMRouter:
         self._sleep = sleep_fn or asyncio.sleep
         self._now = now_fn or (lambda: datetime.now(UTC))
         self._cooldowns: dict[tuple[str, str], float] = {}
+        self._gemini_429_cooldowns: dict[str, float] = {}
+        self._overflow_registry = OverflowProviderRegistry(config.overflow_providers)
         self._privacy_guard = PrivacyRouterGuard()
         self._honeytoken_scanner = honeytoken_scanner
         self._budget_lock = threading.Lock()
@@ -467,6 +493,53 @@ class LLMRouter:
         self._bedrock_output_tokens: int = 0
         self._bedrock_spend_usd: float = 0.0
         self._bedrock_inflight_usd: float = 0.0
+
+    @property
+    def overflow_registry(self) -> OverflowProviderRegistry:
+        """Configurable ₹0 OpenAI-compatible overflow provider registry."""
+        return self._overflow_registry
+
+    def _is_gemini_429_active(self, model: str) -> bool:
+        until = self._gemini_429_cooldowns.get(model)
+        if until is None:
+            return False
+        if self._clock() < until:
+            return True
+        self._gemini_429_cooldowns.pop(model, None)
+        return False
+
+    def _build_overflow_candidates(
+        self,
+        *,
+        exclude_providers: Collection[str] | None = None,
+        exclude_models: Collection[str] | None = None,
+        requires_vision: bool = False,
+        requires_audio: bool = False,
+    ) -> list[_Candidate]:
+        if requires_audio:
+            return []
+        excluded_provs = {p.strip().lower() for p in (exclude_providers or ()) if p.strip()}
+        excluded_mods = {m.strip().lower() for m in (exclude_models or ()) if m.strip()}
+        result: list[_Candidate] = []
+        for spec in self._overflow_registry.list_enabled():
+            if spec.name.lower() in excluded_provs or spec.model.lower() in excluded_mods:
+                continue
+            if requires_vision and not spec.supports_vision:
+                continue
+            if self._is_in_cooldown(spec.name, spec.model):
+                continue
+            validate_model_allowed(spec.model, provider=spec.name)
+            result.append(
+                _Candidate(
+                    provider=spec.name,
+                    model=spec.model,
+                    api_key=spec.api_key,
+                    extra=spec.base_url,
+                    is_overflow=True,
+                    extra_headers=spec.extra_headers,
+                )
+            )
+        return result
 
     def set_honeytoken_scanner(self, scanner: HoneytokenScanner | None) -> None:
         """Attach or replace the pre-inference decoy honeytoken scanner."""
@@ -913,6 +986,28 @@ class LLMRouter:
         max_tokens: int | None,
     ) -> tuple[str, dict[str, str], dict[str, Any]]:
         needs_vision, needs_audio = _detect_modalities(messages)
+        if candidate.is_overflow:
+            if needs_audio:
+                raise RouterError(
+                    f"Overflow provider '{candidate.provider}' does not support audio modality."
+                )
+            base = candidate.extra.rstrip("/")
+            url = base if base.endswith("/chat/completions") else f"{base}/chat/completions"
+            headers: dict[str, str] = {"content-type": "application/json"}
+            if candidate.api_key:
+                headers["Authorization"] = f"Bearer {candidate.api_key}"
+            for k, v in candidate.extra_headers:
+                headers[k] = v
+            body: dict[str, Any] = {
+                "model": candidate.model,
+                "messages": _build_openai_messages(messages),
+                "temperature": temperature,
+                "stream": stream,
+            }
+            if max_tokens is not None:
+                body["max_tokens"] = max_tokens
+            return url, headers, body
+
         caps = get_provider_capabilities(candidate.provider)
         if (needs_vision and not caps.supports_vision) or (
             needs_audio and not caps.supports_audio
@@ -1123,9 +1218,30 @@ class LLMRouter:
             messages=messages,
         )
         timeout = _build_complete_timeout(profile)
+        gemini_rate_limited = any(
+            f.provider == "gemini" and self._is_gemini_429_active(f.model) for f in failures
+        )
+        overflow_appended = False
+        if not candidates and gemini_rate_limited:
+            candidates.extend(
+                self._build_overflow_candidates(
+                    exclude_providers=exclude_providers,
+                    exclude_models=exclude_models,
+                    requires_vision=needs_vision,
+                    requires_audio=needs_audio,
+                )
+            )
+            overflow_appended = True
 
-        for idx, candidate in enumerate(candidates):
-            has_fallback = idx < len(candidates) - 1
+        idx = 0
+        while idx < len(candidates):
+            candidate = candidates[idx]
+            idx += 1
+            has_fallback = idx < len(candidates) or (
+                gemini_rate_limited
+                and not overflow_appended
+                and bool(self._overflow_registry.list_enabled())
+            )
             reserved_budget: float | None = None
             if candidate.provider == "bedrock":
                 reserved_budget = self._reserve_bedrock_budget(messages, max_tokens)
@@ -1163,6 +1279,11 @@ class LLMRouter:
                         if err.rate_limited or err.retryable_transient:
                             self._mark_cooldown(candidate.provider, candidate.model)
                         if err.rate_limited:
+                            if candidate.provider == "gemini":
+                                gemini_rate_limited = True
+                                self._gemini_429_cooldowns[candidate.model] = (
+                                    self._clock() + COOLDOWN_SECONDS
+                                )
                             logger.warning(
                                 "router.rate_limited provider=%s model=%s",
                                 candidate.provider,
@@ -1202,6 +1323,17 @@ class LLMRouter:
             finally:
                 if reserved_budget is not None:
                     self._release_bedrock_reservation(reserved_budget)
+
+            if idx >= len(candidates) and gemini_rate_limited and not overflow_appended:
+                candidates.extend(
+                    self._build_overflow_candidates(
+                        exclude_providers=exclude_providers,
+                        exclude_models=exclude_models,
+                        requires_vision=needs_vision,
+                        requires_audio=needs_audio,
+                    )
+                )
+                overflow_appended = True
 
         if not failures:
             reason = (
@@ -1246,9 +1378,28 @@ class LLMRouter:
         )
         timeout = _build_stream_timeout(profile)
         total_stream_timeout = _profile_stream_total_timeout(profile)
+        gemini_rate_limited = any(
+            f.provider == "gemini" and self._is_gemini_429_active(f.model) for f in failures
+        )
+        overflow_appended = False
+        if not candidates and gemini_rate_limited:
+            candidates.extend(
+                self._build_overflow_candidates(
+                    requires_vision=needs_vision,
+                    requires_audio=needs_audio,
+                )
+            )
+            overflow_appended = True
 
-        for idx, candidate in enumerate(candidates):
-            has_fallback = idx < len(candidates) - 1
+        idx = 0
+        while idx < len(candidates):
+            candidate = candidates[idx]
+            idx += 1
+            has_fallback = idx < len(candidates) or (
+                gemini_rate_limited
+                and not overflow_appended
+                and bool(self._overflow_registry.list_enabled())
+            )
             reserved_budget: float | None = None
             if candidate.provider == "bedrock":
                 reserved_budget = self._reserve_bedrock_budget(messages, max_tokens)
@@ -1333,6 +1484,11 @@ class LLMRouter:
                         if err.rate_limited or err.retryable_transient:
                             self._mark_cooldown(candidate.provider, candidate.model)
                         if err.rate_limited:
+                            if candidate.provider == "gemini":
+                                gemini_rate_limited = True
+                                self._gemini_429_cooldowns[candidate.model] = (
+                                    self._clock() + COOLDOWN_SECONDS
+                                )
                             failures.append(
                                 ProviderFailure(
                                     provider=candidate.provider,
@@ -1399,6 +1555,15 @@ class LLMRouter:
             finally:
                 if reserved_budget is not None:
                     self._release_bedrock_reservation(reserved_budget)
+
+            if idx >= len(candidates) and gemini_rate_limited and not overflow_appended:
+                candidates.extend(
+                    self._build_overflow_candidates(
+                        requires_vision=needs_vision,
+                        requires_audio=needs_audio,
+                    )
+                )
+                overflow_appended = True
 
         if not failures:
             failures.append(

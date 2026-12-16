@@ -395,6 +395,37 @@ class SplitOutboxItem:
     session_id: str = "default"
 
 
+@dataclass(frozen=True, slots=True)
+class OvernightTodoRecord:
+    """Queued bounded read/research/draft TODO for the overnight digest runner."""
+
+    todo_id: int
+    title: str
+    kind: str
+    prompt: str
+    target_path_or_url: str
+    status: str
+    result_summary: str
+    error_code: str
+    created_at: str
+    updated_at: str
+    completed_at: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class MorningDigestRecord:
+    """Structured morning digest persisted to SQLite for UI/Morning Brief delivery."""
+
+    digest_id: int
+    digest_date: str
+    summary_markdown: str
+    completed_count: int
+    failed_count: int
+    blocked_count: int
+    items: list[dict[str, Any]]
+    created_at: str
+
+
 def _utc_now() -> datetime:
     return datetime.now(UTC)
 
@@ -975,6 +1006,37 @@ class MemoryStore:
             INSERT INTO memory_edges_fts(rowid, relation, fact_text)
             VALUES (new.id, new.relation, new.fact_text);
         END;
+
+        CREATE TABLE IF NOT EXISTS overnight_todos (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            title TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            prompt TEXT NOT NULL,
+            target_path_or_url TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL DEFAULT 'queued',
+            result_summary TEXT NOT NULL DEFAULT '',
+            error_code TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            completed_at TEXT
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_overnight_todos_status
+            ON overnight_todos(status, created_at ASC);
+
+        CREATE TABLE IF NOT EXISTS morning_digests (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            digest_date TEXT NOT NULL,
+            summary_markdown TEXT NOT NULL,
+            completed_count INTEGER NOT NULL DEFAULT 0,
+            failed_count INTEGER NOT NULL DEFAULT 0,
+            blocked_count INTEGER NOT NULL DEFAULT 0,
+            items_json TEXT NOT NULL DEFAULT '[]',
+            created_at TEXT NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_morning_digests_created
+            ON morning_digests(created_at DESC);
         """
         with self._lock:
             self._conn.executescript(schema)
@@ -4179,3 +4241,196 @@ class MemoryStore:
                 )
             )
         return results
+
+    def enqueue_overnight_todo(
+        self,
+        *,
+        title: str,
+        kind: str,
+        prompt: str,
+        target_path_or_url: str = "",
+    ) -> OvernightTodoRecord:
+        """Queue a bounded overnight TODO (`read`, `research`, or `draft` only)."""
+        norm_kind = kind.strip().lower()
+        if norm_kind not in {"read", "research", "draft"}:
+            raise ValueError(
+                f"Unsupported overnight TODO kind '{kind}'; expected read, research, or draft."
+            )
+        clean_title = redact_secrets(title.strip(), extra_secrets=self._secrets)
+        clean_prompt = redact_secrets(prompt.strip(), extra_secrets=self._secrets)
+        if not clean_title or not clean_prompt:
+            raise ValueError("Overnight TODO requires non-empty title and prompt.")
+        now_iso = _format_iso(_utc_now())
+        with self._lock:
+            cur = self._conn.execute(
+                """
+                INSERT INTO overnight_todos
+                    (title, kind, prompt, target_path_or_url, status, created_at, updated_at)
+                VALUES (?, ?, ?, ?, 'queued', ?, ?)
+                """,
+                (
+                    clean_title,
+                    norm_kind,
+                    clean_prompt,
+                    target_path_or_url.strip(),
+                    now_iso,
+                    now_iso,
+                ),
+            )
+            self._commit_unlocked()
+            row_id = int(cur.lastrowid or 0)
+            row = self._conn.execute(
+                "SELECT * FROM overnight_todos WHERE id = ?", (row_id,)
+            ).fetchone()
+        assert row is not None
+        return self._row_to_overnight_todo(row)
+
+    def list_overnight_todos(
+        self,
+        *,
+        status: str | None = None,
+        limit: int = 50,
+    ) -> list[OvernightTodoRecord]:
+        """List overnight TODOs optionally filtered by `status`."""
+        bounded_limit = max(1, min(200, int(limit)))
+        with self._lock:
+            if status is not None:
+                rows = self._conn.execute(
+                    """
+                    SELECT * FROM overnight_todos
+                    WHERE status = ?
+                    ORDER BY id ASC
+                    LIMIT ?
+                    """,
+                    (status.strip().lower(), bounded_limit),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    """
+                    SELECT * FROM overnight_todos
+                    ORDER BY id DESC
+                    LIMIT ?
+                    """,
+                    (bounded_limit,),
+                ).fetchall()
+        return [self._row_to_overnight_todo(r) for r in rows]
+
+    def update_overnight_todo_status(
+        self,
+        todo_id: int,
+        status: str,
+        *,
+        result_summary: str = "",
+        error_code: str = "",
+    ) -> bool:
+        """Update status and sanitized result/error for an overnight TODO."""
+        norm_status = status.strip().lower()
+        if norm_status not in {"queued", "running", "completed", "failed", "blocked"}:
+            raise ValueError(f"Unsupported overnight TODO status '{status}'.")
+        now_iso = _format_iso(_utc_now())
+        completed_at = now_iso if norm_status in {"completed", "failed", "blocked"} else None
+        clean_summary = redact_secrets(result_summary.strip(), extra_secrets=self._secrets)[:4000]
+        with self._lock:
+            cur = self._conn.execute(
+                """
+                UPDATE overnight_todos
+                SET status = ?, result_summary = ?, error_code = ?, updated_at = ?,
+                    completed_at = COALESCE(?, completed_at)
+                WHERE id = ?
+                """,
+                (norm_status, clean_summary, error_code.strip(), now_iso, completed_at, todo_id),
+            )
+            self._commit_unlocked()
+            return cur.rowcount > 0
+
+    def save_morning_digest(
+        self,
+        *,
+        digest_date: str,
+        summary_markdown: str,
+        completed_count: int,
+        failed_count: int,
+        blocked_count: int,
+        items: list[dict[str, Any]],
+    ) -> MorningDigestRecord:
+        """Persist a structured morning digest to SQLite."""
+        now_iso = _format_iso(_utc_now())
+        clean_md = redact_secrets(summary_markdown.strip(), extra_secrets=self._secrets)
+        items_json = json.dumps(items, ensure_ascii=False, default=_json_default)
+        with self._lock:
+            cur = self._conn.execute(
+                """
+                INSERT INTO morning_digests
+                    (digest_date, summary_markdown, completed_count, failed_count,
+                     blocked_count, items_json, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    digest_date.strip(),
+                    clean_md,
+                    max(0, int(completed_count)),
+                    max(0, int(failed_count)),
+                    max(0, int(blocked_count)),
+                    items_json,
+                    now_iso,
+                ),
+            )
+            self._commit_unlocked()
+            row_id = int(cur.lastrowid or 0)
+            row = self._conn.execute(
+                "SELECT * FROM morning_digests WHERE id = ?", (row_id,)
+            ).fetchone()
+        assert row is not None
+        return self._row_to_morning_digest(row)
+
+    def get_latest_morning_digest(self) -> MorningDigestRecord | None:
+        """Return the most recent persisted morning digest, if any."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM morning_digests ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+        return self._row_to_morning_digest(row) if row is not None else None
+
+    def list_morning_digests(self, *, limit: int = 10) -> list[MorningDigestRecord]:
+        """List recent morning digests in descending order."""
+        bounded_limit = max(1, min(50, int(limit)))
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM morning_digests ORDER BY id DESC LIMIT ?",
+                (bounded_limit,),
+            ).fetchall()
+        return [self._row_to_morning_digest(r) for r in rows]
+
+    @staticmethod
+    def _row_to_overnight_todo(row: sqlite3.Row) -> OvernightTodoRecord:
+        return OvernightTodoRecord(
+            todo_id=int(row["id"]),
+            title=str(row["title"]),
+            kind=str(row["kind"]),
+            prompt=str(row["prompt"]),
+            target_path_or_url=str(row["target_path_or_url"]),
+            status=str(row["status"]),
+            result_summary=str(row["result_summary"]),
+            error_code=str(row["error_code"]),
+            created_at=str(row["created_at"]),
+            updated_at=str(row["updated_at"]),
+            completed_at=str(row["completed_at"]) if row["completed_at"] is not None else None,
+        )
+
+    @staticmethod
+    def _row_to_morning_digest(row: sqlite3.Row) -> MorningDigestRecord:
+        try:
+            parsed_items = json.loads(str(row["items_json"]))
+            items_list = parsed_items if isinstance(parsed_items, list) else []
+        except ValueError:
+            items_list = []
+        return MorningDigestRecord(
+            digest_id=int(row["id"]),
+            digest_date=str(row["digest_date"]),
+            summary_markdown=str(row["summary_markdown"]),
+            completed_count=int(row["completed_count"]),
+            failed_count=int(row["failed_count"]),
+            blocked_count=int(row["blocked_count"]),
+            items=items_list,
+            created_at=str(row["created_at"]),
+        )

@@ -153,6 +153,7 @@ from sushi.scheduler import (
     MorningBriefAssembler,
     PersonalCronEngine,
 )
+from sushi.scheduler.overnight_digest import OvernightDigestRunner
 from sushi.server.auth import (
     SESSION_COOKIE_NAME,
     SESSION_TTL_SECONDS,
@@ -494,6 +495,15 @@ class RosterRunPayload(BaseModel):
     max_steps: int = Field(default=4, ge=1, le=10)
 
 
+class OvernightTodoCreatePayload(BaseModel):
+    """JSON body for POST /api/overnight/todos."""
+
+    title: str = Field(min_length=1, max_length=300)
+    kind: str = Field(default="research", max_length=32)
+    prompt: str = Field(default="", max_length=4000)
+    target_path_or_url: str = Field(default="", max_length=1024)
+
+
 def _approval_to_event(
     record: ApprovalRecord, *, browser_approve_allowed: bool = True
 ) -> dict[str, Any]:
@@ -805,8 +815,17 @@ def create_app(
         gmail=active_gmail_connector,
         broadcast_fn=_broadcast,
     )
+    active_overnight_runner = OvernightDigestRunner(
+        config=config,
+        memory=memory_store,
+        safety_gate=active_safety_gate,
+        router=llm_router,
+        broadcast_fn=_broadcast,
+    )
 
     async def _run_morning_brief_job() -> str:
+        if config.overnight_digest_enabled:
+            await active_overnight_runner.run_once()
         push_ntfy = bool(config.ntfy_topic.strip())
         report = await active_morning_brief.build_and_push(push_ntfy=push_ntfy)
         return report.text
@@ -1652,6 +1671,7 @@ def create_app(
         fastapi_app.state.personal_cron = active_personal_cron
         fastapi_app.state.local_triggers = active_local_triggers
         fastapi_app.state.morning_brief = active_morning_brief
+        fastapi_app.state.overnight_runner = active_overnight_runner
         fastapi_app.state.urgent_cascade = active_urgent_cascade
         fastapi_app.state.tray_controller = active_tray
         fastapi_app.state.presence_pill = active_pill
@@ -1845,6 +1865,7 @@ def create_app(
     app.state.personal_cron = active_personal_cron
     app.state.local_triggers = active_local_triggers
     app.state.morning_brief = active_morning_brief
+    app.state.overnight_runner = active_overnight_runner
     app.state.urgent_cascade = active_urgent_cascade
     app.state.skill_distiller = active_skill_distiller
     app.state.skill_loader = active_skill_loader
@@ -3542,6 +3563,111 @@ def create_app(
                 "reply_buffer_minutes": int(config.reply_buffer_minutes),
                 "jobs": jobs,
                 "reply_buffer": reply_buffer,
+            }
+        )
+
+    @app.get("/api/overnight/todos")
+    async def list_overnight_todos(request: Request, status: str | None = None) -> JSONResponse:
+        _require_cookie_or_bearer_auth(request)
+        todos = memory_store.list_overnight_todos(status=status)
+        return JSONResponse(
+            {
+                "overnight_digest_enabled": bool(config.overnight_digest_enabled),
+                "todos": [
+                    {
+                        "todo_id": t.todo_id,
+                        "title": t.title,
+                        "kind": t.kind,
+                        "target_path_or_url": t.target_path_or_url,
+                        "status": t.status,
+                        "result_summary": t.result_summary,
+                        "error_code": t.error_code,
+                        "created_at": t.created_at,
+                        "completed_at": t.completed_at,
+                    }
+                    for t in todos
+                ],
+            }
+        )
+
+    @app.post("/api/overnight/todos")
+    async def enqueue_overnight_todo(request: Request) -> JSONResponse:
+        _require_cookie_or_bearer_auth(request)
+        payload = await _read_json_payload(request, OvernightTodoCreatePayload)
+        title = payload.title.strip()
+        kind = payload.kind.strip().lower() or "research"
+        prompt = payload.prompt.strip()
+        target = payload.target_path_or_url.strip()
+        try:
+            rec = memory_store.enqueue_overnight_todo(
+                title=title,
+                kind=kind,
+                prompt=prompt,
+                target_path_or_url=target,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return JSONResponse(
+            {
+                "todo_id": rec.todo_id,
+                "title": rec.title,
+                "kind": rec.kind,
+                "status": rec.status,
+                "created_at": rec.created_at,
+            },
+            status_code=201,
+        )
+
+    @app.get("/api/overnight/digest")
+    async def get_overnight_digest(request: Request) -> JSONResponse:
+        _require_cookie_or_bearer_auth(request)
+        latest = memory_store.get_latest_morning_digest()
+        recent = memory_store.list_morning_digests(limit=5)
+        return JSONResponse(
+            {
+                "latest": (
+                    {
+                        "digest_id": latest.digest_id,
+                        "digest_date": latest.digest_date,
+                        "summary_markdown": latest.summary_markdown,
+                        "completed_count": latest.completed_count,
+                        "failed_count": latest.failed_count,
+                        "blocked_count": latest.blocked_count,
+                        "items": latest.items,
+                        "created_at": latest.created_at,
+                    }
+                    if latest is not None
+                    else None
+                ),
+                "recent": [
+                    {
+                        "digest_id": d.digest_id,
+                        "digest_date": d.digest_date,
+                        "completed_count": d.completed_count,
+                        "failed_count": d.failed_count,
+                        "blocked_count": d.blocked_count,
+                        "created_at": d.created_at,
+                    }
+                    for d in recent
+                ],
+            }
+        )
+
+    @app.post("/api/overnight/run")
+    async def run_overnight_digest(request: Request) -> JSONResponse:
+        _require_cookie_or_bearer_auth(request)
+        record = await active_overnight_runner.run_once(force=True)
+        assert record is not None
+        return JSONResponse(
+            {
+                "digest_id": record.digest_id,
+                "digest_date": record.digest_date,
+                "summary_markdown": record.summary_markdown,
+                "completed_count": record.completed_count,
+                "failed_count": record.failed_count,
+                "blocked_count": record.blocked_count,
+                "items": record.items,
+                "created_at": record.created_at,
             }
         )
 
