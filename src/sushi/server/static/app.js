@@ -70,6 +70,8 @@ let voiceCanvasRafId = null;
 let voiceCanvasLastDrawMs = 0;
 const voiceRollingRms = new Array(64).fill(0);
 const rssSparkHistory = [];
+let rssTargetMb = 1024;
+let rssMaxMb = 1536;
 let missionClockTimerId = null;
 let missionStartMs = 0;
 let pLockVerify = false;
@@ -441,9 +443,6 @@ function drawWatchdogRssSparkline() {
   ctx.fillStyle = bgCol;
   ctx.fillRect(0, 0, w, h);
 
-let rssTargetMb = 1024;
-let rssMaxMb = 1536;
-
   // Target reference line (default 1024 MiB) against hard watchdog cap (default 1536 MiB)
   const safeMax = Number.isFinite(rssMaxMb) && rssMaxMb > 0 ? rssMaxMb : 1536;
   const safeTarget = Number.isFinite(rssTargetMb) && rssTargetMb > 0 ? Math.min(safeMax, rssTargetMb) : 1024;
@@ -528,20 +527,22 @@ function updateTelemetryStrip(data) {
 }
 
 async function checkRelayHealth() {
+  let data = null;
   try {
     const res = await fetch("/api/health");
     if (!res.ok) {
       return;
     }
-    const data = await res.json();
-    updateTelemetryStrip(data);
-    if (data && data.laptop_online === false) {
-      setSleepMode(true, Number(data.queued_count || 0));
-    } else {
-      setSleepMode(false, 0);
-    }
+    data = await res.json();
   } catch {
     // Network offline banner handles browser disconnect
+    return;
+  }
+  updateTelemetryStrip(data);
+  if (data && data.laptop_online === false) {
+    setSleepMode(true, Number(data.queued_count || 0));
+  } else {
+    setSleepMode(false, 0);
   }
 }
 
@@ -2695,6 +2696,9 @@ function applyPresenceStatus(status) {
     const appTitle = status.private_app_title ? String(status.private_app_title).slice(0, 18) : "";
     privBtn.textContent = privOn ? (appTitle ? `Private: ${appTitle}` : "Private ON") : "Private";
   }
+  if (status.user_control_active === false && userControlBanner) {
+    userControlBanner.classList.add("hidden");
+  }
 }
 
 async function hydratePresenceStatus() {
@@ -3787,7 +3791,14 @@ function renderUserControlBanner(ev) {
     return;
   }
   const state = String(ev.state || "active");
+  const stateLow = state.toLowerCase();
   const reason = String(ev.reason || "user");
+  if (stateLow === "resumed" || stateLow === "cleared" || stateLow === "idle") {
+    userControlBanner.classList.add("hidden");
+    userControlBanner.textContent = "";
+    updateGlanceStrip("Automation resumed", reason, "IDLE");
+    return;
+  }
   const extra = [];
   if (ev.delta_px !== undefined && ev.delta_px !== null) {
     extra.push(`delta=${ev.delta_px}px`);
@@ -3798,6 +3809,20 @@ function renderUserControlBanner(ev) {
   userControlBanner.textContent = "";
   const label = document.createElement("span");
   label.textContent = `USER_CONTROL ACTIVE (${state}) — ${reason}${extra.length ? " · " + extra.join(" ") : ""}`;
+  const resumeBtn = document.createElement("button");
+  resumeBtn.type = "button";
+  resumeBtn.className = "op-action-btn";
+  resumeBtn.textContent = "Resume";
+  resumeBtn.addEventListener("click", async () => {
+    resumeBtn.disabled = true;
+    const res = await postPresenceAction("resume");
+    if (res && res.resumed) {
+      userControlBanner.classList.add("hidden");
+      updateGlanceStrip("Automation resumed", "Explicit resume", "IDLE");
+    } else {
+      resumeBtn.disabled = false;
+    }
+  });
   const dismissBtn = document.createElement("button");
   dismissBtn.type = "button";
   dismissBtn.className = "op-action-btn";
@@ -3806,7 +3831,7 @@ function renderUserControlBanner(ev) {
     userControlBanner.classList.add("hidden");
     updateGlanceStrip(null, "User control dismissed", "IDLE");
   });
-  userControlBanner.append(label, dismissBtn);
+  userControlBanner.append(label, resumeBtn, dismissBtn);
   userControlBanner.classList.remove("hidden");
   updateGlanceStrip(`USER_CONTROL: ${state} (${reason})`, "Automation paused for user input", "USER_CONTROL");
   appendMessage("assistant", `Desktop control state: ${state} (${reason})`, "Control");
@@ -3950,7 +3975,10 @@ function connectWebSocket() {
       } else {
         appendMessage("assistant", data.full_text, `Sushi (${data.provider})`);
       }
-    } else if (data.type === "approval_request") {
+    } else if (
+      data.type === "approval_request"
+      || data.type === "gui_confirmation_required"
+    ) {
       renderApprovalCard(data);
     } else if (data.type === "approval_resolved") {
       if (data.status === "expired") {

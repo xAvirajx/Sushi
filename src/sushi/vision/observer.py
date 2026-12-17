@@ -8,12 +8,15 @@ from __future__ import annotations
 
 import hashlib
 import io
+import logging
 import os
 import re
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
+
+logger = logging.getLogger(__name__)
 
 REDACTED_VALUE = "[REDACTED]"
 DEFAULT_UIA_TIMEOUT_MS = 150
@@ -243,6 +246,19 @@ def _is_sensitive_window(title: str) -> bool:
     from sushi.body.vision_grounding import is_sensitive_window_title
 
     return bool(is_sensitive_window_title(title))
+
+
+def _is_excluded_window(win_info: ActiveWindowMeta, exclude_apps: Sequence[str]) -> bool:
+    """Return True if *win_info* process_name or title matches any exclude pattern."""
+    proc_low = (win_info.process_name or "").casefold()
+    title_low = (win_info.title or "").casefold()
+    for pat in exclude_apps:
+        p = str(pat).strip().casefold()
+        if not p:
+            continue
+        if (proc_low and p in proc_low) or (title_low and p in title_low):
+            return True
+    return False
 
 
 def _raise_privacy_blocked(message: str) -> None:
@@ -654,8 +670,32 @@ class DesktopObserver:
                 for c in res.controls
             )
             self._last_hash = int(res.frame_hash)
-            masked_apps = tuple(str(x) for x in getattr(res, "masked_apps", ()) or ())
+            masked_apps_list = [str(x) for x in getattr(res, "masked_apps", ()) or ()]
+            win_excluded = _is_excluded_window(win_info, self.exclude_apps)
+            if win_excluded:
+                ctrl_records = ()
+                label = (win_info.process_name or win_info.title).strip()
+                if label and label not in masked_apps_list:
+                    masked_apps_list.append(label)
+            controls_text = "" if win_excluded else str(res.controls_text)
+            badge_rects: tuple[tuple[int, int, int, int, int], ...] = (
+                ()
+                if win_excluded
+                else tuple(
+                    (int(r[0]), int(r[1]), int(r[2]), int(r[3]), int(r[4]))
+                    for r in res.badge_rects
+                )
+            )
+            masked_apps = tuple(masked_apps_list)
             pw_redacted_count = sum(1 for c in ctrl_records if c.is_password)
+            privacy_redacted = bool(
+                getattr(res, "privacy_redacted", False)
+                or bool(masked_apps)
+                or pw_redacted_count > 0
+                or win_excluded
+                or is_sensitive
+                or (self.private_app_hwnd is not None and self.private_app_hwnd > 0)
+            )
             return DesktopObservation(
                 timestamp=ts,
                 window=win_info,
@@ -672,10 +712,10 @@ class DesktopObserver:
                 origin_y=int(res.origin_y),
                 dpi_scale=float(win_info.dpi_scale),
                 controls=ctrl_records,
-                controls_text=str(res.controls_text),
-                badge_rects=tuple(tuple(int(v) for v in r) for r in res.badge_rects),  # type: ignore[misc]
+                controls_text=controls_text,
+                badge_rects=badge_rects,
                 is_sensitive_window=is_sensitive,
-                privacy_redacted=False,
+                privacy_redacted=privacy_redacted,
                 masked_apps=masked_apps,
                 redacted_password_count=pw_redacted_count,
             )
@@ -714,6 +754,12 @@ class DesktopObserver:
             )
             for c in (controls or ())
         )
+        win_excluded = _is_excluded_window(win_info, self.exclude_apps)
+        fb_masked: tuple[str, ...] = ()
+        if win_excluded:
+            ctrl_records = ()
+            label = (win_info.process_name or win_info.title).strip()
+            fb_masked = (label,) if label else ()
         raw_bytes, som_bytes, frame_hash, dst_w, dst_h, badges = _python_som_compose(
             bgra_bytes,
             src_w,
@@ -729,6 +775,13 @@ class DesktopObserver:
         )
         unchanged = self._last_hash is not None and self._last_hash == frame_hash
         self._last_hash = frame_hash
+        pw_redacted_count = sum(1 for c in ctrl_records if c.is_password)
+        fb_privacy_redacted = bool(
+            is_sensitive
+            or win_excluded
+            or pw_redacted_count > 0
+            or (self.private_app_hwnd is not None and self.private_app_hwnd > 0)
+        )
         return DesktopObservation(
             timestamp=ts,
             window=win_info,
@@ -748,9 +801,9 @@ class DesktopObserver:
             controls_text=_format_controls_table_py(ctrl_records),
             badge_rects=badges,
             is_sensitive_window=is_sensitive,
-            privacy_redacted=False,
-            masked_apps=(),
-            redacted_password_count=sum(1 for c in ctrl_records if c.is_password),
+            privacy_redacted=fb_privacy_redacted,
+            masked_apps=fb_masked,
+            redacted_password_count=pw_redacted_count,
         )
 
     def zoom_region(
@@ -806,6 +859,7 @@ class DesktopObserver:
                     timeout_ms=self.uia_timeout_ms,
                     image_format=rust_fmt,
                     quality=self.quality,
+                    exclude_apps=list(self.exclude_apps) if self.exclude_apps else None,
                 )
 
             raw_crop = bytes(res.raw_crop_bytes)
@@ -948,6 +1002,119 @@ class DesktopObserver:
         if res is None:
             return None
         return (int(res[0]), int(res[1]), int(res[2]), int(res[3]))
+
+    def resolve_element_at_point(
+        self,
+        x: int,
+        y: int,
+        *,
+        timeout_ms: int | None = None,
+        observation: DesktopObservation | None = None,
+    ) -> dict[str, Any] | None:
+        """Resolve the underlying UIA element and window metadata at physical screen `(x, y)`."""
+        px, py = int(x), int(y)
+        native = _get_native_modules()
+        if native is not None:
+            uia_mod, _ = native
+            if hasattr(uia_mod, "element_from_point"):
+                try:
+                    raw = uia_mod.element_from_point(
+                        px,
+                        py,
+                        timeout_ms=timeout_ms or self.uia_timeout_ms,
+                    )
+                    if isinstance(raw, dict):
+                        cname = str(raw.get("control_name") or "")
+                        ctype = str(raw.get("control_type") or "")
+                        aid = str(raw.get("automation_id") or "")
+                        cls_name = str(raw.get("class_name") or "")
+                        wtitle = str(raw.get("window_title") or "")
+                        is_pw = bool(
+                            raw.get("is_password", False)
+                        ) or _is_credential_control_py(
+                            name=cname,
+                            automation_id=aid,
+                            class_name=cls_name,
+                            control_type=ctype,
+                            window_title=wtitle,
+                        )
+                        raw_box = raw.get("bbox_screen") or (0, 0, 0, 0)
+                        bbox = (
+                            (int(raw_box[0]), int(raw_box[1]), int(raw_box[2]), int(raw_box[3]))
+                            if isinstance(raw_box, (list, tuple)) and len(raw_box) == 4
+                            else (0, 0, 0, 0)
+                        )
+                        return {
+                            "hwnd": int(raw.get("hwnd") or 0),
+                            "pid": int(raw.get("pid") or 0),
+                            "process_name": str(raw.get("process_name") or ""),
+                            "window_title": wtitle,
+                            "runtime_id": [int(v) for v in (raw.get("runtime_id") or ())],
+                            "control_name": cname,
+                            "control_type": ctype,
+                            "automation_id": aid,
+                            "class_name": cls_name,
+                            "bbox_screen": bbox,
+                            "is_enabled": bool(raw.get("is_enabled", True)),
+                            "is_password": is_pw,
+                            "supported_patterns": [
+                                str(p) for p in (raw.get("supported_patterns") or ())
+                            ],
+                        }
+                except Exception as exc:
+                    logger.debug("observer.element_from_point failed (%d, %d): %s", px, py, exc)
+
+        if observation is not None:
+            best: UiaControlRecord | None = None
+            best_area = 10**18
+            for ctrl in observation.controls:
+                left, top, right, bottom = ctrl.bbox_screen
+                if left <= px <= right and top <= py <= bottom:
+                    area = max(1, (right - left) * (bottom - top))
+                    if area < best_area:
+                        best_area = area
+                        best = ctrl
+            win = observation.window
+            if best is not None:
+                is_pw = bool(best.is_password) or _is_credential_control_py(
+                    name=best.name,
+                    automation_id=best.automation_id,
+                    class_name=best.class_name,
+                    control_type=best.control_type,
+                    window_title=win.title,
+                )
+                return {
+                    "hwnd": best.hwnd or win.hwnd,
+                    "pid": win.pid,
+                    "process_name": win.process_name,
+                    "window_title": win.title,
+                    "runtime_id": list(best.runtime_id),
+                    "control_name": best.name,
+                    "control_type": best.control_type,
+                    "automation_id": best.automation_id,
+                    "class_name": best.class_name,
+                    "bbox_screen": best.bbox_screen,
+                    "is_enabled": best.is_enabled,
+                    "is_password": is_pw,
+                    "supported_patterns": list(best.supported_patterns),
+                }
+            if win.hwnd > 0 or win.title:
+                return {
+                    "hwnd": win.hwnd,
+                    "pid": win.pid,
+                    "process_name": win.process_name,
+                    "window_title": win.title,
+                    "runtime_id": [],
+                    "control_name": "",
+                    "control_type": "",
+                    "automation_id": "",
+                    "class_name": "",
+                    "bbox_screen": win.bbox_screen,
+                    "is_enabled": True,
+                    "is_password": False,
+                    "supported_patterns": [],
+                }
+        return None
 
     @staticmethod
     def _window_meta_from_native(info: Any) -> ActiveWindowMeta:

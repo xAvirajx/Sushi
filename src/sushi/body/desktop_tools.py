@@ -8,10 +8,11 @@ import logging
 import re
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from sushi.body.cua_mcp import BridgeUnavailableError, CuaMcpBridge, UiaAction
 from sushi.body.fast_path import OSHandlers
+from sushi.body.modes import ActionExecutionResult, DesktopAction, ExecutionMode
 from sushi.body.os_primitives import (
     APP_ALLOWLIST,
     OSPrimitiveError,
@@ -26,6 +27,10 @@ from sushi.body.os_primitives import (
 )
 from sushi.body.safety import ExecutionRequest, SafetyError, SafetyGate, SafetyTier
 from sushi.verification.evidence import wrap_untrusted_block
+
+if TYPE_CHECKING:
+    from sushi.body.executor import ActionExecutor
+    from sushi.vision.observer import DesktopObserver
 
 logger = logging.getLogger(__name__)
 
@@ -63,23 +68,52 @@ DESKTOP_TOOL_DECLARATIONS: tuple[str, ...] = (
     "app launch, workspace delete, shell",
     "browser_cdp: attach-only page_info, dom_snapshot, screenshot, goto_url, "
     "click_at_xy, type_text",
-    "cua_mcp: desktop UIA get_desktop_state, click, type, scroll, hotkey",
+    "cua_mcp: desktop UIA get_desktop_state, click, double_click, right_click, "
+    "type, type_text, scroll, hotkey, press_key",
     "discover_tools: query deferred body/MCP tools by keyword when baseline tools are insufficient",
     "tool_protocol: To run OS/GUI tools, output ONLY JSON (no prose): "
     '{"tool":"<name>","args":{...}} or {"tools":[{"tool":"<name>","args":{...}},...]}. '
     "Tools: launch_app{app}, focus_window{title}, list_windows{}, "
-    "hotkey{keys,window_title}, type{text,target,window_title}, "
-    "click{label,x,y,window_title}, double_click{label,x,y,window_title}, "
-    "move_mouse{x,y,speed,window_title}, scroll{direction,amount,window_title}, "
+    "hotkey{keys,window_title}, press_key{key,window_title}, "
+    "type{text,target,window_title}, type_text{text,target,x,y,window_title}, "
+    "click{label,target_id,x,y,window_title}, double_click{label,x,y,window_title}, "
+    "right_click{label,x,y,window_title}, move_mouse{x,y,speed,window_title}, "
+    "scroll{direction,amount,window_title}, invoke{target_id,label,window_title}, "
+    "set_value{target_id,text,window_title}, toggle{target_id,label,window_title}, "
+    "select{target_id,label,window_title}, expand_collapse{target_id,action,window_title}, "
     "get_desktop_state{}, wait{seconds}, get_volume{}, set_volume{level}, mute{}, unmute{}, "
     "read_clipboard{}, write_clipboard{text}, create_workspace_item{name,kind,folder,content}, "
     "delete_file{path}, run_shell{engine,command}, none{reason}.",
+    "execution_mode_rule: GUI/desktop tools obey active execution_mode "
+    "(background=cursor-free UIA only or BackgroundUnsupported; "
+    "dry_run=planned preview with 0 mutations; "
+    "guide=HUD step callouts only; drive=physical mouse/keyboard).",
     "media_playbook: For desktop media (e.g. Spotify), call launch_app{app:'spotify'}, "
     "wait{seconds:2.0}, hotkey{keys:'ctrl+k',window_title:'Spotify'}, "
     "type{text:'<query>',window_title:'Spotify'}, wait{seconds:0.8}, "
     "hotkey{keys:'shift+enter',window_title:'Spotify'}.",
     "anti_hallucination: NEVER claim you opened an app, clicked, typed, or played media unless "
     "a tool call executed and returned ok=true in this turn; report exact failures if any fail.",
+)
+
+TIER2_DESKTOP_TOOLS: frozenset[str] = frozenset(
+    {
+        "get_desktop_state",
+        "click",
+        "double_click",
+        "right_click",
+        "move_mouse",
+        "type",
+        "type_text",
+        "scroll",
+        "hotkey",
+        "press_key",
+        "invoke",
+        "set_value",
+        "toggle",
+        "select",
+        "expand_collapse",
+    }
 )
 
 ALLOWED_DESKTOP_TOOLS: frozenset[str] = frozenset(
@@ -98,13 +132,7 @@ ALLOWED_DESKTOP_TOOLS: frozenset[str] = frozenset(
         "create_workspace_item",
         "delete_file",
         "run_shell",
-        "get_desktop_state",
-        "click",
-        "double_click",
-        "move_mouse",
-        "type",
-        "scroll",
-        "hotkey",
+        *TIER2_DESKTOP_TOOLS,
     }
 )
 
@@ -223,7 +251,7 @@ def enforce_honest_reply(reply_text: str, outcomes: Sequence[ToolCallOutcome]) -
 
 
 class DesktopToolDispatcher:
-    """Dispatches Tier 0 OS primitives and Tier 2 UIA/CUA tools through `SafetyGate`."""
+    """Dispatches Tier 0 OS & Tier 2 UIA/CUA tools under `execution_mode` + `SafetyGate`."""
 
     def __init__(
         self,
@@ -231,12 +259,246 @@ class DesktopToolDispatcher:
         safety_gate: SafetyGate,
         handlers: OSHandlers,
         cua_bridge: CuaMcpBridge,
+        action_executor: ActionExecutor | None = None,
+        observer: DesktopObserver | None = None,
+        execution_mode_fn: Callable[[], str] | None = None,
+        resolve_point_fn: Callable[[int, int], dict[str, Any] | None] | None = None,
         sleep_fn: Callable[[float], Any] | None = None,
     ) -> None:
         self._gate = safety_gate
         self._handlers = handlers
         self._cua = cua_bridge
+        self._action_executor = action_executor
+        self._observer = observer
+        self._execution_mode_fn = execution_mode_fn
+        self._resolve_point_fn = resolve_point_fn
         self._sleep = sleep_fn or asyncio.sleep
+
+    def attach_execution_runtime(
+        self,
+        *,
+        action_executor: ActionExecutor | None = None,
+        observer: DesktopObserver | None = None,
+        execution_mode_fn: Callable[[], str] | None = None,
+        resolve_point_fn: Callable[[int, int], dict[str, Any] | None] | None = None,
+    ) -> None:
+        """Attach runtime `ActionExecutor`, `DesktopObserver`, and live `execution_mode` getter."""
+        if action_executor is not None:
+            self._action_executor = action_executor
+        if observer is not None:
+            self._observer = observer
+        if execution_mode_fn is not None:
+            self._execution_mode_fn = execution_mode_fn
+        if resolve_point_fn is not None:
+            self._resolve_point_fn = resolve_point_fn
+
+    def _active_mode(self) -> ExecutionMode | None:
+        if self._execution_mode_fn is not None:
+            raw = str(self._execution_mode_fn() or ExecutionMode.BACKGROUND.value)
+            norm = raw.strip().lower().replace("-", "_")
+            return ExecutionMode(norm)
+        if self._action_executor is not None:
+            return self._action_executor.mode
+        return None
+
+    @staticmethod
+    def _parse_coords(args: dict[str, Any]) -> tuple[int, int] | None:
+        rx = args.get("x")
+        ry = args.get("y")
+        if (
+            rx is not None
+            and ry is not None
+            and not isinstance(rx, bool)
+            and not isinstance(ry, bool)
+        ):
+            try:
+                return (int(round(float(rx))), int(round(float(ry))))
+            except (TypeError, ValueError):
+                return None
+        return None
+
+    @staticmethod
+    def _to_desktop_action(
+        tool_name: str,
+        args: dict[str, Any],
+        *,
+        session_id: str,
+    ) -> DesktopAction:
+        coords = DesktopToolDispatcher._parse_coords(args)
+        raw_tid = args.get("target_id")
+        target_id: int | None = None
+        if raw_tid is not None and not isinstance(raw_tid, bool):
+            try:
+                target_id = int(raw_tid)
+            except (TypeError, ValueError):
+                target_id = None
+        raw_hwnd = args.get("hwnd")
+        hwnd: int | None = None
+        if raw_hwnd is not None and not isinstance(raw_hwnd, bool):
+            try:
+                hv = int(raw_hwnd)
+                if hv > 0:
+                    hwnd = hv
+            except (TypeError, ValueError):
+                hwnd = None
+        raw_rid = args.get("runtime_id")
+        runtime_id = (
+            tuple(int(v) for v in raw_rid)
+            if isinstance(raw_rid, (list, tuple))
+            else ()
+        )
+        raw_amount = args.get("amount", 1)
+        try:
+            amount = max(1, int(raw_amount))
+        except (TypeError, ValueError):
+            amount = 1
+        button = (
+            "right"
+            if tool_name == "right_click"
+            else str(args.get("button") or "left")
+        )
+        return DesktopAction(
+            action_type=tool_name,
+            target_id=target_id,
+            runtime_id=runtime_id,
+            hwnd=hwnd,
+            automation_id=str(args.get("automation_id") or ""),
+            control_name=str(
+                args.get("control_name")
+                or args.get("label")
+                or args.get("target")
+                or ""
+            ),
+            control_type=str(args.get("control_type") or ""),
+            is_password=bool(args.get("is_password", False)),
+            window_title=str(
+                args.get("window_title")
+                or args.get("target_window")
+                or args.get("title")
+                or ""
+            ),
+            process_name=str(args.get("process_name") or ""),
+            value=str(args.get("text") or args.get("value") or ""),
+            direction=str(args.get("direction") or "down"),
+            amount=amount,
+            expand_action=str(args.get("action") or "toggle"),
+            keys=str(args.get("keys") or args.get("key") or ""),
+            button=button,
+            vision_coords=coords,
+            label=str(
+                args.get("label")
+                or args.get("target")
+                or args.get("control_name")
+                or args.get("app")
+                or args.get("title")
+                or ""
+            ),
+            speed=str(args["speed"]) if args.get("speed") else None,
+            session_id=session_id,
+        )
+
+    @staticmethod
+    def _format_executor_outcome(
+        tool_name: str,
+        args: dict[str, Any],
+        res: ActionExecutionResult,
+    ) -> ToolCallOutcome:
+        if res.mode == ExecutionMode.DRY_RUN:
+            payload = (
+                dict(res.output)
+                if isinstance(res.output, dict)
+                else {"output": res.output}
+            )
+            payload.setdefault("ok", True)
+            payload["mode"] = ExecutionMode.DRY_RUN.value
+            payload["planned"] = True
+            payload["action_type"] = res.action_type
+            payload.setdefault("message", res.message)
+            tier = (
+                SafetyTier.RED
+                if payload.get("confirmation_required")
+                else SafetyTier.YELLOW
+            )
+            return ToolCallOutcome(
+                tool=tool_name,
+                args=args,
+                ok=True,
+                output=json.dumps(payload, ensure_ascii=False, default=str),
+                safety_tier=tier,
+            )
+
+        if res.mode == ExecutionMode.GUIDE:
+            payload = {
+                "ok": True,
+                "mode": ExecutionMode.GUIDE.value,
+                "guided": True,
+                "guide_step": (
+                    res.guide_step.to_dict() if res.guide_step is not None else res.output
+                ),
+                "message": res.message,
+            }
+            return ToolCallOutcome(
+                tool=tool_name,
+                args=args,
+                ok=True,
+                output=json.dumps(payload, ensure_ascii=False, default=str),
+                safety_tier=SafetyTier.YELLOW,
+            )
+
+        if res.unsupported is not None:
+            payload = {
+                **res.unsupported.offer_elevation(),
+                "error_code": "BackgroundUnsupported",
+                "pattern_error_code": res.unsupported.error_code,
+            }
+            return ToolCallOutcome(
+                tool=tool_name,
+                args=args,
+                ok=False,
+                error_code="BackgroundUnsupported",
+                error=res.unsupported.reason,
+                output=json.dumps(payload, ensure_ascii=False, default=str),
+                safety_tier=SafetyTier.YELLOW,
+            )
+
+        ok = bool(res.ok)
+        out_str = (
+            json.dumps(res.output, ensure_ascii=False, default=str)
+            if not isinstance(res.output, str)
+            else res.output
+        )
+        return ToolCallOutcome(
+            tool=tool_name,
+            args=args,
+            ok=ok,
+            output=out_str or res.message,
+            error_code="" if ok else (res.error_code or "ACTION_FAILED"),
+            error="" if ok else (res.message or res.error_code or "Desktop action failed."),
+            safety_tier=SafetyTier.YELLOW,
+        )
+
+    @staticmethod
+    def _background_unsupported_outcome(
+        tool_name: str, args: dict[str, Any], reason: str
+    ) -> ToolCallOutcome:
+        payload = {
+            "ok": False,
+            "mode": ExecutionMode.BACKGROUND.value,
+            "error_code": "BackgroundUnsupported",
+            "pattern_error_code": "PatternUnsupported",
+            "reason": reason,
+            "suggested_mode": ExecutionMode.DRIVE.value,
+            "elevation_offered": True,
+        }
+        return ToolCallOutcome(
+            tool=tool_name,
+            args=args,
+            ok=False,
+            error_code="BackgroundUnsupported",
+            error=reason,
+            output=json.dumps(payload, ensure_ascii=False),
+            safety_tier=SafetyTier.YELLOW,
+        )
 
     async def execute(
         self,
@@ -258,6 +520,21 @@ class DesktopToolDispatcher:
 
             if name == "launch_app":
                 app_alias = str(args.get("app") or args.get("app_alias") or "").strip()
+                active_mode = self._active_mode()
+                if (
+                    active_mode in {ExecutionMode.DRY_RUN, ExecutionMode.GUIDE}
+                    and self._action_executor is not None
+                ):
+                    exec_res = await self._action_executor.execute(
+                        DesktopAction(
+                            action_type="launch_app",
+                            label=app_alias,
+                            window_title=app_alias,
+                            session_id=session_id,
+                        ),
+                        mode=active_mode,
+                    )
+                    return self._format_executor_outcome(name, args, exec_res)
                 launch_fn = self._handlers.launch_app_fn
                 exec_launch: Callable[[], Any] = (
                     (lambda: asyncio.to_thread(launch_fn, app_alias))
@@ -285,6 +562,28 @@ class DesktopToolDispatcher:
 
             if name == "focus_window":
                 title = str(args.get("title") or args.get("window_title") or "").strip()
+                active_mode = self._active_mode()
+                if active_mode == ExecutionMode.BACKGROUND:
+                    return self._background_unsupported_outcome(
+                        name,
+                        args,
+                        f"focus_window('{title}') steals foreground focus and is disallowed "
+                        "in Background mode; switch to Drive mode or target UIA controls directly.",
+                    )
+                if (
+                    active_mode in {ExecutionMode.DRY_RUN, ExecutionMode.GUIDE}
+                    and self._action_executor is not None
+                ):
+                    exec_res = await self._action_executor.execute(
+                        DesktopAction(
+                            action_type="focus_window",
+                            label=title,
+                            window_title=title,
+                            session_id=session_id,
+                        ),
+                        mode=active_mode,
+                    )
+                    return self._format_executor_outcome(name, args, exec_res)
                 focus_fn = self._handlers.focus_window_fn
                 exec_focus: Callable[[], Any] = (
                     (lambda: asyncio.to_thread(focus_fn, title))
@@ -519,15 +818,56 @@ class DesktopToolDispatcher:
                     safety_tier=res.safety_tier,
                 )
 
-            if name in {
-                "get_desktop_state",
-                "click",
-                "double_click",
-                "move_mouse",
-                "type",
-                "scroll",
-                "hotkey",
-            }:
+            if name in TIER2_DESKTOP_TOOLS:
+                active_mode = self._active_mode()
+                if (
+                    name != "get_desktop_state"
+                    and active_mode
+                    in {ExecutionMode.DRY_RUN, ExecutionMode.GUIDE, ExecutionMode.BACKGROUND}
+                ):
+                    if self._action_executor is not None:
+                        desktop_act = self._to_desktop_action(
+                            name, args, session_id=session_id
+                        )
+                        exec_res = await self._action_executor.execute(
+                            desktop_act, mode=active_mode
+                        )
+                        return self._format_executor_outcome(name, args, exec_res)
+                    if active_mode == ExecutionMode.BACKGROUND:
+                        return self._background_unsupported_outcome(
+                            name,
+                            args,
+                            f"Action '{name}' requires ActionExecutor UIA runtime in Background.",
+                        )
+                    return ToolCallOutcome(
+                        tool=name,
+                        args=args,
+                        ok=True,
+                        output=json.dumps(
+                            {
+                                "ok": True,
+                                "mode": active_mode.value,
+                                "planned": True,
+                                "tool": name,
+                            }
+                        ),
+                        safety_tier=SafetyTier.YELLOW,
+                    )
+
+                if (
+                    name != "get_desktop_state"
+                    and active_mode == ExecutionMode.DRIVE
+                    and self._action_executor is not None
+                    and not self._cua.has_configured_driver()
+                ):
+                    desktop_act = self._to_desktop_action(
+                        name, args, session_id=session_id
+                    )
+                    exec_res = await self._action_executor.execute(
+                        desktop_act, mode=ExecutionMode.DRIVE
+                    )
+                    return self._format_executor_outcome(name, args, exec_res)
+
                 res = await self._cua.execute(
                     UiaAction(
                         tool_name=name,

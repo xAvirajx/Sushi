@@ -59,19 +59,24 @@ def build_provider_for_role(
         return DemoProvider(model=model_name)
 
     if provider_name in {"gemini", "agy"}:
-        env_keys = tuple(
-            k.strip()
-            for k in (config.gemini_api_key, config.gemini_api_key_2, config.gemini_api_key_3)
-            if k and k.strip()
+        is_agy = provider_name == "agy"
+        env_keys: tuple[str, ...] = (
+            ()
+            if is_agy
+            else tuple(
+                k.strip()
+                for k in (config.gemini_api_key, config.gemini_api_key_2, config.gemini_api_key_3)
+                if k and k.strip()
+            )
         )
         return GeminiProvider(
             model=model_name,
             api_keys=env_keys,
             account_names=config.agy_accounts,
-            keyring_store=store,
+            keyring_store=None if is_agy else store,
             http_client=http_client,
-            use_agy_cli=(provider_name == "agy"),
-            use_agy_profiles=(provider_name == "agy"),
+            use_agy_cli=is_agy,
+            use_agy_profiles=is_agy,
             agy_bin=config.agy_bin,
         )
 

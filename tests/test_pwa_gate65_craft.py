@@ -384,7 +384,7 @@ const sandbox = {
   performance: { now: () => Date.now() },
   console,
 };
-vm.runInNewContext(code, sandbox);
+vm.runInNewContext('"use strict";\n' + code, sandbox);
 
 (async () => {
   sandbox.showApp();
@@ -432,7 +432,25 @@ vm.runInNewContext(code, sandbox);
   ) {
     throw new Error("Expected P-LOCK flags to auto-reset after send");
   }
-  sandbox.updateTelemetryStrip({ rss_mb: 142.5, mode: "local", asyncio_tasks: 6, queued_count: 0 });
+  sandbox.updateTelemetryStrip({
+    rss_mb: 168.15,
+    target_ram_mb: 1024,
+    max_ram_mb: 1536,
+    mode: "hybrid",
+    asyncio_tasks: 7,
+    queued_count: 1,
+  });
+  if (
+    !idMap.get("telemetry-rss").textContent.includes("168") ||
+    !idMap.get("telemetry-mode").textContent.includes("HYBRID")
+  ) {
+    throw new Error(
+      "Expected telemetry strip to update RSS and MODE with ram limits, got: " +
+      idMap.get("telemetry-rss").textContent +
+      " / " +
+      idMap.get("telemetry-mode").textContent
+    );
+  }
   if (!canvasOps["watchdog-rss-canvas"] || canvasOps["watchdog-rss-canvas"].strokes.length === 0) {
     throw new Error("Expected Watchdog RAM sparkline draw on updateTelemetryStrip");
   }

@@ -106,7 +106,7 @@ else if(t==="assistant_chunk"||t==="token"){const blk=blocks.get(tid)||addMsg("a
 else if(t==="assistant_done"||t==="final"){setStage("IDLE",null);const blk=blocks.get(tid)||addMsg("assistant","",tid);if(ev.full_text||ev.text)blk.body.textContent=String(ev.full_text||ev.text);streamEl.scrollTop=streamEl.scrollHeight;}
 else if(t==="presence_state"){if(typeof ev.tts_muted==="boolean")muted=ev.tts_muted;if(typeof ev.live_voice==="boolean")liveOn=ev.live_voice;syncVoiceBadge();syncExecUi(ev);}
 else if(t==="emergency_stop"){setStage("IDLE",null);syncExecUi(ev);}
-else if(t==="approval_request"||t==="approval_required")renderHazard(ev);
+else if(t==="approval_request"||t==="approval_required"||t==="gui_confirmation_required")renderHazard(ev);
 else if(t==="approval_resolved")removeHazard(ev.request_id);
 else if(t==="error"){setStage("IDLE",null);addMsg("assistant","Error: "+String(ev.message||"Request failed"));}
 }

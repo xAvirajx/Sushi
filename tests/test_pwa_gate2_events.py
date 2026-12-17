@@ -488,10 +488,24 @@ def test_gate2_phase6_7_ws_events_and_interactive_cards() -> None:
     throw new Error("Expected #brief-unread-badge to hide when Brief tab opened");
   }
 
-  // User control banner active
+  // User control banner active + has Resume button + clears on RESUMED
   const ucBanner = idMap.get("user-control-banner");
   if (ucBanner.classList.contains("hidden")) {
     throw new Error("Expected #user-control-banner to be visible");
+  }
+  const ucResumeBtn = ucBanner
+    .querySelectorAll("button")
+    .find((b) => b.textContent.includes("Resume"));
+  if (!ucResumeBtn) {
+    throw new Error("Expected Resume button inside #user-control-banner");
+  }
+  emitWs({
+    type: "user_control_changed",
+    state: "RESUMED",
+    reason: "explicit_resume",
+  });
+  if (!ucBanner.classList.contains("hidden")) {
+    throw new Error("Expected #user-control-banner to hide on RESUMED state");
   }
 
   // Click [Acknowledge] on urgent_call_status -> POST /api/alerts/alert-99/ack

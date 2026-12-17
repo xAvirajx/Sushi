@@ -476,3 +476,90 @@ def test_privacy_guard_ignores_luhn_digit_runs_in_hex_hashes_uuids_and_nonces() 
         assert secret not in res.redacted_text, f"Leaked PAN {secret!r} in {res.redacted_text!r}"
 
 
+def test_privacy_guard_ignores_unix_ms_timestamps_in_dynamic_context_and_metadata() -> None:
+    """DEF-06: 13-digit Unix ms timestamps in <dynamic_context> must not flag Luhn PAN."""
+    guard = PrivacyRouterGuard()
+
+    # 1776297700001 is Luhn-valid as raw digits and appears in epoch-ms IDs & JSON.
+    safe_samples = [
+        "Event recorded at 1776297700001 ms",
+        "<dynamic_context>\n- [audit-fresh-1776297700001/user] status\n</dynamic_context>",
+        (
+            '<dynamic_context>\n- [s/a] {"ts": 1776297700001, '
+            '"timestamp": 1776297700001}\n</dynamic_context>'
+        ),
+        "valid_at=1776297700001 created_at=1776297700001 hwnd=4532015112830366",
+        '{"session_id": "4532015112830366", "time_ms": 1776297700001}',
+    ]
+    for sample in safe_samples:
+        res = guard.scan_text(sample)
+        assert "credit_card" not in res.categories, f"Timestamp false-positive on {sample!r}"
+        assert res.sensitive is False, f"Unexpected sensitive flag on {sample!r}: {res.categories}"
+
+    formatted_card = guard.scan_text("Please charge Card 4532-0151-1283-0366")
+    assert formatted_card.sensitive is True
+    assert "credit_card" in formatted_card.categories
+
+
+@pytest.mark.asyncio
+async def test_router_does_not_force_unconfigured_azure_foundry_on_privacy_fallback() -> None:
+    """DEF-06: Unconfigured/placeholder Azure Foundry must never be selected or dispatched to."""
+    seen_hosts: list[str] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        seen_hosts.append(request.url.host or "")
+        if "api.cloudflare.com" in str(request.url):
+            return httpx.Response(200, json={"result": {"response": "cf-private-ok"}})
+        raise AssertionError(f"Unexpected dispatch to {request.url}")
+
+    # 1. Placeholder Azure + no CF -> fail closed with actionable error and zero HTTP calls
+    cfg_placeholder = SushiConfig(
+        gemini_api_key="AIzaDummyKey00000000000000000000000",
+        azure_foundry_endpoint="https://your-foundry.services.ai.azure.com/models",
+        azure_foundry_api_key="your_azure_foundry_key",
+        privacy_allow_cf=False,
+    )
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    router = LLMRouter(cfg_placeholder, client=client)
+    try:
+        with pytest.raises(PrivacyBlockedError) as exc_info:
+            await router.complete(
+                [ChatMessage(role="user", content="Card 4532-0151-1283-0366")],
+                provider_override="azure_foundry",
+            )
+        assert "azure" in str(exc_info.value).lower() or "configured" in str(exc_info.value).lower()
+        assert seen_hosts == []
+
+        with pytest.raises(PrivacyBlockedError) as exc_default:
+            await router.complete(
+                [ChatMessage(role="user", content="Card 4532-0151-1283-0366")],
+            )
+        msg_def = str(exc_default.value).lower()
+        assert "azure" in msg_def or "configured" in msg_def
+        assert seen_hosts == []
+    finally:
+        await router.aclose()
+
+    # 2. Unconfigured Azure + configured CF -> routes cleanly to Cloudflare without hitting Azure
+    cfg_cf = SushiConfig(
+        gemini_api_key="AIzaDummyKey00000000000000000000000",
+        azure_foundry_endpoint="",
+        azure_foundry_api_key="",
+        privacy_allow_cf=True,
+        cloudflare_account_id="cf-acct",
+        cloudflare_api_token="cf-token",
+    )
+    router_cf = LLMRouter(cfg_cf, client=client)
+    try:
+        res = await router_cf.complete(
+            [ChatMessage(role="user", content="Card 4532-0151-1283-0366")]
+        )
+        assert res.provider == "cloudflare"
+        assert res.text == "cf-private-ok"
+        assert seen_hosts == ["api.cloudflare.com"]
+    finally:
+        await router_cf.aclose()
+        await client.aclose()
+
+
+

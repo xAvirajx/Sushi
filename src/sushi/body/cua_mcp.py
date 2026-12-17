@@ -46,6 +46,7 @@ from sushi.body.windows_mcp import (
     build_windows_mcp_server_params,
 )
 from sushi.core.config import SushiConfig
+from sushi.safety.gate import GuiControlContext
 
 if TYPE_CHECKING:
     from sushi.body.consent_overlay import ConsentOverlayProtocol
@@ -422,6 +423,7 @@ def _default_win32_mouse_click(
     x: int,
     y: int,
     *,
+    button: str = "left",
     on_expected_cursor: Callable[[int, int], None] | None = None,
 ) -> str:
     if not _IS_WIN:
@@ -430,7 +432,9 @@ def _default_win32_mouse_click(
         )
     from sushi.body.os_primitives import click_mouse_win32
 
-    return click_mouse_win32(int(x), int(y), on_expected_cursor=on_expected_cursor)
+    return click_mouse_win32(
+        int(x), int(y), button=button, on_expected_cursor=on_expected_cursor
+    )
 
 
 def _default_win32_mouse_double_click(
@@ -523,6 +527,9 @@ class CuaMcpBridge:
         windows_mcp_adapter: WindowsMcpAdapter | None = None,
         consent_overlay: ConsentOverlayProtocol | None = None,
         user_control_monitor: UserControlMonitor | None = None,
+        observer: Any | None = None,
+        execution_mode_fn: Callable[[], str] | None = None,
+        resolve_point_fn: Callable[[int, int], dict[str, Any] | None] | None = None,
     ) -> None:
         self._config = config
         self._safety_gate = safety_gate
@@ -550,9 +557,148 @@ class CuaMcpBridge:
         self._windows_mcp_adapter = windows_mcp_adapter
         self._consent_overlay = consent_overlay
         self._user_control_monitor = user_control_monitor
+        self._observer = observer
+        self._execution_mode_fn = execution_mode_fn
+        self._resolve_point_fn = resolve_point_fn
         self._cua_cursor_status: CuaCursorProbeResult | None = None
         self._bridges: dict[str, _ActiveBridge] = {}
         self._lock = asyncio.Lock()
+
+    def attach_execution_runtime(
+        self,
+        *,
+        observer: Any | None = None,
+        execution_mode_fn: Callable[[], str] | None = None,
+        resolve_point_fn: Callable[[int, int], dict[str, Any] | None] | None = None,
+    ) -> None:
+        """Wire runtime observer and active execution_mode getter into CuaMcpBridge."""
+        if observer is not None:
+            self._observer = observer
+        if execution_mode_fn is not None:
+            self._execution_mode_fn = execution_mode_fn
+        if resolve_point_fn is not None:
+            self._resolve_point_fn = resolve_point_fn
+
+    def has_configured_driver(self) -> bool:
+        """Return True when a Windows-MCP, CUA driver, test session, or Win32 fallback is ready."""
+        if (
+            self._windows_mcp_adapter is not None
+            or self._session_factory is not _default_session_factory
+        ):
+            return True
+        if self._win32_keyboard_fallback and _IS_WIN:
+            return True
+        for drv in (PRIMARY_DRIVER, FALLBACK_DRIVER):
+            with contextlib.suppress(Exception):
+                if resolve_safe_executable(drv, which_fn=self._which):
+                    return True
+        return False
+
+    @staticmethod
+    def _normalize_driver_action(action: UiaAction) -> tuple[str, dict[str, Any]]:
+        tool = action.tool_name.strip().lower()
+        args = {
+            k: v
+            for k, v in action.args.items()
+            if k not in {"window_title", "target_window", "hwnd"}
+        }
+        if tool == "right_click":
+            args.setdefault("button", "right")
+            return "click", args
+        if tool == "type_text":
+            return "type", args
+        if tool == "press_key":
+            if not args.get("keys") and args.get("key") is not None:
+                args["keys"] = str(args["key"])
+            return "hotkey", args
+        return tool, args
+
+    async def resolve_gui_context(
+        self, action: UiaAction
+    ) -> tuple[GuiControlContext, dict[str, Any]]:
+        """Resolve UIA metadata for raw `(x, y)` or window targets before gating execution."""
+        args = dict(action.args)
+        raw_x = args.get("x")
+        raw_y = args.get("y")
+        coords: tuple[int, int] | None = None
+        if (
+            isinstance(raw_x, int)
+            and not isinstance(raw_x, bool)
+            and isinstance(raw_y, int)
+            and not isinstance(raw_y, bool)
+        ):
+            coords = (raw_x, raw_y)
+
+        pt_meta: dict[str, Any] | None = None
+        if coords is not None:
+            resolver = self._resolve_point_fn or (
+                getattr(self._observer, "resolve_element_at_point", None)
+                if self._observer is not None
+                else None
+            )
+            if callable(resolver):
+                try:
+                    raw_hit = await asyncio.to_thread(resolver, coords[0], coords[1])
+                    if isinstance(raw_hit, dict):
+                        pt_meta = raw_hit
+                except Exception as exc:
+                    logger.debug("cua_mcp.resolve_point failed (%s): %s", coords, exc)
+
+        wtitle = str(
+            args.get("window_title")
+            or args.get("target_window")
+            or (pt_meta.get("window_title") if pt_meta else "")
+            or ""
+        )
+        proc = str(
+            args.get("process_name") or (pt_meta.get("process_name") if pt_meta else "") or ""
+        )
+        cname = str(
+            args.get("control_name")
+            or args.get("label")
+            or args.get("target")
+            or (pt_meta.get("control_name") if pt_meta else "")
+            or ""
+        )
+        ctype = str(
+            args.get("control_type") or (pt_meta.get("control_type") if pt_meta else "") or ""
+        )
+        aid = str(
+            args.get("automation_id") or (pt_meta.get("automation_id") if pt_meta else "") or ""
+        )
+        is_pw = bool(args.get("is_password", False)) or bool(
+            pt_meta and pt_meta.get("is_password")
+        )
+        payload_text = str(args.get("text") or args.get("value") or "")
+        keys = str(args.get("keys") or args.get("key") or "")
+
+        if wtitle:
+            args.setdefault("window_title", wtitle)
+        if proc:
+            args.setdefault("process_name", proc)
+        if cname:
+            args.setdefault("control_name", cname)
+        if ctype:
+            args.setdefault("control_type", ctype)
+        if aid:
+            args.setdefault("automation_id", aid)
+        if is_pw:
+            args["is_password"] = True
+
+        ctx = GuiControlContext(
+            action_name=action.tool_name.strip().lower(),
+            control_name=cname,
+            control_type=ctype,
+            automation_id=aid,
+            is_password=is_pw,
+            window_title=wtitle,
+            process_name=proc,
+            payload_text=payload_text,
+            keys=keys,
+            session_id=action.session_id,
+            coordinates=coords,
+        )
+        return ctx, args
 
     @property
     def active_drivers(self) -> tuple[str, ...]:
@@ -702,14 +848,21 @@ class CuaMcpBridge:
             logger.warning("cua_mcp.evict_close_failed driver=%s err=%s", driver, exc)
 
     def _ensure_foreground_target(self, action: UiaAction) -> None:
-        """Focus requested target window/HWND before sending Tier 2 GUI input."""
-        if action.tool_name not in {
+        """Focus target window ONLY when operating in explicit physical drive mode."""
+        if self._execution_mode_fn is not None:
+            mode_val = str(self._execution_mode_fn() or "background").strip().lower()
+            if mode_val != "drive":
+                return
+        if action.tool_name.strip().lower() not in {
             "click",
             "double_click",
+            "right_click",
             "move_mouse",
             "type",
+            "type_text",
             "scroll",
             "hotkey",
+            "press_key",
         }:
             return
         activator = self._force_foreground or _force_hwnd_foreground
@@ -729,13 +882,9 @@ class CuaMcpBridge:
 
     async def _dispatch_to_driver(self, action: UiaAction) -> Any:
         self._assert_interactive_session()
-        driver_args = {
-            k: v
-            for k, v in action.args.items()
-            if k not in {"window_title", "target_window", "hwnd"}
-        }
+        driver_tool, driver_args = self._normalize_driver_action(action)
         next_cursor: tuple[int, int] | None = None
-        if action.tool_name in {"click", "double_click", "move_mouse"}:
+        if driver_tool in {"click", "double_click", "move_mouse"}:
             raw_cx = driver_args.get("x")
             raw_cy = driver_args.get("y")
             if (
@@ -756,28 +905,28 @@ class CuaMcpBridge:
             async with self._lock:
                 for driver in self._driver_order(action.prefer_driver):
                     if driver == PRIMARY_DRIVER:
-                        WindowsMcpAdapter.assert_tool_allowed(action.tool_name)
+                        WindowsMcpAdapter.assert_tool_allowed(driver_tool)
                     if (
                         driver == FALLBACK_DRIVER
                         and self.cua_degraded
                         and self._win32_keyboard_fallback
-                        and action.tool_name in {"click", "hotkey", "type"}
+                        and driver_tool in {"click", "hotkey", "type"}
                     ):
                         break
                     try:
                         if driver == PRIMARY_DRIVER and self._windows_mcp_adapter is not None:
                             return await self._windows_mcp_adapter.call_tool(
-                                action.tool_name, driver_args
+                                driver_tool, driver_args
                             )
                         bridge = await self._get_or_spawn(driver)
                         if (
                             driver == FALLBACK_DRIVER
                             and self.cua_degraded
                             and self._win32_keyboard_fallback
-                            and action.tool_name in {"click", "hotkey", "type"}
+                            and driver_tool in {"click", "hotkey", "type"}
                         ):
                             break
-                        result = await bridge.session.call_tool(action.tool_name, driver_args)
+                        result = await bridge.session.call_tool(driver_tool, driver_args)
                         bridge.last_used_at = self._clock()
                         return result
                     except (
@@ -802,14 +951,14 @@ class CuaMcpBridge:
 
             if (
                 self._win32_keyboard_fallback
-                and action.tool_name in {"click", "double_click", "move_mouse", "hotkey", "type"}
+                and driver_tool in {"click", "double_click", "move_mouse", "hotkey", "type"}
             ):
                 on_expected = (
                     self._user_control_monitor.set_expected_cursor
                     if self._user_control_monitor is not None
                     else None
                 )
-                if action.tool_name in {"click", "double_click", "move_mouse"}:
+                if driver_tool in {"click", "double_click", "move_mouse"}:
                     raw_x = driver_args.get("x")
                     raw_y = driver_args.get("y")
                     if (
@@ -824,7 +973,8 @@ class CuaMcpBridge:
                             if isinstance(raw_speed, str) and raw_speed.strip()
                             else None
                         )
-                        if action.tool_name == "move_mouse":
+                        button_arg = str(driver_args.get("button") or "left")
+                        if driver_tool == "move_mouse":
                             msg = await asyncio.to_thread(
                                 _default_win32_mouse_move,
                                 raw_x,
@@ -832,7 +982,7 @@ class CuaMcpBridge:
                                 speed=speed_arg,
                                 on_expected_cursor=on_expected,
                             )
-                        elif action.tool_name == "double_click":
+                        elif driver_tool == "double_click":
                             msg = await asyncio.to_thread(
                                 _default_win32_mouse_double_click,
                                 raw_x,
@@ -845,6 +995,7 @@ class CuaMcpBridge:
                                 _default_win32_mouse_click,
                                 raw_x,
                                 raw_y,
+                                button=button_arg,
                                 on_expected_cursor=on_expected,
                             )
                         else:
@@ -860,7 +1011,7 @@ class CuaMcpBridge:
                         "expected non-bool integers.",
                         details={"args": driver_args},
                     )
-                if action.tool_name == "hotkey":
+                if driver_tool == "hotkey":
                     keys = str(driver_args.get("keys") or "")
                     msg = await asyncio.to_thread(send_win32_hotkey, keys)
                     return {
@@ -869,7 +1020,7 @@ class CuaMcpBridge:
                         "content": [msg],
                         "ok": True,
                     }
-                if action.tool_name == "type":
+                if driver_tool == "type":
                     text = str(driver_args.get("text") or "")
                     msg = await asyncio.to_thread(send_win32_text, text)
                     return {
@@ -892,11 +1043,38 @@ class CuaMcpBridge:
         abort_event: asyncio.Event | None = None,
         ttl_seconds: float = DEFAULT_DESKTOP_APPROVAL_TTL_S,
     ) -> ExecutionResult:
-        """Route a Tier 2 UIA/Cua action through `SafetyGate` and execute lazily."""
+        """Route a Tier 2 action through UIA resolution, execution mode, and `SafetyGate`."""
+        if self._execution_mode_fn is not None and action.tool_name != "get_desktop_state":
+            mode_val = str(self._execution_mode_fn() or "background").strip().lower()
+            if mode_val in {"dry_run", "guide"}:
+                return ExecutionResult(
+                    ok=True,
+                    tier_level=2,
+                    safety_tier=SafetyTier.YELLOW,
+                    output={
+                        "driver": mode_val,
+                        "planned": True,
+                        "tool": action.tool_name,
+                        "args": dict(action.args),
+                    },
+                )
+
+        gui_ctx, enriched_args = await self.resolve_gui_context(action)
+        if (
+            action.tool_name != "get_desktop_state"
+            and self._safety_gate.classify_gui_action(gui_ctx).is_irreversible
+        ):
+            return await self._safety_gate.gate_gui_action(
+                gui_ctx,
+                lambda: self._dispatch_to_driver(action),
+                mode=str(self._execution_mode_fn() if self._execution_mode_fn else "drive"),
+                timeout_s=ttl_seconds,
+            )
+
         req = ExecutionRequest(
             tool_name=action.tool_name,
             tier_level=2,
-            args=dict(action.args),
+            args=enriched_args,
             session_id=action.session_id,
             source=action.source,
             summary=action.summary or f"Tier 2 UIA: {action.tool_name}",

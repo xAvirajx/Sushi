@@ -137,7 +137,24 @@ _TIER1_RED = frozenset(
 )
 
 _TIER2_GREEN = frozenset({"list_apps", "get_desktop_state", "uia_tree", "screenshot"})
-_TIER2_YELLOW = frozenset({"click", "double_click", "move_mouse", "type", "scroll", "hotkey"})
+_TIER2_YELLOW = frozenset(
+    {
+        "click",
+        "double_click",
+        "right_click",
+        "move_mouse",
+        "type",
+        "type_text",
+        "scroll",
+        "hotkey",
+        "press_key",
+        "invoke",
+        "set_value",
+        "toggle",
+        "select",
+        "expand_collapse",
+    }
+)
 _TIER2_RED = frozenset({"elevated_uac", "os_settings", "terminal_input"})
 
 _TIER3_GREEN = frozenset({"vision_inspect", "vision_read", "analyze_screenshot"})
@@ -534,7 +551,7 @@ def classify_gui_irreversibility(context: GuiControlContext) -> GuiIrreversibili
 
     # 2. SYSTEM_SECURITY (firewall, antivirus, admin rights, system auth, dangerous hotkeys)
     hotkey_norm = _normalize_hotkey(context.keys)
-    if action_low == "hotkey" and hotkey_norm in _RED_HOTKEYS:
+    if action_low in {"hotkey", "press_key"} and hotkey_norm in _RED_HOTKEYS:
         return _hit(
             GuiRiskCategory.SYSTEM_SECURITY,
             f"Hotkey '{hotkey_norm}' triggers a privileged or destructive OS operation.",
@@ -544,7 +561,18 @@ def classify_gui_irreversibility(context: GuiControlContext) -> GuiIrreversibili
         or _matches_red_pattern(_GUI_SECURITY_RE, norm_control)
         or (
             _matches_red_pattern(_GUI_SECURITY_RE, window_blob)
-            and action_low in {"invoke", "click", "double_click", "set_value", "type", "toggle"}
+            and action_low
+            in {
+                "invoke",
+                "click",
+                "double_click",
+                "right_click",
+                "set_value",
+                "type",
+                "type_text",
+                "toggle",
+                "press_key",
+            }
         )
     ):
         return _hit(
@@ -690,6 +718,60 @@ _TIER0_IRREVERSIBLE_TOOLS = frozenset(
 )
 
 
+def _gui_context_from_tier2_args(tool: str, args: dict[str, Any]) -> GuiControlContext:
+    """Build a `GuiControlContext` from Tier-2 desktop tool arguments for unified checking."""
+    raw_coords = None
+    if args.get("x") is not None and args.get("y") is not None:
+        with contextlib.suppress(TypeError, ValueError):
+            raw_coords = (int(args["x"]), int(args["y"]))
+    raw_id = args.get("target_id")
+    elem_id: int | None = None
+    if raw_id is not None:
+        with contextlib.suppress(TypeError, ValueError):
+            elem_id = int(raw_id)
+    return GuiControlContext(
+        action_name=tool,
+        control_name=str(
+            args.get("control_name") or args.get("label") or args.get("target") or ""
+        ),
+        control_type=str(args.get("control_type") or ""),
+        automation_id=str(args.get("automation_id") or ""),
+        is_password=bool(args.get("is_password", False)),
+        window_title=str(args.get("window_title") or ""),
+        process_name=str(args.get("process_name") or ""),
+        payload_text=str(args.get("text") or args.get("value") or ""),
+        keys=str(args.get("keys") or args.get("key") or ""),
+        element_id=elem_id,
+        coordinates=raw_coords,
+    )
+
+
+def _is_tier2_yellow_action_safe(tool: str, args: dict[str, Any]) -> bool:
+    if bool(args.get("is_password", False)):
+        return False
+    hotkey_norm = _normalize_hotkey(str(args.get("keys") or args.get("key") or ""))
+    if tool in {"hotkey", "press_key"} and hotkey_norm in _RED_HOTKEYS:
+        return False
+    arg_blob = _arg_text(
+        args,
+        "label",
+        "target",
+        "control_name",
+        "automation_id",
+        "window_title",
+        "process_name",
+        "keys",
+        "key",
+        "text",
+        "value",
+    )
+    if _matches_red_pattern(_UIA_RED_ARG_RE, arg_blob):
+        return False
+    return not classify_gui_irreversibility(
+        _gui_context_from_tier2_args(tool, args)
+    ).is_irreversible
+
+
 def is_reversible_action(request: ExecutionRequest) -> bool:
     """Return False when an execution request is destructive or irreversible."""
     tool = request.tool_name.strip().lower()
@@ -749,14 +831,7 @@ def is_reversible_action(request: ExecutionRequest) -> bool:
         if tool in _TIER2_RED:
             return False
         if tool in _TIER2_YELLOW:
-            hotkey_norm = _normalize_hotkey(str(args.get("keys") or ""))
-            if tool == "hotkey" and hotkey_norm in _RED_HOTKEYS:
-                return False
-            arg_blob = _arg_text(
-                args, "label", "target", "control_name", "window_title", "keys", "text"
-            )
-            if _matches_red_pattern(_UIA_RED_ARG_RE, arg_blob):
-                return False
+            return _is_tier2_yellow_action_safe(tool, args)
         return True
     if tier == 3:
         if tool in _TIER3_GREEN:
@@ -1003,9 +1078,21 @@ class SafetyGate:
                 effective_ttl=effective_ttl,
             )
         )
+        approval_event = {
+            **card_payload,
+            "type": "approval_request",
+            "event": "gui_confirmation_required",
+            "tier": SafetyTier.RED.value,
+            "action": (
+                f"{context.action_name}:"
+                f"{card_payload.get('control_label') or context.window_title or 'gui'}"
+            ),
+            "summary": str(card_payload.get("prompt") or eff_assess.prompt),
+            "tool_name": context.action_name,
+        }
         try:
             await self._emit(on_confirmation_prompt, card_payload)
-            await self._emit(self._on_approval_request, card_payload)
+            await self._emit(self._on_approval_request, approval_event)
             await self._emit(self._on_toast, eff_assess.prompt, SafetyTier.RED)
         except Exception:
             self._memory.expire_approval(record.request_id)
@@ -1085,10 +1172,22 @@ class SafetyGate:
             self._pending_tasks[record.request_id] = cur_task
         for waiter in list(self._pending_created_waiters):
             waiter.set()
+        approval_event = {
+            **card_payload,
+            "type": "approval_request",
+            "event": "gui_confirmation_required",
+            "tier": SafetyTier.RED.value,
+            "action": (
+                f"{context.action_name}:"
+                f"{card_payload.get('control_label') or context.window_title or 'gui'}"
+            ),
+            "summary": str(card_payload.get("prompt") or assessment.prompt),
+            "tool_name": context.action_name,
+        }
         try:
             try:
                 await self._emit(on_confirmation_prompt, card_payload)
-                await self._emit(self._on_approval_request, card_payload)
+                await self._emit(self._on_approval_request, approval_event)
                 await self._emit(self._on_toast, assessment.prompt, SafetyTier.RED)
             except Exception:
                 self._memory.expire_approval(record.request_id)
@@ -1305,6 +1404,14 @@ class SafetyGate:
         self._user_control_active = False
         self._last_user_control_event = None
 
+    def clear_stop_latch(self, *, reason: str = "explicit_resume") -> bool:
+        """Explicitly clear `USER_CONTROL` / emergency stop latch; returns prior state."""
+        was_active = self._user_control_active
+        self.clear_user_control()
+        if was_active:
+            logger.info("safety_gate.stop_latch_cleared reason=%s", reason)
+        return was_active
+
     @property
     def pending_event_count(self) -> int:
         """Number of currently suspended Red-tier approval waiters (for leak assertions)."""
@@ -1490,13 +1597,7 @@ class SafetyGate:
             if tool in _TIER2_GREEN:
                 return SafetyTier.GREEN
             if tool in _TIER2_YELLOW:
-                hotkey_norm = _normalize_hotkey(str(args.get("keys") or ""))
-                if tool == "hotkey" and hotkey_norm in _RED_HOTKEYS:
-                    return SafetyTier.RED
-                arg_blob = _arg_text(
-                    args, "label", "target", "control_name", "window_title", "keys", "text"
-                )
-                if _matches_red_pattern(_UIA_RED_ARG_RE, arg_blob):
+                if not _is_tier2_yellow_action_safe(tool, args):
                     return SafetyTier.RED
                 return SafetyTier.YELLOW
             return SafetyTier.RED

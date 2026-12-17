@@ -107,7 +107,12 @@ from sushi.core.memory import (
 )
 from sushi.core.memory_graph import EmbeddingProvider, MemoryExtractionWorker
 from sushi.core.outbound_log import OutboundPayloadLog
-from sushi.core.privacy_guard import PrivacyBlockedError, PrivacyRouterGuard
+from sushi.core.privacy_guard import (
+    PrivacyBlockedError,
+    PrivacyRouterGuard,
+    is_azure_foundry_configured,
+    is_cloudflare_configured,
+)
 from sushi.core.redaction import (
     collect_configured_secrets,
     install_root_redaction_filter,
@@ -999,6 +1004,7 @@ def create_app(
         cur_task = asyncio.current_task()
         if cur_task is not None:
             active_turn_tasks[tid] = cur_task
+        _resume_execution_state(reason="pill_turn")
         try:
             async for ev in _stream_chat_turn(
                 session_id="pill",
@@ -1318,6 +1324,19 @@ def create_app(
         "skydive_silent_overlay": False,
     }
 
+    def _current_execution_mode_str() -> str:
+        return str(presence_flags.get("execution_mode", ExecutionMode.BACKGROUND.value))
+
+    desktop_dispatcher.attach_execution_runtime(
+        action_executor=active_action_executor,
+        observer=active_observer,
+        execution_mode_fn=_current_execution_mode_str,
+    )
+    active_cua_bridge.attach_execution_runtime(
+        observer=active_observer,
+        execution_mode_fn=_current_execution_mode_str,
+    )
+
     def _trigger_emergency_stop_sync(*, reason: str = "manual_abort") -> int:
         flushed = 0
         with contextlib.suppress(Exception):
@@ -1326,6 +1345,15 @@ def create_app(
             flushed += int(sushi_native.input_guard.trigger_global_abort() or 0)
         with contextlib.suppress(Exception):
             flushed += int(active_action_executor.trigger_takeover(reason=reason) or 0)
+        if not active_safety_gate.user_control_active:
+            with contextlib.suppress(Exception):
+                active_safety_gate.record_user_control(
+                    UserControlEvent(
+                        reason="escape_key" if reason == "double_esc" else "pwa_takeover",
+                        delta_px=0.0,
+                        timestamp=datetime.now(UTC).isoformat(),
+                    )
+                )
         with contextlib.suppress(Exception):
             active_guide_hud.clear()
         with contextlib.suppress(Exception):
@@ -1336,6 +1364,41 @@ def create_app(
             ] = "pill_stop" if reason == "pill_stop" else "hotkey"
             active_tts_engine.barge_in(reason=tts_reason)
         return flushed
+
+    def _resume_execution_state(
+        *,
+        reason: str = "explicit_resume",
+        mode: ExecutionMode | None = None,
+    ) -> dict[str, Any]:
+        was_stopped = bool(active_safety_gate.user_control_active)
+        with contextlib.suppress(Exception):
+            if active_action_executor.resume(mode=mode, reason=reason):
+                was_stopped = True
+        if active_safety_gate.clear_stop_latch(reason=reason):
+            was_stopped = True
+        return {
+            "ok": True,
+            "resumed": True,
+            "was_stopped": was_stopped,
+            "execution_mode": str(presence_flags["execution_mode"]),
+            "user_control_active": bool(active_safety_gate.user_control_active),
+        }
+
+    async def _resume_execution_and_broadcast(
+        *,
+        reason: str = "explicit_resume",
+    ) -> dict[str, Any]:
+        res = _resume_execution_state(reason=reason)
+        await _broadcast(
+            {
+                "type": "user_control_changed",
+                "state": "RESUMED",
+                "reason": reason,
+                "status": _current_presence_status(),
+            }
+        )
+        res["status"] = _current_presence_status()
+        return res
 
     async def _trigger_emergency_stop(*, reason: str = "manual_abort") -> dict[str, Any]:
         flushed = _trigger_emergency_stop_sync(reason=reason)
@@ -1382,6 +1445,7 @@ def create_app(
             )
         mode_enum = ExecutionMode(norm)
         presence_flags["execution_mode"] = mode_enum.value
+        _resume_execution_state(reason=f"mode_switch:{mode_enum.value}", mode=mode_enum)
         active_action_executor._mode = mode_enum
         if mode_enum == ExecutionMode.DRIVE:
             active_guide_hud.show_drive_indicator(True)
@@ -1887,6 +1951,7 @@ def create_app(
         fastapi_app.state.outbound_log = active_outbound_log
         fastapi_app.state.observer = active_observer
         fastapi_app.state.action_executor = active_action_executor
+        fastapi_app.state.desktop_dispatcher = desktop_dispatcher
         fastapi_app.state.double_esc_monitor = active_double_esc_monitor
         fastapi_app.state.red_modal = active_red_modal
         fastapi_app.state.speech_reaper = active_speech_reaper
@@ -2089,6 +2154,7 @@ def create_app(
     app.state.outbound_log = active_outbound_log
     app.state.observer = active_observer
     app.state.action_executor = active_action_executor
+    app.state.desktop_dispatcher = desktop_dispatcher
     app.state.circle_controller = active_circle_controller
     app.state.handle_pill_submit = _handle_pill_submit
     app.state.handle_pill_stop = _handle_pill_stop
@@ -2386,11 +2452,16 @@ def create_app(
             return
 
         has_private_tier = bool(
-            (config.azure_foundry_endpoint.strip() and config.azure_foundry_api_key.strip())
+            is_azure_foundry_configured(
+                config.azure_foundry_endpoint,
+                config.azure_foundry_api_key,
+            )
             or (
                 config.privacy_allow_cf
-                and config.cloudflare_account_id.strip()
-                and config.cloudflare_api_token.strip()
+                and is_cloudflare_configured(
+                    config.cloudflare_account_id,
+                    config.cloudflare_api_token,
+                )
             )
         )
         if config.privacy_guard_enabled and not has_private_tier:
@@ -2411,7 +2482,10 @@ def create_app(
 
         user_stored_msg = memory_store.add_message(session_id, "user", text)
 
-        dyn_state: dict[str, Any] = {"mode": config.mode.value}
+        dyn_state: dict[str, Any] = {
+            "mode": config.mode.value,
+            "execution_mode": _current_execution_mode_str(),
+        }
         style_inst = active_style.prompt_instruction()
         if style_inst:
             dyn_state["style_profile"] = style_inst
@@ -4514,6 +4588,7 @@ def create_app(
             "skydive_input_mode": str(presence_flags["skydive_input_mode"]),
             "skydive_silent_overlay": bool(presence_flags["skydive_silent_overlay"]),
             "execution_mode": str(presence_flags["execution_mode"]),
+            "user_control_active": bool(active_safety_gate.user_control_active),
             "private_mode": bool(presence_flags["private_mode"]),
             "private_app_hwnd": presence_flags["private_app_hwnd"],
             "private_app_title": str(presence_flags.get("private_app_title") or ""),
@@ -4695,15 +4770,26 @@ def create_app(
             active_tray.set_state(PresenceState.IDLE, "Ready")
             active_pill.show_state(PresenceState.IDLE, "Ready")
         elif action == "set_execution_mode":
+            was_stopped = bool(active_safety_gate.user_control_active)
             updated_mode = _set_execution_mode_state(payload.text)
             await _broadcast(
                 {
                     "type": "presence_state",
                     "execution_mode": updated_mode,
+                    "user_control_active": bool(active_safety_gate.user_control_active),
                     "private_mode": bool(presence_flags["private_mode"]),
                     "private_app_hwnd": presence_flags["private_app_hwnd"],
                 }
             )
+            if was_stopped:
+                await _broadcast(
+                    {
+                        "type": "user_control_changed",
+                        "state": "RESUMED",
+                        "reason": f"mode_switch:{updated_mode}",
+                        "status": _current_presence_status(),
+                    }
+                )
         elif action == "toggle_private_mode":
             next_priv = not bool(presence_flags["private_mode"])
             raw_hwnd = payload.text.strip()
@@ -4738,6 +4824,9 @@ def create_app(
         elif action == "emergency_stop":
             stop_res = await _trigger_emergency_stop(reason="presence_action")
             return JSONResponse(stop_res)
+        elif action == "resume":
+            resume_res = await _resume_execution_and_broadcast(reason="presence_resume")
+            return JSONResponse(resume_res)
         elif action == "show_pairing_code":
             ticket = _issue_pairing_ticket(ttl_s=120.0)
             status = _current_presence_status()
@@ -4748,6 +4837,7 @@ def create_app(
             cmd_text = payload.text.strip()
             if not cmd_text:
                 raise HTTPException(status_code=400, detail="Pill command text cannot be empty.")
+            _resume_execution_state(reason="pill_command")
             fp_res = await fast_path_router.handle(cmd_text, session_id="pill")
             return JSONResponse(
                 {
@@ -4778,6 +4868,12 @@ def create_app(
     async def emergency_stop_endpoint(request: Request) -> JSONResponse:
         _require_cookie_or_bearer_auth(request)
         res = await _trigger_emergency_stop(reason="ui_stop")
+        return JSONResponse(res)
+
+    @app.post("/api/presence/resume")
+    async def presence_resume_endpoint(request: Request) -> JSONResponse:
+        _require_cookie_or_bearer_auth(request)
+        res = await _resume_execution_and_broadcast(reason="ui_resume")
         return JSONResponse(res)
 
     @app.get("/api/settings/action-speed")
@@ -5224,6 +5320,7 @@ def create_app(
         session_id = payload.session_id.strip() or "default"
         profile = _parse_profile(payload.profile)
         turn_id = str(uuid.uuid4())
+        _resume_execution_state(reason="new_chat_turn")
 
         async def event_stream() -> AsyncIterator[str]:
             cur_task = asyncio.current_task()
@@ -5880,6 +5977,7 @@ def create_app(
                     profile = _parse_profile(raw_profile)
                     verify_flag = bool(msg.get("verify", False))
                     critical_flag = bool(msg.get("critical", False))
+                    _resume_execution_state(reason="new_ws_turn")
                     # Run chat turn asynchronously so /ws stays free to receive approval_response
                     turn_task = asyncio.create_task(
                         _run_user_turn(

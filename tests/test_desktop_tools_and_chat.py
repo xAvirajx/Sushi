@@ -146,6 +146,11 @@ def test_compound_desktop_command_executes_os_and_cua_tools_and_focuses_window(
     )
     try:
         _auth_login(client)
+        mode_res = client.post(
+            "/api/presence/action",
+            json={"action": "set_execution_mode", "text": "drive"},
+        )
+        assert mode_res.status_code == 200
         with client.websocket_connect("/ws", headers={"Origin": "http://testserver"}) as ws:
             ws.send_json(
                 {
@@ -243,6 +248,11 @@ def test_honest_failure_reporting_when_cua_tool_fails(tmp_path: Path) -> None:
     )
     try:
         _auth_login(client)
+        mode_res = client.post(
+            "/api/presence/action",
+            json={"action": "set_execution_mode", "text": "drive"},
+        )
+        assert mode_res.status_code == 200
         with client.websocket_connect("/ws", headers={"Origin": "http://testserver"}) as ws:
             ws.send_json(
                 {
@@ -361,5 +371,507 @@ async def test_cua_mcp_win32_keyboard_fallback_executes_when_enabled(
         # click still fails loudly without MCP driver
         with pytest.raises(BridgeUnavailableError):
             await bridge.click(label="Play", window_title="Spotify")
+    finally:
+        mem.close()
+
+
+class _FakeUiaBackend:
+    """In-memory UIA backend recording cursor-free Invoke / Value / Toggle calls."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[Any, ...]] = []
+
+    def uia_invoke(
+        self,
+        *,
+        runtime_id: list[int] | None = None,
+        hwnd: int | None = None,
+        automation_id: str | None = None,
+        timeout_ms: int = 1500,
+    ) -> dict[str, Any]:
+        self.calls.append(("invoke", list(runtime_id or ()), hwnd))
+        return {"ok": True}
+
+    def uia_set_value(
+        self,
+        *,
+        runtime_id: list[int] | None = None,
+        value: str = "",
+        hwnd: int | None = None,
+        automation_id: str | None = None,
+        timeout_ms: int = 1500,
+    ) -> dict[str, Any]:
+        self.calls.append(("set_value", list(runtime_id or ()), value, hwnd))
+        return {"ok": True}
+
+    def uia_toggle(
+        self,
+        *,
+        runtime_id: list[int] | None = None,
+        hwnd: int | None = None,
+        automation_id: str | None = None,
+        timeout_ms: int = 1500,
+    ) -> dict[str, Any]:
+        self.calls.append(("toggle", list(runtime_id or ()), hwnd))
+        return {"ok": True}
+
+    def uia_select(
+        self,
+        *,
+        runtime_id: list[int] | None = None,
+        hwnd: int | None = None,
+        automation_id: str | None = None,
+        timeout_ms: int = 1500,
+    ) -> dict[str, Any]:
+        self.calls.append(("select", list(runtime_id or ()), hwnd))
+        return {"ok": True}
+
+    def uia_expand_collapse(
+        self,
+        *,
+        runtime_id: list[int] | None = None,
+        action: str = "toggle",
+        hwnd: int | None = None,
+        automation_id: str | None = None,
+        timeout_ms: int = 1500,
+    ) -> dict[str, Any]:
+        self.calls.append(("expand_collapse", list(runtime_id or ()), action, hwnd))
+        return {"ok": True}
+
+
+def _ws_chat_turn(
+    client: TestClient,
+    *,
+    session_id: str,
+    text: str,
+    max_events: int = 60,
+) -> list[dict[str, Any]]:
+    events: list[dict[str, Any]] = []
+    with client.websocket_connect("/ws", headers={"Origin": "http://testserver"}) as ws:
+        ws.send_json({"type": "user_message", "session_id": session_id, "text": text})
+        for _ in range(max_events):
+            ev = ws.receive_json()
+            events.append(ev)
+            if ev["type"] in {"assistant_done", "error"}:
+                break
+    return events
+
+
+def test_def01_chat_dry_run_plans_desktop_tools_without_notepad_or_focus_mutations(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """DEF-01: dry_run chat plans all desktop tools with 0 OS clicks/keystrokes/focus steals."""
+    tool_plan = json.dumps(
+        {
+            "tools": [
+                {"tool": "launch_app", "args": {"app": "notepad"}},
+                {
+                    "tool": "focus_window",
+                    "args": {"window_title": "Untitled - Notepad"},
+                },
+                {
+                    "tool": "click",
+                    "args": {"x": 200, "y": 240, "window_title": "Untitled - Notepad"},
+                },
+                {
+                    "tool": "double_click",
+                    "args": {"x": 200, "y": 240, "window_title": "Untitled - Notepad"},
+                },
+                {
+                    "tool": "right_click",
+                    "args": {"x": 200, "y": 240, "window_title": "Untitled - Notepad"},
+                },
+                {
+                    "tool": "type_text",
+                    "args": {
+                        "text": "DO NOT TYPE",
+                        "x": 200,
+                        "y": 240,
+                        "window_title": "Untitled - Notepad",
+                    },
+                },
+                {
+                    "tool": "press_key",
+                    "args": {"key": "enter", "window_title": "Untitled - Notepad"},
+                },
+                {
+                    "tool": "hotkey",
+                    "args": {"keys": "ctrl+s", "window_title": "Untitled - Notepad"},
+                },
+            ]
+        }
+    )
+    client, mem, router, launched, focused_hwnds, sess = _setup_app(
+        tmp_path,
+        llm_responses=[tool_plan, "Dry-run preview ready with zero Notepad changes."],
+    )
+    try:
+        uia = _FakeUiaBackend()
+        dry_events: list[Any] = []
+        executor = client.app.state.action_executor
+        executor._uia_backend = uia
+        executor._on_dry_run_event = dry_events.append
+        monkeypatch.setattr(
+            client.app.state.observer,
+            "resolve_element_at_point",
+            lambda _x, _y, **_kw: {
+                "hwnd": 404,
+                "window_title": "Untitled - Notepad",
+                "process_name": "notepad.exe",
+                "runtime_id": [42, 7],
+                "control_name": "Text Editor",
+                "control_type": "Edit",
+                "automation_id": "RichEditD2DPT",
+                "is_password": False,
+                "supported_patterns": ["Value"],
+            },
+        )
+        _auth_login(client)
+        res = client.post(
+            "/api/presence/action",
+            json={"action": "set_execution_mode", "text": "dry_run"},
+        )
+        assert res.status_code == 200 and res.json()["execution_mode"] == "dry_run"
+
+        events = _ws_chat_turn(client, session_id="def01-dry", text="edit notepad dry run")
+        done = next((e for e in events if e["type"] == "assistant_done"), None)
+        assert done is not None, f"Expected assistant_done, got {events}"
+        assert launched == []
+        assert focused_hwnds == []
+        assert sess.calls == []
+        assert uia.calls == []
+        assert len(dry_events) >= 6
+        assert any("dry_run" in m.content.lower() for m in router.calls[1])
+    finally:
+        mem.close()
+
+
+def test_def01_chat_background_enforces_uia_no_focus_steal_and_background_unsupported(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """DEF-01: background mode returns BackgroundUnsupported & uses cursor-free UIA."""
+    unsupported_plan = json.dumps(
+        {
+            "tools": [
+                {"tool": "focus_window", "args": {"window_title": "Spotify"}},
+                {"tool": "hotkey", "args": {"keys": "ctrl+k", "window_title": "Spotify"}},
+                {
+                    "tool": "right_click",
+                    "args": {"x": 320, "y": 240, "window_title": "CustomCanvas"},
+                },
+            ]
+        }
+    )
+    uia_plan = json.dumps(
+        {
+            "tools": [
+                {
+                    "tool": "type_text",
+                    "args": {
+                        "text": "hello background",
+                        "x": 150,
+                        "y": 220,
+                        "window_title": "Untitled - Notepad",
+                    },
+                },
+                {
+                    "tool": "click",
+                    "args": {"x": 180, "y": 260, "window_title": "Untitled - Notepad"},
+                },
+            ]
+        }
+    )
+    client, mem, router, _launched, focused_hwnds, sess = _setup_app(
+        tmp_path,
+        llm_responses=[
+            unsupported_plan,
+            "Those steps require Drive mode.",
+            uia_plan,
+            "Updated Notepad in background without stealing focus.",
+        ],
+    )
+    try:
+        uia = _FakeUiaBackend()
+        client.app.state.action_executor._uia_backend = uia
+
+        def _fake_resolve(x: int, y: int, **_kw: Any) -> dict[str, Any] | None:
+            if (x, y) == (150, 220):
+                return {
+                    "hwnd": 404,
+                    "window_title": "Untitled - Notepad",
+                    "process_name": "notepad.exe",
+                    "runtime_id": [42, 10],
+                    "control_name": "Text Editor",
+                    "control_type": "Edit",
+                    "automation_id": "RichEditD2DPT",
+                    "is_password": False,
+                    "supported_patterns": ["Value"],
+                }
+            if (x, y) == (180, 260):
+                return {
+                    "hwnd": 404,
+                    "window_title": "Untitled - Notepad",
+                    "process_name": "notepad.exe",
+                    "runtime_id": [42, 11],
+                    "control_name": "Word Wrap",
+                    "control_type": "Button",
+                    "automation_id": "btn_word_wrap",
+                    "is_password": False,
+                    "supported_patterns": ["Invoke"],
+                }
+            return {
+                "hwnd": 303,
+                "window_title": "CustomCanvas",
+                "process_name": "canvas.exe",
+                "runtime_id": [],
+                "control_name": "Canvas",
+                "control_type": "Pane",
+                "automation_id": "",
+                "is_password": False,
+                "supported_patterns": [],
+            }
+
+        monkeypatch.setattr(client.app.state.observer, "resolve_element_at_point", _fake_resolve)
+        _auth_login(client)
+
+        ev1 = _ws_chat_turn(client, session_id="def01-bg1", text="focus spotify and right click")
+        assert any(e["type"] == "assistant_done" for e in ev1)
+        assert focused_hwnds == []
+        assert sess.calls == []
+        tool_report_1 = router.calls[1][-1].content
+        assert "BackgroundUnsupported" in tool_report_1 or "PatternUnsupported" in tool_report_1
+        assert uia.calls == []
+
+        ev2 = _ws_chat_turn(client, session_id="def01-bg2", text="type into notepad in background")
+        assert any(e["type"] == "assistant_done" for e in ev2)
+        assert focused_hwnds == []
+        assert sess.calls == []
+        assert ("set_value", [42, 10], "hello background", 404) in uia.calls
+        assert ("invoke", [42, 11], 404) in uia.calls
+    finally:
+        mem.close()
+
+
+def test_def01_chat_guide_emits_guide_hud_callouts_with_zero_os_mutations(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """DEF-01: guide mode emits GuideHud step callouts and performs 0 OS mutations/focus steals."""
+    guide_plan = json.dumps(
+        {
+            "tools": [
+                {
+                    "tool": "click",
+                    "args": {
+                        "x": 400,
+                        "y": 300,
+                        "label": "File",
+                        "window_title": "Untitled - Notepad",
+                    },
+                },
+                {
+                    "tool": "type_text",
+                    "args": {"text": "draft line", "window_title": "Untitled - Notepad"},
+                },
+                {
+                    "tool": "hotkey",
+                    "args": {"keys": "ctrl+s", "window_title": "Untitled - Notepad"},
+                },
+            ]
+        }
+    )
+    client, mem, _router, launched, focused_hwnds, sess = _setup_app(
+        tmp_path,
+        llm_responses=[guide_plan, "Follow the highlighted Guide HUD callouts."],
+    )
+    try:
+        uia = _FakeUiaBackend()
+        steps: list[Any] = []
+        hud_calls: list[list[Any]] = []
+        executor = client.app.state.action_executor
+        executor._uia_backend = uia
+        executor._on_guide_step = steps.append
+        monkeypatch.setattr(
+            client.app.state.guide_hud,
+            "show_guide_steps",
+            lambda s: hud_calls.append(list(s)) or True,
+        )
+        _auth_login(client)
+        res = client.post(
+            "/api/presence/action",
+            json={"action": "set_execution_mode", "text": "guide"},
+        )
+        assert res.status_code == 200 and res.json()["execution_mode"] == "guide"
+
+        events = _ws_chat_turn(client, session_id="def01-guide", text="show me how to save notepad")
+        assert any(e["type"] == "assistant_done" for e in events)
+        assert launched == []
+        assert focused_hwnds == []
+        assert sess.calls == []
+        assert uia.calls == []
+        assert len(steps) == 3
+        assert len(hud_calls) >= 3
+    finally:
+        mem.close()
+
+
+@pytest.mark.parametrize(
+    ("coords", "point_meta", "tool_name", "extra_args"),
+    [
+        (
+            (450, 620),
+            {
+                "hwnd": 501,
+                "window_title": "Mail - Inbox",
+                "process_name": "outlook.exe",
+                "runtime_id": [42, 91],
+                "control_name": "Send",
+                "control_type": "Button",
+                "automation_id": "send_btn",
+                "is_password": False,
+                "supported_patterns": ["Invoke"],
+            },
+            "click",
+            {},
+        ),
+        (
+            (460, 620),
+            {
+                "hwnd": 502,
+                "window_title": "Files",
+                "process_name": "explorer.exe",
+                "runtime_id": [42, 92],
+                "control_name": "Delete",
+                "control_type": "Button",
+                "automation_id": "delete_btn",
+                "is_password": False,
+                "supported_patterns": ["Invoke"],
+            },
+            "click",
+            {},
+        ),
+        (
+            (470, 620),
+            {
+                "hwnd": 503,
+                "window_title": "Checkout",
+                "process_name": "chrome.exe",
+                "runtime_id": [42, 93],
+                "control_name": "Pay ₹4,999",
+                "control_type": "Button",
+                "automation_id": "pay_now",
+                "is_password": False,
+                "supported_patterns": ["Invoke"],
+            },
+            "click",
+            {},
+        ),
+        (
+            (480, 620),
+            {
+                "hwnd": 504,
+                "window_title": "Sign in",
+                "process_name": "chrome.exe",
+                "runtime_id": [42, 94],
+                "control_name": "Password",
+                "control_type": "Edit",
+                "automation_id": "passwd",
+                "is_password": True,
+                "supported_patterns": ["Value"],
+            },
+            "type_text",
+            {"text": "my-secret-pw"},
+        ),
+    ],
+)
+async def test_def01_raw_xy_chat_and_cua_clicks_resolve_uia_and_block_irreversible_controls(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    coords: tuple[int, int],
+    point_meta: dict[str, Any],
+    tool_name: str,
+    extra_args: dict[str, Any],
+) -> None:
+    """DEF-01: raw {x, y} chat & CUA calls resolve UIA/password and hit PENDING_CONFIRMATION."""
+    from sushi.body.cua_mcp import UiaAction
+    from sushi.safety.gate import ConfirmationState, SafetyError
+
+    tool_plan = json.dumps(
+        {"tool": tool_name, "args": {"x": coords[0], "y": coords[1], **extra_args}}
+    )
+    client, mem, _router, _launched, focused_hwnds, sess = _setup_app(
+        tmp_path,
+        llm_responses=[tool_plan],
+    )
+    try:
+        uia = _FakeUiaBackend()
+        client.app.state.action_executor._uia_backend = uia
+        monkeypatch.setattr(
+            client.app.state.observer,
+            "resolve_element_at_point",
+            lambda _x, _y, **_kw: dict(point_meta),
+        )
+        _auth_login(client)
+        assert (
+            client.post(
+                "/api/presence/action",
+                json={"action": "set_execution_mode", "text": "drive"},
+            ).status_code
+            == 200
+        )
+        with client.websocket_connect("/ws", headers={"Origin": "http://testserver"}) as ws:
+            ws.send_json(
+                {
+                    "type": "user_message",
+                    "session_id": f"def01-red-{coords[0]}",
+                    "text": f"perform {tool_name} at {coords[0]}, {coords[1]}",
+                }
+            )
+            card: dict[str, Any] | None = None
+            pre_events: list[dict[str, Any]] = []
+            for _ in range(30):
+                ev = ws.receive_json()
+                pre_events.append(ev)
+                if ev["type"] == "approval_request":
+                    card = ev
+                    break
+                if ev["type"] in {"assistant_done", "error"}:
+                    break
+            assert card is not None, (
+                f"Expected PENDING_CONFIRMATION approval_request, got {pre_events}"
+            )
+            assert card["tier"] == SafetyTier.RED.value
+            assert card.get("state") == ConfirmationState.PENDING_CONFIRMATION.value
+            ws.send_json(
+                {
+                    "type": "approval_response",
+                    "request_id": card["request_id"],
+                    "decision": "deny",
+                }
+            )
+            tail: list[dict[str, Any]] = []
+            for _ in range(20):
+                ev = ws.receive_json()
+                tail.append(ev)
+                if ev["type"] in {"error", "assistant_done"}:
+                    break
+
+        assert any(e["type"] == "error" and e["code"] == "approval_denied" for e in tail)
+        assert sess.calls == []
+        assert uia.calls == []
+        assert focused_hwnds == []
+
+        # Direct CuaMcpBridge.execute must also hit PENDING_CONFIRMATION on raw {x, y}
+        cua = client.app.state.cua_bridge
+        gate = client.app.state.safety_gate
+        gate._gui_confirmation_timeout_s = 0.05
+        with pytest.raises(SafetyError):
+            await cua.execute(
+                UiaAction(
+                    tool_name=tool_name,
+                    args={"x": coords[0], "y": coords[1], **extra_args},
+                ),
+                ttl_seconds=0.05,
+            )
+        assert sess.calls == []
     finally:
         mem.close()

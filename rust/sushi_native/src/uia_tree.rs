@@ -197,6 +197,26 @@ pub struct UiaSnapshot {
     pub timed_out: bool,
     #[pyo3(get)]
     pub controls: Vec<UiaControl>,
+    #[pyo3(get)]
+    pub excluded_redacted: bool,
+}
+
+/// Case-insensitive substring matcher against `--exclude-app` patterns.
+pub fn matches_exclude_pattern(process_name: &str, window_title: &str, patterns: &[String]) -> bool {
+    let proc_low = process_name.to_ascii_lowercase();
+    let title_low = window_title.to_ascii_lowercase();
+    for pat in patterns {
+        let p = pat.trim().to_ascii_lowercase();
+        if p.is_empty() {
+            continue;
+        }
+        if (!proc_low.is_empty() && proc_low.contains(&p))
+            || (!title_low.is_empty() && title_low.contains(&p))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 #[pymethods]
@@ -387,7 +407,7 @@ pub fn should_include_control(
 pub(crate) mod win32_uia {
     use super::*;
     use core::ffi::c_void;
-    use windows::Win32::Foundation::{CloseHandle, HWND, RECT};
+    use windows::Win32::Foundation::{CloseHandle, HWND, POINT, RECT};
     use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromWindow};
     use windows::Win32::System::Com::{
         CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
@@ -411,9 +431,9 @@ pub(crate) mod win32_uia {
         MDT_EFFECTIVE_DPI, SetThreadDpiAwarenessContext,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        GetForegroundWindow, GetSystemMetrics, GetWindowRect, GetWindowTextLengthW,
-        GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
-        SM_CXSCREEN, SM_CYSCREEN,
+        GA_ROOT, GetAncestor, GetForegroundWindow, GetSystemMetrics, GetWindowRect,
+        GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
+        IsWindowVisible, SM_CXSCREEN, SM_CYSCREEN, WindowFromPoint,
     };
     use windows::core::{BSTR, Interface, PWSTR};
 
@@ -892,6 +912,7 @@ pub(crate) mod win32_uia {
                 elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
                 timed_out: false,
                 controls: Vec::new(),
+                excluded_redacted: false,
             });
         }
 
@@ -914,6 +935,7 @@ pub(crate) mod win32_uia {
                 elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
                 timed_out: false,
                 controls: Vec::new(),
+                excluded_redacted: false,
             });
         }
 
@@ -1090,6 +1112,7 @@ pub(crate) mod win32_uia {
             elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
             timed_out,
             controls,
+            excluded_redacted: false,
         })
     }
 
@@ -1136,6 +1159,116 @@ pub(crate) mod win32_uia {
             Ok(Some((rect.left, rect.top, rect.right, rect.bottom)))
         }
     }
+
+    pub fn resolve_element_at_point_sync(
+        x: i32,
+        y: i32,
+        timeout_ms: u64,
+    ) -> Result<Option<PointElementInfo>, String> {
+        let pt = POINT { x, y };
+        // SAFETY: WindowFromPoint and GetAncestor only inspect HWND hierarchy at physical coordinates.
+        let pt_hwnd = unsafe { WindowFromPoint(pt) };
+        let root_hwnd = if !pt_hwnd.0.is_null() {
+            unsafe { GetAncestor(pt_hwnd, GA_ROOT) }
+        } else {
+            HWND::default()
+        };
+        let meta_hwnd = if !root_hwnd.0.is_null() && unsafe { IsWindow(Some(root_hwnd)).as_bool() } {
+            Some(root_hwnd.0 as isize)
+        } else if !pt_hwnd.0.is_null() && unsafe { IsWindow(Some(pt_hwnd)).as_bool() } {
+            Some(pt_hwnd.0 as isize)
+        } else {
+            None
+        };
+        let mut meta = query_window_meta_win32(meta_hwnd);
+
+        let _com = ComScope::init_mta()?;
+        let uia = create_uia_automation(timeout_ms)?;
+        let cache_req = build_cache_request(&uia)?;
+
+        let hit = unsafe { uia.ElementFromPointBuildCache(pt, &cache_req) };
+        let Ok(el) = hit else {
+            if meta.hwnd <= 0 && meta.title.is_empty() {
+                return Ok(None);
+            }
+            return Ok(Some(PointElementInfo {
+                hwnd: meta.hwnd,
+                pid: meta.pid,
+                process_name: meta.process_name,
+                window_title: meta.title,
+                runtime_id: Vec::new(),
+                name: String::new(),
+                control_type: String::new(),
+                automation_id: String::new(),
+                class_name: String::new(),
+                bbox_screen: (0, 0, 0, 0),
+                is_enabled: true,
+                is_password: false,
+                supported_patterns: Vec::new(),
+            }));
+        };
+
+        let is_enabled = unsafe { el.CachedIsEnabled() }.is_ok_and(|b| b.as_bool());
+        let rect = unsafe { el.CachedBoundingRectangle() }.unwrap_or_default();
+        let bbox_screen = (rect.left, rect.top, rect.right, rect.bottom);
+        let ct_id = unsafe { el.CachedControlType() }.unwrap_or(UIA_CustomControlTypeId);
+        let control_type = control_type_label(ct_id).to_string();
+        let name = unsafe { el.CachedName() }
+            .map(|b: BSTR| bstr_to_string(&b))
+            .unwrap_or_default();
+        let automation_id = unsafe { el.CachedAutomationId() }
+            .map(|b: BSTR| bstr_to_string(&b))
+            .unwrap_or_default();
+        let class_name = unsafe { el.CachedClassName() }
+            .map(|b: BSTR| bstr_to_string(&b))
+            .unwrap_or_default();
+        let raw_is_password = unsafe { el.CachedIsPassword() }.is_ok_and(|b| b.as_bool());
+        let el_hwnd = unsafe { el.CachedNativeWindowHandle() }
+            .map(|h| h.0 as isize)
+            .ok()
+            .filter(|&h| h != 0)
+            .unwrap_or(meta.hwnd);
+        if meta.title.is_empty() && el_hwnd > 0 && el_hwnd != meta.hwnd {
+            let root_of_el = unsafe { GetAncestor(HWND(el_hwnd as *mut c_void), GA_ROOT) };
+            let lookup_hwnd = if !root_of_el.0.is_null() {
+                Some(root_of_el.0 as isize)
+            } else {
+                Some(el_hwnd)
+            };
+            meta = query_window_meta_win32(lookup_hwnd);
+        }
+
+        let mut supported_patterns = Vec::new();
+        for (prop_id, pat_name) in [
+            (UIA_IsInvokePatternAvailablePropertyId, "Invoke"),
+            (UIA_IsValuePatternAvailablePropertyId, "Value"),
+            (UIA_IsTogglePatternAvailablePropertyId, "Toggle"),
+            (UIA_IsSelectionItemPatternAvailablePropertyId, "SelectionItem"),
+            (UIA_IsScrollPatternAvailablePropertyId, "Scroll"),
+            (UIA_IsExpandCollapsePatternAvailablePropertyId, "ExpandCollapse"),
+        ] {
+            if read_cached_bool_prop(&el, prop_id) {
+                supported_patterns.push(pat_name.to_string());
+            }
+        }
+        let runtime_id = read_cached_runtime_id(&el);
+
+        Ok(Some(build_point_element_info(
+            if el_hwnd > 0 { el_hwnd } else { meta.hwnd },
+            meta.pid,
+            meta.process_name,
+            meta.title,
+            runtime_id,
+            name,
+            control_type,
+            automation_id,
+            class_name,
+            bbox_screen,
+            is_enabled,
+            raw_is_password,
+            supported_patterns,
+        )))
+    }
 }
 
 #[cfg(not(windows))]
@@ -1164,6 +1297,73 @@ mod win32_uia {
     ) -> Result<Option<(i32, i32, i32, i32)>, String> {
         Err("Windows UIA COM requires Windows".to_string())
     }
+
+    pub fn resolve_element_at_point_sync(
+        _x: i32,
+        _y: i32,
+        _timeout_ms: u64,
+    ) -> Result<Option<PointElementInfo>, String> {
+        Err("Windows UIA COM requires Windows".to_string())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PointElementInfo {
+    pub hwnd: isize,
+    pub pid: u32,
+    pub process_name: String,
+    pub window_title: String,
+    pub runtime_id: Vec<i32>,
+    pub name: String,
+    pub control_type: String,
+    pub automation_id: String,
+    pub class_name: String,
+    pub bbox_screen: (i32, i32, i32, i32),
+    pub is_enabled: bool,
+    pub is_password: bool,
+    pub supported_patterns: Vec<String>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_point_element_info(
+    hwnd: isize,
+    pid: u32,
+    process_name: String,
+    window_title: String,
+    runtime_id: Vec<i32>,
+    name: String,
+    control_type: String,
+    automation_id: String,
+    class_name: String,
+    bbox_screen: (i32, i32, i32, i32),
+    is_enabled: bool,
+    raw_is_password: bool,
+    supported_patterns: Vec<String>,
+) -> PointElementInfo {
+    let (is_password, _) = apply_password_redaction(
+        &name,
+        &control_type,
+        &automation_id,
+        &class_name,
+        None,
+        raw_is_password,
+        &window_title,
+    );
+    PointElementInfo {
+        hwnd,
+        pid,
+        process_name,
+        window_title,
+        runtime_id,
+        name,
+        control_type,
+        automation_id,
+        class_name,
+        bbox_screen,
+        is_enabled,
+        is_password,
+        supported_patterns,
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1180,6 +1380,7 @@ pub struct ExtractRequest {
 
 type BboxRect = (i32, i32, i32, i32);
 type RefreshBboxReply = mpsc::SyncSender<Result<Option<BboxRect>, String>>;
+type ElementAtPointReply = mpsc::SyncSender<Result<Option<PointElementInfo>, String>>;
 
 enum WorkerJob {
     Extract {
@@ -1191,6 +1392,12 @@ enum WorkerJob {
         hwnd: Option<isize>,
         timeout_ms: u64,
         reply: RefreshBboxReply,
+    },
+    ElementAtPoint {
+        x: i32,
+        y: i32,
+        timeout_ms: u64,
+        reply: ElementAtPointReply,
     },
 }
 
@@ -1233,6 +1440,16 @@ fn spawn_uia_worker() -> Result<WorkerHandle, String> {
                     } => {
                         let _ = reply.send(win32_uia::refresh_element_bbox_sync(
                             runtime_id, hwnd, timeout_ms,
+                        ));
+                    }
+                    WorkerJob::ElementAtPoint {
+                        x,
+                        y,
+                        timeout_ms,
+                        reply,
+                    } => {
+                        let _ = reply.send(win32_uia::resolve_element_at_point_sync(
+                            x, y, timeout_ms,
                         ));
                     }
                 }
@@ -1352,10 +1569,11 @@ pub fn extract_uia_tree_rust(
         frame_width,
         frame_height,
         None,
+        None,
     )
 }
 
-/// Public Rust API enforcing optional Single-App Private Mode HWND isolation.
+/// Public Rust API enforcing optional Single-App Private Mode HWND isolation and `--exclude-app`.
 #[allow(clippy::too_many_arguments)]
 pub fn extract_uia_tree_with_privacy_rust(
     hwnd: Option<isize>,
@@ -1367,6 +1585,7 @@ pub fn extract_uia_tree_with_privacy_rust(
     frame_width: u32,
     frame_height: u32,
     private_app_hwnd: Option<isize>,
+    exclude_apps: Option<&[String]>,
 ) -> Result<UiaSnapshot, String> {
     let eff_hwnd = validate_private_uia_target(hwnd, private_app_hwnd)?;
     let locked = private_app_hwnd
@@ -1405,6 +1624,33 @@ pub fn extract_uia_tree_with_privacy_rust(
             fallback_meta.hwnd
         ));
     }
+    let global_excludes;
+    let eff_excludes = match exclude_apps {
+        Some(list) => list,
+        None => {
+            global_excludes = crate::screen_streamer::get_exclude_apps_rust();
+            &global_excludes
+        }
+    };
+    if !eff_excludes.is_empty()
+        && matches_exclude_pattern(&fallback_meta.process_name, &fallback_meta.title, eff_excludes)
+    {
+        return Ok(UiaSnapshot {
+            hwnd: fallback_meta.hwnd,
+            pid: fallback_meta.pid,
+            process_name: fallback_meta.process_name,
+            window_title: fallback_meta.title,
+            dpi_scale: fallback_meta.dpi_scale,
+            origin_x,
+            origin_y,
+            frame_width,
+            frame_height,
+            elapsed_ms: 0.0,
+            timed_out: false,
+            controls: Vec::new(),
+            excluded_redacted: true,
+        });
+    }
     dispatch_worker_job(
         eff_timeout.saturating_add(75),
         |reply| WorkerJob::Extract { req, reply },
@@ -1421,6 +1667,7 @@ pub fn extract_uia_tree_with_privacy_rust(
             elapsed_ms: eff_timeout as f64,
             timed_out: true,
             controls: Vec::new(),
+            excluded_redacted: false,
         },
         true,
     )
@@ -1446,7 +1693,7 @@ fn get_private_app_hwnd_py() -> Option<isize> {
 #[pyfunction]
 #[pyo3(
     name = "extract_uia_tree",
-    signature = (hwnd = None, timeout_ms = DEFAULT_UIA_TIMEOUT_MS, max_controls = DEFAULT_MAX_CONTROLS, max_depth = DEFAULT_MAX_DEPTH, origin_x = 0, origin_y = 0, frame_width = 0, frame_height = 0, private_app_hwnd = None)
+    signature = (hwnd = None, timeout_ms = DEFAULT_UIA_TIMEOUT_MS, max_controls = DEFAULT_MAX_CONTROLS, max_depth = DEFAULT_MAX_DEPTH, origin_x = 0, origin_y = 0, frame_width = 0, frame_height = 0, private_app_hwnd = None, exclude_apps = None)
 )]
 #[allow(clippy::too_many_arguments)]
 fn extract_uia_tree_py(
@@ -1460,6 +1707,7 @@ fn extract_uia_tree_py(
     frame_width: u32,
     frame_height: u32,
     private_app_hwnd: Option<isize>,
+    exclude_apps: Option<Vec<String>>,
 ) -> PyResult<UiaSnapshot> {
     py.detach(|| {
         extract_uia_tree_with_privacy_rust(
@@ -1472,6 +1720,7 @@ fn extract_uia_tree_py(
             frame_width,
             frame_height,
             private_app_hwnd,
+            exclude_apps.as_deref(),
         )
     })
     .map_err(crate::error)
@@ -1549,6 +1798,51 @@ fn refresh_element_bbox_py(
         )
     })
     .map_err(crate::error)
+}
+
+#[pyfunction]
+#[pyo3(name = "element_from_point", signature = (x, y, timeout_ms = DEFAULT_UIA_TIMEOUT_MS))]
+fn element_from_point_py(
+    py: Python<'_>,
+    x: i32,
+    y: i32,
+    timeout_ms: u64,
+) -> PyResult<Option<Py<PyDict>>> {
+    let eff_timeout = timeout_ms.clamp(10, 10_000);
+    let info = py
+        .detach(|| {
+            dispatch_worker_job(
+                eff_timeout.saturating_add(75),
+                |reply| WorkerJob::ElementAtPoint {
+                    x,
+                    y,
+                    timeout_ms: eff_timeout,
+                    reply,
+                },
+                || None,
+                true,
+            )
+        })
+        .map_err(crate::error)?;
+
+    let Some(el) = info else {
+        return Ok(None);
+    };
+    let d = PyDict::new(py);
+    d.set_item("hwnd", el.hwnd)?;
+    d.set_item("pid", el.pid)?;
+    d.set_item("process_name", el.process_name)?;
+    d.set_item("window_title", el.window_title)?;
+    d.set_item("runtime_id", el.runtime_id)?;
+    d.set_item("control_name", el.name)?;
+    d.set_item("control_type", el.control_type)?;
+    d.set_item("automation_id", el.automation_id)?;
+    d.set_item("class_name", el.class_name)?;
+    d.set_item("bbox_screen", el.bbox_screen)?;
+    d.set_item("is_enabled", el.is_enabled)?;
+    d.set_item("is_password", el.is_password)?;
+    d.set_item("supported_patterns", el.supported_patterns)?;
+    Ok(Some(d.unbind()))
 }
 
 fn dict_get_or<T: for<'a, 'py> FromPyObject<'a, 'py>>(
@@ -1686,6 +1980,7 @@ pub fn register_submodule(parent: &Bound<'_, PyModule>) -> PyResult<()> {
     sub.add_function(wrap_pyfunction!(get_private_app_hwnd_py, &sub)?)?;
     sub.add_function(wrap_pyfunction!(resolve_element_by_id_py, &sub)?)?;
     sub.add_function(wrap_pyfunction!(refresh_element_bbox_py, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(element_from_point_py, &sub)?)?;
     sub.add_function(wrap_pyfunction!(format_controls_table_py, &sub)?)?;
     sub.add_function(wrap_pyfunction!(redact_control_fields_py, &sub)?)?;
     parent.add_submodule(&sub)?;
@@ -1799,5 +2094,44 @@ mod tests {
         set_private_app_hwnd_rust(None);
         assert_eq!(get_private_app_hwnd_rust(), None);
         assert_eq!(validate_private_uia_target(Some(999), None), Ok(Some(999)));
+    }
+
+    #[test]
+    fn point_element_redacts_password_without_value_leak() {
+        let info = build_point_element_info(
+            504,
+            1234,
+            "chrome.exe".to_string(),
+            "Sign in".to_string(),
+            vec![42, 94],
+            "Password".to_string(),
+            "Edit".to_string(),
+            "passwd".to_string(),
+            "Edit".to_string(),
+            (400, 600, 560, 640),
+            true,
+            false,
+            vec!["Value".to_string()],
+        );
+        assert!(info.is_password);
+        assert_eq!(info.name, "Password");
+        assert_eq!(info.window_title, "Sign in");
+
+        let benign = build_point_element_info(
+            505,
+            1234,
+            "notepad.exe".to_string(),
+            "Untitled - Notepad".to_string(),
+            vec![42, 10],
+            "Text Editor".to_string(),
+            "Edit".to_string(),
+            "RichEditD2DPT".to_string(),
+            "RichEditD2DPT".to_string(),
+            (10, 40, 800, 600),
+            true,
+            false,
+            vec!["Value".to_string()],
+        );
+        assert!(!benign.is_password);
     }
 }

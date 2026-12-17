@@ -5,7 +5,9 @@ from __future__ import annotations
 import asyncio
 import io
 from pathlib import Path
+from typing import Any
 
+import pytest
 from fastapi.testclient import TestClient
 from PIL import Image
 
@@ -253,3 +255,174 @@ def test_server_outbound_log_mode_controls_and_emergency_stop_trips_rust_abort(
         sushi_native.input_guard.reset_global_abort_flag()
         sushi_native.uia_tree.set_private_app_hwnd(None)
         mem.close()
+
+
+@pytest.mark.asyncio
+async def test_emergency_stop_flushes_queue_and_explicit_resume_restores_all_modes(
+    tmp_path: Path,
+) -> None:
+    """DEF-02: Emergency STOP flushes queues/blocks stale work, then Resume/Mode/Chat restores."""
+    import sushi_native
+
+    from sushi.body.modes import DesktopAction, ExecutionMode
+    from sushi.body.user_control import UserControlInterruptError
+    from sushi.vision.observer import ActiveWindowMeta, DesktopObservation, UiaControlRecord
+
+    client, mem = _make_test_client(tmp_path)
+    executed: list[str] = []
+
+    class _FakeUia:
+        def uia_invoke(self, **_kwargs: Any) -> dict[str, Any]:
+            executed.append("uia_invoke")
+            return {"ok": True, "action": "invoke", "error_code": None, "message": "ok"}
+
+    obs = DesktopObservation(
+        timestamp=1.0,
+        window=ActiveWindowMeta(
+            hwnd=1234,
+            pid=99,
+            process_name="notepad.exe",
+            title="Notes",
+            bbox_screen=(0, 0, 800, 600),
+            dpi_scale=1.0,
+        ),
+        frame_hash=1,
+        frame_unchanged=False,
+        raw_frame=b"",
+        som_frame=b"",
+        image_format="png",
+        width=800,
+        height=600,
+        source_width=800,
+        source_height=600,
+        origin_x=0,
+        origin_y=0,
+        dpi_scale=1.0,
+        controls=(
+            UiaControlRecord(
+                id=1,
+                hwnd=1234,
+                runtime_id=(1, 2),
+                name="Save Draft",
+                control_type="Button",
+                automation_id="btn_save",
+                class_name="Button",
+                value=None,
+                bbox_screen=(40, 40, 140, 80),
+                bbox_normalized=(0.05, 0.06, 0.175, 0.13),
+                is_enabled=True,
+                is_offscreen=False,
+                is_password=False,
+                supported_patterns=("Invoke",),
+            ),
+        ),
+        controls_text='#1 [Button] "Save Draft" patterns=[Invoke]',
+    )
+
+    gate = client.app.state.safety_gate
+    executor = client.app.state.action_executor
+    executor._observe_fn = lambda: obs
+    executor._uia_backend = _FakeUia()
+    executor._mouse_click_fn = lambda x, y, **_kw: executed.append(
+        f"click:{x},{y}"
+    )
+    executor._on_guide_step = lambda ev: executed.append(f"guide:{ev.target_id}")
+    executor._on_dry_run_event = lambda ev: executed.append(f"dry_run:{ev.action_type}")
+
+    guard = sushi_native.input_guard.NativeInputGuard(
+        deadzone_px=6.0, double_esc_window_ms=500, require_extra_info=True
+    )
+    guard.arm_for_test(expected_x=0, expected_y=0, execution_active=True)
+    executor.attach_guard_for_test(guard, mode=ExecutionMode.BACKGROUND)
+
+    fast_path = client.app.state.fast_path
+
+    sushi_native.input_guard.reset_global_abort_flag()
+    try:
+        with client:
+            # 1. Emergency STOP flushes queued work (0 execute) and keeps latch active
+            executor.action_queue.enqueue(DesktopAction(action_type="click", target_id=1))
+            executor.action_queue.enqueue(DesktopAction(action_type="click", target_id=1))
+            guard.enqueue_action("click_1", x=90, y=60)
+            stop_res = client.post("/api/emergency-stop")
+            assert stop_res.status_code == 200
+            assert stop_res.json()["flushed_count"] >= 2
+            assert executed == []
+            assert gate.user_control_active is True
+
+            # Stale actions across ALL modes + FastPath remain blocked until explicit resume
+            with pytest.raises(UserControlInterruptError):
+                await fast_path.handle("system status")
+            for mode in (
+                ExecutionMode.BACKGROUND,
+                ExecutionMode.GUIDE,
+                ExecutionMode.DRY_RUN,
+                ExecutionMode.DRIVE,
+            ):
+                with pytest.raises(UserControlInterruptError):
+                    await executor.execute(
+                        DesktopAction(action_type="click", target_id=1), mode=mode
+                    )
+            assert executed == []
+
+            # 2. Explicit UI Resume endpoint (/api/presence/resume) clears latch cleanly
+            res_resume = client.post("/api/presence/resume")
+            assert res_resume.status_code == 200
+            assert res_resume.json()["resumed"] is True
+            assert gate.user_control_active is False
+            assert sushi_native.input_guard.global_abort_flag() is False
+
+            fp_ok = await fast_path.handle("system status")
+            assert fp_ok.matched is True
+            assert fp_ok.reply
+
+            # Works across Background, Guide, Dry-Run, and Drive after resume
+            for mode in (
+                ExecutionMode.BACKGROUND,
+                ExecutionMode.GUIDE,
+                ExecutionMode.DRY_RUN,
+                ExecutionMode.DRIVE,
+            ):
+                if mode == ExecutionMode.DRIVE:
+                    guard.arm_for_test(expected_x=0, expected_y=0, execution_active=True)
+                    executor.attach_guard_for_test(guard, mode=ExecutionMode.DRIVE)
+                res_act = await executor.execute(
+                    DesktopAction(action_type="click", target_id=1), mode=mode
+                )
+                assert res_act.ok is True
+            assert "uia_invoke" in executed
+            assert "guide:1" in executed
+            assert "dry_run:click" in executed
+            assert any(e.startswith("click:") for e in executed)
+
+            # 3. Mode switch in UI clears a fresh STOP latch cleanly
+            stop2 = client.post("/api/presence/action", json={"action": "emergency_stop"})
+            assert stop2.status_code == 200
+            assert gate.user_control_active is True
+            switch_res = client.post(
+                "/api/presence/action",
+                json={"action": "set_execution_mode", "text": "guide"},
+            )
+            assert switch_res.status_code == 200
+            assert gate.user_control_active is False
+            res_after_mode = await executor.execute(
+                DesktopAction(action_type="click", target_id=1), mode=ExecutionMode.GUIDE
+            )
+            assert res_after_mode.ok is True
+
+            # 4. Physical takeover (>6px / double_esc) cleared by new explicit user chat turn!
+            executor.trigger_takeover(reason="cursor_divergence", delta_px=15.0)
+            assert gate.user_control_active is True
+            with client.stream(
+                "POST",
+                "/api/chat",
+                json={"session_id": "resume-chat", "text": "system status", "profile": "fast"},
+            ) as chat_resp:
+                assert chat_resp.status_code == 200
+                body = "".join(chat_resp.iter_text())
+            assert gate.user_control_active is False
+            assert "assistant_done" in body or "RSS" in body or "done" in body.lower()
+    finally:
+        sushi_native.input_guard.reset_global_abort_flag()
+        mem.close()
+

@@ -492,7 +492,7 @@ class DecisionBrain:
         from typing import Literal
 
         images: tuple[ProviderImage, ...] = ()
-        if curr_obs.som_frame and not curr_obs.privacy_redacted:
+        if curr_obs.som_frame and not curr_obs.is_sensitive_window:
             mime: Literal["image/png", "image/jpeg", "image/webp"] = (
                 "image/jpeg" if curr_obs.image_format == "jpeg" else "image/png"
             )

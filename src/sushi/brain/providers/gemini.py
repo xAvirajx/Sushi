@@ -212,7 +212,6 @@ class GeminiProvider:
             self._agy_failover is None
             and self._use_agy_cli
             and use_agy_profiles
-            and not api_keys
         ):
             self._agy_failover = _load_default_agy_failover()
         self._honeytoken_scanner = honeytoken_scanner
@@ -231,6 +230,20 @@ class GeminiProvider:
             cleaned_names = ["acct1", "acct2", "acct3"]
 
         slots: list[AgyAccountSlot] = []
+        # Isolate explicit `agy` CLI/OAuth routing from GEMINI_API_KEY / API-key slots
+        if self._use_agy_cli:
+            if self._agy_failover is not None:
+                ordered = [
+                    a.strip()
+                    for a in self._agy_failover.get_ordered_accounts()
+                    if a.strip()
+                ]
+                if ordered:
+                    cleaned_names = ordered
+            for acct in cleaned_names[:3]:
+                slots.append(AgyAccountSlot(account=acct, api_key=""))
+            return tuple(slots)
+
         cleaned_keys = [k.strip() for k in api_keys if k and k.strip()]
         if cleaned_keys:
             for idx, key in enumerate(cleaned_keys[:3]):
@@ -252,17 +265,6 @@ class GeminiProvider:
                 if default_key:
                     slots.append(AgyAccountSlot(account="default", api_key=default_key))
 
-        if not slots and self._use_agy_cli:
-            if self._agy_failover is not None:
-                ordered = [
-                    a.strip()
-                    for a in self._agy_failover.get_ordered_accounts()
-                    if a.strip()
-                ]
-                if ordered:
-                    cleaned_names = ordered
-            for acct in cleaned_names[:3]:
-                slots.append(AgyAccountSlot(account=acct, api_key=""))
         return tuple(slots)
 
     def _get_client(self) -> httpx.AsyncClient:
@@ -361,7 +363,13 @@ class GeminiProvider:
                 check=False,
             )
 
-        proc = await asyncio.to_thread(_invoke)
+        try:
+            proc = await asyncio.to_thread(_invoke)
+        except subprocess.TimeoutExpired as exc:
+            raise ProviderError(
+                f"agy CLI timed out after {self._timeout_s:.1f}s for account '{slot.account}'.",
+                provider=self.name,
+            ) from exc
         combined = f"{proc.stdout}\n{proc.stderr}"
         if proc.returncode != 0:
             if _AGY_QUOTA_RE.search(combined):
@@ -406,7 +414,7 @@ class GeminiProvider:
 
         for slot in slots:
             started = self._clock()
-            if not slot.api_key and self._use_agy_cli:
+            if self._use_agy_cli:
                 try:
                     text = await self._run_agy_cli_once(
                         slot, messages, system_prompt=system_prompt
@@ -563,7 +571,7 @@ class GeminiProvider:
 
         for slot in slots:
             started = self._clock()
-            if not slot.api_key and self._use_agy_cli:
+            if self._use_agy_cli:
                 try:
                     raw = await self._run_agy_cli_once(
                         slot, messages, system_prompt=system_prompt, json_schema=json_schema

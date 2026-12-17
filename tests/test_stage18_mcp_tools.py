@@ -725,3 +725,56 @@ async def test_mcp_allow_drive_policy_permits_drive_switch_still_safety_gated(
     finally:
         runtime.close()
         mem.close()
+
+
+async def test_mcp_stop_latches_and_resume_restores_without_restart(tmp_path: Path) -> None:
+    """DEF-02: sushi_stop blocks stale actions until explicit sushi_resume or sushi_set_mode."""
+    (server, runtime), mem, _ = _build_test_runtime(tmp_path, allow_drive=False)
+
+    class _FakeUiaBackend:
+        def uia_invoke(self, **_kw: Any) -> dict[str, Any]:
+            return {"ok": True, "action": "invoke", "error_code": None, "message": "invoked"}
+
+    runtime.executor._uia_backend = _FakeUiaBackend()
+    try:
+        async with Client(server) as session:
+            stop_res = await session.call_tool("sushi_stop", {})
+            assert not stop_res.is_error
+            assert _parse_text_json(stop_res)["aborted"] is True
+            assert runtime.safety_gate.user_control_active is True
+
+            # Stale action without explicit resume MUST stay blocked
+            stale_res = await session.call_tool("sushi_act", {"commands": "click_id 2\n"})
+            stale_data = _parse_text_json(stale_res)
+            assert stale_data["status"] == "aborted"
+            assert stale_data["steps"] == []
+
+            # Explicit sushi_resume clears latch cleanly
+            resume_res = await session.call_tool("sushi_resume", {})
+            assert not resume_res.is_error
+            resume_data = _parse_text_json(resume_res)
+            assert resume_data["resumed"] is True
+            assert runtime.safety_gate.user_control_active is False
+
+            act_ok = await session.call_tool("sushi_act", {"commands": "click_id 2\n"})
+            assert not act_ok.is_error
+            act_ok_data = _parse_text_json(act_ok)
+            assert act_ok_data["status"] == "completed"
+            assert act_ok_data["steps"][0]["ok"] is True
+
+            # sushi_stop again -> switching mode via sushi_set_mode also clears latch cleanly
+            await session.call_tool("sushi_stop", {})
+            assert runtime.safety_gate.user_control_active is True
+            mode_res = await session.call_tool("sushi_set_mode", {"mode": "dry_run"})
+            assert not mode_res.is_error
+            assert runtime.safety_gate.user_control_active is False
+
+            act_dry = await session.call_tool("sushi_act", {"commands": "click_id 2\n"})
+            assert not act_dry.is_error
+            act_dry_data = _parse_text_json(act_dry)
+            assert act_dry_data["mode"] == "dry_run"
+            assert act_dry_data["steps"][0]["mode"] == "dry_run"
+    finally:
+        runtime.close()
+        mem.close()
+

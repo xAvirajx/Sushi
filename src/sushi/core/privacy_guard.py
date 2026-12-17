@@ -12,7 +12,7 @@ from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
-from urllib.parse import unquote
+from urllib.parse import unquote, urlsplit
 
 from sushi.core.redaction import (
     _EXTRA_TOKEN_PREFIX_RE,
@@ -58,13 +58,65 @@ _BANK_ACCOUNT_RE = re.compile(
     r"(?i)\b((?:bank\s+)?(?:account\s*(?:no\.?|number|#)|a/c|acct)\s*(?:[:=#-]|\bis\b)\s*)(\d{9,18})\b"
 )
 _CARD_CANDIDATE_RE = re.compile(r"(?<![0-9a-fA-F])(?:\d(?:[ -]?\d){12,18})(?![0-9a-fA-F])")
+_EPOCH_MS_RE = re.compile(r"^1[5-9]\d{11}$")
+_CARD_IIN_RE = re.compile(
+    r"^(?:4\d{12,18}"
+    r"|5[1-5]\d{14}"
+    r"|2(?:22[1-9]|2[3-9]\d|[3-6]\d{2}|7[01]\d|720)\d{12}"
+    r"|3[47]\d{13}"
+    r"|3(?:0[0-5]|[689]\d)\d{11,13}"
+    r"|6(?:011|5\d{2}|4[4-9]\d|22[1-9]\d)\d{10,12}"
+    r"|35(?:2[89]|[3-8]\d)\d{12,15}"
+    r"|(?:508|81|82)\d{13,16})$"
+)
+_FORMATTED_CARD_RE = re.compile(r"^(?:\d{4}[ -]\d{4}[ -]\d{4}[ -]\d{1,7}|\d{4}[ -]\d{6}[ -]\d{5})$")
+_CARD_CONTEXT_RE = re.compile(
+    r"(?i)\b(?:card|credit|debit|pan|visa|mastercard|amex|rupay|discover|diners|jcb)\b"
+)
 _SYNTHETIC_NONCE_ATTR_RE = re.compile(
     r'<(?:task_context|untrusted_evidence)\s+nonce="([0-9a-fA-F]{8,64})"'
     r'(?:\s+source="[a-zA-Z0-9_.-]{1,32}")?>'
 )
+_DYNAMIC_HEADER_ID_RE = re.compile(
+    r"(?m)^\s*-\s+\[([a-zA-Z0-9_.:-]{4,128})/[a-zA-Z0-9_-]{1,32}\]"
+)
+_METADATA_NUM_FIELD_RE = re.compile(
+    r'(?i)(?:"?(?:ts|timestamp|time_ms|epoch_ms|created_at|updated_at|expires_at|'
+    r'valid_at|session_id|run_id|task_id|event_id|hwnd|pid)"?\s*[:=]\s*"?)'
+    r"([0-9][0-9 -]{11,22}[0-9])"
+)
 _UUID_RE = re.compile(
     r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b"
 )
+_PLACEHOLDER_PREFIXES = ("your-", "your_", "placeholder", "changeme", "<your", "xxx", "replace-")
+
+
+def _is_placeholder_value(value: str) -> bool:
+    """Return True when *value* is blank or an obvious unconfigured template placeholder."""
+    low = value.strip().lower()
+    if not low:
+        return True
+    if any(low.startswith(prefix) or prefix in low for prefix in _PLACEHOLDER_PREFIXES):
+        return True
+    return bool("example.com" in low or "example.org" in low)
+
+
+def is_azure_foundry_configured(endpoint: str, api_key: str) -> bool:
+    """Return True only when Azure AI Foundry has a valid HTTP(S) URL and real key."""
+    ep = endpoint.strip().rstrip("/")
+    key = api_key.strip()
+    if _is_placeholder_value(ep) or _is_placeholder_value(key):
+        return False
+    parsed = urlsplit(ep)
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        return False
+    host_low = parsed.hostname.lower()
+    return not (host_low.startswith("your-") or "placeholder" in host_low)
+
+
+def is_cloudflare_configured(account_id: str, api_token: str) -> bool:
+    """Return True when Cloudflare Workers AI credentials are present and non-placeholder."""
+    return not _is_placeholder_value(account_id) and not _is_placeholder_value(api_token)
 _OPAQUE_TOKEN_RE = re.compile(r"\b[A-Za-z0-9_+/=-]{24,}\b")
 _PCT_TOKEN_RE = re.compile(r"[^\s'\"<>]*%[0-9A-Fa-f]{2}[^\s'\"<>]*")
 _B64_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9+/=_-])[A-Za-z0-9+/_-]{12,}={0,2}(?![A-Za-z0-9+/=_-])")
@@ -225,14 +277,32 @@ class PrivacyRouterGuard:
             if ignored_card_spans is None:
                 ignored_card_spans = [
                     *[m.span(1) for m in _SYNTHETIC_NONCE_ATTR_RE.finditer(out)],
+                    *[m.span(1) for m in _DYNAMIC_HEADER_ID_RE.finditer(out)],
+                    *[m.span(1) for m in _METADATA_NUM_FIELD_RE.finditer(out)],
                     *[m.span(0) for m in _UUID_RE.finditer(out)],
                 ]
             return any(s <= start and end <= e for s, e in ignored_card_spans)
 
+        def _is_card_like_candidate(raw: str, digits: str, start: int) -> bool:
+            # Unix millisecond timestamps (~2017-2033) are never payment card PANs.
+            if _EPOCH_MS_RE.fullmatch(digits):
+                return False
+            if _CARD_IIN_RE.match(digits):
+                return True
+            if _FORMATTED_CARD_RE.match(raw):
+                prefix_ctx = out[max(0, start - 40) : start]
+                if _CARD_CONTEXT_RE.search(prefix_ctx):
+                    return True
+            return False
+
         def _replace_card(match: re.Match[str]) -> str:
             raw = match.group(0)
             digits = "".join(ch for ch in raw if ch.isdigit())
-            if _is_valid_luhn(digits) and not _is_ignored_card_span(match.start(), match.end()):
+            if (
+                _is_card_like_candidate(raw, digits, match.start())
+                and _is_valid_luhn(digits)
+                and not _is_ignored_card_span(match.start(), match.end())
+            ):
                 _add("credit_card")
                 return REDACTED
             return raw

@@ -485,7 +485,9 @@ def register_sushi_mcp_tools_and_resources(
             hwnd=runtime.private_app_hwnd if runtime.private_mode else None
         )
         if runtime.private_mode and runtime.private_app_hwnd is not None and (
-            pre_obs.window.hwnd != runtime.private_app_hwnd or pre_obs.privacy_redacted
+            pre_obs.window.hwnd != runtime.private_app_hwnd
+            or pre_obs.is_sensitive_window
+            or (not pre_obs.raw_frame and not pre_obs.som_frame)
         ):
             raise ToolError("PRIVATE_MODE_BLOCKED: Active window is outside Private Mode lock.")
         if pre_obs.is_sensitive_window or _is_excluded_name(
@@ -510,8 +512,6 @@ def register_sushi_mcp_tools_and_resources(
         final_status = "completed"
         question_text = ""
         summary_text = ""
-
-        runtime.executor.action_queue.reset_abort()
 
         for cmd in parsed_cmds:
             if runtime.safety_gate.user_control_active or runtime.executor.action_queue.is_aborted:
@@ -856,7 +856,10 @@ def register_sushi_mcp_tools_and_resources(
             )
 
         runtime.mode = mode_enum
-        runtime.executor._mode = mode_enum
+        was_stopped = runtime.executor.resume(
+            mode=mode_enum,
+            reason=f"mcp_mode_switch:{mode_enum.value}",
+        )
         if mode_enum == ExecutionMode.DRIVE:
             runtime.guide_hud.show_drive_indicator(True)
         elif mode_enum == ExecutionMode.BACKGROUND:
@@ -907,6 +910,8 @@ def register_sushi_mcp_tools_and_resources(
             "ok": True,
             "execution_mode": runtime.mode.value,
             "allow_drive": runtime.allow_drive,
+            "resumed_from_stop": was_stopped,
+            "user_control_active": runtime.safety_gate.user_control_active,
             "private_mode": runtime.private_mode,
             "private_app_hwnd": runtime.private_app_hwnd,
             "private_app_title": runtime.private_app_title,
@@ -945,6 +950,24 @@ def register_sushi_mcp_tools_and_resources(
             "aborted": True,
             "flushed_count": flushed,
             "execution_mode": runtime.mode.value,
+            "user_control_active": runtime.safety_gate.user_control_active,
+        }
+
+    @server.tool(
+        name="sushi_resume",
+        description=(
+            "Explicitly clear an active sushi_stop / USER_CONTROL latch after an abort "
+            "so subsequent authorized commands can execute without restarting."
+        ),
+    )
+    async def sushi_resume() -> dict[str, Any]:
+        was_stopped = runtime.executor.resume(reason="mcp_resume")
+        return {
+            "ok": True,
+            "resumed": True,
+            "was_stopped": was_stopped,
+            "execution_mode": runtime.mode.value,
+            "user_control_active": runtime.safety_gate.user_control_active,
         }
 
     @server.resource(
@@ -960,6 +983,7 @@ def register_sushi_mcp_tools_and_resources(
                 "status": "ok",
                 "execution_mode": runtime.mode.value,
                 "allow_drive": runtime.allow_drive,
+                "user_control_active": runtime.safety_gate.user_control_active,
                 "ram_rss_mb": rss_mb,
                 "ram_target_mb": runtime.config.target_ram_mb,
                 "ram_cap_mb": runtime.config.max_ram_mb,

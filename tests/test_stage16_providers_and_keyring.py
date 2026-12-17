@@ -506,3 +506,78 @@ async def test_gemini_provider_agy_cli_3_account_rotation(
     # work1 was in cooldown so it skipped directly to work2!
     assert failover.used == ["work2"]
     assert failover.cleared == ["work2"]
+
+
+@pytest.mark.asyncio
+async def test_build_provider_for_role_isolates_agy_from_gemini_api_key(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """DEF-04: Explicit planner_provider='agy' must never be hijacked by GEMINI_API_KEY."""
+    import subprocess
+
+    http_calls: list[str] = []
+    cli_accounts: list[str] = []
+
+    def _forbidden_http(request: httpx.Request) -> httpx.Response:
+        http_calls.append(str(request.url))
+        raise AssertionError(f"agy planner illegally hit REST HTTP endpoint: {request.url}")
+
+    monkeypatch.setattr(
+        "sushi.bridge.antigravity.resolve_agy_executable",
+        lambda _bin: "agy.exe",
+    )
+
+    def _fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        cli_accounts.append(kwargs["env"].get("AGY_ACCOUNT", ""))
+        return subprocess.CompletedProcess(cmd, 0, stdout='done "agy-oauth-ok"\n', stderr="")
+
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+
+    # Also prove default failover loads even when GEMINI_API_KEY is present
+    class _FakeFailover:
+        def get_ordered_accounts(self) -> list[str]:
+            return ["oauth1", "acct1"]
+
+        def is_account_in_quota_cooldown(self, _name: str) -> bool:
+            return False
+
+        def use_account(self, _name: str) -> str:
+            return _name
+
+        def mark_account_quota_exhausted(self, _name: str, **_kwargs: Any) -> None:
+            return None
+
+        def clear_account_quota_exhausted(self, _name: str) -> None:
+            return None
+
+    monkeypatch.setattr(
+        "sushi.brain.providers.gemini._load_default_agy_failover",
+        lambda: _FakeFailover(),
+    )
+
+    store = CredentialKeyringStore(backend=_InMemoryKeyringBackend())
+    store.set_api_key("gemini", "AIzaKeyringGeminiSecret123456")
+
+    cfg = load_config(
+        env_file=tmp_path / "missing.env",
+        environ={
+            "GEMINI_API_KEY": "AIzaDotEnvLiveVoiceKey123456",
+            "SUSHI_PLANNER_PROVIDER": "agy",
+            "SUSHI_PLANNER_MODEL": "gemini-4-hydrogen",
+            "SUSHI_AGY_ACCOUNTS": "acct1,acct2",
+        },
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_forbidden_http)) as client:
+        provider = build_provider_for_role(
+            cfg,
+            "planner",
+            keyring_store=store,
+            http_client=client,
+        )
+        assert isinstance(provider, GeminiProvider)
+        chunks = [c async for c in provider.stream([ProviderMessage(role="user", content="ping")])]
+        assert "".join(c.delta for c in chunks) == 'done "agy-oauth-ok"\n'
+        assert http_calls == []
+        assert cli_accounts == ["oauth1"]
+

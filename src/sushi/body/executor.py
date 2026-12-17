@@ -330,6 +330,20 @@ class ActionExecutor:
             self._guard.set_deadzone_px(val)
         return val
 
+    def _reset_abort_flags(self) -> None:
+        """Reset Python queue and Rust native abort flags cleanly."""
+        self._queue.reset_abort()
+        if self._guard is not None and hasattr(self._guard, "reset_trigger"):
+            with contextlib.suppress(Exception):
+                self._guard.reset_trigger()
+        with contextlib.suppress(Exception):
+            import sushi_native
+
+            if hasattr(sushi_native, "input_guard") and hasattr(
+                sushi_native.input_guard, "reset_global_abort_flag"
+            ):
+                sushi_native.input_guard.reset_global_abort_flag()
+
     def attach_guard_for_test(self, guard: Any, *, mode: ExecutionMode | None = None) -> None:
         """Attach an already-initialized or test-mode `NativeInputGuard`."""
         with self._lock:
@@ -337,7 +351,7 @@ class ActionExecutor:
             if mode is not None:
                 self._mode = ExecutionMode(mode)
             self._armed = True
-            self._queue.reset_abort()
+            self._reset_abort_flags()
 
     def _capture_loop(self) -> None:
         with contextlib.suppress(RuntimeError):
@@ -427,6 +441,22 @@ class ActionExecutor:
         self._gate.record_user_control(ev)
         return dropped
 
+    def resume(
+        self,
+        *,
+        mode: ExecutionMode | None = None,
+        reason: str = "explicit_resume",
+    ) -> bool:
+        """Explicitly clear stop / USER_CONTROL latches after an aborted run."""
+        was_aborted = self._is_aborted()
+        with self._lock:
+            if mode is not None:
+                self._mode = ExecutionMode(mode)
+            self._reset_abort_flags()
+        if self._gate.clear_stop_latch(reason=reason):
+            was_aborted = True
+        return was_aborted
+
     def arm(
         self,
         mode: ExecutionMode,
@@ -436,8 +466,8 @@ class ActionExecutor:
         """Arm the executor for `mode`. Refuses `DRIVE` fail-closed if hooks fail to bind."""
         self._capture_loop()
         target_mode = ExecutionMode(mode)
-        self._queue.reset_abort()
-        self._gate.clear_user_control()
+        self._reset_abort_flags()
+        self._gate.clear_stop_latch(reason=f"arm:{target_mode.value}")
 
         if target_mode == ExecutionMode.DEMO:
             self._mode = ExecutionMode.DEMO
@@ -552,6 +582,13 @@ class ActionExecutor:
                 None,
             )
 
+        if obs is not None and ctrl is None and action.label and action.vision_coords is None:
+            low_lbl = action.label.strip().lower()
+            ctrl = next(
+                (c for c in obs.controls if c.name.strip().lower() == low_lbl),
+                None,
+            )
+
         if ctrl is not None:
             bbox = ctrl.bbox_screen
             if mode != ExecutionMode.DEMO and ctrl.runtime_id:
@@ -608,6 +645,77 @@ class ActionExecutor:
             coords = await fb_res if inspect.isawaitable(fb_res) else fb_res
         if coords is not None:
             vx, vy = int(coords[0]), int(coords[1])
+            pt_hit: dict[str, Any] | None = None
+            if self._observer is not None and hasattr(self._observer, "resolve_element_at_point"):
+                pt_hit = await asyncio.to_thread(
+                    self._observer.resolve_element_at_point,
+                    vx,
+                    vy,
+                    observation=obs,
+                )
+            if isinstance(pt_hit, dict):
+                from sushi.vision.observer import UiaControlRecord
+
+                pt_hwnd = int(pt_hit.get("hwnd") or action.hwnd or 0)
+                pt_title = action.window_title or str(pt_hit.get("window_title") or "") or (
+                    obs.window.title if obs is not None else ""
+                )
+                pt_proc = action.process_name or str(pt_hit.get("process_name") or "") or (
+                    obs.window.process_name if obs is not None else ""
+                )
+                pt_cname = (
+                    action.control_name
+                    or str(pt_hit.get("control_name") or "")
+                    or action.label
+                )
+                pt_ctype = action.control_type or str(pt_hit.get("control_type") or "")
+                pt_aid = action.automation_id or str(pt_hit.get("automation_id") or "")
+                pt_is_pw = bool(action.is_password or pt_hit.get("is_password", False))
+                pt_patterns = tuple(str(p) for p in (pt_hit.get("supported_patterns") or ()))
+                pt_rid = tuple(int(v) for v in (pt_hit.get("runtime_id") or ()))
+                raw_bbox = pt_hit.get("bbox_screen")
+                pt_bbox = (
+                    (int(raw_bbox[0]), int(raw_bbox[1]), int(raw_bbox[2]), int(raw_bbox[3]))
+                    if isinstance(raw_bbox, (list, tuple))
+                    and len(raw_bbox) == 4
+                    and int(raw_bbox[2]) > int(raw_bbox[0])
+                    and int(raw_bbox[3]) > int(raw_bbox[1])
+                    else (vx - 12, vy - 12, vx + 12, vy + 12)
+                )
+                dpi_scale = obs.window.dpi_scale if obs is not None else 1.0
+                hit_ctrl: UiaControlRecord | None = None
+                if pt_rid or pt_patterns:
+                    hit_ctrl = UiaControlRecord(
+                        id=int(action.target_id or 0),
+                        hwnd=pt_hwnd,
+                        runtime_id=pt_rid,
+                        name=pt_cname,
+                        control_type=pt_ctype or "Custom",
+                        automation_id=pt_aid,
+                        class_name=str(pt_hit.get("class_name") or ""),
+                        value=None,
+                        bbox_screen=pt_bbox,
+                        bbox_normalized=(0.0, 0.0, 0.0, 0.0),
+                        is_enabled=bool(pt_hit.get("is_enabled", True)),
+                        is_offscreen=False,
+                        is_password=pt_is_pw,
+                        supported_patterns=pt_patterns,
+                        has_keyboard_focus=False,
+                    )
+                return ResolvedTarget(
+                    source="uia_selector" if hit_ctrl is not None else "vision_fallback",
+                    control=hit_ctrl,
+                    bbox_screen=pt_bbox,
+                    click_point=(vx, vy),
+                    dpi_scale=dpi_scale,
+                    window_title=pt_title,
+                    process_name=pt_proc,
+                    control_name=pt_cname,
+                    control_type=pt_ctype,
+                    automation_id=pt_aid,
+                    is_password=pt_is_pw,
+                    supported_patterns=pt_patterns,
+                )
             return ResolvedTarget(
                 source="vision_fallback",
                 control=None,
@@ -703,7 +811,14 @@ class ActionExecutor:
         to_pt = target.click_point or compute_interior_centroid(bbox, dpi_scale=target.dpi_scale)
         from_pt = (max(0, to_pt[0] - 90), max(0, to_pt[1] - 60))
         step_idx = self._guide_session.next_step_index()
-        label = action.label or target.control_name or f"#{action.target_id or '?'}"
+        label = (
+            action.label
+            or target.control_name
+            or action.keys
+            or (action.value[:32] if action.value else "")
+            or action.window_title
+            or f"#{action.target_id or '?'}"
+        )
         step = GuideStep(
             target_id=action.target_id,
             bbox_screen=bbox,
@@ -733,7 +848,7 @@ class ActionExecutor:
                     (to_pt[1] / fh) * 1000.0,
                 )
                 self._overlay.show_overlay_text(f"Step {step_idx + 1}: {label}")
-        if self._guide_hud is not None and target.bbox_screen is not None:
+        if self._guide_hud is not None:
             self._guide_hud.show_guide_steps([step])
         await self._emit(self._on_guide_step, step)
         return ActionExecutionResult(
@@ -752,6 +867,7 @@ class ActionExecutor:
             "click": "Invoke",
             "set_value": "Value",
             "type": "Value",
+            "type_text": "Value",
             "toggle": "Toggle",
             "select": "SelectionItem",
             "scroll": "Scroll",
@@ -804,12 +920,18 @@ class ActionExecutor:
                 resolution=target,
             )
 
-        if act == "click" and action.button.strip().lower() != "left" and not is_demo:
+        async def _confirm_red_before_unsupported() -> None:
+            if self._gate.classify_gui_action(gui_ctx).is_irreversible:
+                await self._gate.gate_gui_action(
+                    gui_ctx,
+                    lambda: None,
+                    mode="demo" if is_demo else "background",
+                    on_confirmation_prompt=self._on_confirmation_prompt,
+                )
+
+        def _unsupported_result(reason: str) -> ActionExecutionResult:
             unsup = BackgroundUnsupportedResult(
-                reason=(
-                    f"Mouse button '{action.button}' is not supported via background UIA "
-                    "InvokePattern; offer elevation to DRIVE."
-                ),
+                reason=reason,
                 error_code="PatternUnsupported",
                 suggested_mode=ExecutionMode.DRIVE,
                 elevation_offered=True,
@@ -828,6 +950,16 @@ class ActionExecutor:
                 resolution=target,
             )
 
+        is_right = act == "right_click" or (
+            act == "click" and action.button.strip().lower() != "left"
+        )
+        if is_right and not is_demo:
+            await _confirm_red_before_unsupported()
+            return _unsupported_result(
+                f"Mouse button '{'right' if act == 'right_click' else action.button}' "
+                "is not supported via background UIA InvokePattern; offer elevation to DRIVE."
+            )
+
         required_pat = self._required_pattern_for_action(act)
         if (
             target.control is not None
@@ -835,27 +967,10 @@ class ActionExecutor:
             and target.supported_patterns
             and required_pat not in target.supported_patterns
         ):
-            unsup = BackgroundUnsupportedResult(
-                reason=(
-                    f"Control '{target.control_name}' ({target.control_type}) supports "
-                    f"{list(target.supported_patterns)}, missing {required_pat}Pattern."
-                ),
-                error_code="PatternUnsupported",
-                suggested_mode=ExecutionMode.DRIVE,
-                elevation_offered=True,
-                target_id=action.target_id,
-                control_name=target.control_name,
-                control_type=target.control_type,
-                supported_patterns=target.supported_patterns,
-            )
-            return ActionExecutionResult(
-                ok=False,
-                mode=out_mode,
-                action_type=act,
-                error_code="PatternUnsupported",
-                message=unsup.reason,
-                unsupported=unsup,
-                resolution=target,
+            await _confirm_red_before_unsupported()
+            return _unsupported_result(
+                f"Control '{target.control_name}' ({target.control_type}) supports "
+                f"{list(target.supported_patterns)}, missing {required_pat}Pattern."
             )
 
         backend = (
@@ -867,6 +982,31 @@ class ActionExecutor:
         hwnd = action.hwnd or (target.control.hwnd if target.control else None)
         aid = action.automation_id or (target.control.automation_id if target.control else "")
 
+        if not is_demo and act in {
+            "invoke",
+            "click",
+            "set_value",
+            "type",
+            "type_text",
+            "toggle",
+            "select",
+            "scroll",
+            "expand_collapse",
+            "focus",
+        }:
+            has_uia_target = bool(
+                rid
+                or aid
+                or (hwnd and (target.control is not None or target.supported_patterns))
+            )
+            if not has_uia_target:
+                await _confirm_red_before_unsupported()
+                lbl = target.control_name or action.window_title or act
+                return _unsupported_result(
+                    f"Target '{lbl}' lacks usable UIA patterns for cursor-free "
+                    "background execution; offer elevation to DRIVE."
+                )
+
         def _invoke_uia() -> Any:
             if act in {"invoke", "click"}:
                 return backend.uia_invoke(
@@ -875,7 +1015,7 @@ class ActionExecutor:
                     automation_id=aid or None,
                     timeout_ms=action.timeout_ms,
                 )
-            if act in {"set_value", "type"}:
+            if act in {"set_value", "type", "type_text"}:
                 return backend.uia_set_value(
                     runtime_id=rid or None,
                     value=action.value,
@@ -928,33 +1068,17 @@ class ActionExecutor:
             "click",
             "set_value",
             "type",
+            "type_text",
             "toggle",
             "select",
             "scroll",
             "expand_collapse",
             "focus",
         }:
-            unsup = BackgroundUnsupportedResult(
-                reason=(
-                    f"Action '{act}' is not supported via background UIA patterns; "
-                    "offer elevation to DRIVE."
-                ),
-                error_code="PatternUnsupported",
-                suggested_mode=ExecutionMode.DRIVE,
-                elevation_offered=True,
-                target_id=action.target_id,
-                control_name=target.control_name,
-                control_type=target.control_type,
-                supported_patterns=target.supported_patterns,
-            )
-            return ActionExecutionResult(
-                ok=False,
-                mode=out_mode,
-                action_type=act,
-                error_code="PatternUnsupported",
-                message=unsup.reason,
-                unsupported=unsup,
-                resolution=target,
+            await _confirm_red_before_unsupported()
+            return _unsupported_result(
+                f"Action '{act}' is not supported via background UIA patterns; "
+                "offer elevation to DRIVE."
             )
 
         async def _gated_uia() -> Any:
@@ -1055,7 +1179,7 @@ class ActionExecutor:
                 pt = target.click_point or (0, 0)
                 return self._demo_sink.mouse_click(pt[0], pt[1], speed=os_speed)
 
-            if act in {"click", "invoke", "toggle", "select"}:
+            if act in {"click", "right_click", "invoke", "toggle", "select"}:
                 if target.click_point is None:
                     raise ValueError(
                         f"Cannot execute DRIVE '{act}': target coordinates unavailable."
@@ -1063,10 +1187,11 @@ class ActionExecutor:
                 cx, cy = target.click_point
                 if on_expected is not None:
                     on_expected(cx, cy)
+                click_btn = "right" if act == "right_click" else action.button
                 return self._mouse_click_fn(
                     cx,
                     cy,
-                    button=action.button,
+                    button=click_btn,
                     speed=os_speed,
                     on_expected_cursor=on_expected,
                 )
@@ -1095,7 +1220,7 @@ class ActionExecutor:
                     speed=os_speed,
                     on_expected_cursor=on_expected,
                 )
-            if act in {"type", "set_value"}:
+            if act in {"type", "type_text", "set_value"}:
                 if target.click_point is not None:
                     cx, cy = target.click_point
                     if on_expected is not None:
@@ -1110,7 +1235,7 @@ class ActionExecutor:
                 if self._is_aborted():
                     raise UserControlInterruptError("Takeover detected prior to typing.")
                 return self._type_text_fn(action.value, speed=os_speed)
-            if act == "hotkey":
+            if act in {"hotkey", "press_key"}:
                 return self._hotkey_fn(action.keys)
             if act == "scroll":
                 if is_demo:
@@ -1151,14 +1276,29 @@ class ActionExecutor:
         self._capture_loop()
         eff_mode = ExecutionMode(mode) if mode is not None else self._mode
         self._sync_takeover_if_guard_tripped()
-        if eff_mode == ExecutionMode.DRIVE and self._is_aborted():
+        if self._is_aborted():
             self._queue.flush(mark_aborted=True)
             raise UserControlInterruptError(
-                "USER_CONTROL active; DRIVE execution halted.",
+                f"USER_CONTROL active; {eff_mode.value} execution halted until explicit resume.",
                 event=self._gate.last_user_control_event,
             )
 
-        obs = observation if observation is not None else await self._get_observation(eff_mode)
+        need_obs = observation is None and (
+            eff_mode == ExecutionMode.DEMO
+            or self._observe_fn is not None
+            or action.target_id is not None
+            or bool(action.automation_id)
+            or (
+                eff_mode in {ExecutionMode.BACKGROUND, ExecutionMode.DRIVE}
+                and action.vision_coords is None
+                and bool(action.label)
+                and action.action_type.strip().lower()
+                not in {"hotkey", "press_key", "launch_app", "focus_window", "move_mouse"}
+            )
+        )
+        obs = observation if observation is not None else (
+            await self._get_observation(eff_mode) if need_obs else None
+        )
         target = await self._resolve_target(action, obs, mode=eff_mode)
 
         if eff_mode == ExecutionMode.DRY_RUN:
@@ -1182,7 +1322,13 @@ class ActionExecutor:
     ) -> list[ActionExecutionResult]:
         """Execute queued batch; immediately flushes all remaining steps on takeover/abort."""
         eff_mode = ExecutionMode(mode) if mode is not None else self._mode
-        self._queue.reset_abort()
+        self._sync_takeover_if_guard_tripped()
+        if self._is_aborted():
+            self._queue.flush(mark_aborted=True)
+            raise UserControlInterruptError(
+                f"USER_CONTROL active; {eff_mode.value} batch halted until explicit resume.",
+                event=self._gate.last_user_control_event,
+            )
         self._queue.enqueue_batch(actions)
 
         if self._guard is not None and hasattr(self._guard, "enqueue_action"):

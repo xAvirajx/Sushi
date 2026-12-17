@@ -222,7 +222,7 @@ class BrainOrchestrator:
         recent_context: Sequence[str] = (),
     ) -> list[ProviderMessage]:
         images: list[ProviderImage] = []
-        if not obs.privacy_redacted:
+        if not obs.is_sensitive_window:
             frame_bytes = obs.som_frame or obs.raw_frame
             main_img = _image_part_from_bytes(frame_bytes, obs.image_format)
             if main_img is not None:
@@ -317,6 +317,62 @@ class BrainOrchestrator:
         )
         await self._gate.gate_gui_action(escalated_ctx, lambda: True, mode="semantic_guard")
 
+    async def _handle_line_parse_error(
+        self,
+        exc: LineParseError,
+        *,
+        consecutive_failures: int,
+        retries_used: int,
+        replans_used: int,
+        max_replans: int,
+        steps: list[OrchestratorStepRecord],
+    ) -> tuple[OrchestratorResult | None, int, int, int, str]:
+        """Cap consecutive LineParseError replans (<= 3) and provide DSL syntax feedback."""
+        next_failures = consecutive_failures + 1
+        parse_retry_cap = min(self._max_retries, 3)
+        if next_failures > parse_retry_cap:
+            return (
+                OrchestratorResult(
+                    status="ask",
+                    question=(
+                        f"Planner emitted invalid DSL syntax {next_failures} times ({exc}). "
+                        "Please clarify or retry."
+                    ),
+                    retries_used=retries_used,
+                    steps=tuple(steps),
+                    error=str(exc),
+                ),
+                next_failures,
+                retries_used,
+                replans_used,
+                "",
+            )
+        next_retries = retries_used + 1
+        next_replans = replans_used + 1
+        if next_replans > max_replans:
+            return (
+                OrchestratorResult(
+                    status="ask",
+                    question=(
+                        f"Planner exceeded maximum replan budget after invalid DSL ({exc}). "
+                        "How should I proceed?"
+                    ),
+                    retries_used=next_retries,
+                    steps=tuple(steps),
+                    error=str(exc),
+                ),
+                next_failures,
+                next_retries,
+                next_replans,
+                "",
+            )
+        await asyncio.sleep(min(0.05, 0.01 * next_failures))
+        feedback = (
+            f"Invalid DSL syntax emitted: {exc}. "
+            'Emit ONLY valid single-line DSL (click_id <id>, type_id <id> "...", done "...").'
+        )
+        return None, next_failures, next_retries, next_replans, feedback
+
     async def run(
         self,
         goal: str,
@@ -358,7 +414,7 @@ class BrainOrchestrator:
             )
             sent_frame = (
                 (prev_obs.som_frame or prev_obs.raw_frame)
-                if not prev_obs.privacy_redacted
+                if not prev_obs.is_sensitive_window
                 else None
             )
             self._record_outbound_call(
@@ -405,9 +461,23 @@ class BrainOrchestrator:
                             break
                         if isinstance(item, Exception):
                             if isinstance(item, LineParseError):
+                                (
+                                    parse_abort,
+                                    consecutive_failures,
+                                    retries_used,
+                                    replans_used,
+                                    failure_context,
+                                ) = await self._handle_line_parse_error(
+                                    item,
+                                    consecutive_failures=consecutive_failures,
+                                    retries_used=retries_used,
+                                    replans_used=replans_used,
+                                    max_replans=max_replans,
+                                    steps=steps,
+                                )
+                                if parse_abort is not None:
+                                    return parse_abort
                                 need_replan = True
-                                consecutive_failures += 1
-                                failure_context = f"Invalid DSL syntax emitted: {item}"
                                 break
                             return OrchestratorResult(
                                 status="error",
@@ -424,9 +494,23 @@ class BrainOrchestrator:
                             pending_cmds.append(nxt)
                         elif isinstance(nxt, Exception):
                             if isinstance(nxt, LineParseError):
+                                (
+                                    parse_abort,
+                                    consecutive_failures,
+                                    retries_used,
+                                    replans_used,
+                                    failure_context,
+                                ) = await self._handle_line_parse_error(
+                                    nxt,
+                                    consecutive_failures=consecutive_failures,
+                                    retries_used=retries_used,
+                                    replans_used=replans_used,
+                                    max_replans=max_replans,
+                                    steps=steps,
+                                )
+                                if parse_abort is not None:
+                                    return parse_abort
                                 need_replan = True
-                                consecutive_failures += 1
-                                failure_context = f"Invalid DSL syntax emitted: {nxt}"
                                 break
                             return OrchestratorResult(
                                 status="error",

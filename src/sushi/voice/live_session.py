@@ -21,6 +21,7 @@ import numpy as np
 
 from sushi.body.desktop_tools import (
     ALLOWED_DESKTOP_TOOLS,
+    TIER2_DESKTOP_TOOLS,
     DesktopToolDispatcher,
     ToolCallOutcome,
 )
@@ -1354,16 +1355,7 @@ class LiveVoiceSession:
 
     @staticmethod
     def _tool_tier_level(name: str) -> int:
-        low = name.strip().lower()
-        if low in {
-            "get_desktop_state",
-            "click",
-            "double_click",
-            "move_mouse",
-            "type",
-            "scroll",
-            "hotkey",
-        }:
+        if name.strip().lower() in TIER2_DESKTOP_TOOLS:
             return 2
         return 0
 

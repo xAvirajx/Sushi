@@ -479,3 +479,41 @@ async def test_orchestrator_handles_zoom_wait_ui_and_guide_id(tmp_path: Path) ->
         assert guided[0].target_id == 2
     finally:
         mem.close()
+
+
+@pytest.mark.asyncio
+async def test_orchestrator_caps_line_parse_error_replans(tmp_path: Path) -> None:
+    """DEF-05: Repeated LineParseError emissions must cap replans <= 3 and exit into ask/error."""
+    import time
+
+    mem = _make_memory(tmp_path)
+    try:
+        gate = SafetyGate(mem)
+        obs = _make_obs(frame_hash=1, raw_frame=_png_bytes((20, 20, 20)))
+        observer = _FakeObserver([obs])
+        executor = ActionExecutor(
+            safety_gate=gate,
+            observe_fn=observer.observe,
+            default_mode=ExecutionMode.BACKGROUND,
+        )
+        planner = DemoProvider(scripts=["click #14 not valid dsl\n"] * 20)
+        decision = DecisionBrain(safety_gate=gate, provider=None)
+        orchestrator = BrainOrchestrator(
+            planner=planner,
+            decision=decision,
+            observer=observer,
+            executor=executor,
+            safety_gate=gate,
+            max_retries=3,
+        )
+
+        started = time.monotonic()
+        res = await asyncio.wait_for(orchestrator.run("Open Settings"), timeout=2.0)
+        elapsed = time.monotonic() - started
+
+        assert res.status == "ask"
+        assert res.retries_used <= 3
+        assert len(planner.recorded_calls) <= 4
+        assert elapsed < 1.0
+    finally:
+        mem.close()

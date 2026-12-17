@@ -19,7 +19,12 @@ from typing import TYPE_CHECKING, Any, Literal
 import httpx
 
 from sushi.core.config import OverflowProviderConfig, SushiConfig, validate_model_allowed
-from sushi.core.privacy_guard import PrivacyBlockedError, PrivacyRouterGuard
+from sushi.core.privacy_guard import (
+    PrivacyBlockedError,
+    PrivacyRouterGuard,
+    is_azure_foundry_configured,
+    is_cloudflare_configured,
+)
 from sushi.core.redaction import redact_secrets
 
 if TYPE_CHECKING:
@@ -778,7 +783,10 @@ class LLMRouter:
 
     def _infer_provider(self, model: str) -> str:
         cfg = self._config
-        if model == cfg.azure_foundry_model and cfg.azure_foundry_endpoint:
+        if model == cfg.azure_foundry_model and is_azure_foundry_configured(
+            cfg.azure_foundry_endpoint,
+            cfg.azure_foundry_api_key,
+        ):
             return "azure_foundry"
         if model == cfg.nvidia_nim_model:
             return "nvidia_nim"
@@ -823,8 +831,8 @@ class LLMRouter:
         if provider == "nvidia_nim":
             return cfg.nvidia_nim_api_key, ""
         if provider == "cloudflare":
-            if cfg.cloudflare_account_id and cfg.cloudflare_api_token:
-                return cfg.cloudflare_api_token, cfg.cloudflare_account_id
+            if is_cloudflare_configured(cfg.cloudflare_account_id, cfg.cloudflare_api_token):
+                return cfg.cloudflare_api_token.strip(), cfg.cloudflare_account_id.strip()
             return "", ""
         if provider == "bedrock":
             if cfg.bedrock_enabled and cfg.aws_bearer_token_bedrock:
@@ -833,7 +841,7 @@ class LLMRouter:
         if provider == "azure_foundry":
             endpoint = cfg.azure_foundry_endpoint.strip().rstrip("/")
             api_key = cfg.azure_foundry_api_key.strip()
-            if endpoint and api_key:
+            if is_azure_foundry_configured(endpoint, api_key):
                 return api_key, endpoint
             return "", ""
         return "", ""
@@ -855,9 +863,34 @@ class LLMRouter:
         if cfg.privacy_guard_enabled and messages:
             scan = self._privacy_guard.scan_messages(messages)
             if scan.sensitive:
-                allowed_private_providers: list[str] = ["azure_foundry"]
-                if cfg.privacy_allow_cf:
+                azure_ok = is_azure_foundry_configured(
+                    cfg.azure_foundry_endpoint,
+                    cfg.azure_foundry_api_key,
+                )
+                cf_ok = bool(
+                    cfg.privacy_allow_cf
+                    and is_cloudflare_configured(
+                        cfg.cloudflare_account_id,
+                        cfg.cloudflare_api_token,
+                    )
+                )
+                allowed_private_providers: list[str] = []
+                if azure_ok:
+                    allowed_private_providers.append("azure_foundry")
+                if cf_ok:
                     allowed_private_providers.append("cloudflare")
+
+                cats = ", ".join(scan.categories) if scan.categories else "sensitive"
+                if not allowed_private_providers:
+                    raise PrivacyBlockedError(
+                        categories=scan.categories,
+                        redacted_preview=scan.redacted_text,
+                        message=(
+                            f"PrivacyRouterGuard blocked dispatch (detected: {cats}): "
+                            "no configured private provider (Azure AI Foundry is not configured). "
+                            "Configure Azure AI Foundry or retry with redacted text."
+                        ),
+                    )
 
                 if provider_override is not None:
                     prov_norm = provider_override.strip().lower()
@@ -865,6 +898,10 @@ class LLMRouter:
                         raise PrivacyBlockedError(
                             categories=scan.categories,
                             redacted_preview=scan.redacted_text,
+                            message=(
+                                f"PrivacyRouterGuard blocked dispatch to '{prov_norm}' "
+                                f"(detected: {cats}): provider is not configured or disallowed."
+                            ),
                         )
                 if model_override is not None:
                     inferred = self._infer_provider(model_override)
