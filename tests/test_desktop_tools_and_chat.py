@@ -875,3 +875,90 @@ async def test_def01_raw_xy_chat_and_cua_clicks_resolve_uia_and_block_irreversib
         assert sess.calls == []
     finally:
         mem.close()
+
+
+def test_def11_memory_save_executes_without_approval_and_prompts_clarified(
+    tmp_path: Path,
+) -> None:
+    """DEF-11: memory_save saves facts to FTS5/vec without [Approve] and recalls across turns."""
+    from sushi.body.desktop_tools import ALLOWED_DESKTOP_TOOLS, DESKTOP_TOOL_DECLARATIONS
+    from sushi.core.memory import CORE_INVARIANTS
+
+    decl_joined = "\n".join(DESKTOP_TOOL_DECLARATIONS)
+    assert "memory_save" in ALLOWED_DESKTOP_TOOLS
+    assert "memory_save" in decl_joined
+    assert "[Approve]" in decl_joined
+    assert "Tier-3 Markdown" in CORE_INVARIANTS or "without approval" in CORE_INVARIANTS
+
+    tool_call = json.dumps(
+        {
+            "tool": "memory_save",
+            "args": {
+                "topic": "audit_marker",
+                "content": "Favorite test tea is Ginger Masala Chai; code color is Cobalt-77.",
+            },
+        }
+    )
+    client, mem, router, _launched, _focused, _sess = _setup_app(
+        tmp_path,
+        llm_responses=[
+            tool_call,
+            "Saved: favorite test tea is Ginger Masala Chai and code color is Cobalt-77.",
+            "Your favorite test tea is Ginger Masala Chai and your code color is Cobalt-77.",
+        ],
+    )
+    try:
+        _auth_login(client)
+        with client.websocket_connect("/ws", headers={"Origin": "http://testserver"}) as ws:
+            ws.send_json(
+                {
+                    "type": "user_message",
+                    "session_id": "def11-mem",
+                    "text": (
+                        "Remember this audit marker: my favorite test tea is "
+                        "Ginger Masala Chai and my code color is Cobalt-77."
+                    ),
+                }
+            )
+            turn1_events: list[dict[str, Any]] = []
+            for _ in range(30):
+                ev = ws.receive_json()
+                turn1_events.append(ev)
+                if ev["type"] in {"assistant_done", "error"}:
+                    break
+            done1 = next(
+                (e for e in turn1_events if e["type"] == "assistant_done"),
+                None,
+            )
+            assert done1 is not None, f"Expected assistant_done, got {turn1_events}"
+            assert "[Approve]" not in done1["full_text"]
+            assert not any(e["type"] == "approval_request" for e in turn1_events)
+
+        approvals = client.get("/api/approvals").json()["approvals"]
+        assert approvals == []
+
+        hits = mem.recall_knowledge("Ginger Masala Chai Cobalt-77", limit=5)
+        assert any("Ginger Masala Chai" in h.content for h in hits)
+
+        # Second turn recalls the stored memory in dynamic context without error
+        with client.websocket_connect("/ws", headers={"Origin": "http://testserver"}) as ws:
+            ws.send_json(
+                {
+                    "type": "user_message",
+                    "session_id": "def11-recall",
+                    "text": "What is my favorite test tea and code color?",
+                }
+            )
+            turn2_events: list[dict[str, Any]] = []
+            for _ in range(20):
+                ev = ws.receive_json()
+                turn2_events.append(ev)
+                if ev["type"] in {"assistant_done", "error"}:
+                    break
+            assert any(e["type"] == "assistant_done" for e in turn2_events), turn2_events
+
+        last_prompt = "\n".join(m.content for m in router.calls[-1])
+        assert "Ginger Masala Chai" in last_prompt
+        assert "Cobalt-77" in last_prompt
+    finally:
+        mem.close()

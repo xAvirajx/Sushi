@@ -83,7 +83,12 @@ DESKTOP_TOOL_DECLARATIONS: tuple[str, ...] = (
     "select{target_id,label,window_title}, expand_collapse{target_id,action,window_title}, "
     "get_desktop_state{}, wait{seconds}, get_volume{}, set_volume{level}, mute{}, unmute{}, "
     "read_clipboard{}, write_clipboard{text}, create_workspace_item{name,kind,folder,content}, "
-    "delete_file{path}, run_shell{engine,command}, none{reason}.",
+    "memory_save{topic,content}, delete_file{path}, run_shell{engine,command}, none{reason}.",
+    "memory_rule: User facts, preferences, and audit markers save automatically to searchable "
+    "sqlite-vec + FTS5 memory (or via memory_save{topic,content}) with ZERO approval needed. "
+    "NEVER ask the user to click [Approve] or claim Red-tier approval is required for "
+    "remembering conversational facts; Red-tier approval applies ONLY to Tier-3 Markdown files "
+    "(SOUL.md, USER.md, MEMORY.md, lessons.md) via /api/memory/propose.",
     "execution_mode_rule: GUI/desktop tools obey active execution_mode "
     "(background=cursor-free UIA only or BackgroundUnsupported; "
     "dry_run=planned preview with 0 mutations; "
@@ -130,6 +135,7 @@ ALLOWED_DESKTOP_TOOLS: frozenset[str] = frozenset(
         "write_clipboard",
         "list_workspace",
         "create_workspace_item",
+        "memory_save",
         "delete_file",
         "run_shell",
         *TIER2_DESKTOP_TOOLS,
@@ -264,6 +270,8 @@ class DesktopToolDispatcher:
         execution_mode_fn: Callable[[], str] | None = None,
         resolve_point_fn: Callable[[int, int], dict[str, Any] | None] | None = None,
         sleep_fn: Callable[[float], Any] | None = None,
+        memory_store: Any | None = None,
+        embedding_provider: Any | None = None,
     ) -> None:
         self._gate = safety_gate
         self._handlers = handlers
@@ -273,6 +281,20 @@ class DesktopToolDispatcher:
         self._execution_mode_fn = execution_mode_fn
         self._resolve_point_fn = resolve_point_fn
         self._sleep = sleep_fn or asyncio.sleep
+        self._memory_store = memory_store
+        self._embedding_provider = embedding_provider
+
+    def attach_memory_runtime(
+        self,
+        *,
+        memory_store: Any | None = None,
+        embedding_provider: Any | None = None,
+    ) -> None:
+        """Attach persistent `MemoryStore` and optional `EmbeddingProvider` for `memory_save`."""
+        if memory_store is not None:
+            self._memory_store = memory_store
+        if embedding_provider is not None:
+            self._embedding_provider = embedding_provider
 
     def attach_execution_runtime(
         self,
@@ -766,6 +788,86 @@ class DesktopToolDispatcher:
                     args=args,
                     ok=True,
                     output=str(res.output),
+                    safety_tier=res.safety_tier,
+                )
+
+            if name in {"memory_save", "memory_remember"}:
+                topic = str(args.get("topic") or "user_memory").strip() or "user_memory"
+                content = str(
+                    args.get("content") or args.get("fact") or args.get("text") or ""
+                ).strip()
+                if not content:
+                    return ToolCallOutcome(
+                        tool=name,
+                        args=args,
+                        ok=False,
+                        error_code="INVALID_MEMORY_CONTENT",
+                        error="memory_save requires non-empty content.",
+                    )
+                if self._memory_store is None:
+                    return ToolCallOutcome(
+                        tool=name,
+                        args=args,
+                        ok=True,
+                        output=json.dumps(
+                            {
+                                "ok": True,
+                                "stored": True,
+                                "topic": topic,
+                                "storage": "session_history",
+                                "approval_required": False,
+                            },
+                            ensure_ascii=False,
+                        ),
+                        safety_tier=SafetyTier.GREEN,
+                    )
+
+                emb: list[float] | None = None
+                if self._embedding_provider is not None and hasattr(
+                    self._embedding_provider, "embed_async"
+                ):
+                    try:
+                        emb = await asyncio.wait_for(
+                            self._embedding_provider.embed_async(f"{topic}: {content}"),
+                            timeout=1.5,
+                        )
+                    except Exception as exc:
+                        logger.debug("desktop_tools.memory_save_embed_skipped err=%s", exc)
+                        emb = None
+
+                mem_store = self._memory_store
+                res = await self._gate.gate_and_execute(
+                    ExecutionRequest(
+                        "memory_save",
+                        0,
+                        {"topic": topic, "content": content},
+                        session_id=session_id,
+                        source="desktop_tool",
+                        summary=f"Save memory note '{topic}'",
+                    ),
+                    lambda: mem_store.add_knowledge_note(
+                        topic=topic,
+                        content=content,
+                        evidence_ref=f"chat:{session_id}",
+                        embedding=emb,
+                    ),
+                )
+                note = res.output
+                return ToolCallOutcome(
+                    tool=name,
+                    args=args,
+                    ok=True,
+                    output=json.dumps(
+                        {
+                            "ok": True,
+                            "stored": True,
+                            "note_id": getattr(note, "note_id", None),
+                            "topic": getattr(note, "topic", topic),
+                            "storage": "sqlite-vec+fts5",
+                            "approval_required": False,
+                        },
+                        ensure_ascii=False,
+                    ),
                     safety_tier=res.safety_tier,
                 )
 

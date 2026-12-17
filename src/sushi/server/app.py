@@ -1332,6 +1332,10 @@ def create_app(
         observer=active_observer,
         execution_mode_fn=_current_execution_mode_str,
     )
+    desktop_dispatcher.attach_memory_runtime(
+        memory_store=memory_store,
+        embedding_provider=active_embedding_provider,
+    )
     active_cua_bridge.attach_execution_runtime(
         observer=active_observer,
         execution_mode_fn=_current_execution_mode_str,
@@ -2662,6 +2666,27 @@ def create_app(
                         if "jpeg" in first_img.mime_type
                         else ("webp" if "webp" in first_img.mime_type else "png")
                     )
+                obs_snap = getattr(active_observer, "last_observation", None)
+                obs_masked: tuple[str, ...] = ()
+                obs_uia_count = 0
+                obs_pw_count = 0
+                if obs_snap is not None:
+                    obs_masked = tuple(getattr(obs_snap, "masked_apps", ()) or ())
+                    obs_controls = getattr(obs_snap, "controls", ()) or ()
+                    obs_uia_count = len(obs_controls)
+                    obs_pw_count = int(
+                        getattr(obs_snap, "redacted_password_count", 0)
+                        or sum(1 for c in obs_controls if getattr(c, "is_password", False))
+                    )
+                    if img_bytes_sent is None and not getattr(
+                        obs_snap, "is_sensitive_window", False
+                    ):
+                        obs_bytes = getattr(obs_snap, "som_frame", None) or getattr(
+                            obs_snap, "raw_frame", None
+                        )
+                        if obs_bytes:
+                            img_bytes_sent = bytes(obs_bytes)
+                            img_fmt_sent = str(getattr(obs_snap, "image_format", "png") or "png")
                 active_outbound_log.record(
                     provider=last_provider,
                     model=last_model or last_provider,
@@ -2669,9 +2694,9 @@ def create_app(
                     execution_mode=str(presence_flags.get("execution_mode", "background")),
                     private_mode=bool(presence_flags.get("private_mode", False)),
                     private_app_hwnd=presence_flags.get("private_app_hwnd"),
-                    masked_apps=(),
-                    uia_control_count=0,
-                    redacted_password_count=0,
+                    masked_apps=obs_masked,
+                    uia_control_count=obs_uia_count,
+                    redacted_password_count=obs_pw_count,
                     prompt_summary=text,
                     image_bytes=img_bytes_sent,
                     image_format=img_fmt_sent,

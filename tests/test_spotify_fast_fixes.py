@@ -256,3 +256,107 @@ async def test_fast_path_spotify_normalizes_plus_signs_in_query(tmp_path: Path) 
     finally:
         gate.close()
         mem.close()
+
+
+@pytest.mark.asyncio
+async def test_def13_spotify_cold_launch_waits_for_uia_results_and_never_accepts_stale_track(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """DEF-13: Cold launch waits for matched UIA result instead of blind shift+enter."""
+    import sushi.body.spotify_fast as sf_mod
+
+    focus_calls = 0
+    lookup_calls = 0
+    hotkeys: list[str] = []
+    clicks: list[tuple[int, int]] = []
+    nudges: list[str] = []
+
+    def _focus(_title: str) -> str:
+        nonlocal focus_calls
+        focus_calls += 1
+        if focus_calls == 1:
+            raise sf_mod.OSPrimitiveError("WINDOW_NOT_FOUND", "Spotify not open yet")
+        return "Spotify"
+
+    def _lookup_play(query: str = "") -> tuple[int, int] | None:
+        nonlocal lookup_calls
+        lookup_calls += 1
+        # Simulate Spotify cold UI taking 2 UIA polls before search result Play button appears
+        if lookup_calls < 3:
+            return None
+        return (510, 320)
+
+    probes = iter(
+        [
+            # Pre-check: paused stale track from prior session
+            PlaybackState(
+                status="Paused", title="Unforgettable", artist="French Montana", app_id="Spotify"
+            ),
+            # Post-action poll 1: stale track briefly seen before matched click takes effect
+            PlaybackState(
+                status="Playing", title="Unforgettable", artist="French Montana", app_id="Spotify"
+            ),
+            # Post-action poll 2: requested track playing
+            PlaybackState(
+                status="Playing", title="Admiring You", artist="Karan Aujla", app_id="Spotify"
+            ),
+        ]
+    )
+
+    monkeypatch.setattr(sf_mod, "_IS_WIN", True)
+    monkeypatch.setattr(sf_mod, "launch_allowlisted_app", lambda _app: "Launched spotify")
+    monkeypatch.setattr(sf_mod, "focus_window_by_title", _focus)
+    monkeypatch.setattr(sf_mod, "send_win32_hotkey", lambda k: hotkeys.append(k) or "ok")
+    monkeypatch.setattr(sf_mod, "send_win32_text", lambda _t: "ok")
+    monkeypatch.setattr(
+        sf_mod, "click_mouse_win32", lambda x, y, **_kw: clicks.append((x, y)) or "ok"
+    )
+    monkeypatch.setattr(sf_mod, "_find_spotify_play_button_coords", _lookup_play)
+    monkeypatch.setattr(sf_mod.time, "sleep", lambda _s: None)
+
+    ctrl = SpotifyFastController(
+        tier="FREE",
+        gsmtc_probe_fn=lambda: asyncio.sleep(
+            0,
+            result=next(
+                probes,
+                PlaybackState(
+                    status="Playing", title="Admiring You", artist="Karan Aujla", app_id="Spotify"
+                ),
+            ),
+        ),
+        resolve_track_fn=lambda _q: asyncio.sleep(0, result=(None, "", "")),
+        nudge_playback_fn=lambda k: nudges.append(k) or False,
+        sleep_fn=lambda _s: asyncio.sleep(0),
+        verify_timeout_s=1.0,
+        poll_interval_s=0.05,
+    )
+    res = await ctrl.play("Admiring You by Karan Aujla")
+    assert res.ok is True
+    assert res.playing is True
+    assert res.title == "Admiring You"
+    assert clicks == [(510, 320)]
+    assert "shift+enter" not in hotkeys
+    assert "media_play_pause" not in nudges
+
+    # If GSMTC remains stuck on stale track, play() must fail cleanly with diagnostic detail
+    lookup_calls = 0
+    focus_calls = 0
+    ctrl_stale = SpotifyFastController(
+        tier="FREE",
+        gsmtc_probe_fn=lambda: asyncio.sleep(
+            0,
+            result=PlaybackState(
+                status="Playing", title="Unforgettable", artist="French Montana", app_id="Spotify"
+            ),
+        ),
+        resolve_track_fn=lambda _q: asyncio.sleep(0, result=(None, "", "")),
+        nudge_playback_fn=lambda k: nudges.append(k) or False,
+        sleep_fn=lambda _s: asyncio.sleep(0),
+        verify_timeout_s=0.25,
+        poll_interval_s=0.05,
+    )
+    res_stale = await ctrl_stale.play("Admiring You by Karan Aujla")
+    assert res_stale.ok is False
+    assert res_stale.playing is False
+    assert "Unforgettable" in res_stale.detail or "mismatch" in res_stale.detail.lower()

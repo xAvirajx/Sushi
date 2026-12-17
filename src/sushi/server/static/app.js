@@ -776,17 +776,20 @@ function applyBlockTextAndTools(wrapper, bodyEl, toolsEl, text, provider) {
       bodyLines.push(line);
     }
   }
-  toolsEl.textContent = "";
-  for (const tl of toolLines) {
-    const pill = document.createElement("span");
-    pill.className = "tool-step-pill";
-    pill.textContent = tl;
-    toolsEl.appendChild(pill);
-    updateGlanceStrip(null, tl, "PLAN");
-  }
   if (toolLines.length > 0) {
+    toolsEl.textContent = "";
+    for (const tl of toolLines) {
+      const pill = document.createElement("span");
+      pill.className = "tool-step-pill";
+      pill.textContent = tl;
+      toolsEl.appendChild(pill);
+      updateGlanceStrip(null, tl, "PLAN");
+    }
+    toolsEl.classList.remove("hidden");
+  } else if (toolsEl.children.length > 0) {
     toolsEl.classList.remove("hidden");
   } else {
+    toolsEl.textContent = "";
     toolsEl.classList.add("hidden");
   }
   bodyEl.textContent = bodyLines.join("\n").trimStart();
@@ -1235,6 +1238,9 @@ function handleThinkingDeltaEvent(ev) {
 }
 
 function flushChunkQueue() {
+  if (chunkRafId !== null && typeof cancelAnimationFrame === "function") {
+    cancelAnimationFrame(chunkRafId);
+  }
   chunkRafId = null;
   if (pendingChunkDeltas.size === 0) {
     return;
@@ -1251,10 +1257,11 @@ function flushChunkQueue() {
         provider: entry.provider || "",
         rawText: "",
       };
-      if (entry.provider === "body") {
-        created.wrapper.dataset.provider = "body";
-      }
       streamingBubbles.set(messageId, item);
+    }
+    if (entry.provider === "body") {
+      item.provider = "body";
+      item.wrapper.dataset.provider = "body";
     }
     item.rawText += entry.delta;
     applyBlockTextAndTools(item.wrapper, item.bodyEl, item.toolsEl, item.rawText, item.provider);
@@ -1267,7 +1274,7 @@ function enqueueAssistantChunk(messageId, delta, provider) {
   const existing = pendingChunkDeltas.get(messageId);
   if (existing) {
     existing.delta += String(delta || "");
-    if (provider && !existing.provider) {
+    if (provider === "body" || (provider && !existing.provider)) {
       existing.provider = provider;
     }
   } else {
@@ -3946,7 +3953,7 @@ function connectWebSocket() {
       enqueueAssistantChunk(data.message_id, data.delta, data.provider);
     } else if (data.type === "assistant_done") {
       if (pendingChunkDeltas.has(data.message_id)) {
-        pendingChunkDeltas.delete(data.message_id);
+        flushChunkQueue();
       }
       if (data.metrics) {
         updateTelemetryMeter(data.metrics);

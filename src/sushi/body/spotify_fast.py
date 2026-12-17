@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import difflib
+import inspect
 import logging
 import os
 import re
@@ -136,8 +137,8 @@ def _title_matches(query: str, title: str, artist: str) -> bool:
     return _metadata_matches_request(query, title, artist)
 
 
-def _find_spotify_play_button_coords() -> tuple[int, int] | None:
-    """Best-effort UI Automation lookup for the Top Result Play button inside Spotify Desktop."""
+def _find_spotify_play_button_coords(query: str = "") -> tuple[int, int] | None:
+    """Best-effort UI Automation lookup for a matching Top Result Play button in Spotify."""
     if not _IS_WIN:
         return None
     try:
@@ -173,14 +174,18 @@ def _find_spotify_play_button_coords() -> tuple[int, int] | None:
         win_rect = spotify_win.CurrentBoundingRectangle
         btn_cond = uia.CreatePropertyCondition(30003, 50000)
         btns = spotify_win.FindAll(4, btn_cond)  # TreeScope_Descendants = 4
-        candidates: list[tuple[int, int, int]] = []
+        walker = uia.ControlViewWalker
+        req_song, req_artist = _split_song_and_artist(query) if query.strip() else ("", "")
+        q_tokens = _normalize_tokens(f"{req_song} {req_artist}") if query.strip() else set()
+        candidates: list[tuple[int, int, int, int]] = []
         for i in range(int(btns.Length)):
             btn = btns.GetElement(i)
-            bname = str(btn.CurrentName or "").strip().casefold()
-            if not bname or "play" not in bname:
+            bname = str(btn.CurrentName or "").strip()
+            bname_low = bname.casefold()
+            if not bname_low or "play" not in bname_low:
                 continue
             if any(
-                skip in bname
+                skip in bname_low
                 for skip in ("queue", "now playing", "playlist", "next", "previous", "autoplay")
             ):
                 continue
@@ -194,12 +199,26 @@ def _find_spotify_play_button_coords() -> tuple[int, int] | None:
             # Exclude bottom transport bar so we click the search result play button
             if cy >= int(win_rect.bottom) - 96 or cy <= int(win_rect.top) + 64:
                 continue
-            # Prefer topmost/leftmost search result play button
+            context_text = bname
+            with contextlib.suppress(Exception):
+                parent = walker.GetParentElement(btn)
+                if parent is not None:
+                    pname = str(parent.CurrentName or "").strip()
+                    if pname:
+                        context_text = f"{bname} {pname}"
+            priority = 1
+            if q_tokens:
+                ctx_tokens = _normalize_tokens(context_text)
+                if _metadata_matches_request(query, context_text, context_text) or (
+                    q_tokens and all(_token_matches(t, ctx_tokens) for t in q_tokens)
+                ):
+                    priority = 0
+            # Prefer matched song/artist Play button, then topmost/leftmost search result
             score = cy * 2 + cx
-            candidates.append((score, cx, cy))
+            candidates.append((priority, score, cx, cy))
         if candidates:
             candidates.sort()
-            _, cx, cy = candidates[0]
+            _, _, cx, cy = candidates[0]
             return (cx, cy)
     except Exception as exc:
         logger.debug("spotify_fast.uia_play_lookup_skipped err=%s", exc)
@@ -209,6 +228,17 @@ def _find_spotify_play_button_coords() -> tuple[int, int] | None:
 
             cast(Any, _comtypes_mod).CoUninitialize()
     return None
+
+
+def _call_play_button_lookup(query: str) -> tuple[int, int] | None:
+    """Invoke `_find_spotify_play_button_coords`, preserving 0-arg test monkeypatches."""
+    fn = _find_spotify_play_button_coords
+    try:
+        if len(inspect.signature(fn).parameters) >= 1:
+            return fn(query)
+    except (TypeError, ValueError):
+        pass
+    return fn()
 
 
 @dataclass(frozen=True, slots=True)
@@ -599,11 +629,13 @@ class SpotifyFastController:
 
         def _act() -> bool:
             try:
+                cold_launched = False
                 try:
                     focus_window_by_title("Spotify")
                 except OSPrimitiveError:
                     launch_allowlisted_app("spotify")
-                    for _ in range(12):
+                    cold_launched = True
+                    for _ in range(40):
                         time.sleep(0.25)
                         try:
                             focus_window_by_title("Spotify")
@@ -612,14 +644,20 @@ class SpotifyFastController:
                             continue
                     else:
                         return False
+                    time.sleep(0.8)
 
                 send_win32_hotkey("ctrl+k")
-                time.sleep(0.15)
+                time.sleep(0.2)
                 send_win32_hotkey("ctrl+a")
                 time.sleep(0.05)
                 send_win32_text(clean_query)
-                time.sleep(0.85)
-                coords = _find_spotify_play_button_coords()
+                coords: tuple[int, int] | None = None
+                max_polls = 8 if cold_launched else 4
+                for _ in range(max_polls):
+                    time.sleep(0.35 if cold_launched else 0.25)
+                    coords = _call_play_button_lookup(clean_query)
+                    if coords is not None:
+                        break
                 if coords is not None:
                     on_exp = (
                         self._user_control_monitor.set_expected_cursor
@@ -737,18 +775,21 @@ class SpotifyFastController:
 
         deadline = self._clock() + self._verify_timeout_s
         last_state: PlaybackState | None = None
+        saw_stale_track: PlaybackState | None = None
         nudged_enter = False
         nudged_media = False
+        retried_gui = False
         poll_count = 0
 
         while True:
             state = await self._gsmtc_probe_fn()
+            state_matches = False
             if state is not None:
                 last_state = state
-                if state.is_playing and (
-                    _title_matches(cleaned, state.title, state.artist)
-                    or _title_matches(clean_gui_query, state.title, state.artist)
-                ):
+                state_matches = _title_matches(
+                    cleaned, state.title, state.artist
+                ) or _title_matches(clean_gui_query, state.title, state.artist)
+                if state.is_playing and state_matches:
                     elapsed_ms = max(0.0, (self._clock() - started) * 1000.0)
                     return SpotifyPlayResult(
                         ok=True,
@@ -760,20 +801,34 @@ class SpotifyFastController:
                         elapsed_ms=elapsed_ms,
                         status=state.status,
                     )
+                if state.title and not state_matches:
+                    saw_stale_track = state
 
             poll_count += 1
             nudge_threshold = 1 if pre_matched_paused else 2
-            if not nudged_enter and poll_count >= nudge_threshold:
+            if (
+                gui_used
+                and saw_stale_track is not None
+                and not retried_gui
+                and poll_count >= 3
+            ):
+                retried_gui = True
+                if self._gui_play_fn is not None:
+                    self._gui_play_fn(clean_gui_query)
+                else:
+                    await asyncio.to_thread(self._gui_search_and_play_sync, clean_gui_query)
+            elif not nudged_enter and poll_count >= nudge_threshold:
                 nudged_enter = True
-                if state is not None and (
-                    _title_matches(cleaned, state.title, state.artist)
-                    or _title_matches(clean_gui_query, state.title, state.artist)
-                ):
+                if state is not None and state_matches:
                     if not await self._nudge_playback("gsmtc_play"):
                         await self._nudge_playback("enter")
-                elif not gui_used:
+                elif not gui_used and (state is None or not state.title):
                     await self._nudge_playback("enter")
-            elif not nudged_media and poll_count >= 5:
+            elif (
+                not nudged_media
+                and poll_count >= 5
+                and (state is None or not state.title or state_matches)
+            ):
                 nudged_media = True
                 await self._nudge_playback("media_play_pause")
 
@@ -782,6 +837,15 @@ class SpotifyFastController:
             await self._sleep(self._poll_interval_s)
 
         elapsed_ms = max(0.0, (self._clock() - started) * 1000.0)
+        mismatch_detail = ""
+        if last_state is not None and last_state.title and not (
+            _title_matches(cleaned, last_state.title, last_state.artist)
+            or _title_matches(clean_gui_query, last_state.title, last_state.artist)
+        ):
+            mismatch_detail = (
+                f"GSMTC mismatch: Spotify reported '{last_state.title}' "
+                f"by '{last_state.artist}' instead of '{cleaned}'."
+            )
         return SpotifyPlayResult(
             ok=False,
             playing=False,
@@ -791,6 +855,7 @@ class SpotifyFastController:
             mode="gui_gsmtc" if gui_used else "uri_gsmtc",
             elapsed_ms=elapsed_ms,
             status=last_state.status if last_state is not None else "Unavailable",
+            detail=mismatch_detail,
         )
 
     async def play_text(self, query: str) -> str:

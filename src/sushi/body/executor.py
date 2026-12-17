@@ -929,10 +929,12 @@ class ActionExecutor:
                     on_confirmation_prompt=self._on_confirmation_prompt,
                 )
 
-        def _unsupported_result(reason: str) -> ActionExecutionResult:
+        def _unsupported_result(
+            reason: str, *, error_code: str = "PatternUnsupported"
+        ) -> ActionExecutionResult:
             unsup = BackgroundUnsupportedResult(
                 reason=reason,
-                error_code="PatternUnsupported",
+                error_code=error_code,
                 suggested_mode=ExecutionMode.DRIVE,
                 elevation_offered=True,
                 target_id=action.target_id,
@@ -944,7 +946,7 @@ class ActionExecutor:
                 ok=False,
                 mode=out_mode,
                 action_type=act,
-                error_code="PatternUnsupported",
+                error_code=error_code,
                 message=unsup.reason,
                 unsupported=unsup,
                 resolution=target,
@@ -982,6 +984,17 @@ class ActionExecutor:
         hwnd = action.hwnd or (target.control.hwnd if target.control else None)
         aid = action.automation_id or (target.control.automation_id if target.control else "")
 
+        is_raw_vision_only = bool(
+            action.vision_coords is not None
+            and action.target_id is None
+            and not action.runtime_id
+            and not action.automation_id
+            and (
+                target.source == "vision_fallback"
+                or not target.supported_patterns
+                or (required_pat is not None and required_pat not in target.supported_patterns)
+            )
+        )
         if not is_demo and act in {
             "invoke",
             "click",
@@ -994,6 +1007,14 @@ class ActionExecutor:
             "expand_collapse",
             "focus",
         }:
+            if is_raw_vision_only:
+                await _confirm_red_before_unsupported()
+                lbl = target.control_name or action.window_title or act
+                return _unsupported_result(
+                    f"Target '{lbl}' has only raw vision_coords and lacks UIA patterns "
+                    "for cursor-free background execution; switch to Drive mode.",
+                    error_code="BackgroundUnsupported",
+                )
             has_uia_target = bool(
                 rid
                 or aid
@@ -1108,10 +1129,14 @@ class ActionExecutor:
             if isinstance(raw_out, dict)
             else str(getattr(raw_out, "message", "") or "")
         )
-        if not ok_val and err_code == "PatternUnsupported":
+        if not ok_val and (
+            err_code == "PatternUnsupported"
+            or (is_raw_vision_only and err_code == "ElementNotFound")
+        ):
+            mapped_code = "BackgroundUnsupported" if is_raw_vision_only else "PatternUnsupported"
             unsup = BackgroundUnsupportedResult(
                 reason=msg_val or f"Control '{target.control_name}' lacks usable UIA patterns.",
-                error_code="PatternUnsupported",
+                error_code=mapped_code,
                 suggested_mode=ExecutionMode.DRIVE,
                 elevation_offered=True,
                 target_id=action.target_id,
@@ -1124,7 +1149,7 @@ class ActionExecutor:
                 mode=out_mode,
                 action_type=act,
                 output=raw_out,
-                error_code=err_code,
+                error_code=mapped_code,
                 message=unsup.reason,
                 unsupported=unsup,
                 resolution=target,

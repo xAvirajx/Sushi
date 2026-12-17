@@ -105,16 +105,16 @@
   --focus-tint: rgba(139, 194, 234, 0.13);
   --btn-ink-on-signal: #15120F;
 
-  --shadow-card: 0 2px 10px rgba(0, 0, 0, 0.22), 0 1px 2px rgba(0, 0, 0, 0.18);
-  --shadow-dock: 0 14px 34px rgba(0, 0, 0, 0.36), 0 2px 8px rgba(0, 0, 0, 0.22);
-  --shadow-drawer: -12px 0 38px rgba(0, 0, 0, 0.44);
-  --shadow-modal: 0 24px 56px rgba(0, 0, 0, 0.54), 0 4px 12px rgba(0, 0, 0, 0.28);
+  --shadow-card: none;
+  --shadow-dock: none;
+  --shadow-drawer: none;
+  --shadow-modal: none;
 
-  --radius-card: 16px;
-  --radius-dock: 20px;
-  --radius-panel: 20px;
-  --radius-pill: 999px;
-  --radius-sm: 10px;
+  --radius-card: 0px;
+  --radius-dock: 0px;
+  --radius-panel: 0px;
+  --radius-pill: 2px;
+  --radius-sm: 0px;
 
   --spring-gentle: linear(
     0, 0.009, 0.035 2.1%, 0.141 4.4%, 0.723 12.9%, 0.938 16.7%,
@@ -163,10 +163,10 @@
   --focus-tint: rgba(28, 75, 115, 0.12);
   --btn-ink-on-signal: #F4EFE6;
 
-  --shadow-card: 0 2px 10px rgba(29, 25, 21, 0.06), 0 1px 2px rgba(29, 25, 21, 0.05);
-  --shadow-dock: 0 12px 30px rgba(29, 25, 21, 0.11), 0 2px 8px rgba(29, 25, 21, 0.06);
-  --shadow-drawer: -12px 0 36px rgba(29, 25, 21, 0.14);
-  --shadow-modal: 0 24px 56px rgba(29, 25, 21, 0.18), 0 4px 12px rgba(29, 25, 21, 0.08);
+  --shadow-card: none;
+  --shadow-dock: none;
+  --shadow-drawer: none;
+  --shadow-modal: none;
 
   --body-weight: 400;
 }
@@ -222,7 +222,7 @@ body {
 
 *::-webkit-scrollbar-thumb {
   background: var(--border-subtle);
-  border-radius: 999px;
+  border-radius: 0px;
 }
 
 *::-webkit-scrollbar-thumb:hover {
@@ -311,8 +311,8 @@ pre,
   max-width: 400px;
   background: var(--bg-deck);
   border: 1px solid var(--border-subtle);
-  border-radius: 24px;
-  box-shadow: var(--shadow-modal);
+  border-radius: 0px;
+  box-shadow: none;
   padding: 28px;
 }
 
@@ -326,7 +326,7 @@ pre,
 .brand-icon {
   width: 44px;
   height: 44px;
-  border-radius: 12px;
+  border-radius: 0px;
   border: 1px solid var(--border-subtle);
 }
 
@@ -368,7 +368,7 @@ select {
   background: var(--bg-canvas);
   color: var(--ink-primary);
   border: 1px solid var(--border-subtle);
-  border-radius: 12px;
+  border-radius: 0px;
   padding: 10px 14px;
   font-family: var(--font-sans);
   font-size: 14px;
@@ -445,13 +445,14 @@ select:hover {
 
 /* Slim Top Bar */
 .top-bar {
-  height: 56px;
-  min-height: 56px;
-  padding: 0 20px;
+  min-height: 52px;
+  padding: 6px 16px;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
+  flex-wrap: wrap;
+  row-gap: 6px;
+  column-gap: 12px;
   background: var(--bg-canvas);
   border-bottom: 1px solid var(--border-subtle);
   flex-shrink: 0;
@@ -461,14 +462,15 @@ select:hover {
 .top-brand {
   display: flex;
   align-items: center;
-  gap: 10px;
+  flex-wrap: wrap;
+  gap: 8px;
   min-width: 0;
 }
 
 .top-icon {
   width: 24px;
   height: 24px;
-  border-radius: 7px;
+  border-radius: 2px;
   flex-shrink: 0;
 }
 
@@ -597,8 +599,10 @@ select:hover {
 .top-actions {
   display: flex;
   align-items: center;
-  gap: 8px;
-  flex-shrink: 0;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+  max-width: 100%;
 }
 
 /* Segmented Mode Switch (One-Shot <-> Live Jarvis) */
@@ -745,7 +749,7 @@ select:hover {
 .user-control-banner {
   margin-top: 10px;
   padding: 10px 14px;
-  border-radius: 14px;
+  border-radius: 0px;
   background: var(--caution-tint);
   border: 1px solid var(--signal-caution);
   color: var(--signal-caution);
@@ -778,7 +782,7 @@ select:hover {
   border-radius: var(--radius-card);
   background: var(--bg-deck);
   border: 1px solid var(--signal-alert);
-  box-shadow: var(--shadow-card);
+  box-shadow: none;
   padding: 14px 16px;
   display: flex;
   flex-direction: column;
@@ -841,7 +845,7 @@ select:hover {
 .approval-details {
   margin: 0;
   padding: 8px 10px;
-  border-radius: 10px;
+  border-radius: 0px;
   background: var(--bg-canvas);
   border: 1px solid var(--border-subtle);
   font-size: 12px;
@@ -925,10 +929,10 @@ select:hover {
   width: min(780px, calc(100% - 48px));
   margin-top: 14px;
   padding: 14px 18px;
-  border-radius: 18px;
+  border-radius: 0px;
   background: var(--bg-deck);
   border: 1px solid var(--border-subtle);
-  box-shadow: var(--shadow-card);
+  box-shadow: none;
   flex-shrink: 0;
   transition: transform 320ms var(--spring-gentle), opacity 220ms ease;
 }
@@ -973,7 +977,7 @@ select:hover {
 .wave-bar {
   width: 3px;
   height: 18px;
-  border-radius: 999px;
+  border-radius: 0px;
   background: var(--signal-nominal);
   transform: scaleY(0.22);
   transform-origin: center;
@@ -1031,10 +1035,10 @@ select:hover {
   width: min(780px, calc(100% - 48px));
   margin-top: 10px;
   padding: 10px 14px;
-  border-radius: 14px;
+  border-radius: 0px;
   background: var(--bg-elevated);
   border: 1px solid var(--signal-caution);
-  box-shadow: var(--shadow-card);
+  box-shadow: none;
   display: flex;
   align-items: center;
   gap: 10px;
@@ -1121,12 +1125,12 @@ select:hover {
   display: flex;
   flex-direction: column;
   gap: 8px;
-  border-radius: 18px;
+  border-radius: 0px;
   padding: 14px 18px;
   max-width: 100%;
   border: 1px solid var(--border-subtle);
   background: var(--bg-deck);
-  box-shadow: var(--shadow-card);
+  box-shadow: none;
   transition: border-color 180ms ease;
 }
 
@@ -1134,7 +1138,7 @@ select:hover {
   align-self: flex-end;
   max-width: min(620px, 88%);
   background: var(--bg-panel);
-  border-radius: 18px 18px 6px 18px;
+  border-radius: 0px;
 }
 
 .msg.assistant.op-block {
@@ -1255,12 +1259,13 @@ select:hover {
   gap: 6px;
 }
 
-.op-tool-chip {
+.op-tool-chip,
+.tool-step-pill {
   display: inline-flex;
   align-items: center;
   gap: 8px;
   padding: 5px 10px;
-  border-radius: 10px;
+  border-radius: 0px;
   background: var(--bg-canvas);
   border: 1px solid var(--border-subtle);
   font-family: var(--font-mono);
@@ -1274,7 +1279,7 @@ select:hover {
 }
 
 .thinking-strip {
-  border-radius: 14px;
+  border-radius: 0px;
   background: var(--bg-canvas);
   border: 1px solid var(--border-subtle);
   padding: 10px 12px;
@@ -1398,7 +1403,7 @@ select:hover {
   border-radius: var(--radius-pill);
   background: var(--bg-deck);
   border: 1px solid var(--border-hover);
-  box-shadow: var(--shadow-card);
+  box-shadow: none;
   font-size: 12px;
   z-index: 12;
   opacity: 0;
@@ -1446,7 +1451,7 @@ select:hover {
   background: var(--bg-deck);
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-dock);
-  box-shadow: var(--shadow-dock);
+  box-shadow: none;
   padding: 12px 14px 10px;
   transition: border-color 180ms ease;
 }
@@ -1461,7 +1466,7 @@ select:hover {
   max-height: 160px;
   resize: none;
   border: none;
-  border-radius: 10px;
+  border-radius: 0px;
   background: transparent;
   padding: 4px 6px;
   color: var(--ink-primary);
@@ -1552,7 +1557,7 @@ select:hover {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  border-radius: 50%;
+  border-radius: 2px;
   border: 1px solid var(--border-subtle);
   background: var(--bg-panel);
   color: var(--ink-secondary);
@@ -1643,7 +1648,7 @@ select:hover {
   flex-direction: column;
   background: var(--bg-deck);
   border-left: 1px solid var(--border-subtle);
-  box-shadow: var(--shadow-drawer);
+  box-shadow: none;
   transform: translateX(0);
   opacity: 1;
   visibility: visible;
@@ -1835,7 +1840,7 @@ select:hover {
   justify-content: space-between;
   gap: 10px;
   padding: 10px 12px;
-  border-radius: 12px;
+  border-radius: 0px;
   background: var(--caution-tint);
   border: 1px solid var(--signal-caution);
   font-size: 12px;
@@ -1870,7 +1875,7 @@ select:hover {
   align-items: center;
   gap: 3px;
   padding: 8px 4px;
-  border-radius: 12px;
+  border-radius: 0px;
   background: var(--bg-canvas);
   border: 1px solid var(--border-subtle);
   font-size: 10px;
@@ -1947,7 +1952,7 @@ select:hover {
 .brief-excerpt {
   margin: 0;
   padding: 8px 10px;
-  border-radius: 10px;
+  border-radius: 0px;
   background: var(--bg-deck);
   border: 1px solid var(--border-subtle);
   font-size: 12px;
@@ -1992,7 +1997,7 @@ select:hover {
 
 .orch-vqa-img {
   width: 100%;
-  border-radius: 10px;
+  border-radius: 0px;
   border: 1px solid var(--border-subtle);
 }
 
@@ -2052,7 +2057,7 @@ select:hover {
 .voice-ctrl-btn {
   min-height: 40px;
   padding: 6px 10px;
-  border-radius: 12px;
+  border-radius: 0px;
   border: 1px solid var(--border-subtle);
   background: var(--bg-canvas);
   color: var(--ink-secondary);
@@ -2098,7 +2103,7 @@ select:hover {
 .voice-rms-canvas {
   width: 100%;
   height: auto;
-  border-radius: 10px;
+  border-radius: 0px;
   background: var(--bg-deck);
 }
 
@@ -2188,7 +2193,7 @@ select:hover {
 
 .cc-table-wrap {
   overflow-x: auto;
-  border-radius: 12px;
+  border-radius: 0px;
   border: 1px solid var(--border-subtle);
   background: var(--bg-canvas);
 }
@@ -2237,7 +2242,7 @@ select:hover {
 
 .cockpit-cell {
   padding: 10px 12px;
-  border-radius: 12px;
+  border-radius: 0px;
   background: var(--bg-canvas);
   border: 1px solid var(--border-subtle);
   display: flex;
@@ -2332,7 +2337,7 @@ select:hover {
 }
 
 .watchdog-rss-canvas {
-  border-radius: 6px;
+  border-radius: 2px;
   background: var(--bg-deck);
 }
 
@@ -2350,7 +2355,7 @@ select:hover {
 .hud-tile {
   min-height: 96px;
   padding: 14px;
-  border-radius: 16px;
+  border-radius: 0px;
   border: 1px solid var(--border-subtle);
   background: var(--bg-deck);
   color: var(--ink-primary);
@@ -2407,10 +2412,10 @@ select:hover {
 .command-palette-dialog {
   width: min(640px, 100%);
   max-height: 82dvh;
-  border-radius: 20px;
+  border-radius: 0px;
   background: var(--bg-deck);
   border: 1px solid var(--border-hover);
-  box-shadow: var(--shadow-modal);
+  box-shadow: none;
   display: flex;
   flex-direction: column;
   overflow: hidden;
@@ -2501,7 +2506,7 @@ select:hover {
   gap: 10px;
   padding: 9px 12px;
   border: none;
-  border-radius: 12px;
+  border-radius: 0px;
   background: transparent;
   color: var(--ink-primary);
   font-size: 13px;
@@ -2532,7 +2537,7 @@ select:hover {
 .palette-keycap {
   display: inline-block;
   padding: 1px 6px;
-  border-radius: 6px;
+  border-radius: 2px;
   border: 1px solid var(--border-subtle);
   background: var(--bg-canvas);
   font-family: var(--font-mono);
@@ -2557,6 +2562,39 @@ select:hover {
 
 .voice-num-badge.is-faded {
   opacity: 0.45;
+}
+
+/* Responsive Desktop / 1366x768 & Narrow Viewport */
+@media (max-width: 1420px) {
+  .top-bar {
+    padding: 6px 12px;
+    row-gap: 6px;
+    column-gap: 8px;
+  }
+
+  .top-actions {
+    gap: 5px;
+  }
+
+  .btn-pill {
+    height: 30px;
+    padding: 0 9px;
+    font-size: 11.5px;
+  }
+
+  .segmented-switch {
+    height: 30px;
+  }
+
+  .seg-btn {
+    height: 22px;
+    padding: 0 8px;
+    font-size: 11.5px;
+  }
+
+  .exec-mode-switch .seg-btn {
+    padding: 4px 7px;
+  }
 }
 
 /* Responsive Desktop / Narrow Viewport */

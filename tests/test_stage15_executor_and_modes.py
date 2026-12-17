@@ -442,3 +442,91 @@ async def test_background_send_email_requires_confirmation_and_drive_arms_live_h
     finally:
         gate.close()
         mem.close()
+
+
+async def test_def14_background_mode_vision_coords_returns_background_unsupported(
+    tmp_path: Path,
+) -> None:
+    """DEF-14: Raw vision_coords and non-UIA <canvas> targets return BackgroundUnsupported."""
+    from sushi.body.executor import ActionExecutor
+    from sushi.body.modes import BackgroundUnsupportedResult, DesktopAction, ExecutionMode
+    from sushi.safety.gate import SafetyGate
+
+    mem = _make_memory(tmp_path)
+    try:
+        gate = SafetyGate(mem, gui_confirmation_timeout_s=0.1)
+        os_calls: list[tuple[str, Any]] = []
+
+        class _CanvasObserver:
+            def __init__(self, hit: dict[str, Any] | None) -> None:
+                self._hit = hit
+
+            def resolve_element_at_point(
+                self, _x: int, _y: int, **_kw: Any
+            ) -> dict[str, Any] | None:
+                return self._hit
+
+        class _FailIfCalledUia(_SpyUiaBackend):
+            def uia_invoke(self, **kwargs: Any) -> Any:
+                import sushi_native
+
+                self.calls.append(("uia_invoke", kwargs))
+                return sushi_native.uia_actions.UiaActionResult(
+                    False, "invoke", "ElementNotFound", "No element found"
+                )
+
+        uia_spy = _FailIfCalledUia()
+        # Case 1: raw vision_coords with no observer/UIA hit
+        ex1 = ActionExecutor(
+            safety_gate=gate,
+            observer=_CanvasObserver(None),  # type: ignore[arg-type]
+            uia_actions_backend=uia_spy,
+            mouse_move_fn=lambda x, y, **kw: os_calls.append(("move", (x, y))),
+            mouse_click_fn=lambda x, y, **kw: os_calls.append(("click", (x, y))),
+        )
+        res1 = await ex1.execute(
+            DesktopAction(action_type="click", vision_coords=(500, 350)),
+            mode=ExecutionMode.BACKGROUND,
+        )
+        assert res1.ok is False
+        assert res1.error_code == "BackgroundUnsupported"
+        assert isinstance(res1.unsupported, BackgroundUnsupportedResult)
+        assert res1.unsupported.error_code == "BackgroundUnsupported"
+        assert res1.unsupported.suggested_mode == ExecutionMode.DRIVE
+        assert res1.unsupported.elevation_offered is True
+        assert "drive" in res1.message.lower()
+        assert os_calls == []
+        assert uia_spy.calls == []
+
+        # Case 2: <canvas> point hit with runtime_id but empty supported_patterns=()
+        ex2 = ActionExecutor(
+            safety_gate=gate,
+            observer=_CanvasObserver(  # type: ignore[arg-type]
+                {
+                    "hwnd": 77,
+                    "runtime_id": (77, 9),
+                    "window_title": "Sandbox - Chrome",
+                    "process_name": "chrome.exe",
+                    "control_name": "canvas",
+                    "control_type": "Custom",
+                    "supported_patterns": (),
+                }
+            ),
+            uia_actions_backend=uia_spy,
+            mouse_move_fn=lambda x, y, **kw: os_calls.append(("move", (x, y))),
+            mouse_click_fn=lambda x, y, **kw: os_calls.append(("click", (x, y))),
+        )
+        res2 = await ex2.execute(
+            DesktopAction(action_type="click", vision_coords=(510, 360)),
+            mode=ExecutionMode.BACKGROUND,
+        )
+        assert res2.ok is False
+        assert res2.error_code == "BackgroundUnsupported"
+        assert isinstance(res2.unsupported, BackgroundUnsupportedResult)
+        assert res2.unsupported.suggested_mode == ExecutionMode.DRIVE
+        assert res2.unsupported.elevation_offered is True
+        assert os_calls == []
+        assert uia_spy.calls == []
+    finally:
+        gate.close()
+        mem.close()

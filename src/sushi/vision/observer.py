@@ -558,6 +558,7 @@ class DesktopObserver:
 
         self._streamer: Any = None
         self._last_hash: int | None = None
+        self.last_observation: DesktopObservation | None = None
 
     def set_private_app_hwnd(self, hwnd: int | None) -> None:
         """Lock or unlock Single-App Private Mode HWND in both Python and Rust."""
@@ -593,6 +594,7 @@ class DesktopObserver:
     def reset(self) -> None:
         """Clear cached frame hash state so the next observation marks frame_unchanged=False."""
         self._last_hash = None
+        self.last_observation = None
         if self._streamer is not None:
             self._streamer.reset()
 
@@ -620,7 +622,9 @@ class DesktopObserver:
                     _raise_privacy_blocked(
                         f"Refused vision observation of sensitive window: {win_info.title}"
                     )
-                return self._build_redacted_observation(ts, win_info, controls)
+                redacted_obs = self._build_redacted_observation(ts, win_info, controls)
+                self.last_observation = redacted_obs
+                return redacted_obs
 
             streamer = self._get_native_streamer(ss_mod)
             eff_excludes = list(self.exclude_apps) if self.exclude_apps else None
@@ -696,7 +700,7 @@ class DesktopObserver:
                 or is_sensitive
                 or (self.private_app_hwnd is not None and self.private_app_hwnd > 0)
             )
-            return DesktopObservation(
+            obs = DesktopObservation(
                 timestamp=ts,
                 window=win_info,
                 frame_hash=int(res.frame_hash),
@@ -719,6 +723,8 @@ class DesktopObserver:
                 masked_apps=masked_apps,
                 redacted_password_count=pw_redacted_count,
             )
+            self.last_observation = obs
+            return obs
 
         # Pure-Python fallback when native extension is disabled or unavailable.
         win_info = window_meta or ActiveWindowMeta(
@@ -735,7 +741,9 @@ class DesktopObserver:
                 _raise_privacy_blocked(
                     f"Refused vision observation of sensitive window: {win_info.title}"
                 )
-            return self._build_redacted_observation(ts, win_info, controls)
+            redacted_obs = self._build_redacted_observation(ts, win_info, controls)
+            self.last_observation = redacted_obs
+            return redacted_obs
 
         if bgra_frame is not None:
             bgra_bytes, src_w, src_h = bgra_frame
@@ -782,7 +790,7 @@ class DesktopObserver:
             or pw_redacted_count > 0
             or (self.private_app_hwnd is not None and self.private_app_hwnd > 0)
         )
-        return DesktopObservation(
+        obs = DesktopObservation(
             timestamp=ts,
             window=win_info,
             frame_hash=frame_hash,
@@ -805,6 +813,8 @@ class DesktopObserver:
             masked_apps=fb_masked,
             redacted_password_count=pw_redacted_count,
         )
+        self.last_observation = obs
+        return obs
 
     def zoom_region(
         self,

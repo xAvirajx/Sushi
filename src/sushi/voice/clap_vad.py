@@ -874,11 +874,11 @@ def iter_microphone_blocks(
             if selected_dev is not None:
                 stream_kwargs["device"] = selected_dev
 
-            with sd.InputStream(**stream_kwargs) as stream:
-                if on_stream_open is not None:
-                    on_stream_open(stream)
-                reconnects = 0
-                try:
+            try:
+                with sd.InputStream(**stream_kwargs) as stream:
+                    if on_stream_open is not None:
+                        on_stream_open(stream)
+                    reconnects = 0
                     while (max_blocks is None or emitted < max_blocks) and not (
                         stop_event is not None and stop_event.is_set()
                     ):
@@ -892,9 +892,9 @@ def iter_microphone_blocks(
                             dst_rate=sample_rate,
                             out_len=block_samples,
                         )
-                finally:
-                    if on_stream_open is not None:
-                        on_stream_open(None)
+            finally:
+                if on_stream_open is not None:
+                    on_stream_open(None)
         except Exception as exc:
             if stop_event is not None and stop_event.is_set():
                 break

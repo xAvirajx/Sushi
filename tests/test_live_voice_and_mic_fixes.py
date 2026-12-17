@@ -825,3 +825,53 @@ def test_ws_live_voice_mic_lease_and_one_shot_action_manage_bus_lease(tmp_path: 
             assert ack["leased"] is True
             assert "browser_mic" in bus.mic_lease_owners
         assert "browser_mic" not in bus.mic_lease_owners
+
+
+def test_def12_audio_bus_standalone_acquire_mic_lease_closes_stream_without_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """DEF-12: AudioBus.start() -> acquire_mic_lease() releases stream without 2s timeout."""
+    import threading
+
+    import sushi.voice.audio_bus as audio_bus_mod
+
+    closed_ev = threading.Event()
+    opened_ev = threading.Event()
+
+    class _FakeStream:
+        def __init__(self) -> None:
+            self.aborted = False
+
+        def abort(self) -> None:
+            self.aborted = True
+
+        def close(self) -> None:
+            closed_ev.set()
+
+    def _fake_iter(**kwargs: Any):
+        on_open = kwargs.get("on_stream_open")
+        stop_ev = kwargs.get("stop_event")
+        st = _FakeStream()
+        if callable(on_open):
+            on_open(st)
+        opened_ev.set()
+        try:
+            while not (stop_ev is not None and stop_ev.is_set()):
+                yield np.zeros(BLOCK_SAMPLES, dtype=np.int16)
+                time.sleep(0.01)
+        finally:
+            if callable(on_open):
+                on_open(None)
+            st.close()
+
+    monkeypatch.setattr(audio_bus_mod, "iter_microphone_blocks", _fake_iter)
+    bus = AudioBus(output_backend=_FakeOutputBackend())
+    bus.start()
+    try:
+        assert opened_ev.wait(timeout=1.0)
+        acquired = bus.acquire_mic_lease("live_voice", wait_release_timeout_s=0.4)
+        assert acquired is True
+        assert closed_ev.is_set()
+        bus.release_mic_lease("live_voice")
+    finally:
+        asyncio.run(bus.stop())

@@ -626,3 +626,112 @@ def test_gate2_voice_overlay_bare_integers_1_to_25() -> None:
 """
     res = _run_node_harness(body)
     assert res["ok"] is True
+
+
+def test_def08_tool_step_pills_persist_on_assistant_done_and_css_aligned() -> None:
+    """DEF-08: .tool-step-pill stays visible after assistant_done prose and has CSS rules."""
+    css = (STATIC_DIR / "styles.css").read_text(encoding="utf-8")
+    assert ".tool-step-pill" in css
+
+    body = r"""
+  const emitWs = (payload) => lastSocket.emit("message", { data: JSON.stringify(payload) });
+  emitWs({
+    type: "turn_stage",
+    turn_id: "m-def08",
+    stage: "THINKING",
+    label: "Thinking...",
+    tier: "T2",
+    provider: "router",
+  });
+  emitWs({
+    type: "assistant_chunk",
+    message_id: "m-def08",
+    delta: "• Running focus_window...\n",
+    provider: "body",
+  });
+  emitWs({
+    type: "assistant_chunk",
+    message_id: "m-def08",
+    delta: "• Running type...\n",
+    provider: "body",
+  });
+  emitWs({
+    type: "assistant_done",
+    message_id: "m-def08",
+    full_text: "Focused Notepad and typed hello.",
+    provider: "groq",
+  });
+  const feed = idMap.get("chat-feed");
+  const blocks = feed.querySelectorAll(".op-block");
+  const targetBlock = blocks[blocks.length - 1];
+  const pills = targetBlock.querySelectorAll(".tool-step-pill");
+  if (pills.length !== 2) {
+    throw new Error("Expected 2 .tool-step-pill nodes preserved after done, got " + pills.length);
+  }
+  const toolsList = targetBlock.querySelector(".op-tools-list");
+  if (!toolsList || toolsList.classList.contains("hidden")) {
+    throw new Error("Expected .op-tools-list to remain visible after assistant_done");
+  }
+  const blockBody = targetBlock.querySelector(".op-block-body");
+  if (!blockBody || !blockBody.textContent.includes("Focused Notepad and typed hello.")) {
+    throw new Error("Expected final prose preserved in .op-block-body");
+  }
+"""
+    res = _run_node_harness(body)
+    assert res["ok"] is True
+
+
+def test_def09_def10_broadwell_gpu_hygiene_and_responsive_header() -> None:
+    """DEF-09 & DEF-10: zero blurred box-shadow, <=2px radius (except dots), responsive wrap."""
+    allowed_50_selectors = {
+        ".status-pill::before",
+        ".stage-dot",
+        ".drawer-unread-dot",
+        ".live-pulse-dot",
+        ".skydive-dot",
+        ".hold-tick",
+        ".tp7-rec-lamp",
+        ".m-dot",
+    }
+
+    for fname in ("styles.css", "mobile.css"):
+        css = (STATIC_DIR / fname).read_text(encoding="utf-8")
+        assert "backdrop-filter" not in css.lower(), f"backdrop-filter in {fname}"
+        for match in re.finditer(r"box-shadow\s*:\s*([^;}{]+)", css, re.IGNORECASE):
+            val = match.group(1).strip().lower()
+            if val == "none":
+                continue
+            if val.startswith("var("):
+                continue
+            raise AssertionError(f"Disallowed box-shadow in {fname}: {val!r}")
+        for match in re.finditer(r"--(?:shadow-[a-z-]+|hc|hd)\s*:\s*([^;}{]+)", css, re.IGNORECASE):
+            val = match.group(1).strip().lower()
+            assert val == "none", f"Disallowed shadow token in {fname}: {match.group(0)}"
+
+        for match in re.finditer(r"border-radius\s*:\s*([^;}{]+)", css, re.IGNORECASE):
+            raw_val = match.group(1).replace("!important", "").strip().lower()
+            if raw_val.startswith("var("):
+                continue
+            if raw_val == "50%":
+                prefix = css[: match.start()]
+                last_rule = prefix.rsplit("{", 1)[0].rsplit("}", 1)[-1].strip()
+                assert any(sel in last_rule for sel in allowed_50_selectors), (
+                    f"50% radius on non-dot selector in {fname}: {last_rule}"
+                )
+                continue
+            for num_str in re.findall(r"(\d+(?:\.\d+)?)px", raw_val):
+                assert float(num_str) <= 2.0, (
+                    f"border-radius > 2px in {fname}: {match.group(0)}"
+                )
+
+    for html_name in ("index.html", "mobile.html"):
+        html = (STATIC_DIR / html_name).read_text(encoding="utf-8")
+        assert 'style="' not in html, f"Inline style= in {html_name}"
+    for js_name in ("app.js", "mobile.js"):
+        js = (STATIC_DIR / js_name).read_text(encoding="utf-8")
+        assert ".style." not in js, f".style. mutation in {js_name}"
+
+    desktop_css = (STATIC_DIR / "styles.css").read_text(encoding="utf-8")
+    assert "1420px" in desktop_css or "1440px" in desktop_css or "flex-wrap: wrap" in desktop_css
+    mobile_css = (STATIC_DIR / "mobile.css").read_text(encoding="utf-8")
+    assert "flex-wrap:wrap" in mobile_css or "flex-wrap: wrap" in mobile_css

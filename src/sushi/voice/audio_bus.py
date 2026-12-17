@@ -328,6 +328,18 @@ class AudioBus:
             self._lease_cond.notify_all()
 
     def _on_own_stream_open(self, stream: Any) -> None:
+        if stream is not None and (self.is_mic_leased or self._stop_event.is_set()):
+            self._own_active_stream = None
+            abort_fn = getattr(stream, "abort", None)
+            stop_fn = getattr(stream, "stop", None)
+            if callable(abort_fn):
+                with contextlib.suppress(Exception):
+                    abort_fn()
+            elif callable(stop_fn):
+                with contextlib.suppress(Exception):
+                    stop_fn()
+            self.notify_capture_released()
+            return
         self._own_active_stream = stream
         if stream is not None:
             self.notify_capture_acquired()
@@ -363,6 +375,7 @@ class AudioBus:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0.0:
                     return False
+                self._abort_own_stream()
                 self._lease_cond.wait(timeout=min(0.05, remaining))
             return True
 
@@ -623,11 +636,19 @@ class AudioBus:
                         on_stream_open=self._on_own_stream_open,
                     )
                 )
-                for blk in source:
-                    if self._stop_event.is_set() or self.is_mic_leased:
-                        break
-                    attempt = 0
-                    self.process_input_block(blk)
+                try:
+                    for blk in source:
+                        if self._stop_event.is_set() or self.is_mic_leased:
+                            break
+                        attempt = 0
+                        self.process_input_block(blk)
+                finally:
+                    close_fn = getattr(source, "close", None)
+                    if callable(close_fn):
+                        with contextlib.suppress(Exception):
+                            close_fn()
+                    self._own_active_stream = None
+                    self.notify_capture_released()
                 if self._block_source is not None and not self.is_mic_leased:
                     break
             except Exception as exc:

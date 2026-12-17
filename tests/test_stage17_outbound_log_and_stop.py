@@ -426,3 +426,133 @@ async def test_emergency_stop_flushes_queue_and_explicit_resume_restores_all_mod
         sushi_native.input_guard.reset_global_abort_flag()
         mem.close()
 
+
+def test_def12_chat_outbound_log_records_real_observation_telemetry(
+    tmp_path: Path,
+) -> None:
+    """DEF-12: Chat turns populate masked_apps, uia_control_count, password count, thumbnail."""
+    from collections.abc import AsyncIterator, Sequence
+
+    from sushi.core.router import ChatMessage, StreamChunk, TaskProfile
+    from sushi.vision.observer import ActiveWindowMeta
+
+    class _FakeRouter:
+        async def stream(
+            self,
+            messages: Sequence[ChatMessage],
+            *,
+            profile: TaskProfile = TaskProfile.FAST,
+            **_kwargs: Any,
+        ) -> AsyncIterator[StreamChunk]:
+            _ = (messages, profile)
+            yield StreamChunk(
+                delta="Screen inspected.", provider="gemini", model="gemini-3.8-flash"
+            )
+
+        async def aclose(self) -> None:
+            return None
+
+    cfg_dir = tmp_path / "config"
+    data_dir = tmp_path / "data"
+    cfg_dir.mkdir(exist_ok=True)
+    (cfg_dir / "SOUL.md").write_text("You are Sushi.", encoding="utf-8")
+    (cfg_dir / "USER.md.template").write_text("Name: Tester", encoding="utf-8")
+    cfg = SushiConfig(
+        app_secret="stage17-def12-secret",
+        data_dir=data_dir,
+        config_dir=cfg_dir,
+        exclude_apps=("KeePass.exe",),
+    )
+    mem = MemoryStore(data_dir=data_dir, config_dir=cfg_dir)
+    app = create_app(cfg, memory=mem, router=_FakeRouter())  # type: ignore[arg-type]
+    client = TestClient(app)
+
+    bgra = b"\x0f\x12\x15\xff" * (160 * 90)
+    win_meta = ActiveWindowMeta(
+        hwnd=77,
+        pid=1,
+        process_name="notepad.exe",
+        title="Notes",
+        bbox_screen=(0, 0, 160, 90),
+    )
+    controls = [
+        {
+            "id": 1,
+            "hwnd": 77,
+            "runtime_id": (1, 1),
+            "name": "Save",
+            "control_type": "Button",
+            "automation_id": "save",
+            "class_name": "Button",
+            "bbox_screen": (10, 10, 60, 30),
+            "is_enabled": True,
+            "is_offscreen": False,
+            "is_password": False,
+            "supported_patterns": ("Invoke",),
+        },
+        {
+            "id": 2,
+            "hwnd": 77,
+            "runtime_id": (1, 2),
+            "name": "Password",
+            "control_type": "Edit",
+            "automation_id": "pwd",
+            "class_name": "Edit",
+            "value": "[REDACTED]",
+            "bbox_screen": (10, 35, 100, 55),
+            "is_enabled": True,
+            "is_offscreen": False,
+            "is_password": True,
+            "supported_patterns": ("Value",),
+        },
+        {
+            "id": 3,
+            "hwnd": 77,
+            "runtime_id": (1, 3),
+            "name": "Editor",
+            "control_type": "Edit",
+            "automation_id": "ed",
+            "class_name": "Edit",
+            "value": "hello",
+            "bbox_screen": (10, 60, 120, 80),
+            "is_enabled": True,
+            "is_offscreen": False,
+            "is_password": False,
+            "supported_patterns": ("Value",),
+        },
+    ]
+
+    try:
+        assert (
+            client.post("/api/auth/login", json={"secret": "stage17-def12-secret"}).status_code
+            == 200
+        )
+        # Real DesktopObserver.observe() populates last_observation
+        obs_res = app.state.observer.observe(
+            bgra_frame=(bgra, 160, 90),
+            window_meta=win_meta,
+            controls=controls,
+        )
+        assert len(obs_res.controls) == 3
+        with client.stream(
+            "POST",
+            "/api/chat",
+            json={
+                "session_id": "def12-chat",
+                "text": "Inspect the current window",
+                "profile": "fast",
+            },
+        ) as resp:
+            assert resp.status_code == 200
+            _ = "".join(resp.iter_text())
+
+        entries = client.get("/api/outbound-log").json()["entries"]
+        assert len(entries) >= 1
+        latest = entries[0]
+        assert latest["uia_control_count"] == 3
+        assert latest["redacted_password_count"] == 1
+        assert isinstance(latest["thumbnail_data_url"], str)
+        assert latest["thumbnail_data_url"].startswith("data:image/")
+    finally:
+        mem.close()
+

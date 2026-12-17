@@ -77,6 +77,7 @@ _TIER0_GREEN = frozenset(
         "overnight_read",
         "overnight_research",
         "overnight_draft",
+        "memory_save",
     }
 )
 _TIER0_YELLOW = frozenset(
