@@ -151,7 +151,26 @@ _STATE_DOT_RGB: dict[PresenceState, tuple[int, int, int]] = {
 }
 
 
-def apply_window_capture_exclusion(u32: Any, hwnd: int) -> int:
+_EXPECTED_NONFATAL_WDA_ERRORS = frozenset({5, 8, 50, 87})
+
+
+def _get_win32_last_error(k32: Any = None) -> int:
+    """Return Win32 GetLastError() code when available, else 0."""
+    target_k32 = k32
+    if target_k32 is None and _IS_WIN:
+        target_k32 = getattr(ctypes, "windll", None)
+        if target_k32 is not None:
+            target_k32 = getattr(target_k32, "kernel32", None)
+    fn = getattr(target_k32, "GetLastError", None) if target_k32 is not None else None
+    if callable(fn):
+        try:
+            return int(fn() or 0)
+        except Exception:
+            return 0
+    return 0
+
+
+def apply_window_capture_exclusion(u32: Any, hwnd: int, *, k32: Any = None) -> int:
     """Enforce `WDA_EXCLUDEFROMCAPTURE` (0x11) with clean fallback to `WDA_MONITOR` (0x01)."""
     wda_fn = getattr(u32, "SetWindowDisplayAffinity", None)
     if not callable(wda_fn):
@@ -159,18 +178,38 @@ def apply_window_capture_exclusion(u32: Any, hwnd: int) -> int:
         return 0
     if bool(wda_fn(hwnd, WDA_EXCLUDEFROMCAPTURE)):
         return WDA_EXCLUDEFROMCAPTURE
-    logger.warning(
-        "pill.wda_exclude_from_capture_failed hwnd=%s affinity=0x%08x fallback=WDA_MONITOR",
-        hwnd,
-        WDA_EXCLUDEFROMCAPTURE,
-    )
+    err_excl = _get_win32_last_error(k32)
     if bool(wda_fn(hwnd, WDA_MONITOR)):
+        logger.warning(
+            "pill.wda_exclude_from_capture_failed hwnd=%s affinity=0x%08x "
+            "win32_err=%d fallback=WDA_MONITOR",
+            hwnd,
+            WDA_EXCLUDEFROMCAPTURE,
+            err_excl,
+        )
         return WDA_MONITOR
-    logger.warning(
-        "pill.wda_monitor_fallback_failed hwnd=%s affinity=0x%08x",
-        hwnd,
-        WDA_MONITOR,
-    )
+    err_mon = _get_win32_last_error(k32)
+    if err_excl in _EXPECTED_NONFATAL_WDA_ERRORS or err_mon in _EXPECTED_NONFATAL_WDA_ERRORS:
+        logger.debug(
+            "pill.wda_nonfatal_skipped hwnd=%s err_exclude=%d err_monitor=%d",
+            hwnd,
+            err_excl,
+            err_mon,
+        )
+    else:
+        logger.warning(
+            "pill.wda_exclude_from_capture_failed hwnd=%s affinity=0x%08x "
+            "win32_err=%d fallback=WDA_MONITOR",
+            hwnd,
+            WDA_EXCLUDEFROMCAPTURE,
+            err_excl,
+        )
+        logger.warning(
+            "pill.wda_monitor_fallback_failed hwnd=%s affinity=0x%08x win32_err=%d",
+            hwnd,
+            WDA_MONITOR,
+            err_mon,
+        )
     return 0
 
 
@@ -465,6 +504,8 @@ class _Win32PillBackend:
         self._on_private_toggle: Callable[[], None] | None = None
         self._execution_mode: str = "background"
         self._private_mode: bool = False
+        self._wda_affinity: dict[int, int] = {}
+        self._wda_retried: set[int] = set()
 
     def set_on_mode_cycle(self, on_mode_cycle: Callable[[], None] | None) -> None:
         """Register callback invoked when the inline mode chip (`BG/GUIDE/DRY/DRIVE`) is clicked."""
@@ -608,6 +649,9 @@ class _Win32PillBackend:
         k32.GetModuleHandleW.restype = wintypes.HMODULE
         k32.GetCurrentThreadId.argtypes = []
         k32.GetCurrentThreadId.restype = wintypes.DWORD
+        if hasattr(k32, "GetLastError"):
+            k32.GetLastError.argtypes = []
+            k32.GetLastError.restype = wintypes.DWORD
         u32.RegisterClassExW.argtypes = [ctypes.c_void_p]
         u32.RegisterClassExW.restype = wintypes.ATOM
         u32.UnregisterClassW.argtypes = [wintypes.LPCWSTR, wintypes.HMODULE]
@@ -982,7 +1026,10 @@ class _Win32PillBackend:
         self._classes[hwnd] = cls_name
         if self._uses_lwa_bitblt():
             self._u32.SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA)
-        apply_window_capture_exclusion(self._u32, hwnd)
+        self._u32.ShowWindow(hwnd, SW_SHOWNOACTIVATE)
+        self._wda_affinity[hwnd] = apply_window_capture_exclusion(
+            self._u32, hwnd, k32=self._k32
+        )
 
         edit_hwnd = int(
             self._u32.CreateWindowExW(
@@ -1003,7 +1050,6 @@ class _Win32PillBackend:
         if self._on_skydive is not None and self._skydive_hotkey.strip():
             s_mods, s_vk = _parse_hotkey(self._skydive_hotkey)
             self._u32.RegisterHotKey(hwnd, self._SKYDIVE_HOTKEY_ID, s_mods, s_vk)
-        self._u32.ShowWindow(hwnd, SW_SHOWNOACTIVATE)
         return hwnd
 
     def _uses_lwa_bitblt(self) -> bool:
@@ -1399,6 +1445,12 @@ class _Win32PillBackend:
                 self._g32.DeleteDC(hdc_mem)
                 self._u32.ReleaseDC(None, hdc_screen)
 
+        if self._wda_affinity.get(hwnd, 0) == 0 and hwnd not in self._wda_retried:
+            self._wda_retried.add(hwnd)
+            self._wda_affinity[hwnd] = apply_window_capture_exclusion(
+                self._u32, hwnd, k32=self._k32
+            )
+
         edit_hwnd = self._edit_hwnds.get(hwnd)
         if edit_hwnd:
             if input_visible:
@@ -1545,6 +1597,8 @@ class _Win32PillBackend:
         self._mode_rects.pop(hwnd, None)
         self._private_rects.pop(hwnd, None)
         self._drag_origin.pop(hwnd, None)
+        self._wda_affinity.pop(hwnd, None)
+        self._wda_retried.discard(hwnd)
         with self._lock:
             self._pending_render.pop(hwnd, None)
         cls_name = self._classes.pop(hwnd, None)

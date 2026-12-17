@@ -1207,3 +1207,72 @@ def test_slice4_presence_static_architecture_and_constants_audit() -> None:
     ):
         txt = mod_path.read_text(encoding="utf-8")
         assert "RegisterClassExW.argtypes = [ctypes.c_void_p]" in txt
+
+
+def test_def16_pill_wda_suppresses_expected_nonfatal_noise_and_logs_genuine_failures(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """DEF-16: Expected non-fatal WDA rejections log DEBUG; genuine failures log WARNING."""
+    import sushi.presence.pill as pill_mod
+    from sushi.presence.tray import PresenceState
+
+    # Case 1: Expected non-fatal Win32 error (8 = ERROR_NOT_ENOUGH_MEMORY) -> zero WARNING spam,
+    # and succeeds cleanly on render_pill retry once DWM surface is presented.
+    windll_nonfatal, st_nf = _make_pill_windll_mock(wda_exclude_ok=False, wda_monitor_ok=False)
+    err_code = [8]
+    windll_nonfatal.kernel32.GetLastError = _Win32SpyFn("GetLastError", lambda _a: err_code[0])
+    with monkeypatch.context() as mp, caplog.at_level(logging.DEBUG, logger="sushi.presence.pill"):
+        mp.setattr(pill_mod, "_IS_WIN", True)
+        mp.setattr(pill_mod.ctypes, "windll", windll_nonfatal, raising=False)
+        backend = pill_mod._Win32PillBackend()
+        hwnd = backend.create_pill_window(
+            pill_mod.PILL_EX_STYLE_IDLE,
+            260,
+            44,
+            lambda _t: None,
+            lambda: None,
+            lambda: None,
+            lambda: None,
+            "ctrl+alt+s",
+        )
+        assert not any(rec.levelno >= logging.WARNING for rec in caplog.records)
+        # Simulate DWM becoming ready on first render: retry succeeds
+        st_nf["wda_calls"].clear()
+        orig_wda = windll_nonfatal.user32.SetWindowDisplayAffinity
+        new_wda = _Win32SpyFn(
+            "SetWindowDisplayAffinity",
+            lambda a: (st_nf["wda_calls"].append((int(a[0]), int(a[1]))), 1)[1],
+        )
+        new_wda.argtypes = orig_wda.argtypes
+        new_wda.restype = orig_wda.restype
+        windll_nonfatal.user32.SetWindowDisplayAffinity = new_wda
+        backend.render_pill(hwnd, PresenceState.IDLE, "Ready", False, 1.0)
+        assert st_nf["wda_calls"] == [(hwnd, pill_mod.WDA_EXCLUDEFROMCAPTURE)]
+        backend.destroy_pill_window(hwnd)
+
+    # Case 2: Genuine unexpected Win32 error (e.g. 9999) when both fail -> logs WARNING with code
+    caplog.clear()
+    windll_gen, _ = _make_pill_windll_mock(wda_exclude_ok=False, wda_monitor_ok=False)
+    windll_gen.kernel32.GetLastError = _Win32SpyFn("GetLastError", lambda _a: 9999)
+    with (
+        monkeypatch.context() as mp,
+        caplog.at_level(logging.WARNING, logger="sushi.presence.pill"),
+    ):
+        mp.setattr(pill_mod, "_IS_WIN", True)
+        mp.setattr(pill_mod.ctypes, "windll", windll_gen, raising=False)
+        backend_gen = pill_mod._Win32PillBackend()
+        hwnd_gen = backend_gen.create_pill_window(
+            pill_mod.PILL_EX_STYLE_IDLE,
+            260,
+            44,
+            lambda _t: None,
+            lambda: None,
+            lambda: None,
+            lambda: None,
+            "ctrl+alt+s",
+        )
+        assert any(
+            rec.levelno >= logging.WARNING and "9999" in rec.getMessage()
+            for rec in caplog.records
+        )
+        backend_gen.destroy_pill_window(hwnd_gen)

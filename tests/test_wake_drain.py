@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 from pathlib import Path
 
 import httpx
@@ -285,3 +286,50 @@ def test_local_mode_never_creates_wake_drain_worker(tmp_path: Path) -> None:
         assert client.get("/api/health").status_code == 200
         assert getattr(app.state, "wake_drain_worker", None) is None
     memory.close()
+
+
+async def test_wake_drain_offline_dns_error_suppresses_warning_spam(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """DEF-17: Offline/DNS errors in WakeDrainWorker avoid repeated WARNING log spam."""
+    cfg_dir = tmp_path / "config"
+    cfg_dir.mkdir()
+    (cfg_dir / "SOUL.md").write_text("You are Sushi.", encoding="utf-8")
+    (cfg_dir / "USER.md.template").write_text("Name: Tester", encoding="utf-8")
+    store = MemoryStore(data_dir=tmp_path / "data", config_dir=cfg_dir)
+
+    async def dns_failing_handler(_req: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("[Errno 11001] getaddrinfo failed")
+
+    http = httpx.AsyncClient(transport=httpx.MockTransport(dns_failing_handler))
+    client = RelayClient(
+        relay_url="https://sushi-relay.example.workers.dev",
+        relay_secret="relay-secret-789",
+        http_client=http,
+    )
+    recorded_sleeps: list[float] = []
+
+    async def fake_sleep(seconds: float) -> None:
+        recorded_sleeps.append(seconds)
+        if len(recorded_sleeps) >= 4:
+            raise asyncio.CancelledError
+
+    worker = WakeDrainWorker(
+        client=client,
+        memory=store,
+        interval_seconds=30.0,
+        sleep_fn=fake_sleep,
+    )
+    try:
+        with (
+            caplog.at_level(logging.DEBUG, logger="sushi.relay.wake_drain"),
+            pytest.raises(asyncio.CancelledError),
+        ):
+            await worker.run_loop()
+        assert recorded_sleeps == [5.0, 10.0, 20.0, 60.0]
+        assert not any(rec.levelno >= logging.WARNING for rec in caplog.records)
+        info_msgs = [rec for rec in caplog.records if rec.levelno == logging.INFO]
+        assert len(info_msgs) == 1
+    finally:
+        await http.aclose()
+        store.close()

@@ -4799,7 +4799,65 @@ function initCockpitShellControls() {
     return true;
   }
 
+  function triggerEmergencyStop() {
+    fetch("/api/emergency-stop", {
+      method: "POST",
+      credentials: "same-origin",
+    }).catch(() => {});
+    triggerBargeIn();
+    syncTurnActivityUi("IDLE", "");
+    hydratePresenceStatus();
+  }
+
   const paletteCommands = [
+    {
+      id: "cmd-mode-background",
+      group: "ACTIONS",
+      label: "Switch Mode: Background",
+      alias: "mode background",
+      shortcut: "",
+      run: () => postPresenceAction("set_execution_mode", "background"),
+    },
+    {
+      id: "cmd-mode-guide",
+      group: "ACTIONS",
+      label: "Switch Mode: Guide",
+      alias: "mode guide",
+      shortcut: "",
+      run: () => postPresenceAction("set_execution_mode", "guide"),
+    },
+    {
+      id: "cmd-mode-dry-run",
+      group: "ACTIONS",
+      label: "Switch Mode: Dry-Run",
+      alias: "mode dry-run",
+      shortcut: "",
+      run: () => postPresenceAction("set_execution_mode", "dry_run"),
+    },
+    {
+      id: "cmd-mode-drive",
+      group: "ACTIONS",
+      label: "Switch Mode: Drive",
+      alias: "mode drive",
+      shortcut: "",
+      run: () => postPresenceAction("set_execution_mode", "drive"),
+    },
+    {
+      id: "cmd-toggle-private-mode",
+      group: "ACTIONS",
+      label: "Toggle Private Mode",
+      alias: "private",
+      shortcut: "",
+      run: () => postPresenceAction("toggle_private_mode"),
+    },
+    {
+      id: "cmd-emergency-stop",
+      group: "ACTIONS",
+      label: "Emergency STOP",
+      alias: "emergency stop",
+      shortcut: "",
+      run: () => triggerEmergencyStop(),
+    },
     {
       id: "cmd-focus-composer",
       group: "ACTIONS",
@@ -4983,6 +5041,22 @@ function initCockpitShellControls() {
       run: () => {
         activateInspectorTab("system");
         setMobileView("inspector");
+      },
+    },
+    {
+      id: "cmd-open-outbound-log",
+      group: "SYSTEM",
+      label: "Open Outbound Payload Log",
+      alias: "outbound",
+      shortcut: "",
+      run: () => {
+        activateInspectorTab("system");
+        setMobileView("inspector");
+        hydrateOutboundLog();
+        const panel = document.getElementById("outbound-log-panel");
+        if (panel && typeof panel.scrollIntoView === "function") {
+          panel.scrollIntoView({ block: "nearest" });
+        }
       },
     },
     {
@@ -5197,14 +5271,8 @@ function initCockpitShellControls() {
   }
   const emergencyStopBtn = document.getElementById("emergency-stop-btn");
   if (emergencyStopBtn) {
-    emergencyStopBtn.addEventListener("click", async () => {
-      await fetch("/api/emergency-stop", {
-        method: "POST",
-        credentials: "same-origin",
-      }).catch(() => {});
-      triggerBargeIn();
-      syncTurnActivityUi("IDLE", "");
-      hydratePresenceStatus();
+    emergencyStopBtn.addEventListener("click", () => {
+      triggerEmergencyStop();
     });
   }
   const turnStopBtn = document.getElementById("turn-stop-btn");

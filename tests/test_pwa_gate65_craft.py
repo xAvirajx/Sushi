@@ -501,6 +501,23 @@ vm.runInNewContext('"use strict";\n' + code, sandbox);
   if (idMap.get("palette-list").querySelectorAll(".palette-keycap").length === 0) {
     throw new Error("Expected boxed .palette-keycap elements in Command Palette");
   }
+  const paletteTexts = idMap
+    .get("palette-list")
+    .querySelectorAll(".palette-item")
+    .map((b) => b.textContent);
+  for (const requiredCmd of [
+    "Switch Mode: Background",
+    "Switch Mode: Guide",
+    "Switch Mode: Dry-Run",
+    "Switch Mode: Drive",
+    "Toggle Private Mode",
+    "Emergency STOP",
+    "Open Outbound Payload Log",
+  ]) {
+    if (!paletteTexts.some((t) => t.includes(requiredCmd))) {
+      throw new Error("Missing DEF-16 Command Palette action: " + requiredCmd);
+    }
+  }
 
   // 7. Leica 12-tile Lean-Back HUD
   idMap.get("hud-toggle-btn").click();

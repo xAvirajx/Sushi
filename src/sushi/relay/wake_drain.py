@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import socket
 from collections.abc import Awaitable, Callable
 
 import httpx
@@ -15,6 +16,30 @@ from sushi.relay.client import RelayClient, RelayClientError, RelayQueueItem
 logger = logging.getLogger(__name__)
 
 BACKOFF_SCHEDULE_S: tuple[float, ...] = (5.0, 10.0, 20.0, 60.0)
+_OFFLINE_DNS_MARKERS: tuple[str, ...] = (
+    "getaddrinfo failed",
+    "name or service not known",
+    "temporary failure in name resolution",
+    "nodename nor servname",
+    "no address associated with hostname",
+    "network is unreachable",
+    "err_name_not_resolved",
+)
+
+
+def _is_offline_dns_error(exc: BaseException) -> bool:
+    """Return True when `exc` (or its cause chain) indicates offline DNS/network unreachability."""
+    cur: BaseException | None = exc
+    seen: set[int] = set()
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if isinstance(cur, socket.gaierror):
+            return True
+        msg = str(cur).lower()
+        if any(marker in msg for marker in _OFFLINE_DNS_MARKERS):
+            return True
+        cur = cur.__cause__ or cur.__context__
+    return False
 
 
 class WakeDrainWorker:
@@ -132,12 +157,34 @@ class WakeDrainWorker:
             except (RelayClientError, httpx.HTTPError, OSError) as exc:
                 failures += 1
                 delay = self.next_backoff(failures)
-                logger.warning(
-                    "wake_drain.backoff failures=%d delay_s=%.1f err=%s",
-                    failures,
-                    delay,
-                    exc,
-                )
+                if _is_offline_dns_error(exc):
+                    if failures == 1:
+                        logger.info(
+                            "wake_drain.offline_relay_unreachable delay_s=%.1f err=%s",
+                            delay,
+                            exc,
+                        )
+                    else:
+                        logger.debug(
+                            "wake_drain.backoff failures=%d delay_s=%.1f err=%s",
+                            failures,
+                            delay,
+                            exc,
+                        )
+                elif failures <= 3 or failures % 10 == 0:
+                    logger.warning(
+                        "wake_drain.backoff failures=%d delay_s=%.1f err=%s",
+                        failures,
+                        delay,
+                        exc,
+                    )
+                else:
+                    logger.debug(
+                        "wake_drain.backoff failures=%d delay_s=%.1f err=%s",
+                        failures,
+                        delay,
+                        exc,
+                    )
                 await self._sleep(delay)
 
     def start(self) -> asyncio.Task[None]:

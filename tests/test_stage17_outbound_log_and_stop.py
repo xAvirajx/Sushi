@@ -556,3 +556,96 @@ def test_def12_chat_outbound_log_records_real_observation_telemetry(
     finally:
         mem.close()
 
+
+def test_def17_failed_chat_turn_records_outbound_log_and_concise_error_log(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """DEF-17: Failed LLM turns record redacted outbound-log audit & concise structured logs."""
+    import logging
+    from collections.abc import AsyncIterator, Sequence
+
+    from sushi.core.router import (
+        ChatMessage,
+        ProviderFailure,
+        RouterExhaustedError,
+        StreamChunk,
+        TaskProfile,
+    )
+
+    class _FailingRouter:
+        async def stream(
+            self,
+            messages: Sequence[ChatMessage],
+            *,
+            profile: TaskProfile = TaskProfile.FAST,
+            **_kwargs: Any,
+        ) -> AsyncIterator[StreamChunk]:
+            _ = (messages, profile)
+            if False:
+                yield StreamChunk(delta="", provider="router", model="")
+            raise RouterExhaustedError(
+                profile,
+                [
+                    ProviderFailure(
+                        provider="gemini",
+                        model="gemini-3.8-flash",
+                        status_code=504,
+                        reason=("timeout\n" * 15) + "secret=stage17-def17-secret",
+                    )
+                ],
+            )
+
+        async def aclose(self) -> None:
+            return None
+
+    cfg_dir = tmp_path / "config"
+    data_dir = tmp_path / "data"
+    cfg_dir.mkdir(exist_ok=True)
+    (cfg_dir / "SOUL.md").write_text("You are Sushi.", encoding="utf-8")
+    (cfg_dir / "USER.md.template").write_text("Name: Tester", encoding="utf-8")
+    cfg = SushiConfig(app_secret="stage17-def17-secret", data_dir=data_dir, config_dir=cfg_dir)
+    mem = MemoryStore(data_dir=data_dir, config_dir=cfg_dir)
+    app = create_app(cfg, memory=mem, router=_FailingRouter())  # type: ignore[arg-type]
+    client = TestClient(app)
+
+    try:
+        assert (
+            client.post("/api/auth/login", json={"secret": "stage17-def17-secret"}).status_code
+            == 200
+        )
+        with (
+            caplog.at_level(logging.WARNING, logger="sushi.server.app"),
+            client.stream(
+                "POST",
+                "/api/chat",
+                json={
+                    "session_id": "def17-fail-sess",
+                    "text": "Explain local architecture",
+                    "profile": "fast",
+                },
+            ) as resp,
+        ):
+            assert resp.status_code == 200
+            body = "".join(resp.iter_text())
+        assert "llm_error" in body
+
+        entries = client.get("/api/outbound-log").json()["entries"]
+        assert len(entries) == 1
+        entry = entries[0]
+        assert entry["role"] == "planner_error"
+        assert "RouterExhaustedError" in entry["prompt_summary"]
+        assert "stage17-def17-secret" not in entry["prompt_summary"]
+
+        llm_err_logs = [
+            rec.getMessage() for rec in caplog.records if "chat.llm_error" in rec.getMessage()
+        ]
+        assert len(llm_err_logs) == 1
+        msg = llm_err_logs[0]
+        assert "session_id=def17-fail-sess" in msg
+        assert "code=RouterExhaustedError" in msg
+        assert "\n" not in msg
+        assert len(msg) <= 360
+        assert "stage17-def17-secret" not in msg
+    finally:
+        mem.close()
+

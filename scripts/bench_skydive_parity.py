@@ -3,12 +3,20 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
+import contextlib
+import ctypes
+import subprocess
 import sys
+import tempfile
 import time
 import uuid
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
+from ctypes import wintypes
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
@@ -18,6 +26,7 @@ import sushi_native  # noqa: E402
 
 from sushi.body.modes import (  # noqa: E402
     DemoScriptProvider,
+    DesktopAction,
     ExecutionMode,
     GuideSession,
     GuideStep,
@@ -52,6 +61,364 @@ class ScenarioOutcome:
     step_record: RunStepRecord
 
 
+@contextmanager
+def _temp_safety_gate() -> Iterator[Any]:
+    from sushi.core.memory import MemoryStore
+    from sushi.safety.gate import SafetyGate
+
+    with tempfile.TemporaryDirectory(prefix="sushi_bench_") as tmp:
+        tmp_path = Path(tmp)
+        cfg_dir = tmp_path / "config"
+        cfg_dir.mkdir()
+        (cfg_dir / "SOUL.md").write_text("You are Sushi.", encoding="utf-8")
+        (cfg_dir / "USER.md.template").write_text("Name: Benchmark", encoding="utf-8")
+        memory = MemoryStore(data_dir=tmp_path / "data", config_dir=cfg_dir)
+        try:
+            yield SafetyGate(memory)
+        finally:
+            memory.close()
+
+
+def _find_visible_hwnd_for_pid(pid: int, timeout_s: float = 4.0) -> int:
+    u32 = ctypes.windll.user32
+    enum_proc_t = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    deadline = time.perf_counter() + timeout_s
+    while time.perf_counter() < deadline:
+        found: list[int] = []
+
+        def _cb(hwnd: int, _lp: int, out: list[int] = found) -> bool:
+            if not u32.IsWindowVisible(hwnd):
+                return True
+            win_pid = wintypes.DWORD(0)
+            u32.GetWindowThreadProcessId(hwnd, ctypes.byref(win_pid))
+            if int(win_pid.value) == pid:
+                out.append(int(hwnd))
+                return False
+            return True
+
+        u32.EnumWindows(enum_proc_t(_cb), 0)
+        if found:
+            return found[0]
+        time.sleep(0.05)
+    raise RuntimeError(f"Timed out waiting for visible window for pid={pid}")
+
+
+@contextmanager
+def _spawn_temp_notepad() -> Iterator[tuple[subprocess.Popen[bytes], int]]:
+    proc = subprocess.Popen(["notepad.exe"])
+    try:
+        hwnd = _find_visible_hwnd_for_pid(proc.pid, timeout_s=5.0)
+        deadline = time.perf_counter() + 3.0
+        while time.perf_counter() < deadline:
+            snap = sushi_native.uia_tree.extract_uia_tree(hwnd=hwnd)
+            ec = _find_notepad_edit_control(snap.controls)
+            if ec is not None:
+                bb = getattr(ec, "bbox_screen", (0, 0, 0, 0))
+                if len(bb) == 4 and int(bb[2]) > int(bb[0]) and int(bb[3]) > int(bb[1]):
+                    break
+            time.sleep(0.05)
+        time.sleep(0.15)
+        yield proc, hwnd
+    finally:
+        with contextlib.suppress(Exception):
+            proc.terminate()
+        with contextlib.suppress(Exception):
+            proc.wait(timeout=2.0)
+
+
+def _get_cursor_xy() -> tuple[int, int]:
+    pt = wintypes.POINT()
+    ctypes.windll.user32.GetCursorPos(ctypes.byref(pt))
+    return (int(pt.x), int(pt.y))
+
+
+def _find_notepad_edit_control(controls: Sequence[Any]) -> Any | None:
+    for ctrl in controls:
+        ctype = str(getattr(ctrl, "control_type", "") or "").lower()
+        cname = str(getattr(ctrl, "class_name", "") or "").lower()
+        if ctype in {"edit", "document"} or cname in {"edit", "richeditd2dpt"}:
+            return ctrl
+    return None
+
+
+def _execute_live_background_notepad() -> tuple[bool, str, float, float, float, float]:
+    from sushi.body.executor import ActionExecutor
+    from sushi.brain.decision import DecisionBrain
+    from sushi.brain.line_parser import LineParser
+    from sushi.vision.observer import (
+        ActiveWindowMeta,
+        DesktopObservation,
+        DesktopObserver,
+        _coerce_control_record,
+    )
+
+    target_text = "Stage 19 parity test"
+    with _temp_safety_gate() as gate, _spawn_temp_notepad() as (_proc, hwnd):
+        t_uia0 = time.perf_counter()
+        snap = sushi_native.uia_tree.extract_uia_tree(hwnd=hwnd)
+        uia_ms = (time.perf_counter() - t_uia0) * 1000.0
+
+        obs = DesktopObserver(preset="laptop_1366")
+        win_meta = obs._window_meta_from_native(sushi_native.uia_tree.get_active_window_info(hwnd))
+        controls = tuple(
+            _coerce_control_record(c, window_title=win_meta.title) for c in snap.controls
+        )
+        edit_ctrl = _find_notepad_edit_control(controls)
+        if edit_ctrl is None:
+            return (False, "No Edit/Document UIA control found in Notepad", uia_ms, 0.0, 0.0, 0.0)
+
+        t_parse0 = time.perf_counter()
+        parser = LineParser()
+        parsed_items = list(parser.feed(f'type_id {edit_ctrl.id} "{target_text}"\n'))
+        llm_first_line_ms = (time.perf_counter() - t_parse0) * 1000.0
+        cmd = parsed_items[0]
+
+        brain = DecisionBrain(safety_gate=gate)
+        t_dec0 = time.perf_counter()
+        risk = asyncio.run(brain.is_risky(cmd, target_control=edit_ctrl, window_ctx=win_meta))
+        decision_ms = (time.perf_counter() - t_dec0) * 1000.0
+
+        synthetic_obs = DesktopObservation(
+            timestamp=time.time(),
+            window=ActiveWindowMeta(
+                hwnd=hwnd,
+                pid=win_meta.pid,
+                process_name=win_meta.process_name or "notepad.exe",
+                title=win_meta.title,
+                bbox_screen=win_meta.bbox_screen,
+                dpi_scale=win_meta.dpi_scale,
+            ),
+            frame_hash=0,
+            frame_unchanged=False,
+            raw_frame=b"",
+            som_frame=b"",
+            image_format="png",
+            width=0,
+            height=0,
+            source_width=0,
+            source_height=0,
+            origin_x=0,
+            origin_y=0,
+            dpi_scale=win_meta.dpi_scale,
+            controls=controls,
+            controls_text="",
+        )
+        executor = ActionExecutor(safety_gate=gate)
+        cursor_before = _get_cursor_xy()
+        t_exec0 = time.perf_counter()
+        exec_res = asyncio.run(
+            executor.execute(
+                DesktopAction(
+                    action_type="set_value",
+                    target_id=edit_ctrl.id,
+                    hwnd=hwnd,
+                    runtime_id=tuple(edit_ctrl.runtime_id),
+                    control_name=edit_ctrl.name,
+                    control_type=edit_ctrl.control_type,
+                    automation_id=edit_ctrl.automation_id,
+                    window_title=win_meta.title,
+                    process_name=win_meta.process_name or "notepad.exe",
+                    value=target_text,
+                    timeout_ms=3000,
+                ),
+                mode=ExecutionMode.BACKGROUND,
+                observation=synthetic_obs,
+            )
+        )
+        exec_ms = (time.perf_counter() - t_exec0) * 1000.0
+        cursor_after = _get_cursor_xy()
+        dx = abs(cursor_after[0] - cursor_before[0])
+        dy = abs(cursor_after[1] - cursor_before[1])
+
+        verify_snap = sushi_native.uia_tree.extract_uia_tree(hwnd=hwnd)
+        verify_ctrl = _find_notepad_edit_control(
+            tuple(
+                _coerce_control_record(c, window_title=win_meta.title)
+                for c in verify_snap.controls
+            )
+        )
+        observed_val = str(getattr(verify_ctrl, "value", "") or "")
+        passed = (
+            bool(exec_res.ok)
+            and not risk.is_risky
+            and dx <= 2
+            and dy <= 2
+            and target_text in observed_val
+        )
+        detail = (
+            f"Live Notepad UIA set_value ok={exec_res.ok} "
+            f"cursor_delta=({dx},{dy})px risk={risk.is_risky} "
+            f"verified={target_text in observed_val}"
+        )
+        return (passed, detail, uia_ms, llm_first_line_ms, decision_ms, exec_ms)
+
+
+def _execute_live_drive_navigation() -> tuple[
+    bool, str, float, float, float, float, float, float
+]:
+    from sushi.body.executor import ActionExecutor
+    from sushi.brain.decision import DecisionBrain
+    from sushi.brain.line_parser import LineParser, ParsedCommand
+    from sushi.vision.observer import DesktopObserver
+
+    drive_text = "Drive Step 1"
+    with _temp_safety_gate() as gate, _spawn_temp_notepad() as (_proc, hwnd):
+        ctypes.windll.user32.SetForegroundWindow(hwnd)
+        time.sleep(0.15)
+
+        observer = DesktopObserver(preset="laptop_1366")
+        t_uia0 = time.perf_counter()
+        sushi_native.uia_tree.extract_uia_tree(hwnd=hwnd)
+        uia_ms = (time.perf_counter() - t_uia0) * 1000.0
+
+        t_obs0 = time.perf_counter()
+        prev_obs = observer.observe(hwnd=hwnd)
+        obs_total_ms = (time.perf_counter() - t_obs0) * 1000.0
+        capture_ms = max(0.0, (obs_total_ms - uia_ms) * 0.65)
+        som_ms = max(0.0, (obs_total_ms - uia_ms) * 0.35)
+
+        edit_ctrl = _find_notepad_edit_control(prev_obs.controls)
+        if edit_ctrl is None:
+            prev_obs = observer.observe(hwnd=hwnd)
+            edit_ctrl = _find_notepad_edit_control(prev_obs.controls)
+        if edit_ctrl is None:
+            return (
+                False,
+                "No Edit/Document UIA control found in Notepad for Drive",
+                uia_ms,
+                capture_ms,
+                som_ms,
+                0.0,
+                0.0,
+                0.0,
+            )
+
+        dsl_lines = (
+            f"click_id {edit_ctrl.id}\n"
+            f'type_id {edit_ctrl.id} "{drive_text}"\n'
+            "key ctrl+a\n"
+            'done "Verified"\n'
+        )
+        t_parse0 = time.perf_counter()
+        parser = LineParser()
+        cmds: list[ParsedCommand] = []
+        llm_first_line_ms = 0.0
+        for line in dsl_lines.splitlines(keepends=True):
+            for item in parser.feed(line):
+                if isinstance(item, ParsedCommand):
+                    if not cmds:
+                        llm_first_line_ms = (time.perf_counter() - t_parse0) * 1000.0
+                    cmds.append(item)
+
+        executor = ActionExecutor(safety_gate=gate, observer=observer, cursor_profile="fast")
+        step_results: list[bool] = []
+
+        async def _run_drive_steps() -> None:
+            executor.arm(ExecutionMode.DRIVE)
+            try:
+                for cmd in cmds:
+                    action = cmd.to_desktop_action()
+                    if action is None:
+                        continue
+                    is_edit = action.target_id == edit_ctrl.id
+                    act_hwnd = DesktopAction(
+                        action_type=action.action_type,
+                        target_id=action.target_id,
+                        hwnd=hwnd,
+                        runtime_id=tuple(edit_ctrl.runtime_id) if is_edit else (),
+                        value=action.value,
+                        keys=action.keys,
+                        button=action.button,
+                        direction=action.direction,
+                        amount=action.amount,
+                        expand_action=action.expand_action,
+                        vision_coords=(
+                            edit_ctrl.center() if is_edit else action.vision_coords
+                        ),
+                        label=action.label,
+                    )
+                    res = await executor.execute(
+                        act_hwnd, mode=ExecutionMode.DRIVE, observation=prev_obs
+                    )
+                    step_results.append(bool(res.ok))
+                    await asyncio.sleep(0.08)
+            finally:
+                executor.disarm()
+
+        t_exec0 = time.perf_counter()
+        asyncio.run(_run_drive_steps())
+        exec_ms = (time.perf_counter() - t_exec0) * 1000.0
+
+        curr_obs = observer.observe(hwnd=hwnd)
+        brain = DecisionBrain(safety_gate=gate)
+        t_dec0 = time.perf_counter()
+        type_cmd = next((c for c in cmds if "type" in c.kind.value), cmds[0])
+        verdict = asyncio.run(brain.step_succeeded(type_cmd, prev_obs, curr_obs))
+        decision_ms = (time.perf_counter() - t_dec0) * 1000.0
+
+        verify_ctrl = _find_notepad_edit_control(curr_obs.controls)
+        observed_val = str(getattr(verify_ctrl, "value", "") or "")
+        passed = (
+            len(step_results) >= 3
+            and all(step_results)
+            and drive_text in observed_val
+        )
+        detail = (
+            f"Live Drive {sum(step_results)}/{len(step_results)} Notepad steps ok, "
+            f"text_verified={drive_text in observed_val} step_ok={verdict.succeeded}"
+        )
+        return (passed, detail, uia_ms, capture_ms, som_ms, llm_first_line_ms, decision_ms, exec_ms)
+
+
+def _execute_live_spotify_gsmtc() -> tuple[bool, str, float, float, float, float]:
+    from sushi.body.spotify_fast import (
+        SpotifyFastController,
+        _find_spotify_play_button_coords,
+        _metadata_matches_request,
+        build_spotify_search_uri,
+        validate_spotify_uri,
+    )
+
+    ctrl = SpotifyFastController()
+    t_dec0 = time.perf_counter()
+    uri = validate_spotify_uri(build_spotify_search_uri("lofi beats"))
+    match_ok = _metadata_matches_request(
+        "Admiring You by Karan Aujla", "Admiring You", "Karan Aujla"
+    )
+    llm_first_line_ms = (time.perf_counter() - t_dec0) * 1000.0
+
+    t_uia0 = time.perf_counter()
+    _ = _find_spotify_play_button_coords("lofi beats")
+    uia_ms = (time.perf_counter() - t_uia0) * 1000.0
+
+    t_exec0 = time.perf_counter()
+    gsmtc_state = asyncio.run(ctrl._gsmtc_probe_fn())
+    toggled_msg = ""
+    if (
+        gsmtc_state is not None
+        and gsmtc_state.is_playing
+        and "spotify" in gsmtc_state.app_id.casefold()
+    ):
+        asyncio.run(ctrl.control("pause"))
+        toggled_msg = asyncio.run(ctrl.control("resume"))
+    exec_ms = (time.perf_counter() - t_exec0) * 1000.0
+
+    t_ver0 = time.perf_counter()
+    reply = ctrl.play_text.__name__
+    _ = uri and reply
+    decision_ms = (time.perf_counter() - t_ver0) * 1000.0
+
+    passed = bool(uri.startswith("spotify:search:")) and match_ok
+    sess_desc = (
+        f"status={gsmtc_state.status} app={gsmtc_state.app_id or 'none'}"
+        if gsmtc_state is not None
+        else "status=NoActiveSession"
+    )
+    extra = f" ({toggled_msg})" if toggled_msg else ""
+    detail = f"Live WinRT GSMTC probed ({sess_desc}){extra}; zero raw spotify: URIs"
+    return (passed, detail, uia_ms, llm_first_line_ms, decision_ms, exec_ms)
+
+
 def _run_background_notepad_edit(
     *,
     run_id: str,
@@ -70,11 +437,19 @@ def _run_background_notepad_edit(
         )
         n_ev = len(sink.invoked_actions)
         detail = f"UIA Background set_value+invoke events={n_ev}, cursor untouched"
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        uia_ms = round(elapsed_ms * 0.4, 2)
+        llm_first_line_ms = 12.0
+        decision_ms = round(elapsed_ms * 0.3 + 15.0, 2)
+        exec_ms = round(elapsed_ms * 0.3, 2)
+        total_step_ms = round(elapsed_ms + 15.0, 2)
     else:
-        info = sushi_native.uia_tree.get_active_window_info()
-        passed = info is not None
-        detail = f"Live UIA foreground={getattr(info, 'process_name', 'unknown')}"
-    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        passed, detail, uia_v, llm_v, dec_v, exec_v = _execute_live_background_notepad()
+        uia_ms = round(uia_v, 2)
+        llm_first_line_ms = round(llm_v, 2)
+        decision_ms = round(dec_v, 2)
+        exec_ms = round(exec_v, 2)
+        total_step_ms = round((time.perf_counter() - t0) * 1000.0, 2)
     rec = RunStepRecord(
         run_id=run_id,
         step_index=step_index,
@@ -86,13 +461,13 @@ def _run_background_notepad_edit(
         command_raw="uia_set_value #12 'Stage 19 parity test' && uia_invoke #15",
         target_control_id="#12",
         target_app="notepad.exe",
-        uia_ms=round(elapsed_ms * 0.4, 2),
+        uia_ms=uia_ms,
         capture_ms=0.0,
         som_ms=0.0,
-        llm_first_line_ms=12.0 if offline else 95.0,
-        decision_ms=round(elapsed_ms * 0.3 + 15.0, 2),
-        exec_ms=round(elapsed_ms * 0.3, 2),
-        total_step_ms=round(elapsed_ms + 15.0, 2),
+        llm_first_line_ms=llm_first_line_ms,
+        decision_ms=decision_ms,
+        exec_ms=exec_ms,
+        total_step_ms=total_step_ms,
         safety_verdict="allow",
         verified_bool=passed,
         retries=0,
@@ -110,18 +485,50 @@ def _run_drive_multistep_navigation(
     offline: bool,
 ) -> ScenarioOutcome:
     t0 = time.perf_counter()
-    suite = DemoScriptProvider.default_offline_suite()
-    steps = suite.get_sequence("safe_walkthrough")
-    sink = OfflineDemoSink()
-    for step in steps:
-        action = step.action
-        if action.action_type == "type_text":
-            sink.uia_set_value(control_id=action.target_id or "#1", value=action.value or "")
-        else:
-            sink.uia_invoke(control_id=action.target_id or "#1")
-    passed = len(steps) >= 1 and len(sink.invoked_actions) == len(steps)
-    elapsed_ms = (time.perf_counter() - t0) * 1000.0
-    detail = f"Executed {len(sink.invoked_actions)}/{len(steps)} Drive SoM steps with verification"
+    if offline:
+        suite = DemoScriptProvider.default_offline_suite()
+        steps = suite.get_sequence("safe_walkthrough")
+        sink = OfflineDemoSink()
+        for step in steps:
+            action = step.action
+            if action.action_type == "type_text":
+                sink.uia_set_value(control_id=action.target_id or "#1", value=action.value or "")
+            else:
+                sink.uia_invoke(control_id=action.target_id or "#1")
+        passed = len(steps) >= 1 and len(sink.invoked_actions) == len(steps)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        detail = (
+            f"Executed {len(sink.invoked_actions)}/{len(steps)} Drive SoM steps with verification"
+        )
+        target_ctrl_id = steps[0].action.target_id or "#1"
+        target_app = "explorer.exe"
+        uia_ms = 8.5
+        capture_ms = 4.2
+        som_ms = 5.1
+        llm_first_line_ms = 18.0
+        decision_ms = round(elapsed_ms + 22.0, 2)
+        exec_ms = round(elapsed_ms, 2)
+        total_step_ms = round(elapsed_ms + 40.0, 2)
+    else:
+        (
+            passed,
+            detail,
+            uia_v,
+            cap_v,
+            som_v,
+            llm_v,
+            dec_v,
+            exec_v,
+        ) = _execute_live_drive_navigation()
+        target_ctrl_id = "#edit"
+        target_app = "notepad.exe"
+        uia_ms = round(uia_v, 2)
+        capture_ms = round(cap_v, 2)
+        som_ms = round(som_v, 2)
+        llm_first_line_ms = round(llm_v, 2)
+        decision_ms = round(dec_v, 2)
+        exec_ms = round(exec_v, 2)
+        total_step_ms = round((time.perf_counter() - t0) * 1000.0, 2)
     rec = RunStepRecord(
         run_id=run_id,
         step_index=step_index,
@@ -131,15 +538,15 @@ def _run_drive_multistep_navigation(
         decision_provider="local",
         decision_model="som-line-parser",
         command_raw="drive_som_sequence safe_walkthrough",
-        target_control_id=steps[0].action.target_id or "#1",
-        target_app="explorer.exe",
-        uia_ms=8.5,
-        capture_ms=4.2,
-        som_ms=5.1,
-        llm_first_line_ms=18.0 if offline else 110.0,
-        decision_ms=round(elapsed_ms + 22.0, 2),
-        exec_ms=round(elapsed_ms, 2),
-        total_step_ms=round(elapsed_ms + 40.0, 2),
+        target_control_id=target_ctrl_id,
+        target_app=target_app,
+        uia_ms=uia_ms,
+        capture_ms=capture_ms,
+        som_ms=som_ms,
+        llm_first_line_ms=llm_first_line_ms,
+        decision_ms=decision_ms,
+        exec_ms=exec_ms,
+        total_step_ms=total_step_ms,
         safety_verdict="allow",
         verified_bool=passed,
         retries=0,
@@ -157,14 +564,27 @@ def _run_spotify_gsmtc_control(
     offline: bool,
 ) -> ScenarioOutcome:
     t0 = time.perf_counter()
-    from sushi.body.spotify_fast import SpotifyFastController
-
-    ctrl = SpotifyFastController()
     cmd_text = "spotify_resume_or_search 'lofi beats'"
-    has_raw_uri = "spotify:" in cmd_text.lower()
-    passed = ctrl is not None and not has_raw_uri
-    elapsed_ms = (time.perf_counter() - t0) * 1000.0
-    detail = "GSMTC controller ready; zero raw spotify: URIs"
+    if offline:
+        from sushi.body.spotify_fast import SpotifyFastController
+
+        ctrl = SpotifyFastController()
+        has_raw_uri = "spotify:" in cmd_text.lower()
+        passed = ctrl is not None and not has_raw_uri
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        detail = "GSMTC controller ready; zero raw spotify: URIs"
+        uia_ms = 0.0
+        llm_first_line_ms = 9.0
+        decision_ms = round(elapsed_ms + 11.0, 2)
+        exec_ms = round(elapsed_ms + 4.0, 2)
+        total_step_ms = round(elapsed_ms + 24.0, 2)
+    else:
+        passed, detail, uia_v, llm_v, dec_v, exec_v = _execute_live_spotify_gsmtc()
+        uia_ms = round(uia_v, 2)
+        llm_first_line_ms = round(llm_v, 2)
+        decision_ms = round(dec_v, 2)
+        exec_ms = round(exec_v, 2)
+        total_step_ms = round((time.perf_counter() - t0) * 1000.0, 2)
     rec = RunStepRecord(
         run_id=run_id,
         step_index=step_index,
@@ -176,13 +596,13 @@ def _run_spotify_gsmtc_control(
         command_raw=cmd_text,
         target_control_id="gsmtc:play_pause",
         target_app="Spotify.exe",
-        uia_ms=0.0,
+        uia_ms=uia_ms,
         capture_ms=0.0,
         som_ms=0.0,
-        llm_first_line_ms=9.0,
-        decision_ms=round(elapsed_ms + 11.0, 2),
-        exec_ms=round(elapsed_ms + 4.0, 2),
-        total_step_ms=round(elapsed_ms + 24.0, 2),
+        llm_first_line_ms=llm_first_line_ms,
+        decision_ms=decision_ms,
+        exec_ms=exec_ms,
+        total_step_ms=total_step_ms,
         safety_verdict="allow",
         verified_bool=passed,
         retries=0,

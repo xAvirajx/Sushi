@@ -2559,6 +2559,41 @@ def create_app(
         last_provider = "unknown"
         last_model = ""
 
+        def _extract_outbound_obs_context() -> tuple[
+            tuple[str, ...], int, int, bytes | None, str
+        ]:
+            img_bytes: bytes | None = None
+            img_fmt = "png"
+            if images:
+                first_img = images[0]
+                with contextlib.suppress(Exception):
+                    img_bytes = base64.b64decode(first_img.data_b64)
+                img_fmt = (
+                    "jpeg"
+                    if "jpeg" in first_img.mime_type
+                    else ("webp" if "webp" in first_img.mime_type else "png")
+                )
+            obs_snap = getattr(active_observer, "last_observation", None)
+            obs_masked: tuple[str, ...] = ()
+            obs_uia_count = 0
+            obs_pw_count = 0
+            if obs_snap is not None:
+                obs_masked = tuple(getattr(obs_snap, "masked_apps", ()) or ())
+                obs_controls = getattr(obs_snap, "controls", ()) or ()
+                obs_uia_count = len(obs_controls)
+                obs_pw_count = int(
+                    getattr(obs_snap, "redacted_password_count", 0)
+                    or sum(1 for c in obs_controls if getattr(c, "is_password", False))
+                )
+                if img_bytes is None and not getattr(obs_snap, "is_sensitive_window", False):
+                    obs_bytes = getattr(obs_snap, "som_frame", None) or getattr(
+                        obs_snap, "raw_frame", None
+                    )
+                    if obs_bytes:
+                        img_bytes = bytes(obs_bytes)
+                        img_fmt = str(getattr(obs_snap, "image_format", "png") or "png")
+            return (obs_masked, obs_uia_count, obs_pw_count, img_bytes, img_fmt)
+
         yield _stage_ev(
             "THINKING",
             f"Thinking ({profile.value})...",
@@ -2655,38 +2690,9 @@ def create_app(
                     )
 
                 turn_text = "".join(parts)
-                img_bytes_sent: bytes | None = None
-                img_fmt_sent = "png"
-                if images:
-                    first_img = images[0]
-                    with contextlib.suppress(Exception):
-                        img_bytes_sent = base64.b64decode(first_img.data_b64)
-                    img_fmt_sent = (
-                        "jpeg"
-                        if "jpeg" in first_img.mime_type
-                        else ("webp" if "webp" in first_img.mime_type else "png")
-                    )
-                obs_snap = getattr(active_observer, "last_observation", None)
-                obs_masked: tuple[str, ...] = ()
-                obs_uia_count = 0
-                obs_pw_count = 0
-                if obs_snap is not None:
-                    obs_masked = tuple(getattr(obs_snap, "masked_apps", ()) or ())
-                    obs_controls = getattr(obs_snap, "controls", ()) or ()
-                    obs_uia_count = len(obs_controls)
-                    obs_pw_count = int(
-                        getattr(obs_snap, "redacted_password_count", 0)
-                        or sum(1 for c in obs_controls if getattr(c, "is_password", False))
-                    )
-                    if img_bytes_sent is None and not getattr(
-                        obs_snap, "is_sensitive_window", False
-                    ):
-                        obs_bytes = getattr(obs_snap, "som_frame", None) or getattr(
-                            obs_snap, "raw_frame", None
-                        )
-                        if obs_bytes:
-                            img_bytes_sent = bytes(obs_bytes)
-                            img_fmt_sent = str(getattr(obs_snap, "image_format", "png") or "png")
+                obs_masked, obs_uia_count, obs_pw_count, img_bytes_sent, img_fmt_sent = (
+                    _extract_outbound_obs_context()
+                )
                 active_outbound_log.record(
                     provider=last_provider,
                     model=last_model or last_provider,
@@ -2842,8 +2848,33 @@ def create_app(
             yield _stage_ev("ERROR", "Privacy guard blocked", tier=turn_tier, provider="privacy")
             return
         except (RouterExhaustedError, MidStreamError, BannedModelError) as exc:
+            err_code = type(exc).__name__
             safe_err = redact_secrets(str(exc), config=config)
-            logger.warning("chat.llm_error code=%s err=%s", type(exc).__name__, safe_err)
+            concise_err = " ".join(safe_err.split())[:220]
+            logger.warning(
+                "chat.llm_error session_id=%s profile=%s code=%s err=%s",
+                session_id,
+                profile.value,
+                err_code,
+                concise_err,
+            )
+            obs_masked, obs_uia_count, obs_pw_count, img_bytes_sent, img_fmt_sent = (
+                _extract_outbound_obs_context()
+            )
+            active_outbound_log.record(
+                provider=last_provider or "router",
+                model=last_model or last_provider or "router",
+                role="planner_error",
+                execution_mode=str(presence_flags.get("execution_mode", "background")),
+                private_mode=bool(presence_flags.get("private_mode", False)),
+                private_app_hwnd=presence_flags.get("private_app_hwnd"),
+                masked_apps=obs_masked,
+                uia_control_count=obs_uia_count,
+                redacted_password_count=obs_pw_count,
+                prompt_summary=f"{err_code}: {concise_err} | prompt={text}",
+                image_bytes=img_bytes_sent,
+                image_format=img_fmt_sent,
+            )
             yield {
                 "type": "error",
                 "code": "llm_error",
