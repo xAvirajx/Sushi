@@ -1,10 +1,11 @@
-const CACHE_NAME = "sushi-pwa-shell-v5";
+const CACHE_NAME = "sushi-pwa-shell-v6";
+const LEGACY_CACHE_NAMES = ["sushi-pwa-shell-v5"];
 const SHELL_ASSETS = [
   "/",
   "/manifest.json",
-  "/static/styles.css",
-  "/static/app.js",
-  "/static/icon.svg",
+  "/static/styles.css?v=6",
+  "/static/app.js?v=6",
+  "/static/icon.svg?v=6",
   "/static/icon-192.png",
   "/static/icon-512.png"
 ];
@@ -19,7 +20,11 @@ self.addEventListener("install", (event) => {
 self.addEventListener("activate", (event) => {
   event.waitUntil(
     caches.keys().then((keys) =>
-      Promise.all(keys.filter((k) => k !== CACHE_NAME).map((k) => caches.delete(k)))
+      Promise.all(
+        keys
+          .filter((k) => k !== CACHE_NAME || LEGACY_CACHE_NAMES.includes(k))
+          .map((k) => caches.delete(k))
+      )
     )
   );
   self.clients.claim();
@@ -35,12 +40,19 @@ self.addEventListener("fetch", (event) => {
     return;
   }
 
+  const networkReq =
+    url.origin === self.location.origin
+      ? new Request(event.request.url, { cache: "no-cache", credentials: "same-origin" })
+      : event.request;
+
   event.respondWith(
-    fetch(event.request)
+    fetch(networkReq)
       .then((response) => {
         if (response && response.ok && url.origin === self.location.origin) {
           const clone = response.clone();
-          caches.open(CACHE_NAME).then((cache) => cache.put(event.request, clone));
+          event.waitUntil(
+            caches.open(CACHE_NAME).then((cache) => cache.put(event.request, clone))
+          );
         }
         return response;
       })

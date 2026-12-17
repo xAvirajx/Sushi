@@ -9,13 +9,13 @@
 <link rel="manifest" href="/static/mobile-manifest.json">
 <link rel="icon" href="/static/icon-192.png" sizes="192x192" type="image/png">
 <link rel="apple-touch-icon" href="/static/icon-192.png">
-<link rel="stylesheet" href="/static/mobile.css">
+<link rel="stylesheet" href="/static/mobile.css?v=6">
 </head>
 <body>
 <div class="m-ambient" aria-hidden="true"></div>
 <main id="m-login-view" class="m-login hidden">
 <form id="m-login-form" class="m-card m-glass">
-<div class="m-brand"><span class="m-orb" aria-hidden="true"></span><span>Sushi Mobile</span></div>
+<div class="m-brand"><img src="/static/icon.svg?v=6" alt="" class="m-emblem" width="24" height="24"><span class="m-orb" aria-hidden="true"></span><span>Sushi Mobile</span></div>
 <h1>Sign in</h1>
 <p class="m-sub">Connect to your local companion.</p>
 <label for="m-secret-input" class="m-sr">App secret</label>
@@ -27,7 +27,7 @@
 <div id="m-app-view" class="m-shell hidden">
 <header class="m-header m-glass" role="banner">
 <div class="m-header-row">
-<div class="m-brand"><span class="m-orb" aria-hidden="true"></span><span>Sushi</span></div>
+<div class="m-brand"><img src="/static/icon.svg?v=6" alt="" class="m-emblem" width="24" height="24"><span class="m-orb" aria-hidden="true"></span><span>Sushi</span></div>
 <div class="m-status-pills">
 <span id="m-conn-badge" class="m-pill"><span class="m-dot"></span><span id="m-conn-text">Offline</span></span>
 <span id="m-stage-pill" class="m-pill">Ready</span>
@@ -71,6 +71,6 @@
 <button id="m-send-btn" type="submit" class="m-btn m-btn-primary">Send</button>
 </form>
 </div>
-<script src="/static/mobile.js"></script>
+<script src="/static/mobile.js?v=6"></script>
 </body>
 </html>

@@ -276,6 +276,10 @@ class SecurityHeadersAndCsrfMiddleware:
         headers["Content-Security-Policy"] = STRICT_LOCAL_CSP
         if path.startswith("/api/"):
             headers["Cache-Control"] = "no-store"
+        elif path in {"/", "/m", "/sw.js", "/manifest.json", "/m/manifest.json"} or path.startswith(
+            "/static/"
+        ):
+            headers["Cache-Control"] = "no-cache, must-revalidate"
         if cors_origin:
             headers["Access-Control-Allow-Origin"] = cors_origin
             headers["Access-Control-Allow-Headers"] = "Authorization, Content-Type"

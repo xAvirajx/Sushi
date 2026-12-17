@@ -11,6 +11,7 @@
 [data-reduce-transparency="true"]{--blur:none;--g:var(--gd);--gs:var(--gd)}
 *,*::before,*::after{box-sizing:border-box}
 html,body{margin:0;padding:0;height:100%;max-width:100%;overflow-x:hidden;font-family:system-ui,-apple-system,"Segoe UI",sans-serif;font-size:15px;color:var(--in);background:var(--bg)}
+button,[type="button"],[type="submit"]{appearance:none;-webkit-appearance:none;background:transparent;border:0;margin:0;padding:0;font:inherit;color:inherit;cursor:pointer}
 .hidden{display:none!important}.m-sr{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0)}
 .m-ambient{position:fixed;inset:0;z-index:0;pointer-events:none;background:radial-gradient(80% 50% at 15% 10%,var(--aa),transparent 70%),radial-gradient(70% 50% at 85% 85%,var(--aa),transparent 72%),var(--bg)}
 .m-glass{background:var(--g);-webkit-backdrop-filter:var(--blur);backdrop-filter:var(--blur);border:1px solid var(--bd);box-shadow:inset 0 1px 0 var(--sp),0 10px 26px -10px rgba(0,0,0,.4);border-radius:20px}
@@ -19,7 +20,7 @@ html,body{margin:0;padding:0;height:100%;max-width:100%;overflow-x:hidden;font-f
 input{font:inherit;min-height:48px;padding:10px 14px;border-radius:16px;border:1px solid var(--bd);background:var(--gs);color:var(--in)}
 .m-shell{position:relative;z-index:1;height:100dvh;max-width:540px;margin:0 auto;display:flex;flex-direction:column;padding:calc(8px + env(safe-area-inset-top,0px)) calc(10px + env(safe-area-inset-right,0px)) calc(8px + env(safe-area-inset-bottom,0px)) calc(10px + env(safe-area-inset-left,0px));gap:8px}
 .m-header{padding:10px;display:grid;gap:8px;flex-shrink:0}.m-header-row{display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap}
-.m-brand{display:inline-flex;align-items:center;gap:7px;font-weight:650}.m-orb{width:9px;height:9px;border-radius:50%;background:var(--ab);box-shadow:0 0 0 3px var(--as)}
+.m-brand{display:inline-flex;align-items:center;gap:7px;font-weight:650}.m-emblem{width:24px;height:24px;border-radius:6px;flex-shrink:0;display:block}.m-orb{width:9px;height:9px;border-radius:50%;background:var(--ab);box-shadow:0 0 0 3px var(--as)}
 .m-status-pills{display:flex;flex-wrap:wrap;gap:5px}.m-pill{display:inline-flex;align-items:center;gap:5px;padding:3px 9px;border-radius:999px;font-size:.75rem;border:1px solid var(--bd);background:var(--as);color:var(--in);white-space:nowrap}
 .m-dot{width:6px;height:6px;border-radius:50%;background:currentColor}.m-pill.online{color:var(--ok)}.m-pill.offline{color:var(--dn)}
 .m-swatches,.m-action-pair{display:flex;align-items:center;gap:6px;flex-wrap:wrap}.m-half{flex:1 1 0}

@@ -149,6 +149,20 @@ function updateTelemetryMeter(metrics = {}) {
   pill.textContent = `${formatCompactCount(ctxTok)} ctx · ${formatCompactCount(sessionOutputTokens)} tok · ${costStr} · ${lastTurnLatencyMs}ms`;
 }
 
+function syncContextualStopButton(isTurnBusy = Boolean(activeTurnId)) {
+  const emergencyBtn = document.getElementById("emergency-stop-btn");
+  if (!emergencyBtn) {
+    return;
+  }
+  const activeVoiceOrSky = Boolean(
+    isTurnBusy ||
+      liveVoiceActive ||
+      skydiveActive ||
+      (micBtn && micBtn.classList && micBtn.classList.contains("recording"))
+  );
+  emergencyBtn.classList.toggle("hidden", !activeVoiceOrSky);
+}
+
 function syncTurnActivityUi(stage, turnId = "") {
   const stageUpper = String(stage || "IDLE").toUpperCase();
   const isBusy = stageUpper === "ROUTING" || stageUpper === "THINKING" || stageUpper === "ACTING" || stageUpper === "VERIFYING";
@@ -181,6 +195,7 @@ function syncTurnActivityUi(stage, turnId = "") {
   if (stopBtn) {
     stopBtn.classList.toggle("hidden", !isBusy);
   }
+  syncContextualStopButton(isBusy);
 }
 
 function syncDrawerUnreadDot() {
@@ -545,6 +560,10 @@ function showApp() {
 function setWsBadge(state, label) {
   wsStatus.className = `status-pill ${state}`;
   wsStatus.textContent = label;
+  if (typeof wsStatus.setAttribute === "function") {
+    wsStatus.setAttribute("title", label);
+    wsStatus.setAttribute("aria-label", label);
+  }
   const flagWs = document.getElementById("flag-ws");
   const flagWsBin = document.getElementById("flag-ws-bin");
   if (flagWs) {
@@ -2877,8 +2896,19 @@ function applyPresenceStatus(status) {
     privBtn.classList.toggle("is-active", privOn);
     privBtn.setAttribute("aria-pressed", privOn ? "true" : "false");
     const appTitle = status.private_app_title ? String(status.private_app_title).slice(0, 18) : "";
-    privBtn.textContent = privOn ? (appTitle ? `Private: ${appTitle}` : "Private ON") : "Private";
+    const privText = privOn ? (appTitle ? `Private: ${appTitle}` : "Private ON") : "Private";
+    const privLbl = document.getElementById("private-mode-label");
+    if (privLbl) {
+      privLbl.textContent = privText;
+    } else {
+      privBtn.textContent = privText;
+    }
+    if (typeof privBtn.setAttribute === "function") {
+      privBtn.setAttribute("aria-label", privText);
+      privBtn.setAttribute("title", privText);
+    }
   }
+  syncContextualStopButton();
   if (status.user_control_active === false && userControlBanner) {
     userControlBanner.classList.add("hidden");
   }

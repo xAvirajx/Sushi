@@ -7,9 +7,9 @@
   <meta name="color-scheme" content="dark light">
   <title>Sushi · Skydive Liquid Glass Companion</title>
   <link rel="manifest" href="/manifest.json">
-  <link rel="icon" href="/static/icon.svg" type="image/svg+xml">
+  <link rel="icon" href="/static/icon.svg?v=6" type="image/svg+xml">
   <link rel="apple-touch-icon" sizes="192x192" href="/static/icon-192.png">
-  <link rel="stylesheet" href="/static/styles.css">
+  <link rel="stylesheet" href="/static/styles.css?v=6">
 </head>
 <body>
   <div class="ambient-backdrop" aria-hidden="true"></div>
@@ -18,6 +18,7 @@
   <main id="login-view" class="login-shell">
     <section class="login-card glass-surface" aria-labelledby="login-title">
       <div class="brand-lockup">
+        <img src="/static/icon.svg?v=6" alt="" class="brand-emblem" width="28" height="28">
         <span class="living-orb is-ready" aria-hidden="true"></span>
         <span class="brand-wordmark">Sushi</span>
       </div>
@@ -42,31 +43,31 @@
   <!-- Authenticated Skydive Liquid Glass Workspace -->
   <div id="app-view" class="app-shell hidden">
     <header class="top-header glass-capsule" role="banner">
-      <!-- Cluster 1: Brand + Living Orb -->
+      <!-- Cluster 1: Compact 28px Emblem + Brand + Subtle Live Status -->
       <div class="header-cluster header-brand-cluster">
         <div class="brand-lockup">
-          <span class="living-orb is-ready" aria-hidden="true"></span>
+          <img src="/static/icon.svg?v=6" alt="" class="brand-emblem" width="28" height="28">
           <span class="brand-wordmark">Sushi</span>
         </div>
-        <span id="ws-status" class="status-pill connecting">Connecting</span>
+        <span id="ws-status" class="status-pill connecting" title="Connecting" aria-label="Connecting">Connecting</span>
         <span id="active-stage-pill" class="stage-chip is-idle" aria-live="polite">
           <span class="stage-orb" aria-hidden="true"></span>
           <span id="active-stage-text">Ready</span>
         </span>
       </div>
 
-      <!-- Cluster 2: Segmented Mode Selector -->
+      <!-- Cluster 2: Centered Segmented Execution Pill -->
       <div class="header-cluster header-mode-cluster">
         <div id="exec-mode-switch" class="segmented-glass" role="group" aria-label="Execution mode">
           <button id="exec-mode-bg-btn" type="button" class="seg-btn is-active" data-exec-mode="background" aria-pressed="true" title="Run quietly in background without stealing mouse or focus">Background</button>
           <button id="exec-mode-guide-btn" type="button" class="seg-btn" data-exec-mode="guide" aria-pressed="false" title="Show on-screen arrows and step callouts">Guide</button>
-          <button id="exec-mode-dryrun-btn" type="button" class="seg-btn" data-exec-mode="dry_run" aria-pressed="false" title="Preview next target before acting">Dry-Run</button>
           <button id="exec-mode-drive-btn" type="button" class="seg-btn" data-exec-mode="drive" aria-pressed="false" title="Visible cursor takeover">Drive</button>
+          <button id="exec-mode-dryrun-btn" type="button" class="seg-btn" data-exec-mode="dry_run" aria-pressed="false" title="Preview next target before acting">Dry-Run</button>
         </div>
       </div>
 
-      <!-- Cluster 3: Theme Swatches + Privacy -->
-      <div class="header-cluster header-theme-cluster">
+      <!-- Cluster 3: Color Swatch Popover, Private, Settings Drawer & Contextual Stop -->
+      <div class="header-cluster header-action-cluster">
         <div id="theme-popover-wrap" class="theme-popover-wrap">
           <button
             id="theme-swatch-btn"
@@ -105,40 +106,34 @@
             </div>
             <div class="popover-divider" aria-hidden="true"></div>
             <div class="popover-row">
+              <span>Surface frost</span>
+              <button id="theme-toggle-btn" type="button" class="glass-pill-btn subtle-btn" aria-pressed="false" title="Switch between Dark Glass and Light Frost">Dark</button>
+            </div>
+            <div class="popover-row">
               <span>Glass blur</span>
               <button id="popover-rt-btn" type="button" class="glass-pill-btn subtle-btn" aria-pressed="false" title="Toggle Reduce Transparency">Full Glass</button>
             </div>
           </div>
         </div>
 
-        <button id="theme-toggle-btn" type="button" class="glass-pill-btn subtle-btn" aria-pressed="false" title="Switch between Dark Glass and Light Frost">Dark</button>
-
-        <button id="private-mode-btn" type="button" class="glass-pill-btn shield-btn" aria-pressed="false" title="Lock capture & action scope to one approved window">
+        <button id="private-mode-btn" type="button" class="glass-icon-btn shield-btn" aria-pressed="false" aria-label="Private mode" title="Lock capture & action scope to one approved window">
           <svg class="icon-svg" viewBox="0 0 24 24" aria-hidden="true">
             <path d="M12 3l7 3v5c0 4.9-3 9.2-7 10.6C8 20.2 5 15.9 5 11V6l7-3z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>
           </svg>
-          <span>Private</span>
+          <span id="private-mode-label" class="visually-hidden">Private</span>
         </button>
-      </div>
 
-      <!-- Cluster 4: Controls, Palette, Stop & Sign out -->
-      <div class="header-cluster header-action-cluster">
-        <button id="palette-open-btn" type="button" class="glass-pill-btn" title="Command palette (Ctrl+K)">
-          <span>Commands</span>
-          <kbd class="kbd-hint">Ctrl+K</kbd>
-        </button>
-        <button id="workspace-drawer-btn" type="button" class="glass-pill-btn drawer-trigger-btn" aria-expanded="false" aria-controls="workspace-drawer" title="Settings, telemetry & Orchestra drawer (Alt+Space)">
+        <button id="workspace-drawer-btn" type="button" class="glass-icon-btn drawer-trigger-btn" aria-expanded="false" aria-controls="workspace-drawer" aria-label="Settings and workspace drawer" title="Settings, telemetry & Orchestra drawer (Alt+Space)">
           <svg class="icon-svg" viewBox="0 0 24 24" aria-hidden="true">
             <path d="M4 7h16M4 12h16M4 17h16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
             <circle cx="9" cy="7" r="2" fill="currentColor"/>
             <circle cx="15" cy="12" r="2" fill="currentColor"/>
             <circle cx="10" cy="17" r="2" fill="currentColor"/>
           </svg>
-          <span>Controls</span>
           <span id="drawer-unread-dot" class="unread-dot hidden" aria-hidden="true"></span>
         </button>
-        <button id="emergency-stop-btn" type="button" class="glass-pill-btn stop-pill-btn" title="Stop active automation, voice, and turns immediately (Esc twice)">Stop</button>
-        <button id="logout-btn" type="button" class="glass-pill-btn subtle-btn">Sign out</button>
+
+        <button id="emergency-stop-btn" type="button" class="glass-pill-btn stop-pill-btn hidden" title="Stop active automation, voice, and turns immediately (Esc twice)">Stop</button>
       </div>
     </header>
 
@@ -217,28 +212,22 @@
                   <span class="live-dot-mini" aria-hidden="true"></span>
                   <span>Live</span>
                 </button>
-                <button id="circle-search-btn" type="button" class="capsule-icon-btn" title="Circle something on screen (Ctrl+Alt+C)" aria-label="Circle screen region">
-                  <svg class="icon-svg" viewBox="0 0 24 24" aria-hidden="true">
-                    <circle cx="11" cy="11" r="7" fill="none" stroke="currentColor" stroke-width="1.8"/>
-                    <path d="M16.5 16.5L21 21" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
-                  </svg>
-                </button>
               </div>
 
               <label for="message-input" class="visually-hidden">Message to Sushi</label>
               <textarea
                 id="message-input"
                 rows="1"
-                placeholder="Ask Sushi anything, speak live, or switch themes…"
+                placeholder="Message Sushi..."
               ></textarea>
 
               <div class="composer-trailing-tools">
-                <label for="profile-select" class="visually-hidden">Reasoning profile</label>
-                <select id="profile-select" class="profile-select" title="Task depth">
-                  <option value="fast">Fast</option>
-                  <option value="balanced" selected>Balanced</option>
-                  <option value="reasoning">Deep</option>
-                </select>
+                <button id="circle-search-btn" type="button" class="capsule-icon-btn" title="Skydive / Circle something on screen (Ctrl+Alt+C)" aria-label="Skydive screen search">
+                  <svg class="icon-svg" viewBox="0 0 24 24" aria-hidden="true">
+                    <circle cx="11" cy="11" r="7" fill="none" stroke="currentColor" stroke-width="1.8"/>
+                    <path d="M16.5 16.5L21 21" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+                  </svg>
+                </button>
                 <button id="turn-stop-btn" type="button" class="capsule-stop-btn hidden" title="Cancel active turn">Stop</button>
                 <button id="send-btn" type="submit" class="capsule-send-btn" aria-label="Send message">
                   <svg class="icon-svg" viewBox="0 0 24 24" aria-hidden="true">
@@ -246,18 +235,6 @@
                   </svg>
                 </button>
               </div>
-            </div>
-
-            <div id="composer-lock-rail" class="composer-options-row">
-              <div id="voice-mode-switch" class="segmented-glass compact-voice-switch" role="group" aria-label="Voice mode">
-                <button id="mode-one-shot-btn" type="button" class="seg-btn mini-seg-btn" aria-pressed="false" title="Speak one request">Ask</button>
-                <button id="mode-live-jarvis-btn" type="button" class="seg-btn mini-seg-btn" aria-pressed="false" title="Continuous real-time voice">Live</button>
-                <button id="skydive-toggle-btn" type="button" class="seg-btn mini-seg-btn" aria-pressed="false" title="Real-time screen & voice pairing (Ctrl+Alt+V)">Skydive</button>
-              </div>
-              <button id="p-lock-verify" type="button" class="p-lock-chip" aria-pressed="false" title="Require UI state verification after acting">Verify</button>
-              <button id="p-lock-critical" type="button" class="p-lock-chip" aria-pressed="false" title="Pin high-reliability critical verification">Critical</button>
-              <button id="p-lock-dryrun" type="button" class="p-lock-chip" aria-pressed="false" title="Preview actions without clicking">Preview first</button>
-              <button id="rhino-clear-btn" type="button" class="p-lock-chip subtle-link" title="Clear conversation view">Clear chat</button>
             </div>
           </form>
         </div>
@@ -270,17 +247,45 @@
       <div class="drawer-header">
         <div>
           <h3>Controls &amp; Workspace</h3>
-          <p class="drawer-subtitle">Appearance, voice, memory, and live telemetry</p>
+          <p class="drawer-subtitle">Voice, reasoning, telemetry, and Orchestra</p>
         </div>
         <div class="drawer-header-actions">
-          <button id="hud-toggle-btn" type="button" class="glass-pill-btn subtle-btn" aria-pressed="false" title="Lean-back numbered HUD mode (Ctrl+Shift+H)">Voice HUD</button>
-          <button id="voice-nums-btn" type="button" class="glass-pill-btn subtle-btn" aria-pressed="false" title="Show numbered action hints">Numbers</button>
+          <button id="palette-open-btn" type="button" class="glass-pill-btn subtle-btn" title="Command palette (Ctrl+K)">
+            <kbd class="kbd-hint">Ctrl+K</kbd>
+          </button>
+          <button id="logout-btn" type="button" class="glass-pill-btn subtle-btn">Sign out</button>
           <button id="workspace-drawer-close-btn" type="button" class="icon-close-btn" aria-label="Close drawer">×</button>
         </div>
       </div>
 
-      <!-- Quick Appearance & Speed Preferences Strip -->
+      <!-- Turn Depth, Voice Modes & Appearance Strip (moved out of main view) -->
       <div class="drawer-prefs-card glass-subcard">
+        <div class="pref-row">
+          <label for="profile-select">Reasoning profile</label>
+          <select id="profile-select" class="profile-select" title="Task depth">
+            <option value="fast">Fast</option>
+            <option value="balanced" selected>Balanced</option>
+            <option value="reasoning">Deep</option>
+          </select>
+        </div>
+        <div id="composer-lock-rail" class="composer-options-row">
+          <div id="voice-mode-switch" class="segmented-glass compact-voice-switch" role="group" aria-label="Voice mode">
+            <button id="mode-one-shot-btn" type="button" class="seg-btn mini-seg-btn" aria-pressed="false" title="Speak one request">One-Shot</button>
+            <button id="mode-live-jarvis-btn" type="button" class="seg-btn mini-seg-btn" aria-pressed="false" title="Continuous real-time voice">Live Jarvis</button>
+            <button id="skydive-toggle-btn" type="button" class="seg-btn mini-seg-btn" aria-pressed="false" title="Real-time screen & voice pairing (Ctrl+Alt+V)">Skydive</button>
+          </div>
+          <button id="p-lock-verify" type="button" class="p-lock-chip" aria-pressed="false" title="Require UI state verification after acting">Verify</button>
+          <button id="p-lock-critical" type="button" class="p-lock-chip" aria-pressed="false" title="Pin high-reliability critical verification">Critical</button>
+          <button id="p-lock-dryrun" type="button" class="p-lock-chip" aria-pressed="false" title="Preview actions without clicking">Preview first</button>
+          <button id="rhino-clear-btn" type="button" class="p-lock-chip subtle-link" title="Clear conversation view">Clear chat</button>
+        </div>
+        <div class="pref-row">
+          <span>Workspace register</span>
+          <div class="btn-group">
+            <button id="hud-toggle-btn" type="button" class="glass-pill-btn subtle-btn" aria-pressed="false" title="Lean-back numbered HUD mode (Ctrl+Shift+H)">Desk / HUD</button>
+            <button id="voice-nums-btn" type="button" class="glass-pill-btn subtle-btn" aria-pressed="false" title="Show numbered action hints">NUMS</button>
+          </div>
+        </div>
         <div class="pref-row">
           <label for="action-speed-select">Mouse &amp; action speed</label>
           <select id="action-speed-select" class="glass-select">
@@ -635,6 +640,6 @@
     </div>
   </div>
 
-  <script type="module" src="/static/app.js"></script>
+  <script type="module" src="/static/app.js?v=6"></script>
 </body>
 </html>
