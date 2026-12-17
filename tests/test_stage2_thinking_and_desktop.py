@@ -715,4 +715,6 @@ def test_pwa_thinking_strip_csp_and_guardrails() -> None:
     assert "innerHTML" not in app_js
     assert ".style." not in app_js
     assert ".thinking-strip" in styles_css
-    assert "backdrop-filter" not in styles_css
+    assert ".tool-step-pill" in styles_css
+    assert "backdrop-filter" in styles_css
+    assert '[data-reduce-transparency="true"]' in styles_css

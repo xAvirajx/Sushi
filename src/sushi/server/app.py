@@ -18,7 +18,7 @@ import threading
 import time
 import uuid
 from collections import OrderedDict, deque
-from collections.abc import AsyncIterator, Callable, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -182,6 +182,12 @@ from sushi.server.auth import (
 )
 from sushi.server.mobile_routes import create_mobile_router
 from sushi.ui.guide_hud import GuideHud
+from sushi.ui.themes import (
+    UIThemeState,
+    apply_ui_theme_patch,
+    load_ui_theme,
+    save_ui_theme,
+)
 from sushi.verification import (
     AttemptFeedback,
     AttemptOutcome,
@@ -707,10 +713,29 @@ def create_app(
         client_secret=config.spotify_client_secret,
         refresh_token=config.spotify_refresh_token,
     )
+    ui_theme_updater_ref: list[Callable[..., Awaitable[dict[str, Any]]]] = []
+
+    async def _fast_path_theme_cb(
+        accent: str | None,
+        appearance: str | None,
+        reduce_transparency: bool | None,
+    ) -> dict[str, Any]:
+        if ui_theme_updater_ref:
+            res = await ui_theme_updater_ref[0](
+                accent=accent,
+                appearance=appearance,
+                reduce_transparency=reduce_transparency,
+                broadcast=True,
+                allow_aliases=True,
+            )
+            return dict(res)
+        return {}
+
     active_os_handlers = os_handlers or OSHandlers(
         workspace_dir=Path(config.data_dir) / "workspace",
         spotify_play_fn=active_spotify_controller.play_text,
         media_control_fn=active_spotify_controller.control,
+        ui_theme_fn=_fast_path_theme_cb,
     )
     fast_path_router = fast_path or FastPathRouter(
         safety_gate=active_safety_gate,
@@ -1240,6 +1265,7 @@ def create_app(
         on_skydive=_trigger_skydive_toggle,
         on_mode_change=_handle_pill_mode_change,
         on_private_toggle=_handle_pill_private_toggle,
+        position_path=Path(config.data_dir) / "pill_position.json",
     )
     active_deck_launcher: DeckLauncherProtocol | None = deck_launcher or (
         DeckLauncher() if (not presence_headless and tray_controller is None) else None
@@ -1292,6 +1318,31 @@ def create_app(
             device=config.resolved_mic_device
         )
     hey_loaded = bool(active_wake_engine is not None and active_wake_engine.is_model_loaded)
+    current_ui_theme: UIThemeState = load_ui_theme(config.data_dir)
+
+    def _sync_native_theme_surfaces(state: UIThemeState) -> None:
+        pal = state.palette
+        with contextlib.suppress(Exception):
+            active_annotation_overlay.set_theme_colors(
+                bg_color=pal.overlay_bg_hex,
+                text_color=pal.overlay_text_hex,
+                accent_color=pal.overlay_accent_hex,
+            )
+        pill_setter = getattr(active_pill, "set_theme", None)
+        if callable(pill_setter):
+            with contextlib.suppress(Exception):
+                pill_setter(
+                    accent=state.accent,
+                    appearance=state.appearance,
+                    reduce_transparency=state.reduce_transparency,
+                )
+        hud_setter = getattr(active_guide_hud, "set_theme", None)
+        if callable(hud_setter):
+            with contextlib.suppress(Exception):
+                hud_setter(accent=state.accent, appearance=state.appearance)
+
+    _sync_native_theme_surfaces(current_ui_theme)
+
     presence_flags: dict[str, Any] = {
         "wake_enabled": bool(config.wake_enabled),
         "double_clap_armed": bool(config.wake_enabled),
@@ -1322,7 +1373,37 @@ def create_app(
         "skydive_state": "IDLE",
         "skydive_input_mode": "voice",
         "skydive_silent_overlay": False,
+        "ui_theme": current_ui_theme.to_dict(),
     }
+
+    async def _apply_ui_theme_update(
+        *,
+        accent: Any = None,
+        appearance: Any = None,
+        reduce_transparency: Any = None,
+        broadcast: bool = True,
+        allow_aliases: bool = False,
+    ) -> dict[str, Any]:
+        nonlocal current_ui_theme
+        next_state = apply_ui_theme_patch(
+            current_ui_theme,
+            accent=accent,
+            appearance=appearance,
+            reduce_transparency=reduce_transparency,
+            allow_aliases=allow_aliases,
+        )
+        current_ui_theme = next_state
+        payload = next_state.to_dict()
+        presence_flags["ui_theme"] = payload
+        if app_holder:
+            app_holder[0].state.ui_theme = next_state
+        save_ui_theme(config.data_dir, next_state)
+        _sync_native_theme_surfaces(next_state)
+        if broadcast:
+            await _broadcast({"type": "ui_theme_changed", **payload})
+        return payload
+
+    ui_theme_updater_ref.append(_apply_ui_theme_update)
 
     def _current_execution_mode_str() -> str:
         return str(presence_flags.get("execution_mode", ExecutionMode.BACKGROUND.value))
@@ -4652,6 +4733,7 @@ def create_app(
             "tree_rss_mb": round(process_tree_rss_mb(process.pid), 2),
             "target_ram_mb": config.target_ram_mb,
             "max_ram_mb": config.max_ram_mb,
+            "ui_theme": current_ui_theme.to_dict(),
         }
 
     @app.post("/api/presence/pair/create")
@@ -4963,6 +5045,29 @@ def create_app(
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return JSONResponse({"ok": True})
+
+    @app.get("/api/ui/theme")
+    async def get_ui_theme_setting(request: Request) -> JSONResponse:
+        _require_cookie_or_bearer_auth(request)
+        return JSONResponse(current_ui_theme.to_dict())
+
+    @app.post("/api/ui/theme")
+    async def set_ui_theme_setting(request: Request) -> JSONResponse:
+        _require_cookie_or_bearer_auth(request)
+        body = await request.json()
+        if not isinstance(body, dict):
+            raise HTTPException(status_code=400, detail="Expected JSON object.")
+        try:
+            updated = await _apply_ui_theme_update(
+                accent=body.get("accent"),
+                appearance=body.get("appearance"),
+                reduce_transparency=body.get("reduce_transparency"),
+                broadcast=True,
+                allow_aliases=False,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return JSONResponse(updated)
 
     @app.post("/api/sidepanel/context")
     async def sidepanel_context(request: Request) -> JSONResponse:

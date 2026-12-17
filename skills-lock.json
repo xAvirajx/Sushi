@@ -11,7 +11,7 @@
         "SKILL.md": "bd5ea0318db289267123870dd7a96806492730ad5bfa3fd3ad76b6fa881cfc63"
       },
       "ast10Tier": "yellow",
-      "pinnedAt": "2026-12-16T05:59:50.492653+00:00"
+      "pinnedAt": "2026-12-17T15:20:15.681263+00:00"
     },
     ".claude/skills/headless-batch-loop": {
       "source": "local",
@@ -23,7 +23,7 @@
         "SKILL.md": "d5681d410c8fb85fa4a8015bc8aaf9e970ffdc086d83e65c988af340b6e0c395"
       },
       "ast10Tier": "yellow",
-      "pinnedAt": "2026-12-16T05:59:50.492653+00:00"
+      "pinnedAt": "2026-12-17T15:20:15.681263+00:00"
     },
     ".claude/skills/vertical-slice-build": {
       "source": "local",
@@ -35,7 +35,7 @@
         "SKILL.md": "65ee424432c747e3cdc19514c6698c0ea988d6747f113c090c2a260a2ecfcff2"
       },
       "ast10Tier": "yellow",
-      "pinnedAt": "2026-12-16T05:59:50.492653+00:00"
+      "pinnedAt": "2026-12-17T15:20:15.681263+00:00"
     },
     "async-python-patterns": {
       "source": "local",
@@ -48,7 +48,7 @@
         "SKILL.md": "41f4e235fb2237bed5613714f8aebd6a57775822e9321ef2e8840e90905bb4d1"
       },
       "ast10Tier": "yellow",
-      "pinnedAt": "2026-12-16T05:59:50.492653+00:00"
+      "pinnedAt": "2026-12-17T15:20:15.681263+00:00"
     },
     "browser-automation": {
       "source": "local",
@@ -61,7 +61,7 @@
         "SKILL.md": "921daacb9d70e954bf6cc608e8fb458b5da4b0930faa03870ac98f31b920a96e"
       },
       "ast10Tier": "yellow",
-      "pinnedAt": "2026-12-16T05:59:50.492653+00:00"
+      "pinnedAt": "2026-12-17T15:20:15.681263+00:00"
     },
     "fabric-analyze-claims": {
       "source": "local",
@@ -73,7 +73,7 @@
         "SKILL.md": "5fa2498fb17376ada35fce28d30739eda1afdc258d9e88e23214a69ddff4c109"
       },
       "ast10Tier": "green",
-      "pinnedAt": "2026-12-16T05:59:50.492653+00:00"
+      "pinnedAt": "2026-12-17T15:20:15.681263+00:00"
     },
     "fabric-extract-wisdom": {
       "source": "local",
@@ -85,7 +85,7 @@
         "SKILL.md": "749ddb88311b558e8bca22b55689afea081948f616526f24e701abc29a4d80af"
       },
       "ast10Tier": "green",
-      "pinnedAt": "2026-12-16T05:59:50.492653+00:00"
+      "pinnedAt": "2026-12-17T15:20:15.681263+00:00"
     },
     "fabric-rate-content": {
       "source": "local",
@@ -97,7 +97,7 @@
         "SKILL.md": "03510cf6a0817dd8764c1f0eff996dcfcf90184ce8cca0b6281aabd34873e9f8"
       },
       "ast10Tier": "green",
-      "pinnedAt": "2026-12-16T05:59:50.492653+00:00"
+      "pinnedAt": "2026-12-17T15:20:15.681263+00:00"
     },
     "fabric-secure-by-design": {
       "source": "local",
@@ -109,7 +109,7 @@
         "SKILL.md": "621227715087a9e7c4bc02b22d561e3e05d22316dacb24f19e7c34ae8584e7f3"
       },
       "ast10Tier": "green",
-      "pinnedAt": "2026-12-16T05:59:50.492653+00:00"
+      "pinnedAt": "2026-12-17T15:20:15.681263+00:00"
     },
     "fabric-youtube-transcript": {
       "source": "local",
@@ -121,7 +121,33 @@
         "SKILL.md": "d23a1a6bee3a293f8fe9036d087ab112bd2e9ab5228a50615377b9cf1df10762"
       },
       "ast10Tier": "green",
-      "pinnedAt": "2026-12-16T05:59:50.492653+00:00"
+      "pinnedAt": "2026-12-17T15:20:15.681263+00:00"
+    },
+    "frontend-design": {
+      "source": "local",
+      "sourceType": "local",
+      "commit": "local",
+      "skillPath": ".agents/skills/frontend-design/SKILL.md",
+      "computedHash": "d91970639e9f5c37682ac7ab60094d35f1c7c1f38d731bd56396563aee10c1d3",
+      "filesSha256": {
+        "LICENSE.txt": "eb3d7b5485466acbd81f2b496f595ab637d2792e268206b27d99e793bdb67549",
+        "SKILL.md": "d91970639e9f5c37682ac7ab60094d35f1c7c1f38d731bd56396563aee10c1d3"
+      },
+      "ast10Tier": "yellow",
+      "pinnedAt": "2026-12-17T15:20:15.681263+00:00"
+    },
+    "glassmorphism": {
+      "source": "local",
+      "sourceType": "local",
+      "commit": "local",
+      "skillPath": ".agents/skills/glassmorphism/SKILL.md",
+      "computedHash": "aa8057f8e81f8dafa63ef80e5dc4870b4b74229c552a4958623da5bf25fb7b76",
+      "filesSha256": {
+        "DESIGN.md": "e4710ebe6db9278faf34048599af7aaa143eb51628e124366b502e362c5e3941",
+        "SKILL.md": "aa8057f8e81f8dafa63ef80e5dc4870b4b74229c552a4958623da5bf25fb7b76"
+      },
+      "ast10Tier": "yellow",
+      "pinnedAt": "2026-12-17T15:20:15.681263+00:00"
     },
     "harness-ablation-audit": {
       "source": "local",
@@ -133,7 +159,7 @@
         "SKILL.md": "bd5ea0318db289267123870dd7a96806492730ad5bfa3fd3ad76b6fa881cfc63"
       },
       "ast10Tier": "yellow",
-      "pinnedAt": "2026-12-16T05:59:50.492653+00:00"
+      "pinnedAt": "2026-12-17T15:20:15.681263+00:00"
     },
     "headless-batch-loop": {
       "source": "local",
@@ -145,7 +171,24 @@
         "SKILL.md": "d5681d410c8fb85fa4a8015bc8aaf9e970ffdc086d83e65c988af340b6e0c395"
       },
       "ast10Tier": "yellow",
-      "pinnedAt": "2026-12-16T05:59:50.492653+00:00"
+      "pinnedAt": "2026-12-17T15:20:15.681263+00:00"
+    },
+    "liquid-glass": {
+      "source": "local",
+      "sourceType": "local",
+      "commit": "local",
+      "skillPath": ".agents/skills/liquid-glass/SKILL.md",
+      "computedHash": "1345110f2dd714a5241146b9e9f63e87a9d124c1067296d4e537696aadcd19cc",
+      "filesSha256": {
+        "examples/web-app-patterns.md": "9d93b65fbdbf7a39fd3cc6480a93e09442010d0effff7e545666d295e95ba3ca",
+        "references/api-reference.md": "731e1fae447f50664648f0ad354b097e4146ec620247f9e3f0e75325f8ecc68e",
+        "references/migration-guide.md": "8170998eb99c534d0b046b46c5c01eed390408a32d9f40c130971be32cd77ab7",
+        "references/pitfalls-and-solutions.md": "43bd937bcc4c533433581b9654643762481e51a1397dd15db331f7d6e04b3f0a",
+        "references/platform-specifics.md": "295fd47eff80002a8dbf77b284279695dcf3b18d0b26cfd98590f8f562303fd3",
+        "SKILL.md": "1345110f2dd714a5241146b9e9f63e87a9d124c1067296d4e537696aadcd19cc"
+      },
+      "ast10Tier": "yellow",
+      "pinnedAt": "2026-12-17T15:20:15.681263+00:00"
     },
     "mcp-builder": {
       "source": "local",
@@ -167,7 +210,7 @@
         "SKILL.md": "b483b56d6673134497e45489c317f26ae0f1429c194db0297e43073e17e6748c"
       },
       "ast10Tier": "yellow",
-      "pinnedAt": "2026-12-16T05:59:50.492653+00:00"
+      "pinnedAt": "2026-12-17T15:20:15.681263+00:00"
     },
     "outskill-acr": {
       "source": "local",
@@ -179,7 +222,7 @@
         "SKILL.md": "a40e857d312a6d7b0dabb466560712bceacbc6d0a3a039ea86edc5a75d3cb5c6"
       },
       "ast10Tier": "green",
-      "pinnedAt": "2026-12-16T05:59:50.492653+00:00"
+      "pinnedAt": "2026-12-17T15:20:15.681263+00:00"
     },
     "outskill-analyst": {
       "source": "local",
@@ -191,7 +234,7 @@
         "SKILL.md": "bb04c630e7b9ded9fc70a9202bef689bed69a32d5ae457eba1b89d4926d8efc8"
       },
       "ast10Tier": "green",
-      "pinnedAt": "2026-12-16T05:59:50.492653+00:00"
+      "pinnedAt": "2026-12-17T15:20:15.681263+00:00"
     },
     "python-performance-optimization": {
       "source": "local",
@@ -204,7 +247,7 @@
         "SKILL.md": "72669b14a652e7d9135dcbb185626f75aeb7cc0f798742a2e06228dfc7936244"
       },
       "ast10Tier": "yellow",
-      "pinnedAt": "2026-12-16T05:59:50.492653+00:00"
+      "pinnedAt": "2026-12-17T15:20:15.681263+00:00"
     },
     "security-auditor": {
       "source": "local",
@@ -216,7 +259,7 @@
         "SKILL.md": "708aab2b31ecab0f66039ce6f54a7176f44747932c8c7d811e41fc1ff7bb6b64"
       },
       "ast10Tier": "yellow",
-      "pinnedAt": "2026-12-16T05:59:50.492653+00:00"
+      "pinnedAt": "2026-12-17T15:20:15.681263+00:00"
     },
     "surgical-patch": {
       "source": "local",
@@ -229,19 +272,7 @@
         "SKILL.md": "81ea9f7b51409970099e04b98875dd65806cd35472f9a774b847030328187387"
       },
       "ast10Tier": "yellow",
-      "pinnedAt": "2026-12-16T05:59:50.492653+00:00"
-    },
-    "sushi-ui-system": {
-      "source": "local",
-      "sourceType": "local",
-      "commit": "local",
-      "skillPath": ".agents/skills/sushi-ui-system/SKILL.md",
-      "computedHash": "776a8a3e9612ec4d4693673dc3ec6b5a00df7152838be13bad2416f2720ab0c8",
-      "filesSha256": {
-        "SKILL.md": "776a8a3e9612ec4d4693673dc3ec6b5a00df7152838be13bad2416f2720ab0c8"
-      },
-      "ast10Tier": "yellow",
-      "pinnedAt": "2026-12-16T05:59:50.492653+00:00"
+      "pinnedAt": "2026-12-17T15:20:15.681263+00:00"
     },
     "systematic-debugging": {
       "source": "local",
@@ -258,7 +289,7 @@
         "SKILL.md": "51c6435d98c83c42c96ba7c35725a0b2c376cd487fb1a4e6bd0ddbe7e33ef202"
       },
       "ast10Tier": "yellow",
-      "pinnedAt": "2026-12-16T05:59:50.492653+00:00"
+      "pinnedAt": "2026-12-17T15:20:15.681263+00:00"
     },
     "test-driven-development": {
       "source": "local",
@@ -271,7 +302,7 @@
         "writing-good-tests.md": "51471c853306ff92ca8bb41dcaea05f31c0e46b03651f8f3c99754b7172f4ae1"
       },
       "ast10Tier": "yellow",
-      "pinnedAt": "2026-12-16T05:59:50.492653+00:00"
+      "pinnedAt": "2026-12-17T15:20:15.681263+00:00"
     },
     "verification-before-completion": {
       "source": "local",
@@ -283,7 +314,7 @@
         "SKILL.md": "2befe7fc55bcadaa3d97dd9e8efeb633d2561c0ebe74c5a8b17c4d9e7e4520b3"
       },
       "ast10Tier": "yellow",
-      "pinnedAt": "2026-12-16T05:59:50.492653+00:00"
+      "pinnedAt": "2026-12-17T15:20:15.681263+00:00"
     },
     "vertical-slice-build": {
       "source": "local",
@@ -295,7 +326,7 @@
         "SKILL.md": "65ee424432c747e3cdc19514c6698c0ea988d6747f113c090c2a260a2ecfcff2"
       },
       "ast10Tier": "yellow",
-      "pinnedAt": "2026-12-16T05:59:50.492653+00:00"
+      "pinnedAt": "2026-12-17T15:20:15.681263+00:00"
     }
   }
 }

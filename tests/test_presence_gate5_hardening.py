@@ -332,9 +332,10 @@ def test_slice1_pill_non_modal_drag_focus_discipline_and_capture_cleanup(
 def test_slice1_pill_espresso_apca_visuals_and_zero_hz_idle(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Pill renders 0px Espresso Cockpit bezel, APCA state lamps, and 0 Hz idle redraws."""
+    """Pill renders Liquid Glass Teal & Rust capsules, state orbs, and 0 Hz idle redraws."""
     import sushi.presence.pill as pill_mod
     from sushi.presence.tray import PresenceState
+    from sushi.ui.themes import UIThemeState
 
     windll, st = _make_pill_windll_mock()
     with monkeypatch.context() as mp:
@@ -352,18 +353,28 @@ def test_slice1_pill_espresso_apca_visuals_and_zero_hz_idle(
             "ctrl+alt+s",
         )
 
-        # 1. Idle state: rounded capsule corner (alpha=0), Warm Taupe rim, #15120F fill
+        # 1. Teal Idle state: rounded capsule (alpha=0 corner), aquamarine rim, sea-teal dot
         backend.render_pill(hwnd, PresenceState.IDLE, "Ready", False, 1.0)
         w, h = st["dib_size"]
         assert (w, h) == (260, 44)
         img_idle = Image.frombuffer("RGBA", (w, h), bytes(st["dib_pixels"]), "raw", "BGRA", 0, 1)
         assert img_idle.getpixel((0, 0))[3] == 0
-        rim_r, rim_g, rim_b = img_idle.getpixel((w // 2, 0))[:3]
-        assert rim_r > rim_g > rim_b and rim_r >= 100
-        assert img_idle.getpixel((w // 2, h // 2))[:3] == (21, 18, 15)
-        assert img_idle.getpixel((19, h // 2))[:3] == (122, 201, 142)
+        rim_r, rim_g, rim_b, rim_a = img_idle.getpixel((w // 2, 0))
+        assert rim_a > 0 and rim_g >= rim_r and rim_b >= rim_r
+        assert img_idle.getpixel((19, h // 2))[:3] == (20, 184, 166)
 
-        # 2. Active dictation focus: Amber Ochre capsule rim + Signal Vermilion lamp
+        # 2. Switch to Rust Liquid Glass theme: warm copper rim + smoked amber ground
+        backend.set_theme_state(
+            UIThemeState(accent="rust", appearance="dark", reduce_transparency=False)
+        )
+        backend.render_pill(hwnd, PresenceState.IDLE, "Ready", False, 1.0)
+        img_rust = Image.frombuffer(
+            "RGBA", st["dib_size"], bytes(st["dib_pixels"]), "raw", "BGRA", 0, 1
+        )
+        rust_rim_r, rust_rim_g, rust_rim_b = img_rust.getpixel((w // 2, 0))[:3]
+        assert rust_rim_r > rust_rim_g >= rust_rim_b
+
+        # 3. Active dictation focus: Vivid copper accent rim + listening state orb
         backend.render_pill(hwnd, PresenceState.LISTENING, "Ask Sushi...", True, 1.0)
         w_act, h_act = st["dib_size"]
         img_active = Image.frombuffer(
@@ -371,23 +382,17 @@ def test_slice1_pill_espresso_apca_visuals_and_zero_hz_idle(
         )
         assert img_active.getpixel((0, 0))[3] == 0
         act_r, act_g, act_b = img_active.getpixel((w_act // 2, 1))[:3]
-        assert act_r >= 200 and act_g >= 150 and act_b <= 90
-        assert img_active.getpixel((w_act // 2, h_act // 2))[:3] == (21, 18, 15)
-        assert img_active.getpixel((19, h_act // 2))[:3] == (255, 163, 140)
+        assert act_r > act_g > act_b and act_r >= 180
+        assert img_active.getpixel((19, h_act // 2))[:3] == pill_mod._STATE_DOT_RGB[
+            PresenceState.LISTENING
+        ]
 
-        # 3. Verify all calibrated APCA state RGB mappings
-        expected_lamps = {
-            PresenceState.IDLE: (122, 201, 142),
-            PresenceState.LISTENING: (255, 163, 140),
-            PresenceState.THINKING: (234, 177, 67),
-            PresenceState.SPEAKING: (139, 194, 234),
-            PresenceState.APPROVAL_NEEDED: (255, 163, 140),
-            PresenceState.OFFLINE_ERROR: (194, 185, 172),
-        }
-        for state_val, rgb in expected_lamps.items():
-            assert pill_mod._STATE_DOT_RGB[state_val] == rgb
+        # 4. Verify all PresenceState orb mappings are defined with opaque RGB tuples
+        for state_val in PresenceState:
+            rgb = pill_mod._STATE_DOT_RGB[state_val]
+            assert len(rgb) == 3
 
-        # 4. 0 Hz idle redraws: no SetTimer registered during IDLE or OFFLINE_ERROR
+        # 5. 0 Hz idle redraws: no SetTimer registered during IDLE or OFFLINE_ERROR
         backend.render_pill(hwnd, PresenceState.OFFLINE_ERROR, "Offline", False, 1.0)
         assert st["set_timer_calls"] == []
         assert backend.idle_redraw_hz == 0

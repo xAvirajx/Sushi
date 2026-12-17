@@ -126,11 +126,14 @@ def test_desktop_and_mobile_routes_expose_stage17_controls_with_zero_banned_gpu_
                 ("mobile.js", mob_js),
             ):
                 low = text.lower()
-                assert "backdrop-filter" not in low, f"backdrop-filter in {asset_name}"
                 assert "webgl" not in low, f"webgl in {asset_name}"
                 assert "electron" not in low, f"electron in {asset_name}"
                 assert "webview2" not in low, f"webview2 in {asset_name}"
                 assert not re.search(r"https?://", text), f"External URL in {asset_name}"
+            assert "backdrop-filter" in desk_css.lower()
+            assert "backdrop-filter" in mob_css.lower()
+            assert '[data-reduce-transparency="true"]' in desk_css
+            assert '[data-reduce-transparency="true"]' in mob_css
 
             for js_name, js_text in (("app.js", desk_js), ("mobile.js", mob_js)):
                 for forbidden in (

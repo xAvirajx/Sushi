@@ -67,6 +67,22 @@ class GuideHud:
         self._dpi_scale = float(dpi_scale) if dpi_scale is not None else None
         self._lock = threading.Lock()
         self._native = sushi_native.hud_overlay.NativeHudOverlay(headless=self._headless)
+        self._accent = "teal"
+        self._appearance = "dark"
+
+    @property
+    def theme_state(self) -> dict[str, str]:
+        """Current Liquid Glass theme (`accent`, `appearance`) applied to HUD overlays."""
+        with self._lock:
+            acc, app = self._native.theme_info
+            return {"accent": str(acc), "appearance": str(app)}
+
+    def set_theme(self, accent: str = "teal", appearance: str = "dark") -> None:
+        """Synchronize HUD overlay colors live without restarting the window."""
+        with self._lock:
+            self._accent = str(accent)
+            self._appearance = str(appearance)
+            self._native.set_theme(self._accent, self._appearance)
 
     @property
     def hwnd(self) -> int:
@@ -142,7 +158,7 @@ class GuideHud:
             return (int(rect[0]), int(rect[1]), int(rect[2]), int(rect[3]))
 
     def show_drive_indicator(
-        self, active: bool = True, *, label: str = "DRIVE ACTIVE - Escx2 STOP"
+        self, active: bool = True, *, label: str = "Drive active · Esc twice to stop"
     ) -> None:
         """Show or hide the non-intrusive DRIVE mode active border/pill indicator."""
         with self._lock:

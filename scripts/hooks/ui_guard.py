@@ -93,8 +93,6 @@ def check_file_violations(rel_posix: str, content: str) -> list[str]:
     if norm.startswith("src/sushi/server/static/") and suffix in _STATIC_EXTS:
         if _RE_HTTP_URL.search(content):
             violations.append("external http(s):// URL forbidden in static assets")
-        if _RE_BACKDROP_FILTER.search(content):
-            violations.append("backdrop-filter forbidden (Broadwell-U GPU wall)")
         if _RE_WEBGL_REFS.search(content):
             violations.append("WebGL/Three.js forbidden (Broadwell-U GPU wall)")
         if _RE_INLINE_STYLE_ATTR.search(content):

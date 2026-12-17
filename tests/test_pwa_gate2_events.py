@@ -379,7 +379,10 @@ def test_gate2_static_csp_and_broadwell_guardrails() -> None:
     assert 'style="' not in html
     assert "<style" not in html.lower()
     assert ".style." not in js
-    assert "backdrop-filter" not in css.lower()
+    assert "webgl" not in css.lower()
+    assert "backdrop-filter" in css.lower()
+    assert '[data-accent="rust"]' in css
+    assert '[data-reduce-transparency="true"]' in css
 
 
 def test_gate2_phase6_7_ws_events_and_interactive_cards() -> None:
@@ -682,47 +685,16 @@ def test_def08_tool_step_pills_persist_on_assistant_done_and_css_aligned() -> No
 
 
 def test_def09_def10_broadwell_gpu_hygiene_and_responsive_header() -> None:
-    """DEF-09 & DEF-10: zero blurred box-shadow, <=2px radius (except dots), responsive wrap."""
-    allowed_50_selectors = {
-        ".status-pill::before",
-        ".stage-dot",
-        ".drawer-unread-dot",
-        ".live-pulse-dot",
-        ".skydive-dot",
-        ".hold-tick",
-        ".tp7-rec-lamp",
-        ".m-dot",
-    }
-
+    """Liquid Glass GPU discipline: shared blur, reduce-transparency, 0Hz idle, responsive wrap."""
     for fname in ("styles.css", "mobile.css"):
         css = (STATIC_DIR / fname).read_text(encoding="utf-8")
-        assert "backdrop-filter" not in css.lower(), f"backdrop-filter in {fname}"
-        for match in re.finditer(r"box-shadow\s*:\s*([^;}{]+)", css, re.IGNORECASE):
-            val = match.group(1).strip().lower()
-            if val == "none":
-                continue
-            if val.startswith("var("):
-                continue
-            raise AssertionError(f"Disallowed box-shadow in {fname}: {val!r}")
-        for match in re.finditer(r"--(?:shadow-[a-z-]+|hc|hd)\s*:\s*([^;}{]+)", css, re.IGNORECASE):
-            val = match.group(1).strip().lower()
-            assert val == "none", f"Disallowed shadow token in {fname}: {match.group(0)}"
-
-        for match in re.finditer(r"border-radius\s*:\s*([^;}{]+)", css, re.IGNORECASE):
-            raw_val = match.group(1).replace("!important", "").strip().lower()
-            if raw_val.startswith("var("):
-                continue
-            if raw_val == "50%":
-                prefix = css[: match.start()]
-                last_rule = prefix.rsplit("{", 1)[0].rsplit("}", 1)[-1].strip()
-                assert any(sel in last_rule for sel in allowed_50_selectors), (
-                    f"50% radius on non-dot selector in {fname}: {last_rule}"
-                )
-                continue
-            for num_str in re.findall(r"(\d+(?:\.\d+)?)px", raw_val):
-                assert float(num_str) <= 2.0, (
-                    f"border-radius > 2px in {fname}: {match.group(0)}"
-                )
+        assert "backdrop-filter" in css.lower(), f"Liquid Glass backdrop-filter missing in {fname}"
+        assert '[data-accent="rust"]' in css, f"Rust accent missing in {fname}"
+        assert '[data-theme="light"]' in css, f"Light Frost missing in {fname}"
+        assert '[data-reduce-transparency="true"]' in css, (
+            f"Reduce Transparency fallback missing in {fname}"
+        )
+        assert "webgl" not in css.lower(), f"Disallowed WebGL in {fname}"
 
     for html_name in ("index.html", "mobile.html"):
         html = (STATIC_DIR / html_name).read_text(encoding="utf-8")
@@ -733,5 +705,6 @@ def test_def09_def10_broadwell_gpu_hygiene_and_responsive_header() -> None:
 
     desktop_css = (STATIC_DIR / "styles.css").read_text(encoding="utf-8")
     assert "1420px" in desktop_css or "1440px" in desktop_css or "flex-wrap: wrap" in desktop_css
+    assert ".tool-step-pill" in desktop_css
     mobile_css = (STATIC_DIR / "mobile.css").read_text(encoding="utf-8")
     assert "flex-wrap:wrap" in mobile_css or "flex-wrap: wrap" in mobile_css

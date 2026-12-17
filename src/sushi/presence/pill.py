@@ -4,17 +4,26 @@ from __future__ import annotations
 
 import contextlib
 import ctypes
+import json
 import logging
+import re
 import sys
 import threading
 import time
 from collections.abc import Callable
 from ctypes import wintypes
+from pathlib import Path
 from typing import Any, Protocol
 
 import numpy as np
 
 from sushi.presence.tray import PresenceState
+from sushi.ui.themes import (
+    DEFAULT_UI_THEME,
+    NativeThemePalette,
+    UIThemeState,
+    apply_ui_theme_patch,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -75,11 +84,70 @@ MA_NOACTIVATE = 3
 
 EXECUTION_MODE_ORDER: tuple[str, ...] = ("background", "guide", "dry_run", "drive")
 _MODE_CHIP_LABELS: dict[str, str] = {
-    "background": "BG",
-    "guide": "GUIDE",
-    "dry_run": "DRY",
-    "drive": "DRIVE",
+    "background": "Background",
+    "guide": "Guide",
+    "dry_run": "Dry-Run",
+    "drive": "Drive",
 }
+_BRACKET_TAG_RE = re.compile(r"^(?:\[[^\]]+\]\s*)+")
+_WCA_ACCENT_POLICY = 19
+_ACCENT_DISABLED = 0
+_ACCENT_ENABLE_BLURBEHIND = 3
+_ACCENT_ENABLE_ACRYLICBLURBEHIND = 4
+
+
+class _ACCENT_POLICY(ctypes.Structure):
+    _fields_ = [
+        ("AccentState", ctypes.c_int),
+        ("AccentFlags", ctypes.c_int),
+        ("GradientColor", ctypes.c_uint32),
+        ("AnimationId", ctypes.c_int),
+    ]
+
+
+class _WINDOWCOMPOSITIONATTRIBDATA(ctypes.Structure):
+    _fields_ = [
+        ("Attribute", ctypes.c_int),
+        ("Data", ctypes.c_void_p),
+        ("SizeOfData", ctypes.c_size_t),
+    ]
+
+
+def apply_dwm_acrylic_composition(
+    u32: Any,
+    hwnd: int,
+    *,
+    gradient_abgr: int,
+    reduce_transparency: bool = False,
+) -> bool:
+    """Apply Windows 10 DWM Acrylic glass behind the capsule, falling back gracefully."""
+    if not hwnd:
+        return False
+    swca = getattr(u32, "SetWindowCompositionAttribute", None)
+    if not callable(swca):
+        return False
+    with contextlib.suppress(Exception):
+        if hasattr(swca, "argtypes"):
+            swca.argtypes = [wintypes.HWND, ctypes.POINTER(_WINDOWCOMPOSITIONATTRIBDATA)]
+            swca.restype = wintypes.BOOL
+        states: tuple[tuple[int, int, int], ...] = (
+            ((_ACCENT_DISABLED, 0, 0),)
+            if reduce_transparency
+            else (
+                (_ACCENT_ENABLE_ACRYLICBLURBEHIND, 2, int(gradient_abgr) & 0xFFFFFFFF),
+                (_ACCENT_ENABLE_BLURBEHIND, 2, 0),
+            )
+        )
+        for state_code, flags, grad in states:
+            policy = _ACCENT_POLICY(state_code, flags, grad, 0)
+            data = _WINDOWCOMPOSITIONATTRIBDATA(
+                _WCA_ACCENT_POLICY,
+                ctypes.cast(ctypes.pointer(policy), ctypes.c_void_p),
+                ctypes.sizeof(policy),
+            )
+            if bool(swca(hwnd, ctypes.byref(data))):
+                return True
+    return False
 
 LWA_ALPHA = 0x00000002
 SRCCOPY = 0x00CC0020
@@ -106,14 +174,14 @@ ULW_ALPHA = 0x00000002
 AC_SRC_OVER = 0x00
 AC_SRC_ALPHA = 0x01
 
-_PILL_GROUND_RGBA: tuple[int, int, int, int] = (21, 18, 15, 250)         # #15120F Deep Espresso
-_PILL_RIM_HIGHLIGHT_RGBA: tuple[int, int, int, int] = (240, 233, 221, 34) # Warm Bone hairline
-_PILL_BORDER_RGBA: tuple[int, int, int, int] = (136, 126, 114, 255)      # #887E72 Warm Taupe
-_PILL_ACTIVE_RGBA: tuple[int, int, int, int] = (234, 177, 67, 255)       # #EAB143 Amber Ochre
-_PILL_TEXT_RGBA: tuple[int, int, int, int] = (240, 233, 221, 255)        # #F0E9DD Warm Bone
-_PILL_STOP_BG_RGBA: tuple[int, int, int, int] = (42, 37, 31, 255)        # #2A251F Warm Charcoal
-_PILL_CHIP_BG_RGBA: tuple[int, int, int, int] = (34, 29, 25, 255)        # Elevated Charcoal chip
-_PILL_STOP_BORDER_RGBA: tuple[int, int, int, int] = (255, 163, 140, 255) # #FFA38C Signal Vermilion
+_PILL_GROUND_RGBA: tuple[int, int, int, int] = (10, 26, 30, 168)    # #0A1A1E Oceanic Teal
+_PILL_RIM_HIGHLIGHT_RGBA: tuple[int, int, int, int] = (153, 246, 228, 128) # Aquamarine rim
+_PILL_BORDER_RGBA: tuple[int, int, int, int] = (45, 212, 191, 148)      # Subtle glass border
+_PILL_ACTIVE_RGBA: tuple[int, int, int, int] = (45, 212, 191, 255)       # #2DD4BF Sea-Teal
+_PILL_TEXT_RGBA: tuple[int, int, int, int] = (240, 253, 250, 255)        # #F0FDFA Teal-White
+_PILL_STOP_BG_RGBA: tuple[int, int, int, int] = (68, 22, 24, 216)        # Crimson glass chip
+_PILL_CHIP_BG_RGBA: tuple[int, int, int, int] = (16, 38, 44, 196)        # Translucent chip
+_PILL_STOP_BORDER_RGBA: tuple[int, int, int, int] = (248, 113, 113, 255) # Coral Stop rim
 
 _FONT_CACHE: dict[int, Any] = {}
 
@@ -127,6 +195,7 @@ def _load_pill_font(size_px: int) -> Any:
 
     font_obj: Any = None
     for candidate in (
+        r"C:\Windows\Fonts\SegUIVar.ttf",
         r"C:\Windows\Fonts\segoeui.ttf",
         r"C:\Windows\Fonts\segoeuib.ttf",
         r"C:\Windows\Fonts\arial.ttf",
@@ -142,12 +211,12 @@ def _load_pill_font(size_px: int) -> Any:
     return font_obj
 
 _STATE_DOT_RGB: dict[PresenceState, tuple[int, int, int]] = {
-    PresenceState.IDLE: (122, 201, 142),            # #7AC98E Sage Oxide
-    PresenceState.LISTENING: (255, 163, 140),       # #FFA38C Signal Vermilion
-    PresenceState.THINKING: (234, 177, 67),         # #EAB143 Amber Ochre
-    PresenceState.SPEAKING: (139, 194, 234),        # #8BC2EA Steel Slate
-    PresenceState.APPROVAL_NEEDED: (255, 163, 140), # #FFA38C Signal Vermilion
-    PresenceState.OFFLINE_ERROR: (194, 185, 172),   # #C2B9AC Stone Ash
+    PresenceState.IDLE: (45, 212, 191),             # Luminous Sea-Teal Ready
+    PresenceState.LISTENING: (251, 146, 60),        # Warm Copper Listening
+    PresenceState.THINKING: (56, 189, 248),         # Sky Azure Working
+    PresenceState.SPEAKING: (167, 243, 208),        # Soft Mint Speaking
+    PresenceState.APPROVAL_NEEDED: (248, 113, 113), # Coral Vermilion Confirmation
+    PresenceState.OFFLINE_ERROR: (148, 163, 184),   # Cool Slate Offline
 }
 
 
@@ -225,6 +294,16 @@ class PresencePillProtocol(Protocol):
     def request_dictation_focus(self, timeout_s: float) -> str: ...
 
     def hide_input(self) -> None: ...
+
+    def set_theme(
+        self,
+        accent: str = "teal",
+        appearance: str = "dark",
+        reduce_transparency: bool = False,
+    ) -> None: ...
+
+    @property
+    def theme_state(self) -> dict[str, Any]: ...
 
     def destroy(self) -> None: ...
 
@@ -484,7 +563,10 @@ class _Win32PillBackend:
         self._skydive_rects: dict[int, tuple[int, int, int, int]] = {}
         self._mode_rects: dict[int, tuple[int, int, int, int]] = {}
         self._private_rects: dict[int, tuple[int, int, int, int]] = {}
+        self._ask_rects: dict[int, tuple[int, int, int, int]] = {}
         self._drag_origin: dict[int, tuple[int, int, int, int, bool]] = {}
+        self._position_path: Path | None = None
+        self._theme_state: UIThemeState = DEFAULT_UI_THEME
         self._arrow_cursor: int = 0
         self._noactivate = True
         self._idle_redraw_hz = 0
@@ -520,8 +602,57 @@ class _Win32PillBackend:
         self._execution_mode = str(mode or "background").strip().lower()
 
     def set_private_mode_display(self, enabled: bool) -> None:
-        """Store Private Mode flag displayed on the Pill `[PRIV]` chip."""
+        """Store Private Mode flag displayed on the Pill shield chip."""
         self._private_mode = bool(enabled)
+
+    def set_theme_state(self, state: UIThemeState) -> None:
+        """Update active Liquid Glass theme state and refresh DWM composition."""
+        self._theme_state = state
+        pal = state.palette
+        for hwnd in list(self._classes):
+            apply_dwm_acrylic_composition(
+                self._u32,
+                hwnd,
+                gradient_abgr=pal.acrylic_abgr,
+                reduce_transparency=state.reduce_transparency,
+            )
+
+    def set_position_path(self, path: Path | None) -> None:
+        """Configure optional JSON file where user-dragged pill coordinates persist."""
+        self._position_path = path
+
+    def _load_saved_position(self, screen_w: int, width: int) -> tuple[int, int]:
+        default_x = max(16, (screen_w - width) // 2)
+        default_y = 16
+        if self._position_path is None or not self._position_path.is_file():
+            return default_x, default_y
+        try:
+            raw = json.loads(self._position_path.read_text(encoding="utf-8"))
+            sx = int(raw["x"])
+            sy = int(raw["y"])
+            if 0 <= sx <= max(16, screen_w - 80) and 0 <= sy <= 2400:
+                return sx, sy
+        except Exception as exc:
+            logger.debug("pill.load_position_failed path=%s err=%s", self._position_path, exc)
+        return default_x, default_y
+
+    def _save_position(self, hwnd: int) -> None:
+        if self._position_path is None:
+            return
+        get_rect = getattr(self._u32, "GetWindowRect", None)
+        if not callable(get_rect):
+            return
+        rc = wintypes.RECT()
+        if not bool(get_rect(hwnd, ctypes.byref(rc))):
+            return
+        try:
+            self._position_path.parent.mkdir(parents=True, exist_ok=True)
+            self._position_path.write_text(
+                json.dumps({"x": int(rc.left), "y": int(rc.top)}),
+                encoding="utf-8",
+            )
+        except Exception as exc:
+            logger.debug("pill.save_position_failed path=%s err=%s", self._position_path, exc)
 
     def set_on_stop(self, on_stop: Callable[[], None] | None) -> None:
         """Register callback invoked when the inline `[STOP]` button is clicked."""
@@ -601,8 +732,12 @@ class _Win32PillBackend:
         return self._rect_contains(self._mode_rects.get(hwnd), x, y)
 
     def hit_test_private(self, hwnd: int, x: int, y: int) -> bool:
-        """Return True when client coordinate `(x, y)` lies inside the inline `[PRIV]` chip."""
+        """Return True when client coordinate `(x, y)` lies inside the Private shield chip."""
         return self._rect_contains(self._private_rects.get(hwnd), x, y)
+
+    def hit_test_ask(self, hwnd: int, x: int, y: int) -> bool:
+        """Return True when client coordinate `(x, y)` lies inside the inline Type/Ask chip."""
+        return self._rect_contains(self._ask_rects.get(hwnd), x, y)
 
     def _is_on_action_chip(self, hwnd: int, x: int, y: int) -> bool:
         return (
@@ -611,6 +746,7 @@ class _Win32PillBackend:
             or self.hit_test_skydive(hwnd, x, y)
             or self.hit_test_mode(hwnd, x, y)
             or self.hit_test_private(hwnd, x, y)
+            or self.hit_test_ask(hwnd, x, y)
         )
 
     def _trigger_mode_if_hit(self, hwnd: int, x: int, y: int) -> bool:
@@ -868,6 +1004,8 @@ class _Win32PillBackend:
         release_capture = getattr(self._u32, "ReleaseCapture", None)
         if callable(release_capture):
             release_capture()
+        if drag[4]:
+            self._save_position(hwnd)
         return drag[4]
 
     def create_pill_window(
@@ -1011,8 +1149,7 @@ class _Win32PillBackend:
         self._u32.RegisterClassExW(ctypes.byref(wc))
 
         screen_w = int(self._u32.GetSystemMetrics(0) or 1920)
-        x = max(16, screen_w - width - 24)
-        y = 20
+        x, y = self._load_saved_position(screen_w, width)
         hwnd = int(
             self._u32.CreateWindowExW(
                 ex_style, cls_name, "Sushi Pill", WS_POPUP | WS_VISIBLE,
@@ -1027,6 +1164,13 @@ class _Win32PillBackend:
         if self._uses_lwa_bitblt():
             self._u32.SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA)
         self._u32.ShowWindow(hwnd, SW_SHOWNOACTIVATE)
+        pal = self._theme_state.palette
+        apply_dwm_acrylic_composition(
+            self._u32,
+            hwnd,
+            gradient_abgr=pal.acrylic_abgr,
+            reduce_transparency=self._theme_state.reduce_transparency,
+        )
         self._wda_affinity[hwnd] = apply_window_capture_exclusion(
             self._u32, hwnd, k32=self._k32
         )
@@ -1149,6 +1293,23 @@ class _Win32PillBackend:
     ) -> None:
         from PIL import Image, ImageDraw
 
+        pal: NativeThemePalette = self._theme_state.palette
+        reduce_tx = self._theme_state.reduce_transparency
+        bg_rgba = pal.effective_bg_rgba(reduce_transparency=reduce_tx)
+        rim_rgba = pal.rim_rgba
+        accent_rgba = pal.accent_rgba
+        ink_rgba = pal.ink_rgba
+        muted_rgba = pal.muted_ink_rgba
+        chip_fill_rgba = (
+            (pal.scrim_rgba[0], pal.scrim_rgba[1], pal.scrim_rgba[2], 230)
+            if reduce_tx
+            else pal.scrim_rgba
+        )
+        is_light = pal.appearance == "light"
+        stop_bg = (254, 226, 226, 232) if is_light else (72, 22, 24, 212)
+        stop_rim = pal.danger_rgba
+        priv_glow = pal.good_rgba
+
         w_base = max(120, int(round(self._width * dpi_scale)))
         h_base = max(24, int(round(self._height * dpi_scale)))
         active_stage = (not input_visible) and state in (
@@ -1157,11 +1318,20 @@ class _Win32PillBackend:
             PresenceState.SPEAKING,
             PresenceState.APPROVAL_NEEDED,
         )
-        txt = (label or state.value.replace("_", " ").title())[:36]
+        cleaned_raw = _BRACKET_TAG_RE.sub("", str(label or "")).strip()
+        txt = (cleaned_raw or state.value.replace("_", " ").title())[:36]
         has_circle = self._on_circle is not None
         has_skydive = self._on_skydive is not None
         has_mode = self._on_mode_cycle is not None
         has_priv = self._on_private_toggle is not None
+        has_ask = bool(has_mode or has_priv or has_skydive or has_circle)
+        mode_lbl = _MODE_CHIP_LABELS.get(self._execution_mode, "Background")
+        pad_est = max(4, int(round((6 if active_stage else 5) * dpi_scale)))
+        mode_chip_w = (
+            (max(64, int(round((len(mode_lbl) * 6.8 + 22) * dpi_scale))) + pad_est)
+            if has_mode
+            else 0
+        )
         has_stop = active_stage or (
             self._on_stop is not None
             and (
@@ -1171,69 +1341,107 @@ class _Win32PillBackend:
                 or self._private_mode
             )
         )
-        extra_stage17 = (
-            (int(round(52 * dpi_scale)) if has_stop and not active_stage else 0)
-            + (int(round(54 * dpi_scale)) if has_mode else 0)
-            + (int(round(48 * dpi_scale)) if has_priv else 0)
+        stop_w_est = (
+            (max(46, int(round(50 * dpi_scale))) + pad_est)
+            if has_stop and not active_stage
+            else 0
         )
+        extra_controls_w = (
+            stop_w_est
+            + mode_chip_w
+            + ((max(56, int(round(60 * dpi_scale))) + pad_est) if has_priv else 0)
+            + ((max(42, int(round(44 * dpi_scale))) + pad_est) if has_ask else 0)
+        )
+        has_any_controls = bool(has_circle or has_skydive or has_mode or has_priv)
         if input_visible:
-            w = max(w_base, int(round(260 * dpi_scale)))
+            w = max(w_base, int(round(320 * dpi_scale)))
             h = max(h_base, int(round(42 * dpi_scale)))
         elif active_stage:
-            extra_circle = int(round(58 * dpi_scale)) if has_circle else 0
-            extra_sky = int(round(52 * dpi_scale)) if has_skydive else 0
+            extra_circle = (max(52, int(round(54 * dpi_scale))) + pad_est) if has_circle else 0
+            extra_sky = (max(48, int(round(52 * dpi_scale))) + pad_est) if has_skydive else 0
             est_w = (
-                int(round((112 + len(txt) * 7) * dpi_scale))
+                int(round((120 + len(txt) * 7) * dpi_scale))
                 + extra_circle
                 + extra_sky
-                + extra_stage17
+                + extra_controls_w
             )
             w = max(
                 w_base,
-                min(int(round(580 * dpi_scale)), max(int(round(300 * dpi_scale)), est_w)),
+                min(int(round(660 * dpi_scale)), max(int(round(340 * dpi_scale)), est_w)),
             )
             h = max(h_base, int(round(38 * dpi_scale)))
         else:
             extra_chips = (
-                (int(round(56 * dpi_scale)) if has_circle else 0)
-                + (int(round(50 * dpi_scale)) if has_skydive else 0)
-                + extra_stage17
+                ((max(52, int(round(54 * dpi_scale))) + pad_est) if has_circle else 0)
+                + ((max(48, int(round(52 * dpi_scale))) + pad_est) if has_skydive else 0)
+                + extra_controls_w
             )
-            w = max(w_base, int(round((172 + extra_chips) if extra_chips else w_base)))
-            h = h_base
+            w = max(w_base, int(round((130 * dpi_scale + extra_chips) if extra_chips else w_base)))
+            h = max(h_base, int(round(36 * dpi_scale))) if has_any_controls else h_base
 
-        # 2x supersampled RGBA canvas for crisp anti-aliased capsule corners
+        # 2x supersampled RGBA canvas with true Porter-Duff compositing layers
         ss = 2
         sw, sh = w * ss, h * ss
         img_hi = Image.new("RGBA", (sw, sh), (0, 0, 0, 0))
-        draw = ImageDraw.Draw(img_hi)
+        base_draw = ImageDraw.Draw(img_hi)
 
-        dot_rgb = _STATE_DOT_RGB.get(state, (122, 201, 142))
+        if state == PresenceState.IDLE:
+            dot_rgb = pal.accent_rgba[:3]
+        elif state in (PresenceState.APPROVAL_NEEDED,):
+            dot_rgb = pal.danger_rgba[:3]
+        else:
+            dot_rgb = _STATE_DOT_RGB.get(state, pal.accent_rgba[:3])
         is_active = bool(input_visible or not self._noactivate or active_stage)
-        border_rgba = _PILL_ACTIVE_RGBA if is_active else _PILL_BORDER_RGBA
+        border_rgba = accent_rgba if is_active else rim_rgba
         border_width = 2 if is_active else 1
         outer_r = min(sh // 2, int(round((h // 2) * ss)))
 
-        draw.rounded_rectangle(
+        base_draw.rounded_rectangle(
             (0, 0, sw - 1, sh - 1),
             radius=outer_r,
-            fill=_PILL_GROUND_RGBA,
+            fill=bg_rgba,
             outline=border_rgba,
             width=border_width * ss,
         )
-        # Subtle warm hairline inner rim for hardware island depth
+        # Subtle directional upper glass sheen + 1px specular refraction rim
+        sheen_alpha = 54 if is_light else 24
+        sheen_img = Image.new("RGBA", (sw, sh), (0, 0, 0, 0))
+        sheen_draw = ImageDraw.Draw(sheen_img)
+        if not reduce_tx and sw > 24 and sh > 16:
+            sheen_draw.rounded_rectangle(
+                (3 * ss, 2 * ss, sw - 3 * ss, sh // 2),
+                radius=max(4, outer_r - 3 * ss),
+                fill=(255, 255, 255, sheen_alpha),
+            )
         inner_pad = (border_width + 1) * ss
         if sw > inner_pad * 2 + 8 and sh > inner_pad * 2 + 8:
-            draw.rounded_rectangle(
+            sheen_draw.rounded_rectangle(
                 (inner_pad, inner_pad, sw - 1 - inner_pad, sh - 1 - inner_pad),
                 radius=max(2, outer_r - inner_pad),
                 fill=None,
-                outline=_PILL_RIM_HIGHLIGHT_RGBA,
+                outline=rim_rgba,
                 width=1,
             )
+        img_hi.alpha_composite(sheen_img)
 
-        dot_r = (5 if h <= 30 else 7) * ss
-        dot_left = (11 if h <= 30 else 12) * ss
+        chips_img = Image.new("RGBA", (sw, sh), (0, 0, 0, 0))
+        chips_draw = ImageDraw.Draw(chips_img)
+        text_img = Image.new("RGBA", (sw, sh), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(text_img)
+
+        dot_r = (5 if h <= 30 else 6) * ss
+        dot_left = (11 if h <= 30 else 13) * ss
+        if active_stage or input_visible:
+            halo_r = dot_r + 3 * ss
+            chips_draw.ellipse(
+                (
+                    dot_left - 3 * ss,
+                    sh // 2 - halo_r,
+                    dot_left - 3 * ss + halo_r * 2,
+                    sh // 2 + halo_r,
+                ),
+                fill=pal.accent_soft_rgba,
+            )
         draw.ellipse(
             (dot_left, sh // 2 - dot_r, dot_left + dot_r * 2, sh // 2 + dot_r),
             fill=(*dot_rgb, 255),
@@ -1242,7 +1450,33 @@ class _Win32PillBackend:
         text_x = dot_left + dot_r * 2 + 8 * ss
         font_main = _load_pill_font(max(11, int(round(12 * dpi_scale))) * ss)
         font_chip = _load_pill_font(max(10, int(round(11 * dpi_scale))) * ss)
-        text_y = max(4 * ss, sh // 2 - int(round(7 * dpi_scale * ss)))
+
+        def _draw_centered(
+            box: tuple[int, int, int, int],
+            lbl_text: str,
+            font_obj: Any,
+            fill_rgba: tuple[int, int, int, int],
+        ) -> None:
+            bx1, by1, bx2, by2 = box
+            tbx0, tby0, tbx1, tby1 = draw.textbbox((0, 0), lbl_text, font=font_obj)
+            cx = (bx1 + bx2) // 2 - (tbx1 - tbx0) // 2 - tbx0
+            cy = (by1 + by2) // 2 - (tby1 - tby0) // 2 - tby0
+            draw.text((cx, cy), lbl_text, fill=fill_rgba, font=font_obj)
+
+        def _draw_chip(
+            rect: tuple[int, int, int, int],
+            lbl_text: str,
+            fill_rgba: tuple[int, int, int, int],
+            outline_rgba: tuple[int, int, int, int],
+            text_rgba: tuple[int, int, int, int],
+        ) -> None:
+            x1, y1, x2, y2 = rect
+            r_px = max(4 * ss, ((y2 - y1) * ss) // 2)
+            box_hi = (x1 * ss, y1 * ss, x2 * ss, y2 * ss)
+            chips_draw.rounded_rectangle(
+                box_hi, radius=r_px, fill=fill_rgba, outline=outline_rgba, width=ss
+            )
+            _draw_centered(box_hi, lbl_text, font_chip, text_rgba)
 
         if input_visible:
             self._stop_rects.pop(hwnd, None)
@@ -1250,8 +1484,9 @@ class _Win32PillBackend:
             self._skydive_rects.pop(hwnd, None)
             self._mode_rects.pop(hwnd, None)
             self._private_rects.pop(hwnd, None)
+            self._ask_rects.pop(hwnd, None)
         else:
-            pad = max(4, int(round((6 if active_stage else 4) * dpi_scale)))
+            pad = max(4, int(round((6 if active_stage else 5) * dpi_scale)))
             right_edge = w
 
             if has_stop:
@@ -1263,7 +1498,7 @@ class _Win32PillBackend:
                 self._stop_rects.pop(hwnd, None)
 
             if has_priv:
-                pw = max(40, int(round(44 * dpi_scale)))
+                pw = max(56, int(round(60 * dpi_scale)))
                 px1, py1, px2, py2 = right_edge - pw - pad, pad, right_edge - pad, h - pad
                 self._private_rects[hwnd] = (px1, py1, px2, py2)
                 right_edge = px1
@@ -1271,7 +1506,8 @@ class _Win32PillBackend:
                 self._private_rects.pop(hwnd, None)
 
             if has_mode:
-                mw = max(46, int(round(50 * dpi_scale)))
+                mode_lbl = _MODE_CHIP_LABELS.get(self._execution_mode, "Background")
+                mw = max(64, int(round((len(mode_lbl) * 6.8 + 22) * dpi_scale)))
                 mx1, my1, mx2, my2 = right_edge - mw - pad, pad, right_edge - pad, h - pad
                 self._mode_rects[hwnd] = (mx1, my1, mx2, my2)
                 right_edge = mx1
@@ -1279,7 +1515,7 @@ class _Win32PillBackend:
                 self._mode_rects.pop(hwnd, None)
 
             if has_circle:
-                cw = max(50, int(round(54 * dpi_scale)))
+                cw = max(52, int(round(54 * dpi_scale)))
                 cx1, cy1, cx2, cy2 = right_edge - cw - pad, pad, right_edge - pad, h - pad
                 self._circle_rects[hwnd] = (cx1, cy1, cx2, cy2)
                 right_edge = cx1
@@ -1287,104 +1523,63 @@ class _Win32PillBackend:
                 self._circle_rects.pop(hwnd, None)
 
             if has_skydive:
-                sw_chip = max(42, int(round(46 * dpi_scale)))
+                sw_chip = max(48, int(round(52 * dpi_scale)))
                 kx1, ky1, kx2, ky2 = right_edge - sw_chip - pad, pad, right_edge - pad, h - pad
                 self._skydive_rects[hwnd] = (kx1, ky1, kx2, ky2)
                 right_edge = kx1
             else:
                 self._skydive_rects.pop(hwnd, None)
 
-            max_chars = max(6, (right_edge - (text_x // ss) - 6) // 6)
-            draw.text((text_x, text_y), txt[:max_chars], fill=_PILL_TEXT_RGBA, font=font_main)
+            if has_ask:
+                aw = max(42, int(round(44 * dpi_scale)))
+                ax1, ay1, ax2, ay2 = right_edge - aw - pad, pad, right_edge - pad, h - pad
+                self._ask_rects[hwnd] = (ax1, ay1, ax2, ay2)
+                right_edge = ax1
+            else:
+                self._ask_rects.pop(hwnd, None)
+
+            max_chars = max(5, (right_edge - (text_x // ss) - 6) // 6)
+            disp_main = txt[:max_chars]
+            mb0, mby0, mb1, mby1 = draw.textbbox((0, 0), disp_main, font=font_main)
+            main_y = sh // 2 - (mby1 - mby0) // 2 - mby0
+            draw.text((text_x, main_y), disp_main, fill=ink_rgba, font=font_main)
+
+            if has_ask:
+                _draw_chip(self._ask_rects[hwnd], "Type", chip_fill_rgba, rim_rgba, muted_rgba)
 
             if has_skydive:
-                kx1, ky1, kx2, ky2 = self._skydive_rects[hwnd]
-                sky_r = max(4 * ss, ((ky2 - ky1) * ss) // 2)
-                draw.rounded_rectangle(
-                    (kx1 * ss, ky1 * ss, kx2 * ss, ky2 * ss),
-                    radius=sky_r,
-                    fill=_PILL_CHIP_BG_RGBA,
-                    outline=_PILL_ACTIVE_RGBA,
-                    width=ss,
-                )
-                draw.text(
-                    ((kx1 + 10) * ss, max(4 * ss, ((ky1 + ky2) * ss) // 2 - 7 * ss)),
-                    "Sky",
-                    fill=_PILL_ACTIVE_RGBA,
-                    font=font_chip,
+                _draw_chip(
+                    self._skydive_rects[hwnd], "Voice", chip_fill_rgba, accent_rgba, accent_rgba
                 )
 
             if has_circle:
-                cx1, cy1, cx2, cy2 = self._circle_rects[hwnd]
-                chip_r = max(4 * ss, ((cy2 - cy1) * ss) // 2)
-                draw.rounded_rectangle(
-                    (cx1 * ss, cy1 * ss, cx2 * ss, cy2 * ss),
-                    radius=chip_r,
-                    fill=_PILL_CHIP_BG_RGBA,
-                    outline=_PILL_ACTIVE_RGBA,
-                    width=ss,
-                )
-                draw.text(
-                    ((cx1 + 10) * ss, max(4 * ss, ((cy1 + cy2) * ss) // 2 - 7 * ss)),
-                    "Circle",
-                    fill=_PILL_ACTIVE_RGBA,
-                    font=font_chip,
-                )
+                _draw_chip(self._circle_rects[hwnd], "Circle", chip_fill_rgba, rim_rgba, ink_rgba)
 
             if has_mode:
-                mx1, my1, mx2, my2 = self._mode_rects[hwnd]
-                mode_r = max(4 * ss, ((my2 - my1) * ss) // 2)
-                mode_lbl = _MODE_CHIP_LABELS.get(self._execution_mode, "BG")
+                mode_lbl = _MODE_CHIP_LABELS.get(self._execution_mode, "Background")
                 mode_active = self._execution_mode != "background"
-                draw.rounded_rectangle(
-                    (mx1 * ss, my1 * ss, mx2 * ss, my2 * ss),
-                    radius=mode_r,
-                    fill=_PILL_CHIP_BG_RGBA,
-                    outline=_PILL_ACTIVE_RGBA if mode_active else _PILL_BORDER_RGBA,
-                    width=ss,
-                )
-                draw.text(
-                    ((mx1 + 8) * ss, max(4 * ss, ((my1 + my2) * ss) // 2 - 7 * ss)),
+                _draw_chip(
+                    self._mode_rects[hwnd],
                     mode_lbl,
-                    fill=_PILL_ACTIVE_RGBA if mode_active else _PILL_TEXT_RGBA,
-                    font=font_chip,
+                    pal.accent_soft_rgba if mode_active else chip_fill_rgba,
+                    accent_rgba if mode_active else rim_rgba,
+                    ink_rgba if mode_active else muted_rgba,
                 )
 
             if has_priv:
-                px1, py1, px2, py2 = self._private_rects[hwnd]
-                priv_r = max(4 * ss, ((py2 - py1) * ss) // 2)
-                priv_outline = (122, 201, 142, 255) if self._private_mode else _PILL_BORDER_RGBA
-                draw.rounded_rectangle(
-                    (px1 * ss, py1 * ss, px2 * ss, py2 * ss),
-                    radius=priv_r,
-                    fill=_PILL_CHIP_BG_RGBA,
-                    outline=priv_outline,
-                    width=ss,
-                )
-                draw.text(
-                    ((px1 + 8) * ss, max(4 * ss, ((py1 + py2) * ss) // 2 - 7 * ss)),
-                    "PRIV",
-                    fill=(122, 201, 142, 255) if self._private_mode else _PILL_TEXT_RGBA,
-                    font=font_chip,
+                _draw_chip(
+                    self._private_rects[hwnd],
+                    "Private",
+                    pal.accent_soft_rgba if self._private_mode else chip_fill_rgba,
+                    priv_glow if self._private_mode else rim_rgba,
+                    priv_glow if self._private_mode else muted_rgba,
                 )
 
             if has_stop:
-                sx1, sy1, sx2, sy2 = self._stop_rects[hwnd]
-                stop_r = max(4 * ss, ((sy2 - sy1) * ss) // 2)
-                draw.rounded_rectangle(
-                    (sx1 * ss, sy1 * ss, sx2 * ss, sy2 * ss),
-                    radius=stop_r,
-                    fill=_PILL_STOP_BG_RGBA,
-                    outline=_PILL_STOP_BORDER_RGBA,
-                    width=ss,
-                )
-                draw.text(
-                    ((sx1 + 10) * ss, max(4 * ss, ((sy1 + sy2) * ss) // 2 - 7 * ss)),
-                    "STOP",
-                    fill=_PILL_STOP_BORDER_RGBA,
-                    font=font_chip,
-                )
+                _draw_chip(self._stop_rects[hwnd], "Stop", stop_bg, stop_rim, stop_rim)
 
+        img_hi.alpha_composite(chips_img)
+        img_hi.alpha_composite(text_img)
         img = img_hi.resize((w, h), Image.Resampling.LANCZOS)
         if state in (PresenceState.IDLE, PresenceState.OFFLINE_ERROR):
             self._idle_redraw_hz = 0
@@ -1650,11 +1845,20 @@ class PresencePill:
         on_skydive: Callable[[], None] | None = None,
         on_mode_change: Callable[[str], None] | None = None,
         on_private_toggle: Callable[[bool], None] | None = None,
+        position_path: Path | None = None,
+        initial_theme: UIThemeState | None = None,
     ) -> None:
         self._headless = headless or (not _IS_WIN and backend is None)
         self._backend: PillBackendProtocol = backend or (
             _HeadlessPillBackend() if self._headless else _Win32PillBackend()
         )
+        pos_setter = getattr(self._backend, "set_position_path", None)
+        if callable(pos_setter) and position_path is not None:
+            pos_setter(Path(position_path))
+        self._theme_state: UIThemeState = initial_theme or DEFAULT_UI_THEME
+        theme_setter = getattr(self._backend, "set_theme_state", None)
+        if callable(theme_setter):
+            theme_setter(self._theme_state)
         self._hotkey = hotkey
         self._circle_hotkey = circle_hotkey
         self._skydive_hotkey = skydive_hotkey
@@ -1791,19 +1995,44 @@ class PresencePill:
         with self._lock:
             return self._private_mode
 
+    @property
+    def theme_state(self) -> dict[str, Any]:
+        """Current Liquid Glass theme (`accent`, `appearance`, `reduce_transparency`) on Pill."""
+        with self._lock:
+            return self._theme_state.to_dict()
+
+    def set_theme(
+        self,
+        accent: str = "teal",
+        appearance: str = "dark",
+        reduce_transparency: bool = False,
+    ) -> None:
+        """Apply Liquid Glass theme to Pill DWM backdrop & capsule palette immediately."""
+        with self._lock:
+            next_state = apply_ui_theme_patch(
+                self._theme_state,
+                accent=accent,
+                appearance=appearance,
+                reduce_transparency=bool(reduce_transparency),
+                allow_aliases=True,
+            )
+            self._theme_state = next_state
+        theme_setter = getattr(self._backend, "set_theme_state", None)
+        if callable(theme_setter):
+            theme_setter(next_state)
+        self._refresh_pill_display()
+
     def _refresh_pill_display(self) -> None:
         with self._lock:
             hwnd = self._hwnd
             st = self._state
             lbl = self._label
             input_vis = self._input_visible
-            badge = self._skydive_badge if self._skydive_active else self._mode_badge
-            mode_tag = f"[{_MODE_CHIP_LABELS.get(self._execution_mode, 'BG')}]"
-            priv_tag = "[PRIV]" if self._private_mode else ""
+            raw_badge = self._skydive_badge if self._skydive_active else self._mode_badge
+            clean_badge = _BRACKET_TAG_RE.sub("", raw_badge).strip()
         if hwnd and not input_vis:
-            eff_mode_tag = mode_tag if self._execution_mode != "background" else ""
-            parts = [p for p in (badge, eff_mode_tag, priv_tag, lbl) if p]
-            self._backend.render_pill(hwnd, st, " ".join(parts), False, 1.0)
+            combined = f"{clean_badge} {lbl}".strip() if clean_badge else lbl
+            self._backend.render_pill(hwnd, st, combined, False, 1.0)
 
     def set_execution_mode(self, mode: str) -> str:
         """Update execution mode on the Pill (`background`/`guide`/`dry_run`/`drive`)."""
@@ -1923,7 +2152,8 @@ class PresencePill:
             input_vis = self._input_visible
             hwnd = self._hwnd
         if hwnd and not input_vis:
-            combined = f"{self._mode_badge} {lbl}".strip() if self._mode_badge else lbl
+            clean_badge = _BRACKET_TAG_RE.sub("", self._mode_badge).strip()
+            combined = f"{clean_badge} {lbl}".strip() if clean_badge else lbl
             self._backend.render_pill(hwnd, st, combined, False, 1.0)
 
     def show_state(self, state: PresenceState, label: str = "") -> None:
@@ -1931,12 +2161,14 @@ class PresencePill:
         hwnd = self._ensure_started()
         with self._lock:
             self._state = state
-            self._label = label or state.value.replace("_", " ").title()
+            clean_lbl = _BRACKET_TAG_RE.sub("", label).strip() if label else ""
+            self._label = clean_lbl or state.value.replace("_", " ").title()
             lbl = self._label
-            mode_badge = self._skydive_badge if self._skydive_active else self._mode_badge
+            raw_badge = self._skydive_badge if self._skydive_active else self._mode_badge
+            clean_badge = _BRACKET_TAG_RE.sub("", raw_badge).strip()
             input_vis = self._input_visible
         if hwnd:
-            display = f"{mode_badge} {lbl}".strip() if (mode_badge and not input_vis) else lbl
+            display = f"{clean_badge} {lbl}".strip() if (clean_badge and not input_vis) else lbl
             self._backend.render_pill(hwnd, state, display, input_vis, 1.0)
 
     def focus(self) -> None:

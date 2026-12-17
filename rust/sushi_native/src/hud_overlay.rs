@@ -20,13 +20,174 @@ pub const HUD_EX_STYLE: u32 =
 pub const HTTRANSPARENT: isize = -1;
 pub const WDA_EXCLUDEFROMCAPTURE: u32 = 0x0000_0011;
 
-// Calibrated Warm Tactile Industrial palette (RGBA)
-const COL_ESPRESSO_BG: [u8; 4] = [21, 18, 15, 236]; // #15120F
-const COL_WARM_BONE: [u8; 4] = [240, 233, 221, 255]; // #F0E9DD
-const COL_AMBER_OCHRE: [u8; 4] = [234, 177, 67, 255]; // #EAB143
-const COL_STEEL_SLATE: [u8; 4] = [139, 194, 234, 255]; // #8BC2EA
-const COL_SIGNAL_VERMILION: [u8; 4] = [255, 163, 140, 255]; // #FFA38C
-const COL_HALO_DARK: [u8; 4] = [21, 18, 15, 220];
+// Default Liquid Glass palette (Deep Oceanic Teal, premultiplied-ready RGBA)
+const COL_HALO_DARK: [u8; 4] = [8, 22, 26, 176];
+const COL_STEEL_SLATE: [u8; 4] = [96, 165, 250, 255];
+const COL_SIGNAL_VERMILION: [u8; 4] = [248, 113, 113, 255];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HudTheme {
+    pub accent_key: &'static str,
+    pub appearance_key: &'static str,
+    pub pill_bg: [u8; 4],
+    pub pill_rim: [u8; 4],
+    pub accent: [u8; 4],
+    pub accent_bright: [u8; 4],
+    pub halo: [u8; 4],
+    pub ink: [u8; 4],
+    pub danger: [u8; 4],
+    pub step_ink: [u8; 4],
+}
+
+impl Default for HudTheme {
+    fn default() -> Self {
+        Self::from_names("teal", "dark")
+    }
+}
+
+impl HudTheme {
+    pub fn from_names(accent: &str, appearance: &str) -> Self {
+        let acc = match accent.trim().to_ascii_lowercase().as_str() {
+            "rust" | "copper" | "terracotta" | "amber" => "rust",
+            "obsidian" | "monochrome" | "silver" => "obsidian",
+            "cobalt" | "sapphire" | "blue" => "cobalt",
+            "sage" | "moss" | "eucalyptus" | "green" => "sage",
+            _ => "teal",
+        };
+        let is_light = matches!(
+            appearance.trim().to_ascii_lowercase().as_str(),
+            "light" | "light frost" | "light-frost" | "day"
+        );
+        match (acc, is_light) {
+            ("teal", false) => Self {
+                accent_key: "teal",
+                appearance_key: "dark",
+                pill_bg: [10, 26, 30, 198],
+                pill_rim: [153, 246, 228, 168],
+                accent: [20, 184, 166, 255],
+                accent_bright: [45, 212, 191, 255],
+                halo: COL_HALO_DARK,
+                ink: [240, 253, 250, 255],
+                danger: COL_SIGNAL_VERMILION,
+                step_ink: [8, 22, 26, 255],
+            },
+            ("teal", true) => Self {
+                accent_key: "teal",
+                appearance_key: "light",
+                pill_bg: [242, 251, 250, 228],
+                pill_rim: [255, 255, 255, 238],
+                accent: [13, 148, 136, 255],
+                accent_bright: [13, 148, 136, 255],
+                halo: [10, 34, 38, 92],
+                ink: [10, 34, 38, 255],
+                danger: [220, 38, 38, 255],
+                step_ink: [255, 255, 255, 255],
+            },
+            ("rust", false) => Self {
+                accent_key: "rust",
+                appearance_key: "dark",
+                pill_bg: [28, 16, 12, 204],
+                pill_rim: [253, 186, 116, 176],
+                accent: [234, 88, 12, 255],
+                accent_bright: [251, 146, 60, 255],
+                halo: [24, 13, 9, 184],
+                ink: [255, 247, 237, 255],
+                danger: COL_SIGNAL_VERMILION,
+                step_ink: [28, 14, 10, 255],
+            },
+            ("rust", true) => Self {
+                accent_key: "rust",
+                appearance_key: "light",
+                pill_bg: [255, 247, 241, 228],
+                pill_rim: [255, 255, 255, 240],
+                accent: [194, 65, 12, 255],
+                accent_bright: [194, 65, 12, 255],
+                halo: [38, 18, 11, 92],
+                ink: [38, 18, 11, 255],
+                danger: [220, 38, 38, 255],
+                step_ink: [255, 255, 255, 255],
+            },
+            ("obsidian", false) => Self {
+                accent_key: "obsidian",
+                appearance_key: "dark",
+                pill_bg: [15, 17, 21, 208],
+                pill_rim: [226, 232, 240, 168],
+                accent: [203, 213, 225, 255],
+                accent_bright: [226, 232, 240, 255],
+                halo: [10, 12, 16, 184],
+                ink: [248, 250, 252, 255],
+                danger: COL_SIGNAL_VERMILION,
+                step_ink: [15, 17, 21, 255],
+            },
+            ("obsidian", true) => Self {
+                accent_key: "obsidian",
+                appearance_key: "light",
+                pill_bg: [248, 250, 252, 232],
+                pill_rim: [255, 255, 255, 242],
+                accent: [51, 65, 85, 255],
+                accent_bright: [51, 65, 85, 255],
+                halo: [15, 23, 42, 92],
+                ink: [15, 23, 42, 255],
+                danger: [220, 38, 38, 255],
+                step_ink: [255, 255, 255, 255],
+            },
+            ("cobalt", false) => Self {
+                accent_key: "cobalt",
+                appearance_key: "dark",
+                pill_bg: [11, 20, 38, 204],
+                pill_rim: [147, 197, 253, 176],
+                accent: [59, 130, 246, 255],
+                accent_bright: Col_COBALT_BRIGHT(),
+                halo: [8, 15, 30, 184],
+                ink: [239, 246, 255, 255],
+                danger: COL_SIGNAL_VERMILION,
+                step_ink: [11, 20, 38, 255],
+            },
+            ("cobalt", true) => Self {
+                accent_key: "cobalt",
+                appearance_key: "light",
+                pill_bg: [241, 246, 255, 228],
+                pill_rim: [255, 255, 255, 240],
+                accent: [29, 78, 216, 255],
+                accent_bright: [29, 78, 216, 255],
+                halo: [15, 28, 62, 92],
+                ink: [15, 28, 62, 255],
+                danger: [220, 38, 38, 255],
+                step_ink: [255, 255, 255, 255],
+            },
+            ("sage", false) => Self {
+                accent_key: "sage",
+                appearance_key: "dark",
+                pill_bg: [12, 26, 20, 200],
+                pill_rim: [167, 243, 208, 168],
+                accent: [16, 185, 129, 255],
+                accent_bright: [52, 211, 153, 255],
+                halo: [8, 20, 15, 184],
+                ink: [236, 253, 245, 255],
+                danger: COL_SIGNAL_VERMILION,
+                step_ink: [12, 26, 20, 255],
+            },
+            ("sage", true) => Self {
+                accent_key: "sage",
+                appearance_key: "light",
+                pill_bg: [242, 252, 247, 228],
+                pill_rim: [255, 255, 255, 240],
+                accent: [5, 150, 105, 255],
+                accent_bright: [5, 150, 105, 255],
+                halo: [12, 40, 29, 92],
+                ink: [12, 40, 29, 255],
+                danger: [220, 38, 38, 255],
+                step_ink: [255, 255, 255, 255],
+            },
+            _ => unreachable!(),
+        }
+    }
+}
+
+#[allow(non_snake_case)]
+const fn Col_COBALT_BRIGHT() -> [u8; 4] {
+    COL_STEEL_SLATE
+}
 
 #[derive(Clone, Debug)]
 pub struct GuideStepSpec {
@@ -460,6 +621,8 @@ fn ascii_glyph_5x7(ch: char) -> [u8; 7] {
         '\'' => [0b00100, 0b00100, 0b00100, 0b00000, 0b00000, 0b00000, 0b00000],
         '/' => [0b00001, 0b00010, 0b00010, 0b00100, 0b01000, 0b01000, 0b10000],
         '!' => [0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00000, 0b00100],
+        '·' | '•' => [0b00000, 0b00000, 0b00110, 0b00110, 0b00000, 0b00000, 0b00000],
+        '—' | '–' => [0b00000, 0b00000, 0b00000, 0b11111, 0b00000, 0b00000, 0b00000],
         ' ' => [0b00000; 7],
         _ => [0b00000, 0b01110, 0b00001, 0b00110, 0b00100, 0b00000, 0b00100],
     }
@@ -494,6 +657,7 @@ fn draw_text_bitmap(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_callout_pill(
     buf: &mut [u8],
     w: usize,
@@ -505,12 +669,13 @@ fn draw_callout_pill(
     text: &str,
     dpi_scale: f32,
     accent: [u8; 4],
+    theme: &HudTheme,
 ) -> (i32, i32, i32, i32) {
     let sc = (dpi_scale * 1.8).round().max(2.0) as i32;
     let clipped_txt: String = text.chars().take(60).collect();
     let glyphs = clipped_txt.chars().count().max(1) as i32;
-    let pad_x = 10 * sc / 2;
-    let pad_y = 6 * sc / 2;
+    let pad_x = 14 * sc / 2;
+    let pad_y = 8 * sc / 2;
     let pill_w = glyphs * 6 * sc + pad_x * 2;
     let pill_h = 7 * sc + pad_y * 2;
     let clamped = clamp_label_rect(
@@ -528,10 +693,24 @@ fn draw_callout_pill(
     let ly0 = clamped.1 - origin_y;
     let lx1 = clamped.2 - origin_x;
     let ly1 = clamped.3 - origin_y;
-    let rad = (pill_h as f32) * 0.45;
-    draw_rounded_rect_fill(buf, w, h, lx0, ly0, lx1, ly1, rad, COL_ESPRESSO_BG);
-    draw_rounded_rect_stroke(buf, w, h, lx0, ly0, lx1, ly1, rad, 2.0, accent);
-    draw_text_bitmap(buf, w, h, lx0 + pad_x, ly0 + pad_y, &clipped_txt, sc, COL_WARM_BONE);
+    let rad = (pill_h as f32) * 0.48;
+    // Soft shadow halo + Liquid Glass translucent body + specular inner rim + accent border
+    draw_rounded_rect_stroke(buf, w, h, lx0 - 1, ly0 - 1, lx1 + 1, ly1 + 1, rad + 1.0, 2.5, theme.halo);
+    draw_rounded_rect_fill(buf, w, h, lx0, ly0, lx1, ly1, rad, theme.pill_bg);
+    draw_rounded_rect_stroke(
+        buf,
+        w,
+        h,
+        lx0 + 1,
+        ly0 + 1,
+        lx1 - 1,
+        ly1 - 1,
+        (rad - 1.0).max(2.0),
+        1.2,
+        theme.pill_rim,
+    );
+    draw_rounded_rect_stroke(buf, w, h, lx0, ly0, lx1, ly1, rad, 1.8, accent);
+    draw_text_bitmap(buf, w, h, lx0 + pad_x, ly0 + pad_y, &clipped_txt, sc, theme.ink);
     clamped
 }
 
@@ -542,6 +721,18 @@ pub fn render_guide_scene(
     origin_y: i32,
     dpi_scale: f32,
     steps: &[GuideStepSpec],
+) -> (Vec<u8>, Vec<(i32, i32, i32, i32)>) {
+    render_guide_scene_themed(w, h, origin_x, origin_y, dpi_scale, steps, &HudTheme::default())
+}
+
+pub fn render_guide_scene_themed(
+    w: usize,
+    h: usize,
+    origin_x: i32,
+    origin_y: i32,
+    dpi_scale: f32,
+    steps: &[GuideStepSpec],
+    theme: &HudTheme,
 ) -> (Vec<u8>, Vec<(i32, i32, i32, i32)>) {
     let mut buf = vec![0u8; w.saturating_mul(h).saturating_mul(4)];
     let mut clamped_labels = Vec::with_capacity(steps.len());
@@ -554,14 +745,27 @@ pub fn render_guide_scene(
         let by0 = st.bbox.1 - origin_y;
         let bx1 = st.bbox.2 - origin_x;
         let by1 = st.bbox.3 - origin_y;
-        draw_rounded_rect_stroke(&mut buf, w, h, bx0, by0, bx1, by1, 6.0 * scale, 5.0 * scale, COL_HALO_DARK);
-        draw_rounded_rect_stroke(&mut buf, w, h, bx0, by0, bx1, by1, 6.0 * scale, 3.0 * scale, COL_AMBER_OCHRE);
+        let corner_r = 10.0 * scale;
+        draw_rounded_rect_stroke(&mut buf, w, h, bx0, by0, bx1, by1, corner_r, 5.2 * scale, theme.halo);
+        draw_rounded_rect_stroke(&mut buf, w, h, bx0, by0, bx1, by1, corner_r, 2.8 * scale, theme.accent_bright);
+        draw_rounded_rect_stroke(
+            &mut buf,
+            w,
+            h,
+            bx0 + 1,
+            by0 + 1,
+            bx1 - 1,
+            by1 - 1,
+            (corner_r - 1.0).max(2.0),
+            1.1 * scale,
+            theme.pill_rim,
+        );
 
         let af = (st.arrow_from.0 - origin_x, st.arrow_from.1 - origin_y);
         let at = (st.arrow_to.0 - origin_x, st.arrow_to.1 - origin_y);
-        draw_arrow(&mut buf, w, h, af, at, scale, COL_AMBER_OCHRE);
+        draw_arrow(&mut buf, w, h, af, at, scale, theme.accent_bright);
 
-        let badge_r = (11.0 * scale).round();
+        let badge_r = (11.5 * scale).round();
         let badge_rect = clamp_label_rect(
             st.bbox.0 - (badge_r as i32),
             st.bbox.1 - (badge_r as i32),
@@ -575,8 +779,8 @@ pub fn render_guide_scene(
         );
         let bcx = (badge_rect.0 + badge_rect.2) as f32 * 0.5 - origin_x as f32;
         let bcy = (badge_rect.1 + badge_rect.3) as f32 * 0.5 - origin_y as f32;
-        draw_filled_circle(&mut buf, w, h, bcx, bcy, badge_r + 1.5, COL_HALO_DARK);
-        draw_filled_circle(&mut buf, w, h, bcx, bcy, badge_r, COL_AMBER_OCHRE);
+        draw_filled_circle(&mut buf, w, h, bcx, bcy, badge_r + 2.0, theme.halo);
+        draw_filled_circle(&mut buf, w, h, bcx, bcy, badge_r, theme.accent_bright);
         let num_str = st.step_number.to_string();
         let sc = scale.round().max(1.0) as i32;
         let tw = (num_str.len() as i32) * 6 * sc - sc;
@@ -589,11 +793,11 @@ pub fn render_guide_scene(
             bcy as i32 - th / 2,
             &num_str,
             sc,
-            COL_ESPRESSO_BG,
+            theme.step_ink,
         );
 
         let desired_x = st.bbox.0;
-        let desired_y = st.bbox.1 - (36.0 * scale) as i32;
+        let desired_y = st.bbox.1 - (38.0 * scale) as i32;
         let lbl = if st.label.is_empty() {
             format!("Step {}", st.step_number)
         } else {
@@ -609,7 +813,8 @@ pub fn render_guide_scene(
             desired_y,
             &lbl,
             scale,
-            COL_AMBER_OCHRE,
+            theme.accent_bright,
+            theme,
         );
         clamped_labels.push(clamped);
     }
@@ -624,15 +829,27 @@ pub fn render_dry_run_scene(
     dpi_scale: f32,
     spec: &DryRunSpec,
 ) -> (Vec<u8>, (i32, i32, i32, i32)) {
+    render_dry_run_scene_themed(w, h, origin_x, origin_y, dpi_scale, spec, &HudTheme::default())
+}
+
+pub fn render_dry_run_scene_themed(
+    w: usize,
+    h: usize,
+    origin_x: i32,
+    origin_y: i32,
+    dpi_scale: f32,
+    spec: &DryRunSpec,
+    theme: &HudTheme,
+) -> (Vec<u8>, (i32, i32, i32, i32)) {
     let mut buf = vec![0u8; w.saturating_mul(h).saturating_mul(4)];
     if w == 0 || h == 0 || buf.is_empty() {
         return (buf, (0, 0, 0, 0));
     }
     let scale = dpi_scale.clamp(0.75, 3.0);
     let accent = if spec.is_red {
-        COL_SIGNAL_VERMILION
+        theme.danger
     } else {
-        COL_STEEL_SLATE
+        theme.accent_bright
     };
     let bx0 = spec.bbox.0 - origin_x;
     let by0 = spec.bbox.1 - origin_y;
@@ -667,10 +884,11 @@ pub fn render_dry_run_scene(
         origin_x,
         origin_y,
         spec.bbox.0,
-        spec.bbox.1 - (38.0 * scale) as i32,
+        spec.bbox.1 - (40.0 * scale) as i32,
         &spec.caption,
         scale,
         accent,
+        theme,
     );
     (buf, clamped)
 }
@@ -683,12 +901,24 @@ pub fn render_drive_scene(
     dpi_scale: f32,
     label: &str,
 ) -> (Vec<u8>, (i32, i32, i32, i32)) {
+    render_drive_scene_themed(w, h, origin_x, origin_y, dpi_scale, label, &HudTheme::default())
+}
+
+pub fn render_drive_scene_themed(
+    w: usize,
+    h: usize,
+    origin_x: i32,
+    origin_y: i32,
+    dpi_scale: f32,
+    label: &str,
+    theme: &HudTheme,
+) -> (Vec<u8>, (i32, i32, i32, i32)) {
     let mut buf = vec![0u8; w.saturating_mul(h).saturating_mul(4)];
     if w == 0 || h == 0 || buf.is_empty() {
         return (buf, (0, 0, 0, 0));
     }
     let scale = dpi_scale.clamp(0.75, 3.0);
-    let border = (3.0 * scale).round();
+    let border = (2.8 * scale).round();
     draw_rounded_rect_stroke(
         &mut buf,
         w,
@@ -697,9 +927,9 @@ pub fn render_drive_scene(
         1,
         w as i32 - 2,
         h as i32 - 2,
-        0.0,
+        10.0 * scale,
         border,
-        COL_AMBER_OCHRE,
+        theme.accent_bright,
     );
     let pill = draw_callout_pill(
         &mut buf,
@@ -707,11 +937,12 @@ pub fn render_drive_scene(
         h,
         origin_x,
         origin_y,
-        origin_x + (w as i32 / 2) - 120,
-        origin_y + 10,
+        origin_x + (w as i32 / 2) - 130,
+        origin_y + 12,
         label,
         scale,
-        COL_AMBER_OCHRE,
+        theme.accent_bright,
+        theme,
     );
     (buf, pill)
 }
@@ -736,6 +967,7 @@ mod win32_hud {
 
     thread_local! {
         static SHARED_SCENE: RefCell<Option<Arc<Mutex<HudScene>>>> = const { RefCell::new(None) };
+        static SHARED_THEME: RefCell<Option<Arc<Mutex<HudTheme>>>> = const { RefCell::new(None) };
     }
 
     pub(crate) fn query_virtual_bounds() -> (i32, i32, usize, usize, f32) {
@@ -767,7 +999,7 @@ mod win32_hud {
         }
     }
 
-    fn blit_scene(hwnd: HWND, scene: &HudScene) {
+    fn blit_scene(hwnd: HWND, scene: &HudScene, theme: &HudTheme) {
         unsafe {
             if matches!(scene, HudScene::Empty) {
                 let _ = ShowWindow(hwnd, SW_HIDE);
@@ -776,9 +1008,9 @@ mod win32_hud {
             let (vx, vy, vw, vh, dpi) = query_virtual_bounds();
             let bgra = match scene {
                 HudScene::Empty => return,
-                HudScene::Guide(steps) => render_guide_scene(vw, vh, vx, vy, dpi, steps).0,
-                HudScene::DryRun(spec) => render_dry_run_scene(vw, vh, vx, vy, dpi, spec).0,
-                HudScene::Drive(lbl) => render_drive_scene(vw, vh, vx, vy, dpi, lbl).0,
+                HudScene::Guide(steps) => render_guide_scene_themed(vw, vh, vx, vy, dpi, steps, theme).0,
+                HudScene::DryRun(spec) => render_dry_run_scene_themed(vw, vh, vx, vy, dpi, spec, theme).0,
+                HudScene::Drive(lbl) => render_drive_scene_themed(vw, vh, vx, vy, dpi, lbl, theme).0,
             };
             let bmi = BITMAPINFO {
                 bmiHeader: BITMAPINFOHEADER {
@@ -866,11 +1098,18 @@ mod win32_hud {
                 LRESULT(0)
             }
             WM_APP_HUD_UPDATE => {
+                let active_theme = SHARED_THEME.with(|tslot| {
+                    tslot
+                        .borrow()
+                        .as_ref()
+                        .and_then(|arc| arc.lock().ok().map(|g| *g))
+                        .unwrap_or_default()
+                });
                 SHARED_SCENE.with(|slot| {
                     if let Some(arc) = slot.borrow().as_ref()
                         && let Ok(guard) = arc.lock()
                     {
-                        blit_scene(hwnd, &guard);
+                        blit_scene(hwnd, &guard, &active_theme);
                     }
                 });
                 LRESULT(0)
@@ -897,13 +1136,16 @@ mod win32_hud {
     }
 
     impl Win32HudHandle {
-        pub fn spawn(scene: Arc<Mutex<HudScene>>) -> Result<Self, String> {
+        pub fn spawn(scene: Arc<Mutex<HudScene>>, theme: Arc<Mutex<HudTheme>>) -> Result<Self, String> {
             let (tx, rx) = mpsc::sync_channel::<Result<isize, String>>(1);
             let handle = thread::Builder::new()
                 .name("sushi-hud-overlay".to_string())
                 .spawn(move || {
                     SHARED_SCENE.with(|s| {
                         *s.borrow_mut() = Some(scene);
+                    });
+                    SHARED_THEME.with(|t| {
+                        *t.borrow_mut() = Some(theme);
                     });
                     unsafe {
                         let _ = SetThreadDpiAwarenessContext(
@@ -1018,7 +1260,7 @@ mod win32_hud {
 
     pub struct Win32HudHandle;
     impl Win32HudHandle {
-        pub fn spawn(_scene: Arc<Mutex<HudScene>>) -> Result<Self, String> {
+        pub fn spawn(_scene: Arc<Mutex<HudScene>>, _theme: Arc<Mutex<HudTheme>>) -> Result<Self, String> {
             Ok(Self)
         }
         pub fn hwnd(&self) -> isize {
@@ -1034,6 +1276,7 @@ mod win32_hud {
 pub struct NativeHudOverlay {
     headless: bool,
     scene: Arc<Mutex<HudScene>>,
+    theme: Arc<Mutex<HudTheme>>,
     win32: Mutex<Option<win32_hud::Win32HudHandle>>,
     visible: AtomicBool,
     mode_label: Mutex<String>,
@@ -1041,6 +1284,10 @@ pub struct NativeHudOverlay {
 }
 
 impl NativeHudOverlay {
+    fn current_theme(&self) -> HudTheme {
+        self.theme.lock().map(|g| *g).unwrap_or_default()
+    }
+
     fn ensure_win32(&self) -> Result<(), String> {
         if self.headless {
             return Ok(());
@@ -1050,7 +1297,10 @@ impl NativeHudOverlay {
             .lock()
             .map_err(|_| "RuntimeError: HUD lock poisoned".to_string())?;
         if g.is_none() {
-            *g = Some(win32_hud::Win32HudHandle::spawn(Arc::clone(&self.scene))?);
+            *g = Some(win32_hud::Win32HudHandle::spawn(
+                Arc::clone(&self.scene),
+                Arc::clone(&self.theme),
+            )?);
         }
         Ok(())
     }
@@ -1087,11 +1337,33 @@ impl NativeHudOverlay {
         Self {
             headless,
             scene: Arc::new(Mutex::new(HudScene::Empty)),
+            theme: Arc::new(Mutex::new(HudTheme::default())),
             win32: Mutex::new(None),
             visible: AtomicBool::new(false),
             mode_label: Mutex::new("idle".to_string()),
             last_clamped_labels: Mutex::new(Vec::new()),
         }
+    }
+
+    #[pyo3(signature = (accent = "teal", appearance = "dark"))]
+    fn set_theme(&self, accent: &str, appearance: &str) -> PyResult<()> {
+        let next = HudTheme::from_names(accent, appearance);
+        if let Ok(mut tg) = self.theme.lock() {
+            *tg = next;
+        }
+        if self.visible.load(Ordering::Acquire)
+            && let Ok(g) = self.win32.lock()
+            && let Some(h) = g.as_ref()
+        {
+            h.post_update();
+        }
+        Ok(())
+    }
+
+    #[getter]
+    fn theme_info(&self) -> (String, String) {
+        let t = self.current_theme();
+        (t.accent_key.to_string(), t.appearance_key.to_string())
     }
 
     /// Show GUIDE mode steps: `(left, top, right, bottom, ax0, ay0, ax1, ay1, step_num, label)`.
@@ -1121,7 +1393,8 @@ impl NativeHudOverlay {
             None => win32_hud::query_virtual_bounds(),
         };
         let eff_dpi = dpi_scale.unwrap_or(def_dpi);
-        let (_, labels) = render_guide_scene(mw, mh, mx, my, eff_dpi, &specs);
+        let theme = self.current_theme();
+        let (_, labels) = render_guide_scene_themed(mw, mh, mx, my, eff_dpi, &specs, &theme);
         self.update_scene(HudScene::Guide(specs), "guide", labels.clone())
             .map_err(crate::error)?;
         Ok(labels)
@@ -1149,7 +1422,8 @@ impl NativeHudOverlay {
             None => win32_hud::query_virtual_bounds(),
         };
         let eff_dpi = dpi_scale.unwrap_or(def_dpi);
-        let (_, label_rect) = render_dry_run_scene(mw, mh, mx, my, eff_dpi, &spec);
+        let theme = self.current_theme();
+        let (_, label_rect) = render_dry_run_scene_themed(mw, mh, mx, my, eff_dpi, &spec, &theme);
         self.update_scene(HudScene::DryRun(spec), "dry_run", vec![label_rect])
             .map_err(crate::error)?;
         Ok(label_rect)
@@ -1172,7 +1446,8 @@ impl NativeHudOverlay {
             None => win32_hud::query_virtual_bounds(),
         };
         let eff_dpi = dpi_scale.unwrap_or(def_dpi);
-        let (_, pill_rect) = render_drive_scene(mw, mh, mx, my, eff_dpi, label);
+        let theme = self.current_theme();
+        let (_, pill_rect) = render_drive_scene_themed(mw, mh, mx, my, eff_dpi, label, &theme);
         self.update_scene(HudScene::Drive(label.to_string()), "drive", vec![pill_rect])
             .map_err(crate::error)
     }
@@ -1254,7 +1529,8 @@ fn clamp_label_rect_py(
 }
 
 #[pyfunction]
-#[pyo3(name = "render_guide_bgra", signature = (w, h, origin_x, origin_y, dpi_scale, steps))]
+#[pyo3(name = "render_guide_bgra", signature = (w, h, origin_x, origin_y, dpi_scale, steps, accent = "teal", appearance = "dark"))]
+#[allow(clippy::too_many_arguments)]
 fn render_guide_bgra_py(
     w: usize,
     h: usize,
@@ -1262,6 +1538,8 @@ fn render_guide_bgra_py(
     origin_y: i32,
     dpi_scale: f32,
     steps: Vec<(i32, i32, i32, i32, i32, i32, i32, i32, u32, String)>,
+    accent: &str,
+    appearance: &str,
 ) -> (Vec<u8>, Vec<(i32, i32, i32, i32)>) {
     let specs: Vec<GuideStepSpec> = steps
         .into_iter()
@@ -1273,11 +1551,12 @@ fn render_guide_bgra_py(
             label,
         })
         .collect();
-    render_guide_scene(w, h, origin_x, origin_y, dpi_scale, &specs)
+    let theme = HudTheme::from_names(accent, appearance);
+    render_guide_scene_themed(w, h, origin_x, origin_y, dpi_scale, &specs, &theme)
 }
 
 #[pyfunction]
-#[pyo3(name = "render_dry_run_bgra", signature = (w, h, origin_x, origin_y, dpi_scale, bbox, target_coords, caption, is_red = false))]
+#[pyo3(name = "render_dry_run_bgra", signature = (w, h, origin_x, origin_y, dpi_scale, bbox, target_coords, caption, is_red = false, accent = "teal", appearance = "dark"))]
 #[allow(clippy::too_many_arguments)]
 fn render_dry_run_bgra_py(
     w: usize,
@@ -1289,6 +1568,8 @@ fn render_dry_run_bgra_py(
     target_coords: (i32, i32),
     caption: &str,
     is_red: bool,
+    accent: &str,
+    appearance: &str,
 ) -> (Vec<u8>, (i32, i32, i32, i32)) {
     let spec = DryRunSpec {
         bbox,
@@ -1296,11 +1577,13 @@ fn render_dry_run_bgra_py(
         caption: caption.to_string(),
         is_red,
     };
-    render_dry_run_scene(w, h, origin_x, origin_y, dpi_scale, &spec)
+    let theme = HudTheme::from_names(accent, appearance);
+    render_dry_run_scene_themed(w, h, origin_x, origin_y, dpi_scale, &spec, &theme)
 }
 
 #[pyfunction]
-#[pyo3(name = "render_drive_bgra", signature = (w, h, origin_x, origin_y, dpi_scale, label = "DRIVE ACTIVE"))]
+#[pyo3(name = "render_drive_bgra", signature = (w, h, origin_x, origin_y, dpi_scale, label = "Drive active · Esc twice to stop", accent = "teal", appearance = "dark"))]
+#[allow(clippy::too_many_arguments)]
 fn render_drive_bgra_py(
     w: usize,
     h: usize,
@@ -1308,8 +1591,11 @@ fn render_drive_bgra_py(
     origin_y: i32,
     dpi_scale: f32,
     label: &str,
+    accent: &str,
+    appearance: &str,
 ) -> (Vec<u8>, (i32, i32, i32, i32)) {
-    render_drive_scene(w, h, origin_x, origin_y, dpi_scale, label)
+    let theme = HudTheme::from_names(accent, appearance);
+    render_drive_scene_themed(w, h, origin_x, origin_y, dpi_scale, label, &theme)
 }
 
 pub fn register_submodule(parent: &Bound<'_, PyModule>) -> PyResult<()> {

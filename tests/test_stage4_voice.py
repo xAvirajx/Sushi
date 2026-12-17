@@ -625,13 +625,14 @@ def test_ui_stage4_voice_setup_dual_modes_and_mobile_budget() -> None:
         assert req_id in index_html, f"Missing '{req_id}' in index.html"
 
     assert "/api/voice/mic-test" in app_js
-    assert "[ONE-SHOT]" in app_js
-    assert "[LIVE JARVIS]" in app_js
+    assert "One-Shot" in app_js
+    assert "Live Voice" in app_js
+    assert "[IDLE]" not in app_js
     assert "toggle_speak_text_replies" in app_js
 
     assert "m-voice-badge" in mobile_html
-    assert "[ONE-SHOT]" in mobile_js
-    assert "[LIVE JARVIS]" in mobile_js
+    assert "One-Shot" in mobile_js
+    assert "Live Voice" in mobile_js
     assert "user_message" in mobile_js
     assert 'form.append("file"' in mobile_js
     total_mobile_bytes = (

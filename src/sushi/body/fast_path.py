@@ -31,6 +31,11 @@ from sushi.body.os_primitives import (
 )
 from sushi.body.safety import ExecutionRequest, SafetyGate, SafetyTier
 from sushi.body.spotify_fast import SpotifyFastController
+from sushi.ui.themes import (
+    DEFAULT_UI_THEME,
+    apply_ui_theme_patch,
+    parse_natural_theme_command,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -255,6 +260,10 @@ class OSHandlers:
     media_control_fn: Callable[[str], Awaitable[str] | str] | None = None
     scroll_fn: Callable[[str, int], str] = scroll_mouse_win32
     stop_fn: Callable[[], str] | None = None
+    ui_theme_fn: (
+        Callable[[str | None, str | None, bool | None], Awaitable[dict[str, Any]] | dict[str, Any]]
+        | None
+    ) = None
 
 
 class TimerManager:
@@ -557,6 +566,53 @@ class FastPathRouter:
                 intent="set_action_speed",
                 tier=tier,
                 reply=str(reply),
+                start_ns=start_ns,
+            )
+
+        theme_cmd = parse_natural_theme_command(normalized)
+        if theme_cmd is not None:
+            theme_accent, theme_appearance, theme_rt = theme_cmd
+            theme_fn = self._handlers.ui_theme_fn
+
+            def _apply_theme() -> dict[str, Any] | Awaitable[dict[str, Any]]:
+                if theme_fn is not None:
+                    return theme_fn(theme_accent, theme_appearance, theme_rt)
+                next_state = apply_ui_theme_patch(
+                    DEFAULT_UI_THEME,
+                    accent=theme_accent,
+                    appearance=theme_appearance,
+                    reduce_transparency=theme_rt,
+                )
+                return next_state.to_dict()
+
+            tier, theme_data = await self._run_gated(
+                tool_name="set_ui_theme",
+                args={
+                    "accent": theme_accent,
+                    "appearance": theme_appearance,
+                    "reduce_transparency": theme_rt,
+                },
+                session_id=session_id,
+                summary="Update Liquid Glass UI theme",
+                fn=_apply_theme,
+            )
+            parts: list[str] = []
+            if theme_accent is not None:
+                parts.append(f"theme to {theme_accent.title()}")
+            if theme_appearance is not None:
+                mode_label = "Light Frost" if theme_appearance == "light" else "Dark Glass"
+                parts.append(f"appearance to {mode_label}")
+            if theme_rt is not None:
+                parts.append(
+                    "reduced transparency" if theme_rt else "full Liquid Glass translucency"
+                )
+            summary_msg = f"Switched {' and '.join(parts) or 'UI theme'}."
+            return self._result(
+                matched=True,
+                intent="set_ui_theme",
+                tier=tier,
+                reply=summary_msg,
+                data=theme_data if isinstance(theme_data, dict) else {},
                 start_ns=start_ns,
             )
 

@@ -1205,7 +1205,9 @@ def test_gate4_slice4_gate3_polish_and_strict_csp_invariants() -> None:
     assert 'style="' not in html
     assert "<style" not in html.lower()
     assert ".style." not in js
-    assert "backdrop-filter" not in css.lower()
+    assert "backdrop-filter" in css.lower()
+    assert '[data-reduce-transparency="true"]' in css
+    assert "webgl" not in css.lower()
 
 
 

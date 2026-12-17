@@ -71,7 +71,7 @@ def test_mobile_routes_and_featherweight_payload_under_25kb(tmp_path: Path) -> N
     manifest = res_manifest.json()
     assert manifest["start_url"] == "/m"
     assert manifest["display"] == "standalone"
-    assert manifest["theme_color"] == "#15120F"
+    assert manifest["theme_color"] == "#0A1A1E"
     assert manifest["name"] == "Sushi Mobile"
 
     res_css = client.get("/static/mobile.css")

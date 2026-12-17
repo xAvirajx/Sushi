@@ -190,6 +190,175 @@ function syncDrawerUnreadDot() {
   }
 }
 
+const UI_ACCENT_LABELS = {
+  teal: "Teal",
+  rust: "Rust",
+  obsidian: "Obsidian",
+  cobalt: "Cobalt",
+  sage: "Sage",
+};
+
+const UI_ACCENT_META_COLORS = {
+  teal: "#0A1A1E",
+  rust: "#1C100C",
+  obsidian: "#0F1115",
+  cobalt: "#0B1426",
+  sage: "#0C1A14",
+};
+
+let currentUiTheme = {
+  accent: "teal",
+  appearance: "dark",
+  reduce_transparency: false,
+};
+
+function safeReadLocalPref(key) {
+  try {
+    return typeof localStorage !== "undefined" ? localStorage.getItem(key) : null;
+  } catch {
+    return null;
+  }
+}
+
+function safeWriteLocalPref(key, value) {
+  try {
+    if (typeof localStorage !== "undefined") {
+      localStorage.setItem(key, String(value));
+    }
+  } catch {
+    // Ignore storage restrictions
+  }
+}
+
+function applyUiTheme(patch = {}, opts = {}) {
+  const persist = Boolean(opts && opts.persist);
+  const rawAccent = String(patch.accent || currentUiTheme.accent || "teal").toLowerCase();
+  const nextAccent = UI_ACCENT_LABELS[rawAccent] ? rawAccent : "teal";
+  const nextAppearance = patch.appearance === "light" || patch.appearance === "dark"
+    ? patch.appearance
+    : (patch.theme === "light" || patch.theme === "dark" ? patch.theme : currentUiTheme.appearance);
+  const nextRt = typeof patch.reduce_transparency === "boolean"
+    ? patch.reduce_transparency
+    : Boolean(currentUiTheme.reduce_transparency);
+
+  currentUiTheme = {
+    accent: nextAccent,
+    appearance: nextAppearance,
+    reduce_transparency: nextRt,
+  };
+
+  const root = document.documentElement;
+  if (root) {
+    if (typeof root.setAttribute === "function") {
+      root.setAttribute("data-accent", nextAccent);
+      root.setAttribute("data-theme", nextAppearance);
+      root.setAttribute("data-reduce-transparency", nextRt ? "true" : "false");
+    }
+    if (root.dataset) {
+      root.dataset.accent = nextAccent;
+      root.dataset.theme = nextAppearance;
+      root.dataset.reduceTransparency = nextRt ? "true" : "false";
+    }
+  }
+
+  safeWriteLocalPref("sushi_accent", nextAccent);
+  safeWriteLocalPref("sushi_theme", nextAppearance);
+  safeWriteLocalPref("sushi_reduce_transparency", nextRt ? "1" : "0");
+
+  if (typeof document.querySelector === "function") {
+    const metaTheme = document.querySelector('meta[name="theme-color"]');
+    if (metaTheme && typeof metaTheme.setAttribute === "function") {
+      const hex = nextAppearance === "light"
+        ? "#F4FBFA"
+        : (UI_ACCENT_META_COLORS[nextAccent] || "#0A1A1E");
+      metaTheme.setAttribute("content", hex);
+    }
+  }
+
+  const swatchLabel = document.getElementById("theme-swatch-label");
+  if (swatchLabel) {
+    swatchLabel.textContent = UI_ACCENT_LABELS[nextAccent];
+  }
+  if (typeof document.querySelectorAll === "function") {
+    document.querySelectorAll("[data-accent-choice]").forEach((btn) => {
+      const match = btn.dataset && btn.dataset.accentChoice === nextAccent;
+      btn.classList.toggle("is-selected", Boolean(match));
+      if (typeof btn.setAttribute === "function") {
+        btn.setAttribute("aria-pressed", match ? "true" : "false");
+      }
+    });
+  }
+
+  const themeBtn = document.getElementById("theme-toggle-btn");
+  if (themeBtn) {
+    themeBtn.textContent = nextAppearance === "light" ? "Light" : "Dark";
+    themeBtn.setAttribute("aria-pressed", nextAppearance === "light" ? "true" : "false");
+  }
+
+  for (const rtId of ["reduce-transparency-toggle", "popover-rt-btn"]) {
+    const rtBtn = document.getElementById(rtId);
+    if (rtBtn) {
+      rtBtn.textContent = nextRt ? "Reduced" : "Full Glass";
+      rtBtn.classList.toggle("is-active", nextRt);
+      rtBtn.setAttribute("aria-pressed", nextRt ? "true" : "false");
+    }
+  }
+
+  if (voiceOverlayActive) {
+    renderVoiceNumbers();
+  }
+  if (activeInspectorTab === "voice") {
+    drawVoiceRmsFrame(!liveVoiceActive && !liveVoiceMicActive);
+  }
+  drawWatchdogRssSparkline();
+
+  if (persist && typeof fetch === "function") {
+    fetch("/api/ui/theme", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(currentUiTheme),
+    }).catch(() => {});
+  }
+}
+
+async function hydrateUiTheme() {
+  if (typeof fetch !== "function") {
+    return;
+  }
+  try {
+    const res = await fetch("/api/ui/theme", { credentials: "same-origin" });
+    if (!res.ok) {
+      return;
+    }
+    const data = await res.json();
+    if (data && data.accent) {
+      applyUiTheme(data, { persist: false });
+    }
+  } catch {
+    // Non-fatal offline
+  }
+}
+
+async function hydrateActionSpeed() {
+  const sel = document.getElementById("action-speed-select");
+  if (!sel || typeof fetch !== "function") {
+    return;
+  }
+  try {
+    const res = await fetch("/api/settings/action-speed", { credentials: "same-origin" });
+    if (!res.ok) {
+      return;
+    }
+    const data = await res.json();
+    if (data && data.action_speed) {
+      sel.value = String(data.action_speed);
+    }
+  } catch {
+    // Ignore when unauthenticated
+  }
+}
+
 function updateLiveLyrics(role, text, isFinal) {
   const panel = document.getElementById("live-lyrics-panel");
   const linesEl = document.getElementById("live-lyrics-lines");
@@ -246,8 +415,15 @@ function updateLiveWaveformBars(normLevel) {
   if (!container) {
     return;
   }
-  const bars = container.querySelectorAll(".wave-bar");
-  const weights = [0.55, 0.85, 1.0, 0.8, 0.5];
+  const active = Number(normLevel) > 0.02;
+  if (container.classList) {
+    container.classList.toggle("is-active", active);
+  }
+  if (typeof container.setAttribute === "function") {
+    container.setAttribute("data-active", active ? "true" : "false");
+  }
+  const bars = container.querySelectorAll("span, .wave-bar");
+  const weights = [0.55, 0.85, 1.0, 0.8, 0.5, 0.7, 0.9, 0.6];
   bars.forEach((bar, idx) => {
     const level = Math.max(0, Math.min(8, Math.round(normLevel * 8 * (weights[idx] || 0.7))));
     if (bar.dataset) {
@@ -358,13 +534,8 @@ function showLogin(errorText = "") {
 function showApp() {
   loginView.classList.add("hidden");
   appView.classList.remove("hidden");
-  if (chatFeed && chatFeed.children.length === 0) {
-    appendMessage(
-      "assistant",
-      "Connected locally. Ask anything, hold/tap the mic for Groq Whisper, or confirm Red-tier cards here.",
-      "System"
-    );
-  }
+  hydrateUiTheme();
+  hydrateActionSpeed();
   hydratePendingApprovals();
   hydratePendingEscalations();
   hydratePresenceStatus();
@@ -611,7 +782,7 @@ function syncTp7RecordLamp() {
   }
   if (badge) {
     const oneShotActive = Boolean(mediaRecorder && mediaRecorder.state === "recording");
-    badge.textContent = liveVoiceActive ? "[LIVE JARVIS]" : (oneShotActive ? "[ONE-SHOT]" : "[CMD]");
+    badge.textContent = liveVoiceActive ? "Live Voice" : (oneShotActive ? "One-Shot" : "Command");
     badge.classList.toggle("is-dict", isRec);
   }
 }
@@ -2524,9 +2695,14 @@ function applyPresenceStatus(status) {
     liveVoiceScreenShare = status.screen_share;
   }
 
+  if (status.ui_theme && typeof status.ui_theme === "object") {
+    applyUiTheme(status.ui_theme, { persist: false });
+  }
+
   const stateBadge = document.getElementById("presence-state-badge");
   if (stateBadge) {
-    stateBadge.textContent = `STATE: ${stateStr.toUpperCase()}`;
+    const prettyState = stateStr.replace(/_/g, " ");
+    stateBadge.textContent = `State: ${prettyState.charAt(0).toUpperCase()}${prettyState.slice(1)}`;
     stateBadge.classList.remove("is-listening", "is-speaking", "is-thinking", "is-alert");
     if (stateStr === "listening") stateBadge.classList.add("is-listening");
     else if (stateStr === "speaking") stateBadge.classList.add("is-speaking");
@@ -2538,20 +2714,20 @@ function applyPresenceStatus(status) {
 
   const workerBadge = document.getElementById("presence-worker-badge");
   if (workerBadge && status.active_speech_worker !== undefined) {
-    workerBadge.textContent = `WORKER: ${String(status.active_speech_worker || "none").toUpperCase()}`;
+    workerBadge.textContent = `Worker: ${String(status.active_speech_worker || "none")}`;
   }
 
   const wakeBadge = document.getElementById("presence-wake-badge");
   if (wakeBadge && status.hey_sushi_loaded !== undefined) {
     const loaded = Boolean(status.hey_sushi_loaded);
-    wakeBadge.textContent = loaded ? "HEY_SUSHI: LOADED" : "HEY_SUSHI: MISSING";
+    wakeBadge.textContent = loaded ? "Wake model ready" : "Wake model absent";
     wakeBadge.classList.toggle("is-nominal", loaded);
     wakeBadge.classList.toggle("is-alert", !loaded);
   }
 
   const micDeviceBadge = document.getElementById("voice-mic-device-badge");
   if (micDeviceBadge && status.mic_device) {
-    micDeviceBadge.textContent = `MIC: ${String(status.mic_device).slice(0, 26)}`;
+    micDeviceBadge.textContent = `Mic: ${String(status.mic_device).slice(0, 26)}`;
   }
 
   const clapBadge = document.getElementById("voice-clap-badge");
@@ -2559,7 +2735,7 @@ function applyPresenceStatus(status) {
     const armed = Boolean(status.double_clap_armed !== undefined ? status.double_clap_armed : status.wake_enabled);
     const pMin = Number.isFinite(Number(status.clap_peak_min)) ? Number(status.clap_peak_min).toFixed(2) : "0.08";
     const rMin = Number.isFinite(Number(status.clap_rms_ratio)) ? Number(status.clap_rms_ratio).toFixed(1) : "5.0";
-    clapBadge.textContent = `DOUBLE-CLAP: ${armed ? "ON" : "OFF"} (${pMin}/${rMin}x)`;
+    clapBadge.textContent = `Double-clap: ${armed ? "On" : "Off"} (${pMin}/${rMin}x)`;
     clapBadge.classList.toggle("is-nominal", armed);
     clapBadge.classList.toggle("is-alert", !armed);
   }
@@ -2569,22 +2745,22 @@ function applyPresenceStatus(status) {
   const modeStr = String(status.voice_mode || (liveVoiceActive ? "live_duplex" : (isOneShotRec ? "one_shot" : "idle")));
   if (modeBadge) {
     if (modeStr === "live_duplex" || liveVoiceActive) {
-      modeBadge.textContent = "[LIVE JARVIS]";
+      modeBadge.textContent = "Live Voice";
       modeBadge.classList.add("is-speaking");
       modeBadge.classList.remove("is-listening");
     } else if (modeStr === "one_shot" || isOneShotRec) {
-      modeBadge.textContent = "[ONE-SHOT]";
+      modeBadge.textContent = "One-Shot";
       modeBadge.classList.add("is-listening");
       modeBadge.classList.remove("is-speaking");
     } else {
-      modeBadge.textContent = "[IDLE]";
+      modeBadge.textContent = "Ready";
       modeBadge.classList.remove("is-listening", "is-speaking");
     }
   }
 
   const ttsStatusBadge = document.getElementById("tts-status-badge");
   if (ttsStatusBadge && typeof status.tts_muted === "boolean") {
-    ttsStatusBadge.textContent = status.tts_muted ? "[MUTED]" : "[TTS ON]";
+    ttsStatusBadge.textContent = status.tts_muted ? "Voice muted" : "Voice on";
     ttsStatusBadge.classList.toggle("is-alert", status.tts_muted);
     ttsStatusBadge.classList.toggle("is-nominal", !status.tts_muted);
   }
@@ -2988,25 +3164,28 @@ function drawVoiceRmsFrame(isStaticResting = false) {
   const w = Number(canvas.width) || 400;
   const h = Number(canvas.height) || 120;
 
-  let bgCol = "#1F1B17";
-  let gridCol = "rgba(136, 126, 114, 0.36)";
-  let threshCol = "#EAB143";
-  let waveCol = "#7AC98E";
-  let meterCol = "#8BC2EA";
-  let traceInk = "#F0E9DD";
-  let labelInk = "#C2B9AC";
+  const isLightTheme = Boolean(
+    document.documentElement && document.documentElement.dataset && document.documentElement.dataset.theme === "light"
+  );
+  let bgCol = isLightTheme ? "#f4fbfa" : "#0b1e23";
+  let gridCol = isLightTheme ? "rgba(13, 148, 136, 0.22)" : "rgba(45, 212, 191, 0.22)";
+  let threshCol = isLightTheme ? "#b45309" : "#fbbf24";
+  let waveCol = isLightTheme ? "#047857" : "#34d399";
+  let meterCol = isLightTheme ? "#0d9488" : "#2dd4bf";
+  let traceInk = isLightTheme ? "#1D1915" : "#2DD4BF";
+  let labelInk = isLightTheme ? "#426b72" : "#8fc3bd";
   if (typeof getComputedStyle === "function" && document.documentElement) {
     try {
       const cs = getComputedStyle(document.documentElement);
-      bgCol = cs.getPropertyValue("--bg-deck").trim() || bgCol;
-      gridCol = cs.getPropertyValue("--border-subtle").trim() || gridCol;
-      threshCol = cs.getPropertyValue("--signal-caution").trim() || threshCol;
-      waveCol = cs.getPropertyValue("--signal-nominal").trim() || waveCol;
-      meterCol = cs.getPropertyValue("--signal-focus").trim() || meterCol;
-      traceInk = cs.getPropertyValue("--ink-primary").trim() || traceInk;
-      labelInk = cs.getPropertyValue("--ink-meta").trim() || labelInk;
+      bgCol = cs.getPropertyValue("--glass-scrim").trim() || bgCol;
+      gridCol = cs.getPropertyValue("--glass-border").trim() || gridCol;
+      threshCol = cs.getPropertyValue("--warn").trim() || threshCol;
+      waveCol = cs.getPropertyValue("--ok").trim() || waveCol;
+      meterCol = cs.getPropertyValue("--accent-bright").trim() || meterCol;
+      traceInk = isLightTheme ? "#1D1915" : (cs.getPropertyValue("--ink").trim() || traceInk);
+      labelInk = cs.getPropertyValue("--ink-muted").trim() || labelInk;
     } catch {
-      // Use dark defaults
+      // Use calibrated polarity defaults
     }
   }
 
@@ -3815,7 +3994,7 @@ function renderUserControlBanner(ev) {
   }
   userControlBanner.textContent = "";
   const label = document.createElement("span");
-  label.textContent = `USER_CONTROL ACTIVE (${state}) — ${reason}${extra.length ? " · " + extra.join(" ") : ""}`;
+  label.textContent = `Paused — you took control (${reason})${extra.length ? " · " + extra.join(" ") : ""}`;
   const resumeBtn = document.createElement("button");
   resumeBtn.type = "button";
   resumeBtn.className = "op-action-btn";
@@ -4075,8 +4254,11 @@ function connectWebSocket() {
       data.type === "skydive_overlay"
     ) {
       handleLiveVoiceEvent(data);
+    } else if (data.type === "ui_theme_changed") {
+      applyUiTheme(data, { persist: false });
     } else if (data.type === "emergency_stop") {
       syncTurnActivityUi("IDLE", "");
+      renderUserControlBanner({ state: "paused", reason: data.reason || "Stopped" });
       hydratePresenceStatus();
     } else if (data.type === "error") {
       if (data.code === "live_voice_error" || data.code === "VISION_PRIVACY_BLOCKED" || data.code === "skydive_error") {
@@ -4452,6 +4634,7 @@ function initCockpitShellControls() {
     workspaceDrawerOpen = true;
     if (workspaceDrawer) {
       workspaceDrawer.classList.remove("is-closed");
+      workspaceDrawer.classList.add("is-open");
       workspaceDrawer.setAttribute("aria-hidden", "false");
     }
     if (workspaceDrawerScrim) {
@@ -4470,6 +4653,7 @@ function initCockpitShellControls() {
   function closeWorkspaceDrawer() {
     workspaceDrawerOpen = false;
     if (workspaceDrawer) {
+      workspaceDrawer.classList.remove("is-open");
       workspaceDrawer.classList.add("is-closed");
       workspaceDrawer.setAttribute("aria-hidden", "true");
     }
@@ -4511,27 +4695,12 @@ function initCockpitShellControls() {
   }
 
   function applyTheme(theme) {
-    const next = theme === "light" ? "light" : "dark";
-    if (rootEl && rootEl.dataset) {
-      rootEl.dataset.theme = next;
-    }
-    writeStorage("sushi_theme", next);
-    if (themeToggleBtn) {
-      themeToggleBtn.textContent = next === "light" ? "Light" : "Dark";
-      themeToggleBtn.setAttribute("aria-pressed", next === "light" ? "true" : "false");
-    }
-    if (voiceOverlayActive) {
-      renderVoiceNumbers();
-    }
-    if (activeInspectorTab === "voice") {
-      drawVoiceRmsFrame(!liveVoiceActive && !liveVoiceMicActive);
-    }
-    drawWatchdogRssSparkline();
+    applyUiTheme({ appearance: theme === "light" ? "light" : "dark" }, { persist: false });
   }
 
   function toggleTheme() {
-    const cur = rootEl && rootEl.dataset ? rootEl.dataset.theme : "dark";
-    applyTheme(cur === "light" ? "dark" : "light");
+    const cur = rootEl && rootEl.dataset ? rootEl.dataset.theme : currentUiTheme.appearance;
+    applyUiTheme({ appearance: cur === "light" ? "dark" : "light" }, { persist: true });
   }
 
   function renderHudTiles() {
@@ -4579,7 +4748,7 @@ function initCockpitShellControls() {
       rootEl.dataset.register = next;
     }
     if (hudToggleBtn) {
-      hudToggleBtn.textContent = next === "hud" ? "HUD" : "DESK";
+      hudToggleBtn.textContent = next === "hud" ? "Voice HUD" : "Desk";
       hudToggleBtn.setAttribute("aria-pressed", next === "hud" ? "true" : "false");
     }
     const hudGrid = document.getElementById("hud-tile-grid");
@@ -4810,6 +4979,46 @@ function initCockpitShellControls() {
   }
 
   const paletteCommands = [
+    {
+      id: "cmd-theme-teal",
+      group: "ACTIONS",
+      label: "Switch Liquid Glass Tint: Deep Oceanic Teal",
+      alias: "theme teal",
+      shortcut: "",
+      run: () => applyUiTheme({ accent: "teal" }, { persist: true }),
+    },
+    {
+      id: "cmd-theme-rust",
+      group: "ACTIONS",
+      label: "Switch Liquid Glass Tint: Burnished Copper Rust",
+      alias: "theme rust",
+      shortcut: "",
+      run: () => applyUiTheme({ accent: "rust" }, { persist: true }),
+    },
+    {
+      id: "cmd-theme-obsidian",
+      group: "ACTIONS",
+      label: "Switch Liquid Glass Tint: Smoked Obsidian",
+      alias: "theme obsidian",
+      shortcut: "",
+      run: () => applyUiTheme({ accent: "obsidian" }, { persist: true }),
+    },
+    {
+      id: "cmd-theme-cobalt",
+      group: "ACTIONS",
+      label: "Switch Liquid Glass Tint: Electric Sapphire",
+      alias: "theme cobalt",
+      shortcut: "",
+      run: () => applyUiTheme({ accent: "cobalt" }, { persist: true }),
+    },
+    {
+      id: "cmd-theme-sage",
+      group: "ACTIONS",
+      label: "Switch Liquid Glass Tint: Botanical Mist Sage",
+      alias: "theme sage",
+      shortcut: "",
+      run: () => applyUiTheme({ accent: "sage" }, { persist: true }),
+    },
     {
       id: "cmd-mode-background",
       group: "ACTIONS",
@@ -5195,8 +5404,67 @@ function initCockpitShellControls() {
     commandPalette.classList.add("hidden");
   }
 
-  applyTheme(readStorage("sushi_theme") || "dark");
+  applyUiTheme({
+    accent: readStorage("sushi_accent") || "teal",
+    appearance: readStorage("sushi_theme") || "dark",
+    reduce_transparency: readStorage("sushi_reduce_transparency") === "1",
+  }, { persist: false });
   applyRegister("desk");
+
+  const themeSwatchBtn = document.getElementById("theme-swatch-btn");
+  const themePopover = document.getElementById("theme-popover");
+  if (themeSwatchBtn && themePopover) {
+    themeSwatchBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const willOpen = themePopover.classList.contains("hidden");
+      themePopover.classList.toggle("hidden", !willOpen);
+      themeSwatchBtn.setAttribute("aria-expanded", willOpen ? "true" : "false");
+    });
+    if (typeof document.addEventListener === "function") {
+      document.addEventListener("click", (e) => {
+        if (
+          !themePopover.classList.contains("hidden") &&
+          !themePopover.contains(e.target) &&
+          e.target !== themeSwatchBtn &&
+          !themeSwatchBtn.contains(e.target)
+        ) {
+          themePopover.classList.add("hidden");
+          themeSwatchBtn.setAttribute("aria-expanded", "false");
+        }
+      });
+    }
+  }
+  if (typeof document.querySelectorAll === "function") {
+    document.querySelectorAll("[data-accent-choice]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const chosen = btn.dataset ? btn.dataset.accentChoice : "teal";
+        applyUiTheme({ accent: chosen }, { persist: true });
+        if (themePopover && themeSwatchBtn) {
+          themePopover.classList.add("hidden");
+          themeSwatchBtn.setAttribute("aria-expanded", "false");
+        }
+      });
+    });
+  }
+  for (const rtId of ["reduce-transparency-toggle", "popover-rt-btn"]) {
+    const rtBtn = document.getElementById(rtId);
+    if (rtBtn) {
+      rtBtn.addEventListener("click", () => {
+        applyUiTheme({ reduce_transparency: !currentUiTheme.reduce_transparency }, { persist: true });
+      });
+    }
+  }
+  const actionSpeedSel = document.getElementById("action-speed-select");
+  if (actionSpeedSel) {
+    actionSpeedSel.addEventListener("change", () => {
+      fetch("/api/settings/action-speed", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ speed: String(actionSpeedSel.value || "normal") }),
+      }).catch(() => {});
+    });
+  }
 
   if (themeToggleBtn) {
     themeToggleBtn.addEventListener("click", toggleTheme);

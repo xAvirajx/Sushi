@@ -1216,5 +1216,7 @@ def test_gate3_static_csp_broadwell_and_no_base64_ws() -> None:
     assert 'style="' not in html
     assert "<style" not in html.lower()
     assert ".style." not in js
-    assert "backdrop-filter" not in css.lower()
+    assert "backdrop-filter" in css.lower()
+    assert '[data-reduce-transparency="true"]' in css
+    assert "webgl" not in css.lower()
 

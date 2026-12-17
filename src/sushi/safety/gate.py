@@ -73,6 +73,7 @@ _TIER0_GREEN = frozenset(
         "coach_text",
         "coach_clear",
         "set_action_speed",
+        "set_ui_theme",
         "stop",
         "overnight_read",
         "overnight_research",

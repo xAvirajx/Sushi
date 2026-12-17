@@ -14,11 +14,11 @@
 - **Secrets & Protection:** Never read or print `.env*` (except `.env.example`), secrets, or credentials; redact tokens in logs. Never push directly to `main` from untrusted automation or modify/delete `"D:\sushi-v1-archive"`.
 - **Path-Scoped & Progressive Rules:** Consult `.claude/rules/` for domain rules and `docs/codebase-map/GRAPH_REPORT.md` before broad searches.
 
-## UI, CSP & Broadwell-U Rules (Overrides Global Web Guidance)
-- **Design System Gate:** Invoke `/sushi-ui-system` before editing any UI surface (`src/sushi/server/static/`, `extensions/sushi-sidepanel/`, `src/sushi/presence/`).
+## UI, CSP & Liquid Glass Rules (Overrides Global Web Guidance)
+- **Design System Gate:** Follow `/liquid-glass` and `/frontend-design` across `src/sushi/server/static/`, `src/sushi/presence/`, and HUD overlays (`reduce-transparency` toggle for low-power mode).
 - **Zero-Build Vanilla Stack (Port `8090`):** Vanilla HTML5/CSS3/ES JS only — zero Node/Vite/React/Tailwind. Preserve SSE `POST /api/chat` hybrid fallback and all 15 legacy PWA DOM IDs.
 - **`STRICT_LOCAL_CSP`:** Zero inline `<script>`/`<style>`, zero `style="..."` or `.style.*` mutations, zero `innerHTML`/`outerHTML`/`insertAdjacentHTML`/`document.write`/`eval`/`new Function`, zero CDNs or external URLs.
-- **Broadwell-U GPU Wall:** Zero `backdrop-filter`, zero blurred `box-shadow`, `0px` structural `border-radius` (`50%` only on status dots), zero WebGL/Three.js, `0 Hz` idle redraws.
+- **Performance Discipline:** `backdrop-filter` glass allowed on `/`, `/m`, and Win10 DWM Acrylic on native bar; zero WebGL/Three.js, `0 Hz` idle redraws, GPU-composited `transform`/`opacity` transitions only.
 
 ## Engineering Principles
 1. **Think Before Coding:** State assumptions; push back if ambiguous or if a simpler design exists.

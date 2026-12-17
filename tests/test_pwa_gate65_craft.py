@@ -50,8 +50,10 @@ def test_gate65_slice1_glass_cockpit_keycaps_segmented_meters_and_sidepanel_sync
         ("sidepanel.css", sp_css),
     ):
         assert not re.search(r"https?://", text), f"External URL in {asset_name}"
-        assert "backdrop-filter" not in text.lower(), f"backdrop-filter in {asset_name}"
         assert "#000000" not in text.lower(), f"#000000 in {asset_name}"
+        assert "webgl" not in text.lower(), f"webgl in {asset_name}"
+    assert "backdrop-filter" in css.lower()
+    assert "backdrop-filter" not in sp_css.lower(), "backdrop-filter in sidepanel.css"
     assert not re.search(r"box-shadow\s*:\s*(?!none\b)", sp_css, re.IGNORECASE)
 
 
