@@ -2,7 +2,7 @@
 ; Produces single-file dist\windows\SushiSetup.exe (per-user install, no admin required).
 
 #define MyAppName "Sushi"
-#define MyAppVersion "1.0.0"
+#define MyAppVersion "2.0.0"
 #define MyAppPublisher "Project Sushi"
 #define MyAppURL "http://127.0.0.1:8090/"
 #define MyAppExeName "sushi_launcher.exe"

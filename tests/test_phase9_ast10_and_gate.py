@@ -419,7 +419,7 @@ def test_runtime_skill_loader_scans_learned_dir_and_qualified_lockfile_keys(
     (repo / "LICENSE").write_text("MIT License\n", encoding="utf-8")
     (repo / "README.md").write_text("# Sushi\nQuickstart\n## Security\n", encoding="utf-8")
     (repo / "pyproject.toml").write_text(
-        '[project]\nname = "sushi"\nversion = "1.0.0"\n',
+        '[project]\nname = "sushi"\nversion = "2.0.0"\n',
         encoding="utf-8",
     )
     (repo / ".agents").mkdir(parents=True)

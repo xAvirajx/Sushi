@@ -1898,7 +1898,7 @@ def create_app(
         DeckLauncher() if (not presence_headless and tray_controller is None) else None
     )
     active_updater = QuitTimeUpdater(
-        current_version="1.0.0",
+        current_version="2.0.0",
         data_dir=Path(config.data_dir),
         memory=memory_store,
         manifest_url=os.environ.get("SUSHI_UPDATE_MANIFEST_URL", ""),
@@ -3035,7 +3035,7 @@ def create_app(
 
     app = FastAPI(
         title="Sushi PWA",
-        version="1.0.0",
+        version="2.0.0",
         lifespan=lifespan,
         docs_url=None,
         redoc_url=None,

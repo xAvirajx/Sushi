@@ -1,6 +1,6 @@
 [package]
 name = "sushi_launcher"
-version = "0.1.0"
+version = "2.0.0"
 edition = "2024"
 publish = false
 description = "Pure Win32 + Rust native launcher for Project Sushi (no WebView2, shell=False)"

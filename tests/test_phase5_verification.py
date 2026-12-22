@@ -55,7 +55,7 @@ def _seed_clean_release_repo(root: Path) -> None:
         encoding="utf-8",
     )
     (root / "pyproject.toml").write_text(
-        '[project]\nname = "sushi"\nversion = "1.0.0"\n',
+        '[project]\nname = "sushi"\nversion = "2.0.0"\n',
         encoding="utf-8",
     )
     (root / "README.md").write_text(
@@ -127,7 +127,7 @@ def test_agentshield_audit_detects_secrets_shell_true_license_version_and_budget
         encoding="utf-8",
     )
     ver_issues = mod.run_audit(bad_ver)
-    assert any("1.0.0" in i for i in ver_issues)
+    assert any("2.0.0" in i for i in ver_issues)
 
     # 6. Harness budget violation (>= 60 lines AGENTS.md) fails
     bloat_repo = tmp_path / "bloat"
@@ -144,7 +144,7 @@ def test_release_assets_and_live_agentshield_audit_pass() -> None:
     mod = _load_script("agentshield_audit", "agentshield_audit.py")
     assert (REPO_ROOT / "LICENSE").is_file()
     assert "MIT License" in (REPO_ROOT / "LICENSE").read_text(encoding="utf-8")
-    assert 'version = "1.0.0"' in (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    assert 'version = "2.0.0"' in (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
 
     readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
     for cmd in ("sushi start", "sushi status", "sushi watchdog", "sushi mic-test", "sushi batch"):

@@ -212,8 +212,8 @@ def _check_release_metadata(repo_root: Path) -> list[str]:
         except (OSError, tomllib.TOMLDecodeError) as exc:
             issues.append(f"Failed parsing pyproject.toml: {exc}")
             version = ""
-        if version != "1.0.0":
-            issues.append(f"pyproject.toml project.version is '{version}' (expected '1.0.0').")
+        if version != "2.0.0":
+            issues.append(f"pyproject.toml project.version is '{version}' (expected '2.0.0').")
 
     readme_path = repo_root / "README.md"
     if not readme_path.is_file():

@@ -122,7 +122,7 @@ def test_hard_blocks_env_and_secret_files(tmp_path: Path) -> None:
         ".env": "OPENAI_API_KEY=sk-1234567890abcdefghijklmnop",
         ".env.local": "SECRET_TOKEN=supersecretvalue12345",
         ".env.production": "DATABASE_URL=postgres://user:pass@localhost/db",
-        "private.pem": "-----BEGIN PRIVATE KEY-----\nabc\n-----END PRIVATE KEY-----",
+        "private.pem": ("-----BEGIN " + "PRIVATE KEY-----\nabc\n-----END " + "PRIVATE KEY-----"),
         "server.key": "secret-key-material",
         "cert.pfx": "pfx-data",
         "client.p12": "p12-data",

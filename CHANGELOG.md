@@ -4,6 +4,28 @@ All notable changes to **Project Sushi (`sushi`)** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.0] - 2026-12-22
+
+Finalized **Project Sushi v2.0.0** release featuring the Windows-native Rust substrate and launcher, UIA + Set-of-Marks 4-mode execution, Two-Brain streaming router, Liquid Glass desktop/mobile UI, full OWASP `AST01–AST10` AgentShield parity, and complete audit clearance (`AUD-01`–`AUD-12`).
+
+### Added & Changed
+- **Windows-Native Architecture (`sushi_native` + `sushi_launcher`):**
+  - Pure Win32 + Rust launcher (`rust/sushi_launcher/`, zero WebView2, `shell=False`, Job Object lifecycle, single-instance mutex, staged SHA-256 update manifest verification).
+  - Native Rust substrate (`rust/sushi_native/`): UIA tree extraction & background actions, Set-of-Marks compositor, click-through Guide HUD, hardened 6px `input_guard` (`WH_MOUSE_LL` + `WH_KEYBOARD_LL`), `WDA_EXCLUDEFROMCAPTURE` display affinity, and full Win32 Pill UIA accessibility provider (`pill_uia.rs`).
+  - Measured `~175 MiB` idle working-set RAM (`<= 1024 MiB` soft target / `1536 MiB` hard cap from `SushiConfig`).
+- **UIA + Set-of-Marks + 4-Mode Execution & Two-Brain Streaming:**
+  - 4-mode executor (`Background`, `Guide`, `Dry-Run`, `Drive`) with editable plans, undo journal, focus guard, and `BackgroundUnsupported` elevation offers.
+  - Multi-provider Two-Brain router with `LineParser` streaming, local/private LLM hard lock (`CloudFallbackBlockedError`), and speculative voice dictation.
+  - Phases 1–7 & Wave 4: local onboarding, Day Journal, local file index, Task Inbox, playbooks/watch recorder, NL scheduling, speaker profile verification, mobile `/m` remote, and Inno Setup packaging (`packaging/windows/`).
+- **Security, Privacy & Diagnostics Hardening:**
+  - `SafetyGate` v2 fail-closed unnamed/unscoped coordinate click gating (`UNKNOWN_TARGET`, `AUD-01`) with scoped session+process opt-out.
+  - Hardened `path_jail` & dangerous-command floor protecting `D:\sushi-v1-archive` (`AUD-02`), immutable password-manager floor (`AppTrustManager`), Private Mode masking, and `STRICT_LOCAL_CSP` (zero inline scripts/styles, zero `innerHTML`/`eval`/`.style.*`, zero external CDNs).
+  - `sushi mcp` loopback desktop control server, `sushi doctor` 10-check diagnostics, `sushi replay`, `AudioBus` silent-capture log dedup (`AUD-09`), and unified `/api/health` RAM config reporting (`AUD-12`).
+- **UI & Accessibility Polish (`AUD-03`–`AUD-08`, `AUD-11`):**
+  - Skydive Liquid Glass redesign across `/`, `/m`, and native Pill/HUD with `reduce-transparency` low-power toggle, GPU blur scoping on hidden drawers, drawer-open layout clearance, cold-start auth guard on `/api/settings/language`, and password inputs inside `<form>`.
+  - Full `AST01–AST10` parity: `CLAUDE.md` synced to `AGENTS.md`, mirrored `.agents/skills/` harness skills restored in pure LF and re-pinned in `skills-lock.json`.
+  - Release alignment: `pyproject.toml`, `rust/sushi_native/Cargo.toml`, `rust/sushi_launcher/Cargo.toml`, `SushiSetup.iss`, `app.py`, and AgentShield release gates aligned to `2.0.0`.
+
 ## [1.0.0] - 2026-12-09
 
 First production-ready release of **Project Sushi** — a forever-free (`₹0` local default), open-source portable personal AI agent with a Windows 11 Interactive Session 1 local body, 24/7 hybrid Cloudflare relay, and strict `<= 384 MB` live RSS budget.

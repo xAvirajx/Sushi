@@ -595,7 +595,7 @@ def main(argv: list[str] | None = None) -> int:
 
     summary: dict[str, Any] = {
         "phase": 9,
-        "version": "1.0.0",
+        "version": "2.0.0",
         "status": "PASS",
         "fast_path_1000_p99_ms": round(p99, 3),
         "phase9_coverage_pct": round(phase9_cov, 2) if phase9_cov is not None else None,

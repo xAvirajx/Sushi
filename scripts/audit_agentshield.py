@@ -820,12 +820,12 @@ def _check_ast10_release_provenance(repo_root: Path, findings: list[dict[str, st
             raw_toml = pyproject_path.read_text(encoding="utf-8")
             data = tomllib.loads(raw_toml)
             version = str(data.get("project", {}).get("version", ""))
-            if version != "1.0.0":
+            if version != "2.0.0":
                 _add_finding(
                     findings,
                     control_id="AST10",
                     severity="high",
-                    message=f"pyproject.toml project.version is '{version}' (expected '1.0.0').",
+                    message=f"pyproject.toml project.version is '{version}' (expected '2.0.0').",
                     path="pyproject.toml",
                 )
             deps_blob = json.dumps(data.get("project", {})).lower()

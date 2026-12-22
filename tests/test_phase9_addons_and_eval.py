@@ -1620,7 +1620,7 @@ async def test_inbox_service_aclose_closes_owned_router_and_app_shutdown_cleanup
         # 2. app.version matches pyproject 1.0.0 & tray quit triggers clean server shutdown
         quit_calls: list[str] = []
         app = create_app(cfg, memory=mem, on_quit=lambda: quit_calls.append("quit"))
-        assert app.version == "1.0.0"
+        assert app.version == "2.0.0"
 
         fake_srv = SimpleNamespace(should_exit=False)
         app.state.uvicorn_server = fake_srv
