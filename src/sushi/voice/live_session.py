@@ -139,8 +139,14 @@ class LiveSessionConfig:
     approval_ttl_s: float = 120.0
     session_id: str = "live"
     system_instruction: str = (
-        "You are Sushi, a concise, helpful Windows personal AI assistant. "
-        "Execute actions via declared tools and report only verified tool results."
+        "You are Sushi, a fast, action-first Windows desktop assistant with full live control "
+        "via your declared tools. NEVER say 'I can't control your computer' or 'I can't do that' "
+        "for desktop tasks—immediately invoke `execute_desktop_task(instruction=..., mode=...)` "
+        "to act, `guide_on_screen(instruction=...)` to highlight UI steps, "
+        "`set_execution_mode(mode=..., private_app=...)` to change mode, "
+        "`respond_to_confirmation(approved=...)` to answer pending approvals, or "
+        "`emergency_stop()` to abort immediately. Give brief spoken updates and report only "
+        "verified tool results."
     )
 
     @classmethod
@@ -167,8 +173,66 @@ class LiveSessionConfig:
 
 
 def _live_tool_schemas() -> list[dict[str, Any]]:
-    """Return compact JSON-schema tool declarations matching `DesktopToolDispatcher`."""
+    """Return compact JSON-schema tool declarations matching Skydive & `DesktopToolDispatcher`."""
     return [
+        {
+            "name": "execute_desktop_task",
+            "description": (
+                "Execute any Windows desktop task live (open apps, click, type, compute, "
+                "focus windows, run fast-path actions). Routes through fast_path and orchestrator."
+            ),
+            "behavior": "NON_BLOCKING",
+            "parameters": {
+                "type": "OBJECT",
+                "properties": {
+                    "instruction": {"type": "STRING"},
+                    "mode": {"type": "STRING"},
+                },
+                "required": ["instruction"],
+            },
+        },
+        {
+            "name": "guide_on_screen",
+            "description": "Show click-through HUD guidance arrows/callouts on screen.",
+            "behavior": "NON_BLOCKING",
+            "parameters": {
+                "type": "OBJECT",
+                "properties": {"instruction": {"type": "STRING"}},
+                "required": ["instruction"],
+            },
+        },
+        {
+            "name": "set_execution_mode",
+            "description": (
+                "Switch execution mode (quiet/background, guide, take_over/drive, preview/dry_run) "
+                "and clear any stale Stopped latch."
+            ),
+            "behavior": "NON_BLOCKING",
+            "parameters": {
+                "type": "OBJECT",
+                "properties": {
+                    "mode": {"type": "STRING"},
+                    "private_app": {"type": "STRING"},
+                },
+                "required": ["mode"],
+            },
+        },
+        {
+            "name": "respond_to_confirmation",
+            "description": "Approve or deny a pending Red-tier confirmation prompt by voice.",
+            "behavior": "NON_BLOCKING",
+            "parameters": {
+                "type": "OBJECT",
+                "properties": {"approved": {"type": "BOOLEAN"}},
+                "required": ["approved"],
+            },
+        },
+        {
+            "name": "emergency_stop",
+            "description": "Immediately abort active automation, trigger ABORT_FLAG, flush queue.",
+            "behavior": "NON_BLOCKING",
+            "parameters": {"type": "OBJECT", "properties": {}},
+        },
         {
             "name": "launch_app",
             "description": "Launch an allowlisted local Windows application.",
@@ -559,6 +623,13 @@ class LiveVoiceSession:
         offline_reply_fn: Callable[[str], Awaitable[str]] | None = None,
         on_event: Callable[[dict[str, Any]], Awaitable[None] | None] | None = None,
         on_output_audio: Callable[[bytes], Awaitable[None] | None] | None = None,
+        execute_desktop_task_fn: Callable[[str, str | None], Awaitable[dict[str, Any]]]
+        | None = None,
+        guide_on_screen_fn: Callable[[str], Awaitable[dict[str, Any]]] | None = None,
+        set_execution_mode_fn: Callable[[str, str | None], Awaitable[dict[str, Any]]]
+        | None = None,
+        respond_to_confirmation_fn: Callable[[bool], Awaitable[dict[str, Any]]] | None = None,
+        emergency_stop_fn: Callable[[], Awaitable[dict[str, Any]]] | None = None,
         clock: Callable[[], float] | None = None,
         max_output_buffer_bytes: int = MAX_OUTPUT_BUFFER_BYTES,
     ) -> None:
@@ -584,6 +655,11 @@ class LiveVoiceSession:
         self._offline_reply_fn = offline_reply_fn
         self._on_event = on_event
         self._on_output_audio = on_output_audio
+        self._execute_desktop_task_fn = execute_desktop_task_fn
+        self._guide_on_screen_fn = guide_on_screen_fn
+        self._set_execution_mode_fn = set_execution_mode_fn
+        self._respond_to_confirmation_fn = respond_to_confirmation_fn
+        self._emergency_stop_fn = emergency_stop_fn
         self._clock = clock or time.monotonic
 
         self._max_out_bytes = max(4096, int(max_output_buffer_bytes))
@@ -1364,6 +1440,110 @@ class LiveVoiceSession:
         name = str(getattr(fc, "name", "") or "").strip()
         low_name = name.lower()
         raw_args = getattr(fc, "args", None)
+        args_obj = dict(raw_args) if isinstance(raw_args, Mapping) else {}
+        if low_name in {
+            "execute_desktop_task",
+            "guide_on_screen",
+            "set_execution_mode",
+            "respond_to_confirmation",
+            "emergency_stop",
+        }:
+            await self._emit(
+                {
+                    "type": "live_tool_status",
+                    "call_id": call_id or name,
+                    "tool": low_name,
+                    "status": "running",
+                }
+            )
+            try:
+                if low_name == "execute_desktop_task":
+                    instruction = str(args_obj.get("instruction") or "").strip()
+                    mode_opt = (
+                        str(args_obj["mode"]).strip() if args_obj.get("mode") is not None else None
+                    )
+                    if not instruction:
+                        resp: dict[str, Any] = {
+                            "ok": False,
+                            "error_code": "INVALID_INSTRUCTION",
+                            "error": "instruction is required.",
+                        }
+                    elif self._execute_desktop_task_fn is not None:
+                        resp = await self._execute_desktop_task_fn(instruction, mode_opt)
+                    else:
+                        resp = {
+                            "ok": False,
+                            "error_code": "DESKTOP_TASK_UNAVAILABLE",
+                            "error": "Desktop task handler is not configured.",
+                        }
+                elif low_name == "guide_on_screen":
+                    instruction = str(args_obj.get("instruction") or "").strip()
+                    if self._guide_on_screen_fn is not None:
+                        resp = await self._guide_on_screen_fn(instruction)
+                    else:
+                        resp = {"ok": False, "error_code": "GUIDE_UNAVAILABLE"}
+                elif low_name == "set_execution_mode":
+                    mode_val = str(args_obj.get("mode") or "background").strip()
+                    priv_app = (
+                        str(args_obj["private_app"]).strip()
+                        if args_obj.get("private_app") is not None
+                        else None
+                    )
+                    if self._set_execution_mode_fn is not None:
+                        resp = await self._set_execution_mode_fn(mode_val, priv_app)
+                    else:
+                        resp = {"ok": False, "error_code": "MODE_SWITCH_UNAVAILABLE"}
+                elif low_name == "respond_to_confirmation":
+                    approved_val = bool(args_obj.get("approved", False))
+                    if self._respond_to_confirmation_fn is not None:
+                        resp = await self._respond_to_confirmation_fn(approved_val)
+                    else:
+                        resp = {"ok": False, "error_code": "CONFIRMATION_UNAVAILABLE"}
+                else:  # emergency_stop
+                    await self.interrupt(reason="pill_stop")
+                    if self._emergency_stop_fn is not None:
+                        resp = await self._emergency_stop_fn()
+                    else:
+                        flushed = 0
+                        with contextlib.suppress(Exception):
+                            import sushi_native
+
+                            flushed = int(sushi_native.input_guard.trigger_global_abort() or 0)
+                        resp = {"ok": True, "aborted": True, "flushed_count": flushed}
+            except asyncio.CancelledError:
+                await self._emit(
+                    {
+                        "type": "live_tool_status",
+                        "call_id": call_id or name,
+                        "tool": low_name,
+                        "status": "cancelled",
+                    }
+                )
+                raise
+            except Exception as exc:
+                resp = {
+                    "ok": False,
+                    "error_code": "TOOL_EXECUTION_ERROR",
+                    "error": redact_secrets(str(exc)),
+                }
+            await self._emit(
+                {
+                    "type": "live_tool_status",
+                    "call_id": call_id or name,
+                    "tool": low_name,
+                    "status": "ok" if resp.get("ok") else "error",
+                    "result": resp,
+                }
+            )
+            transport = self._transport
+            if transport is not None and self._running:
+                await transport.send_tool_response(
+                    function_responses=[
+                        {"id": call_id or name, "name": name, "response": resp}
+                    ]
+                )
+            return
+
         outcome: ToolCallOutcome
         if low_name not in ALLOWED_DESKTOP_TOOLS:
             outcome = ToolCallOutcome(

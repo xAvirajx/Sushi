@@ -6,18 +6,25 @@ import asyncio
 import json
 import logging
 import re
+import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from sushi.body.cua_mcp import BridgeUnavailableError, CuaMcpBridge, UiaAction
 from sushi.body.fast_path import OSHandlers
-from sushi.body.modes import ActionExecutionResult, DesktopAction, ExecutionMode
+from sushi.body.modes import (
+    ActionExecutionResult,
+    DesktopAction,
+    ExecutionMode,
+    normalize_execution_mode,
+)
 from sushi.body.os_primitives import (
     APP_ALLOWLIST,
     OSPrimitiveError,
     create_workspace_item,
     delete_workspace_item,
+    focus_launched_app,
     focus_window_by_title,
     launch_allowlisted_app,
     list_windows,
@@ -163,6 +170,185 @@ class ToolCallOutcome:
             payload["error_code"] = self.error_code
             payload["error"] = self.error
         return payload
+
+
+def _resolve_allowlist_alias(query: str) -> str | None:
+    norm = re.sub(r"[^a-z0-9]+", "", query.strip().casefold())
+    if not norm:
+        return None
+    for key in APP_ALLOWLIST:
+        knorm = re.sub(r"[^a-z0-9]+", "", key.casefold())
+        if knorm == norm:
+            return key
+    alias_shortcuts = {
+        "calc": "calculator",
+        "vs": "vscode",
+        "code": "vscode",
+        "chrome": "chrome",
+        "googlechrome": "chrome",
+        "edge": "edge",
+        "msedge": "edge",
+        "settings": "settings",
+        "windowssettings": "settings",
+        "notepad": "notepad",
+        "explorer": "explorer",
+        "fileexplorer": "explorer",
+        "spotify": "spotify",
+        "terminal": "terminal",
+        "powershell": "powershell",
+        "cmd": "cmd",
+    }
+    hit = alias_shortcuts.get(norm)
+    if hit and hit in APP_ALLOWLIST:
+        return hit
+    for key in APP_ALLOWLIST:
+        knorm = re.sub(r"[^a-z0-9]+", "", key.casefold())
+        if len(norm) >= 4 and (norm in knorm or knorm in norm):
+            return key
+    return None
+
+
+def find_uia_control_by_label(obs: Any, label: str) -> Any | None:
+    """Ground a human label against live UIA controls (exact, normalized, then substring)."""
+    controls = getattr(obs, "controls", None) or ()
+    raw = label.strip().casefold()
+    norm = re.sub(r"[^a-z0-9]+", "", raw)
+    if not raw and not norm:
+        return None
+    for ctrl in controls:
+        cname = str(getattr(ctrl, "name", "") or "").strip().casefold()
+        if cname and cname == raw:
+            return ctrl
+    if norm:
+        for ctrl in controls:
+            cname_n = re.sub(r"[^a-z0-9]+", "", str(getattr(ctrl, "name", "") or "").casefold())
+            aid_n = re.sub(
+                r"[^a-z0-9]+", "", str(getattr(ctrl, "automation_id", "") or "").casefold()
+            )
+            if cname_n == norm or aid_n == norm:
+                return ctrl
+        for ctrl in controls:
+            cname_n = re.sub(r"[^a-z0-9]+", "", str(getattr(ctrl, "name", "") or "").casefold())
+            aid_n = re.sub(
+                r"[^a-z0-9]+", "", str(getattr(ctrl, "automation_id", "") or "").casefold()
+            )
+            if (cname_n and norm in cname_n) or (aid_n and norm in aid_n):
+                return ctrl
+    return None
+
+
+def build_desktop_context_snapshot(
+    observer: Any | None,
+    *,
+    enum_windows_fn: Callable[[], list[tuple[int, str]]] | None = None,
+    max_windows: int = 20,
+    max_controls: int = 40,
+    prefer_recent_s: float = 0.0,
+) -> str:
+    """Build a compact fresh desktop context string (active window, open windows, UIA controls)."""
+    lines: list[str] = []
+    if observer is not None and hasattr(observer, "observe"):
+        try:
+            obs: Any = None
+            if prefer_recent_s > 0.0:
+                last_obs = getattr(observer, "last_observation", None)
+                last_ts = getattr(last_obs, "timestamp", None) if last_obs is not None else None
+                if (
+                    isinstance(last_ts, (int, float))
+                    and 0.0 <= (time.time() - float(last_ts)) <= prefer_recent_s
+                ):
+                    obs = last_obs
+            if obs is None:
+                obs = observer.observe()
+            win = getattr(obs, "window", None)
+            win_title = str(getattr(win, "title", "") or "") if win is not None else ""
+            win_proc = str(getattr(win, "process_name", "") or "") if win is not None else ""
+            if win is not None and (win_title or win_proc):
+                lines.append(
+                    f"Active window: title={win_title!r}, "
+                    f"process={win_proc!r}, "
+                    f"hwnd={getattr(win, 'hwnd', 0)}"
+                )
+            if getattr(obs, "is_sensitive_window", False):
+                lines.append("Privacy: active window is masked/sensitive.")
+            else:
+                controls = tuple(getattr(obs, "controls", ()) or ())
+                if controls:
+                    sample = [
+                        f"[{getattr(c, 'id', i)}] {getattr(c, 'control_type', '')} "
+                        f"{getattr(c, 'name', '')!r}"
+                        for i, c in enumerate(controls[:max_controls], start=1)
+                    ]
+                    lines.append("Active UIA controls: " + "; ".join(sample))
+        except Exception as exc:
+            logger.debug("desktop_tools.context_observe_skipped err=%s", exc)
+    try:
+        wins = list_windows(enum_windows_fn=enum_windows_fn)
+        if wins:
+            titles = [f"{t!r} (hwnd={h})" for h, t in wins[:max_windows] if t]
+            if titles:
+                lines.append("Visible windows: " + ", ".join(titles))
+    except Exception as exc:
+        logger.debug("desktop_tools.context_windows_skipped err=%s", exc)
+    return "\n".join(lines)
+
+
+def humanize_action_summary(tool_name: str, args: dict[str, Any] | None = None) -> str:
+    """Format a concise, human-readable action label without Python dict reprs or None noise."""
+    name = tool_name.strip().lower()
+    data = args or {}
+    verb_map = {
+        "click": "Click",
+        "double_click": "Double-click",
+        "right_click": "Right-click",
+        "invoke": "Click",
+        "type": "Type into",
+        "type_text": "Type into",
+        "set_value": "Set value in",
+        "hotkey": "Press",
+        "press_key": "Press",
+        "scroll": "Scroll",
+        "toggle": "Toggle",
+        "select": "Select",
+        "expand_collapse": "Toggle section",
+        "move_mouse": "Move pointer",
+        "launch_app": "Open",
+        "focus_window": "Focus",
+        "get_desktop_state": "Inspect desktop",
+    }
+    verb = verb_map.get(name, name.replace("_", " ").capitalize())
+    label = str(data.get("label") or data.get("control_name") or data.get("target") or "").strip()
+    win = str(
+        data.get("window_title") or data.get("target_window") or data.get("title") or ""
+    ).strip()
+    app = str(data.get("app") or data.get("app_alias") or "").strip()
+    keys = str(data.get("keys") or data.get("key") or "").strip()
+    raw_x, raw_y = data.get("x"), data.get("y")
+    has_xy = (
+        raw_x is not None
+        and raw_y is not None
+        and not isinstance(raw_x, bool)
+        and not isinstance(raw_y, bool)
+    )
+    if name in {"hotkey", "press_key"} and keys:
+        base = f"Press {keys}"
+        return f"{base} in {win}" if win else base
+    if name in {"launch_app", "focus_window"} and (app or win or label):
+        return f"{verb} {app or win or label}"
+    if name == "scroll":
+        direction = str(data.get("direction") or "down").strip()
+        return f"Scroll {direction} in {win}" if win else f"Scroll {direction}"
+    if label:
+        if name in {"type", "type_text", "set_value"} and win:
+            return f"Type into {label} ({win})"
+        return f"{verb} {label}"
+    if has_xy:
+        return f"{verb} at ({raw_x}, {raw_y})" + (f" in {win}" if win else "")
+    if win:
+        return f"{verb} {win}"
+    if data.get("target_id") is not None:
+        return f"{verb} item #{data['target_id']}"
+    return verb
 
 
 def is_desktop_action_intent(text: str) -> bool:
@@ -317,8 +503,7 @@ class DesktopToolDispatcher:
     def _active_mode(self) -> ExecutionMode | None:
         if self._execution_mode_fn is not None:
             raw = str(self._execution_mode_fn() or ExecutionMode.BACKGROUND.value)
-            norm = raw.strip().lower().replace("-", "_")
-            return ExecutionMode(norm)
+            return normalize_execution_mode(raw)
         if self._action_executor is not None:
             return self._action_executor.mode
         return None
@@ -607,8 +792,24 @@ class DesktopToolDispatcher:
                     )
                     return self._format_executor_outcome(name, args, exec_res)
                 focus_fn = self._handlers.focus_window_fn
+
+                def _focus_or_launch() -> str:
+                    try:
+                        return str(focus_fn(title))
+                    except OSPrimitiveError as exc:
+                        if exc.code != "WINDOW_NOT_FOUND":
+                            raise
+                        alias = _resolve_allowlist_alias(title)
+                        if alias is None or focus_fn is not focus_window_by_title:
+                            raise
+                        launch_allowlisted_app(alias)
+                        focused = focus_launched_app(app_alias=alias, timeout_s=5.0)
+                        if focused:
+                            return focused
+                        return str(focus_fn(alias))
+
                 exec_focus: Callable[[], Any] = (
-                    (lambda: asyncio.to_thread(focus_fn, title))
+                    (lambda: asyncio.to_thread(_focus_or_launch))
                     if focus_fn is focus_window_by_title
                     else (lambda: focus_fn(title))
                 )
@@ -921,7 +1122,50 @@ class DesktopToolDispatcher:
                 )
 
             if name in TIER2_DESKTOP_TOOLS:
+                if name == "get_desktop_state" and self._observer is not None:
+                    snap_text = await asyncio.to_thread(
+                        build_desktop_context_snapshot, self._observer
+                    )
+                    if snap_text:
+                        return ToolCallOutcome(
+                            tool=name,
+                            args=args,
+                            ok=True,
+                            output=snap_text,
+                            safety_tier=SafetyTier.GREEN,
+                        )
                 active_mode = self._active_mode()
+                if (
+                    name != "get_desktop_state"
+                    and args.get("label")
+                    and args.get("target_id") is None
+                    and self._parse_coords(args) is None
+                    and self._observer is not None
+                ):
+                    obs_snap = getattr(self._observer, "last_observation", None)
+                    if obs_snap is None and hasattr(self._observer, "observe"):
+                        try:
+                            obs_snap = await asyncio.to_thread(self._observer.observe)
+                        except Exception:
+                            obs_snap = None
+                    if obs_snap is not None:
+                        hit = find_uia_control_by_label(obs_snap, str(args.get("label") or ""))
+                        if hit is not None:
+                            cx, cy = hit.center()
+                            args = {
+                                **args,
+                                "target_id": hit.id,
+                                "x": cx,
+                                "y": cy,
+                                "control_name": getattr(hit, "name", args.get("label")),
+                                "control_type": getattr(hit, "control_type", ""),
+                                "automation_id": getattr(hit, "automation_id", ""),
+                                "is_password": bool(getattr(hit, "is_password", False)),
+                                "window_title": args.get("window_title")
+                                or getattr(getattr(obs_snap, "window", None), "title", ""),
+                                "process_name": args.get("process_name")
+                                or getattr(getattr(obs_snap, "window", None), "process_name", ""),
+                            }
                 if (
                     name != "get_desktop_state"
                     and active_mode
@@ -976,7 +1220,7 @@ class DesktopToolDispatcher:
                         args=dict(args),
                         session_id=session_id,
                         source="desktop_tool",
-                        summary=f"Tier 2 {name}: {args}",
+                        summary=humanize_action_summary(name, args),
                     )
                 )
                 return ToolCallOutcome(

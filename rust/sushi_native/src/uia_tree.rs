@@ -1427,6 +1427,8 @@ fn spawn_uia_worker() -> Result<WorkerHandle, String> {
         .name("sushi-uia-mta".to_string())
         .spawn(move || {
             let _orphan_guard = OrphanWorkerGuard(Arc::clone(&orphaned_worker));
+            #[cfg(windows)]
+            let _thread_com = win32_uia::ComScope::init_mta().ok();
             while let Ok(job) = rx.recv() {
                 match job {
                     WorkerJob::Extract { req, reply } => {

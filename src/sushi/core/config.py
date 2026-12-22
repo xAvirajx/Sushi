@@ -1120,7 +1120,9 @@ def load_config(
         env_file=str(env_file) if env_file is not None else None,
         relay_url=get("SUSHI_RELAY_URL", "").rstrip("/"),
         relay_secret=get("SUSHI_RELAY_SECRET", ""),
-        tailscale_hostname=get("TAILSCALE_HOSTNAME", "").rstrip("/"),
+        tailscale_hostname=get_alias(
+            "SUSHI_TAILSCALE_HOSTNAME", "TAILSCALE_HOSTNAME", ""
+        ).rstrip("/"),
         tailscale_allowed_users=tuple(
             u.strip().lower()
             for u in get("SUSHI_TAILSCALE_ALLOWED_USERS", "").split(",")

@@ -13,7 +13,7 @@ import sys
 import time
 from collections.abc import Awaitable, Callable, Sequence
 from ctypes import wintypes
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
 
 from mcp import ClientSession, stdio_client
@@ -672,6 +672,37 @@ class CuaMcpBridge:
         payload_text = str(args.get("text") or args.get("value") or "")
         keys = str(args.get("keys") or args.get("key") or "")
 
+        # Smart UIA label grounding when target_id/(x, y) are absent but label is given
+        if (
+            coords is None
+            and args.get("target_id") is None
+            and cname
+            and self._observer is not None
+        ):
+            obs_snap = getattr(self._observer, "last_observation", None)
+            if obs_snap is None and hasattr(self._observer, "observe"):
+                with contextlib.suppress(Exception):
+                    obs_snap = await asyncio.to_thread(self._observer.observe)
+            if obs_snap is not None:
+                from sushi.body.desktop_tools import find_uia_control_by_label
+
+                matched_ctrl = find_uia_control_by_label(obs_snap, cname)
+                if matched_ctrl is not None:
+                    cx, cy = matched_ctrl.center()
+                    coords = (cx, cy)
+                    args["target_id"] = matched_ctrl.id
+                    args["x"] = cx
+                    args["y"] = cy
+                    args["bbox_screen"] = list(matched_ctrl.bbox_screen)
+                    cname = matched_ctrl.name or cname
+                    ctype = ctype or matched_ctrl.control_type
+                    aid = aid or matched_ctrl.automation_id
+                    is_pw = bool(is_pw or matched_ctrl.is_password)
+                    obs_win = getattr(obs_snap, "window", None)
+                    if obs_win is not None:
+                        wtitle = obs_win.title or wtitle
+                        proc = obs_win.process_name or proc
+
         if wtitle:
             args.setdefault("window_title", wtitle)
         if proc:
@@ -1060,13 +1091,14 @@ class CuaMcpBridge:
                 )
 
         gui_ctx, enriched_args = await self.resolve_gui_context(action)
+        eff_action = replace(action, args=enriched_args)
         if (
             action.tool_name != "get_desktop_state"
             and self._safety_gate.classify_gui_action(gui_ctx).is_irreversible
         ):
             return await self._safety_gate.gate_gui_action(
                 gui_ctx,
-                lambda: self._dispatch_to_driver(action),
+                lambda: self._dispatch_to_driver(eff_action),
                 mode=str(self._execution_mode_fn() if self._execution_mode_fn else "drive"),
                 timeout_s=ttl_seconds,
             )
@@ -1077,11 +1109,11 @@ class CuaMcpBridge:
             args=enriched_args,
             session_id=action.session_id,
             source=action.source,
-            summary=action.summary or f"Tier 2 UIA: {action.tool_name}",
+            summary=action.summary or f"{action.tool_name.replace('_', ' ').capitalize()}",
         )
         return await self._safety_gate.gate_and_execute(
             req,
-            lambda: self._dispatch_to_driver(action),
+            lambda: self._dispatch_to_driver(eff_action),
             countdown_s=self._amber_countdown_s,
             abort_event=abort_event,
             ttl_seconds=ttl_seconds,

@@ -22,6 +22,37 @@ class ExecutionMode(StrEnum):
     DEMO = "demo"
 
 
+_EXECUTION_MODE_ALIASES: dict[str, ExecutionMode] = {
+    "background": ExecutionMode.BACKGROUND,
+    "quiet": ExecutionMode.BACKGROUND,
+    "bg": ExecutionMode.BACKGROUND,
+    "drive": ExecutionMode.DRIVE,
+    "take_over": ExecutionMode.DRIVE,
+    "takeover": ExecutionMode.DRIVE,
+    "dry_run": ExecutionMode.DRY_RUN,
+    "dryrun": ExecutionMode.DRY_RUN,
+    "preview": ExecutionMode.DRY_RUN,
+    "guide": ExecutionMode.GUIDE,
+    "demo": ExecutionMode.DEMO,
+}
+
+
+def normalize_execution_mode(raw: str | ExecutionMode) -> ExecutionMode:
+    """Normalize UI and voice mode aliases (`quiet`, `take over`, `preview`) to `ExecutionMode`."""
+    if isinstance(raw, ExecutionMode):
+        return raw
+    key = str(raw).strip().lower().replace("-", "_").replace(" ", "_")
+    while "__" in key:
+        key = key.replace("__", "_")
+    mode = _EXECUTION_MODE_ALIASES.get(key)
+    if mode is None:
+        raise ValueError(
+            f"Unsupported execution mode '{raw}'. Expected quiet/background, guide, "
+            "take over/drive, or preview/dry_run."
+        )
+    return mode
+
+
 class CursorProfile(StrEnum):
     """Smooth interpolated cursor movement speed profiles for `DRIVE` mode."""
 

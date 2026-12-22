@@ -57,6 +57,113 @@ ERGO_INPUT_USD_PER_1K = 0.001
 ERGO_OUTPUT_USD_PER_1K = 0.004
 _DATA_IMAGE_URI_RE = re.compile(r"data:image/[a-z0-9.+-]+;base64,", re.IGNORECASE)
 _DATA_AUDIO_URI_RE = re.compile(r"data:audio/[a-z0-9.+-]+;base64,", re.IGNORECASE)
+_THOUGHT_TAG_RE = re.compile(
+    r"<(?:thought|think)\b[^>]*>.*?</(?:thought|think)>",
+    re.DOTALL | re.IGNORECASE,
+)
+_THOUGHT_OPEN_TAGS = ("<thought", "<think")
+_THOUGHT_CLOSE_TAGS = ("</thought>", "</think>")
+
+
+def strip_thought_blocks(text: str) -> str:
+    """Remove inline `<thought>...</thought>` / `<think>...</think>` blocks from prose."""
+    if not text or "<" not in text:
+        return text
+    cleaned = _THOUGHT_TAG_RE.sub("", text)
+    # Strip any trailing unclosed thought tag if the model cut off mid-thought
+    low = cleaned.lower()
+    for tag in _THOUGHT_OPEN_TAGS:
+        idx = low.find(tag)
+        if idx != -1 and (len(low) == idx + len(tag) or low[idx + len(tag)] in " >\n\r\t"):
+            cleaned = cleaned[:idx]
+            low = cleaned.lower()
+    return cleaned
+
+
+class StreamingThoughtStripper:
+    """Stateful streaming filter removing `<thought>/<think>` blocks across chunk boundaries."""
+
+    def __init__(self) -> None:
+        self._buf = ""
+        self._in_thought = False
+        self._close_tag = ""
+
+    def feed(self, delta: str) -> tuple[str, str]:
+        """Return `(visible_text, stripped_thought_text)` emitted so far."""
+        if not delta:
+            return "", ""
+        self._buf += delta
+        visible_parts: list[str] = []
+        thought_parts: list[str] = []
+        while self._buf:
+            low = self._buf.lower()
+            if self._in_thought:
+                end_idx = low.find(self._close_tag)
+                if end_idx == -1:
+                    keep = len(self._close_tag) - 1
+                    if len(self._buf) > keep:
+                        thought_parts.append(self._buf[:-keep])
+                        self._buf = self._buf[-keep:]
+                    break
+                thought_parts.append(self._buf[:end_idx])
+                self._buf = self._buf[end_idx + len(self._close_tag) :]
+                self._in_thought = False
+                self._close_tag = ""
+                continue
+
+            next_open = -1
+            matched_tag = ""
+            for tag in _THOUGHT_OPEN_TAGS:
+                idx = low.find(tag)
+                if idx != -1 and (next_open == -1 or idx < next_open):
+                    next_open = idx
+                    matched_tag = tag
+            if next_open == -1:
+                lt_idx = self._buf.rfind("<")
+                if lt_idx != -1:
+                    tail_low = low[lt_idx:]
+                    if any(t.startswith(tail_low) for t in _THOUGHT_OPEN_TAGS):
+                        visible_parts.append(self._buf[:lt_idx])
+                        self._buf = self._buf[lt_idx:]
+                        break
+                visible_parts.append(self._buf)
+                self._buf = ""
+                break
+
+            visible_parts.append(self._buf[:next_open])
+            after_name = next_open + len(matched_tag)
+            if after_name >= len(self._buf):
+                self._buf = self._buf[next_open:]
+                break
+            gt_idx = self._buf.find(">", after_name)
+            if gt_idx == -1:
+                # Could be a tag with attributes still streaming, or plain '<think...' prose
+                if self._buf[after_name] in " \t\r\n":
+                    self._buf = self._buf[next_open:]
+                    break
+                # Not a <thought>/<think> tag (e.g. "<thinking_about>")
+                visible_parts.append(self._buf[next_open:after_name])
+                self._buf = self._buf[after_name:]
+                continue
+            self._in_thought = True
+            self._close_tag = "</thought>" if matched_tag == "<thought" else "</think>"
+            self._buf = self._buf[gt_idx + 1 :]
+        return "".join(visible_parts), "".join(thought_parts)
+
+    def flush(self) -> tuple[str, str]:
+        """Flush buffered remainder at stream end without leaking open `<thought>` content."""
+        rem = self._buf
+        self._buf = ""
+        if not rem:
+            return "", ""
+        if self._in_thought:
+            self._in_thought = False
+            self._close_tag = ""
+            return "", rem
+        low = rem.lower()
+        if any(low.startswith(t) for t in _THOUGHT_OPEN_TAGS):
+            return "", rem
+        return rem, ""
 
 
 def _content_char_len(content: Any) -> int:

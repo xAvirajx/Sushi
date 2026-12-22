@@ -1100,8 +1100,13 @@ function setStreamLockState(autoFollow) {
 }
 
 function scrollFeedToBottom() {
-  if (chatFeed && streamAutoFollow) {
-    chatFeed.scrollTop = chatFeed.scrollHeight;
+  if (!chatFeed || !streamAutoFollow) {
+    return;
+  }
+  chatFeed.scrollTop = chatFeed.scrollHeight;
+  const last = chatFeed.lastElementChild;
+  if (last && typeof last.scrollIntoView === "function") {
+    last.scrollIntoView({ block: "end", behavior: "auto" });
   }
 }
 
@@ -1297,6 +1302,38 @@ function closePeekOverlay() {
   lastPeekReturnEl = null;
 }
 
+function formatStatusSummary(status, summary, action) {
+  const sLow = String(status || "").trim().toLowerCase();
+  const verb =
+    sLow === "approved" || sLow === "approve"
+      ? "Approved"
+      : sLow === "denied" || sLow === "deny"
+        ? "Denied"
+        : sLow === "expired"
+          ? "Expired"
+          : sLow === "cancelled" || sLow === "canceled"
+            ? "Cancelled"
+            : sLow
+              ? sLow.charAt(0).toUpperCase() + sLow.slice(1)
+              : "Updated";
+  const rawSummary = String(summary || "").trim();
+  const cleanSummary =
+    rawSummary && !rawSummary.includes("{") && !rawSummary.includes("None")
+      ? rawSummary.replace(/^Tier\s+\d+\s+/i, "").trim()
+      : "";
+  const cleanAction = String(action || "").replace(/_/g, " ").trim();
+  const label = cleanSummary || cleanAction;
+  return label ? `${verb}: ${label}` : verb;
+}
+
+function appendStatusPill(text, meta = "Status") {
+  const created = appendMessage("assistant", text, meta);
+  if (created && created.wrapper && created.wrapper.classList) {
+    created.wrapper.classList.add("msg-status-pill");
+  }
+  return created;
+}
+
 function appendMessage(role, text, meta = role === "user" ? "You" : "Sushi", queued = false) {
   const wrapper = document.createElement("article");
   wrapper.className = `msg ${role} op-block`;
@@ -1443,7 +1480,8 @@ function getOrCreateTurnTrace(turnId, providerHint = "router") {
   slot.classList.remove("hidden");
 
   const strip = document.createElement("section");
-  strip.className = "thinking-strip";
+  strip.className = "thinking-strip is-collapsed";
+  strip.classList.add("is-collapsed");
   strip.dataset.turnId = key;
 
   const stripHead = document.createElement("div");
@@ -1496,10 +1534,10 @@ function getOrCreateTurnTrace(turnId, providerHint = "router") {
   const toggleBtn = document.createElement("button");
   toggleBtn.type = "button";
   toggleBtn.className = "op-action-btn thinking-toggle-btn";
-  toggleBtn.textContent = "Collapse";
+  toggleBtn.textContent = "Thinking";
   toggleBtn.addEventListener("click", () => {
     const collapsed = strip.classList.toggle("is-collapsed");
-    toggleBtn.textContent = collapsed ? "Expand" : "Collapse";
+    toggleBtn.textContent = collapsed ? "Thinking" : "Hide";
   });
 
   actions.append(stopBtn, toggleBtn);
@@ -1531,6 +1569,7 @@ function getOrCreateTurnTrace(turnId, providerHint = "router") {
     startedAt,
     timerId,
     steps: 0,
+    streamEl: null,
     tier: "T0",
     provider: providerHint || "router",
     finished: false,
@@ -1578,7 +1617,7 @@ function handleTurnStageEvent(ev) {
     trace.strip.classList.toggle("is-done", stage === "DONE");
     trace.strip.classList.toggle("is-error", stage === "ERROR");
     trace.strip.classList.add("is-collapsed");
-    trace.toggleBtn.textContent = "Expand";
+    trace.toggleBtn.textContent = "Thinking";
     const stepText = `${trace.steps} step${trace.steps === 1 ? "" : "s"}`;
     if (stage === "DONE") {
       trace.summaryEl.textContent = `Thought & acted in ${elapsedSec.toFixed(1)}s · ${tier} · ${stepText}`;
@@ -1615,18 +1654,15 @@ function handleThinkingDeltaEvent(ev) {
     return;
   }
   trace.steps += 1;
-  trace.logEl.querySelectorAll(".thinking-trace-line").forEach((prev) => {
-    prev.classList.remove("is-active");
-    prev.classList.add("is-past");
-  });
-  const line = document.createElement("div");
-  line.className = "thinking-trace-line is-active";
-  line.textContent = text;
-  trace.logEl.appendChild(line);
-  animateSpring(line, [
-    { opacity: 0.2, transform: "translateY(8px) scale(0.97)" },
-    { opacity: 1, transform: "translateY(0) scale(1)" },
-  ]);
+  if (!trace.streamEl) {
+    const line = document.createElement("div");
+    line.className = "thinking-trace-line is-active";
+    line.textContent = text;
+    trace.logEl.appendChild(line);
+    trace.streamEl = line;
+  } else {
+    trace.streamEl.textContent += text;
+  }
   trace.logEl.scrollTop = trace.logEl.scrollHeight;
 }
 
@@ -2030,7 +2066,11 @@ function renderApprovalCard(ev) {
 
   const summary = document.createElement("p");
   summary.className = "approval-summary";
-  summary.textContent = String(ev.summary || "");
+  const rawCardSum = String(ev.summary || "").trim();
+  summary.textContent =
+    rawCardSum && !rawCardSum.includes("{") && !rawCardSum.includes("None")
+      ? rawCardSum.replace(/^Tier\s+\d+\s+/i, "").trim()
+      : formatStatusSummary("Confirm", "", ev.action).replace(/^Confirm:\s*/i, "");
 
   const detailsEl = document.createElement("details");
   detailsEl.className = "approval-details";
@@ -2130,12 +2170,19 @@ async function sendApproval(requestId, decision) {
       return;
     }
     const resolved = await res.json();
+    const cardSummary =
+      card && card.querySelector ? card.querySelector(".approval-summary")?.textContent || "" : "";
+    const cardAction =
+      card && card.querySelector ? card.querySelector(".approval-action")?.textContent || "" : "";
     if (resolved.status === "expired") {
       markApprovalExpired(requestId);
     } else {
       removeApprovalCard(requestId);
     }
-    appendMessage("assistant", `Action ${resolved.status}: ${requestId}`, "Audit");
+    appendStatusPill(
+      formatStatusSummary(resolved.status, resolved.summary || cardSummary, resolved.action || cardAction),
+      "Status"
+    );
   } catch {
     appendMessage("error", "Unable to reach Sushi to submit approval.", "Approval");
     unlockApprovalCard(card);
@@ -3118,8 +3165,14 @@ function applyPresenceStatus(status) {
     }
   }
   syncContextualStopButton();
-  if (status.user_control_active === false && userControlBanner) {
-    userControlBanner.classList.add("hidden");
+  if (status.user_control_active === false) {
+    if (userControlBanner) {
+      userControlBanner.classList.add("hidden");
+    }
+    const stageTextEl = document.getElementById("active-stage-text");
+    if (!activeTurnId && stageTextEl && stageTextEl.textContent === "Stopped") {
+      syncTurnActivityUi("IDLE", "");
+    }
   }
 }
 
@@ -4258,8 +4311,11 @@ function renderUserControlBanner(ev) {
   });
   userControlBanner.append(label, resumeBtn, dismissBtn);
   userControlBanner.classList.remove("hidden");
-  updateGlanceStrip(`USER_CONTROL: ${state} (${reason})`, "Automation paused for user input", "USER_CONTROL");
-  appendMessage("assistant", `Desktop control state: ${state} (${reason})`, "Control");
+  updateGlanceStrip(`Paused (${reason})`, "Automation paused for user input", "USER_CONTROL");
+  appendStatusPill(
+    reason && reason !== "user" ? `Paused (${reason})` : "Paused — you took control",
+    "Status"
+  );
 }
 
 function renderVerificationFailedCard(ev) {
@@ -4406,12 +4462,20 @@ function connectWebSocket() {
     ) {
       renderApprovalCard(data);
     } else if (data.type === "approval_resolved") {
+      const cardEl = document.getElementById(`approval-${data.request_id}`);
+      const cardSummary =
+        cardEl && cardEl.querySelector ? cardEl.querySelector(".approval-summary")?.textContent || "" : "";
+      const cardAction =
+        cardEl && cardEl.querySelector ? cardEl.querySelector(".approval-action")?.textContent || "" : "";
       if (data.status === "expired") {
         markApprovalExpired(data.request_id);
       } else {
         removeApprovalCard(data.request_id);
       }
-      appendMessage("assistant", `Action ${data.status}: ${data.request_id}`, "Audit");
+      appendStatusPill(
+        formatStatusSummary(data.status, data.summary || cardSummary, data.action || cardAction),
+        "Status"
+      );
     } else if (data.type === "verification_failed") {
       renderVerificationFailedCard(data);
     } else if (data.type === "verification_escalated") {
@@ -4422,7 +4486,7 @@ function connectWebSocket() {
       } else {
         removeEscalationCard(data.ticket_id);
       }
-      appendMessage("assistant", `Escalation ${data.decision}: ${data.ticket_id}`, "Verification");
+      appendStatusPill(formatStatusSummary(data.decision, "Verification update", ""), "Status");
     } else if (data.type === "user_control_changed") {
       renderUserControlBanner(data);
     } else if (data.type === "privacy_blocked") {
@@ -4737,6 +4801,13 @@ composerForm.addEventListener("submit", async (e) => {
   messageInput.value = "";
   messageInput.rows = 1;
   resetPLockFlags();
+  if (userControlBanner) {
+    userControlBanner.classList.add("hidden");
+  }
+  const stEl = document.getElementById("active-stage-text");
+  if (!activeTurnId && stEl && stEl.textContent === "Stopped") {
+    syncTurnActivityUi("IDLE", "");
+  }
   if (skydiveActive && ws && ws.readyState === WebSocket.OPEN && laptopOnline) {
     appendMessage("user", text, "Skydive");
     ws.send(JSON.stringify({ type: "skydive_text", text }));

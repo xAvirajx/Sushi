@@ -6,6 +6,7 @@ import base64
 import hashlib
 import hmac
 import ipaddress
+import re
 import time
 from collections import OrderedDict
 from collections.abc import Callable, Iterable
@@ -40,6 +41,30 @@ _PROXY_HEADER_NAMES = frozenset(
     }
 )
 _EXTENSION_SCHEMES = frozenset({"chrome-extension", "extension", "moz-extension"})
+_TS_NET_HOST_RE = re.compile(
+    r"^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*\.ts\.net$"
+)
+
+
+def _is_tailscale_or_loopback_peer(raw_host: str) -> bool:
+    if raw_host in _LOOPBACK_PROXIES:
+        return True
+    try:
+        addr = ipaddress.ip_address(raw_host.strip("[]"))
+    except ValueError:
+        return False
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
+    return bool(
+        (
+            isinstance(addr, ipaddress.IPv4Address)
+            and addr in ipaddress.IPv4Network("100.64.0.0/10")
+        )
+        or (
+            isinstance(addr, ipaddress.IPv6Address)
+            and addr in ipaddress.IPv6Network("fd7a:115c:a1e0::/48")
+        )
+    )
 
 
 @dataclass(slots=True)
@@ -369,6 +394,9 @@ def is_allowed_host_header(
         if (hostname, req_port) in allowed_hosts or (hostname, None) in allowed_hosts:
             return True
     if allow_tailscale_hosts:
+        client_host = conn.client.host if conn.client else ""
+        if _TS_NET_HOST_RE.fullmatch(hostname) and _is_tailscale_or_loopback_peer(client_host):
+            return True
         try:
             addr = ipaddress.ip_address(hostname.strip("[]"))
         except ValueError:

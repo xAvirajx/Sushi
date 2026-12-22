@@ -566,7 +566,7 @@ class ActionExecutor:
                         self._on_native_takeover_threadsafe,
                         expected_x=cur_x,
                         expected_y=cur_y,
-                        execution_active=is_drive,
+                        execution_active=False,
                     )
                 )
             except TypeError:
@@ -602,7 +602,7 @@ class ActionExecutor:
             if hasattr(self._guard, "set_expected_cursor"):
                 self._guard.set_expected_cursor(cur_x, cur_y)
             if hasattr(self._guard, "set_execution_active"):
-                self._guard.set_execution_active(is_drive)
+                self._guard.set_execution_active(False)
 
         self._mode = target_mode
         self._armed = True
@@ -647,11 +647,37 @@ class ActionExecutor:
             )
 
         if obs is not None and ctrl is None and action.label and action.vision_coords is None:
+            import re as _re
+
             low_lbl = action.label.strip().lower()
+            norm_lbl = _re.sub(r"[^a-z0-9]+", "", low_lbl)
             ctrl = next(
                 (c for c in obs.controls if c.name.strip().lower() == low_lbl),
                 None,
             )
+            if ctrl is None and norm_lbl:
+                ctrl = next(
+                    (
+                        c
+                        for c in obs.controls
+                        if _re.sub(r"[^a-z0-9]+", "", c.name.lower()) == norm_lbl
+                        or _re.sub(r"[^a-z0-9]+", "", c.automation_id.lower()) == norm_lbl
+                    ),
+                    None,
+                )
+            if ctrl is None and norm_lbl:
+                ctrl = next(
+                    (
+                        c
+                        for c in obs.controls
+                        if norm_lbl in _re.sub(r"[^a-z0-9]+", "", c.name.lower())
+                        or (
+                            c.automation_id
+                            and norm_lbl in _re.sub(r"[^a-z0-9]+", "", c.automation_id.lower())
+                        )
+                    ),
+                    None,
+                )
 
         if ctrl is not None:
             bbox = ctrl.bbox_screen
@@ -1412,69 +1438,79 @@ class ActionExecutor:
                 pt = target.click_point or (0, 0)
                 return self._demo_sink.mouse_click(pt[0], pt[1], speed=os_speed)
 
-            if act in {"click", "right_click", "invoke", "toggle", "select"}:
-                if target.click_point is None:
-                    raise ValueError(
-                        f"Cannot execute DRIVE '{act}': target coordinates unavailable."
-                    )
-                cx, cy = target.click_point
-                if on_expected is not None:
-                    on_expected(cx, cy)
-                click_btn = "right" if act == "right_click" else action.button
-                return self._mouse_click_fn(
-                    cx,
-                    cy,
-                    button=click_btn,
-                    speed=os_speed,
-                    on_expected_cursor=on_expected,
-                )
-            if act == "double_click":
-                if target.click_point is None:
-                    raise ValueError("Cannot execute DRIVE double_click without coordinates.")
-                cx, cy = target.click_point
-                if on_expected is not None:
-                    on_expected(cx, cy)
-                return self._mouse_double_click_fn(
-                    cx,
-                    cy,
-                    button=action.button,
-                    speed=os_speed,
-                    on_expected_cursor=on_expected,
-                )
-            if act == "move_mouse":
-                if target.click_point is None:
-                    raise ValueError("Cannot execute DRIVE move_mouse without coordinates.")
-                cx, cy = target.click_point
-                if on_expected is not None:
-                    on_expected(cx, cy)
-                return self._mouse_move_fn(
-                    cx,
-                    cy,
-                    speed=os_speed,
-                    on_expected_cursor=on_expected,
-                )
-            if act in {"type", "type_text", "set_value"}:
-                if target.click_point is not None:
+            if self._guard is not None and hasattr(self._guard, "set_expected_cursor"):
+                cx0, cy0 = _default_get_cursor_pos()
+                self._guard.set_expected_cursor(cx0, cy0)
+            guard_activated = False
+            if self._guard is not None and hasattr(self._guard, "set_execution_active"):
+                self._guard.set_execution_active(True)
+                guard_activated = True
+            try:
+                if act in {"click", "right_click", "invoke", "toggle", "select"}:
+                    if target.click_point is None:
+                        raise ValueError(
+                            f"Cannot execute DRIVE '{act}': target coordinates unavailable."
+                        )
                     cx, cy = target.click_point
                     if on_expected is not None:
                         on_expected(cx, cy)
-                    self._mouse_click_fn(
+                    click_btn = "right" if act == "right_click" else action.button
+                    return self._mouse_click_fn(
                         cx,
                         cy,
-                        button="left",
+                        button=click_btn,
                         speed=os_speed,
                         on_expected_cursor=on_expected,
                     )
-                if self._is_aborted():
-                    raise UserControlInterruptError("Takeover detected prior to typing.")
-                return self._type_text_fn(action.value, speed=os_speed)
-            if act in {"hotkey", "press_key"}:
-                return self._hotkey_fn(action.keys)
-            if act == "scroll":
-                if is_demo:
-                    return self._demo_sink.mouse_scroll(action.direction, action.amount)
-                return self._mouse_scroll_fn(action.direction, action.amount)
-            raise ValueError(f"Unsupported DRIVE action_type '{act}'.")
+                if act == "double_click":
+                    if target.click_point is None:
+                        raise ValueError("Cannot execute DRIVE double_click without coordinates.")
+                    cx, cy = target.click_point
+                    if on_expected is not None:
+                        on_expected(cx, cy)
+                    return self._mouse_double_click_fn(
+                        cx,
+                        cy,
+                        button=action.button,
+                        speed=os_speed,
+                        on_expected_cursor=on_expected,
+                    )
+                if act == "move_mouse":
+                    if target.click_point is None:
+                        raise ValueError("Cannot execute DRIVE move_mouse without coordinates.")
+                    cx, cy = target.click_point
+                    if on_expected is not None:
+                        on_expected(cx, cy)
+                    return self._mouse_move_fn(
+                        cx,
+                        cy,
+                        speed=os_speed,
+                        on_expected_cursor=on_expected,
+                    )
+                if act in {"type", "type_text", "set_value"}:
+                    if target.click_point is not None:
+                        cx, cy = target.click_point
+                        if on_expected is not None:
+                            on_expected(cx, cy)
+                        self._mouse_click_fn(
+                            cx,
+                            cy,
+                            button="left",
+                            speed=os_speed,
+                            on_expected_cursor=on_expected,
+                        )
+                    if self._is_aborted():
+                        raise UserControlInterruptError("Takeover detected prior to typing.")
+                    return self._type_text_fn(action.value, speed=os_speed)
+                if act in {"hotkey", "press_key"}:
+                    return self._hotkey_fn(action.keys)
+                if act == "scroll":
+                    return self._mouse_scroll_fn(action.direction, action.amount)
+                raise ValueError(f"Unsupported DRIVE action_type '{act}'.")
+            finally:
+                if guard_activated and self._guard is not None:
+                    with contextlib.suppress(Exception):
+                        self._guard.set_execution_active(False)
 
         async def _gated_drive() -> Any:
             return await asyncio.to_thread(_drive_sync)

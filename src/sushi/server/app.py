@@ -61,6 +61,7 @@ from sushi.body.desktop_tools import (
     MAX_TOOL_ITERATIONS,
     DesktopToolDispatcher,
     ToolCallOutcome,
+    build_desktop_context_snapshot,
     enforce_honest_reply,
     format_tool_results,
     is_desktop_action_intent,
@@ -69,7 +70,7 @@ from sushi.body.desktop_tools import (
 from sushi.body.executor import ActionExecutor
 from sushi.body.fast_path import FastPathError, FastPathRouter, OSHandlers
 from sushi.body.focus_guard import FocusGuard, FocusGuardProtocol
-from sushi.body.modes import ExecutionMode
+from sushi.body.modes import ExecutionMode, normalize_execution_mode
 from sushi.body.plan_store import EditablePlanStore, default_orchestra_plan_steps
 from sushi.body.proactive_monitor import ProactiveMonitor
 from sushi.body.safety import (
@@ -148,7 +149,9 @@ from sushi.core.router import (
     LLMRouter,
     MidStreamError,
     RouterExhaustedError,
+    StreamingThoughtStripper,
     TaskProfile,
+    strip_thought_blocks,
 )
 from sushi.core.task_inbox import BackgroundTaskInbox
 from sushi.core.updater import QuitTimeUpdater, UpdateDeferredError, UpdateError
@@ -840,6 +843,8 @@ def _resolved_to_event(record: ApprovalRecord, decision: str) -> dict[str, Any]:
         "request_id": record.request_id,
         "decision": effective_decision,
         "status": record.status,
+        "action": record.action,
+        "summary": record.summary,
         "resolved_at": record.resolved_at,
     }
 
@@ -2338,14 +2343,27 @@ def create_app(
         )
         return {"ok": True, "aborted": True, "flushed_count": flushed}
 
+    pending_elevation_tasks: dict[str, str] = {}
+    _mode_switch_re = re.compile(
+        r"^\s*(?:please\s+)?(?:switch|change|set|go)\s+(?:to|into)\s+"
+        r"(quiet|background|guide|drive|take[\s_-]*over|preview|dry[\s_-]*run)"
+        r"(?:\s+mode)?\s*(?:[,:;]\s*|\s+and\s+|\s+then\s+)(.+)$",
+        re.IGNORECASE,
+    )
+
     def _set_execution_mode_state(raw_mode: str) -> str:
-        norm = raw_mode.strip().lower().replace("-", "_")
-        if norm not in {"background", "guide", "dry_run", "drive"}:
+        try:
+            mode_enum = normalize_execution_mode(raw_mode)
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Unsupported execution mode '{raw_mode}'.",
+            ) from exc
+        if mode_enum == ExecutionMode.DEMO:
             raise HTTPException(
                 status_code=400,
                 detail=f"Unsupported execution mode '{raw_mode}'.",
             )
-        mode_enum = ExecutionMode(norm)
         presence_flags["execution_mode"] = mode_enum.value
         _resume_execution_state(reason=f"mode_switch:{mode_enum.value}", mode=mode_enum)
         active_action_executor._mode = mode_enum
@@ -2678,6 +2696,89 @@ def create_app(
                 active_wake_worker is not None and active_wake_worker.is_running
             ):
                 active_audio_bus.start()
+            async def _live_execute_desktop_task(
+                instruction: str, mode: str | None = None
+            ) -> dict[str, Any]:
+                _resume_execution_state(reason="live_voice_task")
+                if mode:
+                    with contextlib.suppress(HTTPException):
+                        updated = _set_execution_mode_state(mode)
+                        await _broadcast(
+                            {
+                                "type": "presence_state",
+                                "execution_mode": updated,
+                                "user_control_active": bool(active_safety_gate.user_control_active),
+                                "private_mode": bool(presence_flags["private_mode"]),
+                                "private_app_hwnd": presence_flags["private_app_hwnd"],
+                            }
+                        )
+                fp = await fast_path_router.handle(instruction, session_id="live")
+                if fp.matched:
+                    return {"ok": True, "fast_path": True, "summary": fp.reply}
+                final_txt = ""
+                async for ev in _stream_chat_turn(
+                    session_id="live",
+                    text=instruction,
+                    profile=TaskProfile.FAST,
+                    turn_id=f"live-{uuid.uuid4().hex[:8]}",
+                ):
+                    if ev.get("type") == "assistant_done":
+                        final_txt = str(ev.get("full_text") or "")
+                    await _broadcast(ev)
+                return {"ok": True, "summary": final_txt or "Completed desktop task."}
+
+            async def _live_guide_on_screen(instruction: str) -> dict[str, Any]:
+                _set_execution_mode_state("guide")
+                await _broadcast(
+                    {
+                        "type": "presence_state",
+                        "execution_mode": ExecutionMode.GUIDE.value,
+                        "user_control_active": bool(active_safety_gate.user_control_active),
+                        "private_mode": bool(presence_flags["private_mode"]),
+                        "private_app_hwnd": presence_flags["private_app_hwnd"],
+                    }
+                )
+                return await _live_execute_desktop_task(instruction, mode="guide")
+
+            async def _live_set_execution_mode(
+                mode: str, private_app: str | None = None
+            ) -> dict[str, Any]:
+                updated = _set_execution_mode_state(mode)
+                if private_app is not None:
+                    raw_priv = private_app.strip().lower()
+                    if raw_priv in {"", "off", "false", "0", "none"}:
+                        _set_private_mode_state(False)
+                    else:
+                        _set_private_mode_state(True, title=private_app)
+                await _broadcast(
+                    {
+                        "type": "presence_state",
+                        "execution_mode": updated,
+                        "user_control_active": bool(active_safety_gate.user_control_active),
+                        "private_mode": bool(presence_flags["private_mode"]),
+                        "private_app_hwnd": presence_flags["private_app_hwnd"],
+                        "private_app_title": str(presence_flags.get("private_app_title") or ""),
+                    }
+                )
+                return {"ok": True, "execution_mode": updated}
+
+            async def _live_respond_to_confirmation(approved: bool) -> dict[str, Any]:
+                pending = memory_store.list_pending_approvals()
+                if not pending:
+                    return {"ok": False, "error_code": "NO_PENDING_CONFIRMATION"}
+                target_req = pending[-1]
+                decision = "approve" if approved else "deny"
+                resolved = await _resolve_approval_and_skill_draft(
+                    target_req.request_id, decision=decision
+                )
+                if approved:
+                    _resume_execution_state(reason="live_voice_confirm")
+                await _broadcast(_resolved_to_event(resolved, decision))
+                return {"ok": True, "approved": approved, "status": resolved.status}
+
+            async def _live_emergency_stop() -> dict[str, Any]:
+                return await _trigger_emergency_stop(reason="live_voice_stop")
+
             active_live_session = LiveVoiceSession(
                 config=config,
                 audio_bus=active_audio_bus,
@@ -2693,6 +2794,11 @@ def create_app(
                 offline_tts=active_tts_engine,
                 offline_reply_fn=_voice_agent_fallback,
                 on_event=_handle_live_event,
+                execute_desktop_task_fn=_live_execute_desktop_task,
+                guide_on_screen_fn=_live_guide_on_screen,
+                set_execution_mode_fn=_live_set_execution_mode,
+                respond_to_confirmation_fn=_live_respond_to_confirmation,
+                emergency_stop_fn=_live_emergency_stop,
             )
             app.state.live_session = active_live_session
         active_live_session.set_private_mode(bool(presence_flags["private_mode"]))
@@ -3152,7 +3258,7 @@ def create_app(
         allowed_extension_id=config.extension_id,
         allowed_extension_origins=config.allowed_extension_origins,
         allowed_ports=(config.port,),
-        allow_tailscale_hosts=(config.mode == SushiMode.SPLIT),
+        allow_tailscale_hosts=True,
         relay_secret=config.relay_secret if config.mode == SushiMode.HYBRID else "",
         clock=clock,
     )
@@ -3273,6 +3379,25 @@ def create_app(
             }
 
         yield _stage_ev("ROUTING", "Routing...", tier="T0", provider="router")
+
+        # Handle "switch to <mode> and <task>" without dropping the pending task
+        ms_match = _mode_switch_re.match(text)
+        if ms_match:
+            target_mode_raw, trailing_task = ms_match.group(1), ms_match.group(2).strip()
+            with contextlib.suppress(HTTPException):
+                switched_mode = _set_execution_mode_state(target_mode_raw)
+                await _broadcast(
+                    {
+                        "type": "presence_state",
+                        "execution_mode": switched_mode,
+                        "user_control_active": bool(active_safety_gate.user_control_active),
+                        "private_mode": bool(presence_flags["private_mode"]),
+                        "private_app_hwnd": presence_flags["private_app_hwnd"],
+                    }
+                )
+                yield _thought_ev(f"Switched mode to {switched_mode}; continuing task.")
+                if trailing_task:
+                    text = trailing_task
 
         if images:
             fp_res = None
@@ -3446,6 +3571,11 @@ def create_app(
             "mode": config.mode.value,
             "execution_mode": _current_execution_mode_str(),
         }
+        desktop_ctx = await asyncio.to_thread(
+            build_desktop_context_snapshot, active_observer, prefer_recent_s=5.0
+        )
+        if desktop_ctx:
+            dyn_state["desktop_context"] = desktop_ctx
         style_inst = active_style.prompt_instruction()
         if style_inst:
             dyn_state["style_profile"] = style_inst
@@ -3580,6 +3710,7 @@ def create_app(
                 streaming_live = False
                 announced_provider: str | None = None
                 tts_chunker = SentenceChunker() if _should_speak_turn(session_id) else None
+                thought_stripper = StreamingThoughtStripper()
 
                 if not verify:
                     async for chunk in llm_router.stream(loop_messages, profile=profile):
@@ -3594,25 +3725,30 @@ def create_app(
                         thought_chunk = getattr(chunk, "thinking_delta", "")
                         if thought_chunk:
                             yield _thought_ev(thought_chunk)
+                        clean_delta = ""
                         if chunk.delta:
-                            parts.append(chunk.delta)
+                            clean_delta, inline_thought = thought_stripper.feed(chunk.delta)
+                            if inline_thought:
+                                yield _thought_ev(inline_thought)
+                            if clean_delta:
+                                parts.append(clean_delta)
                         last_provider = chunk.provider
                         last_model = chunk.model
-                        if not can_stream_live or not chunk.delta:
+                        if not can_stream_live or not clean_delta:
                             continue
                         if streaming_live:
                             if tts_chunker is not None and not presence_flags["tts_muted"]:
-                                for sentence in tts_chunker.feed(chunk.delta):
+                                for sentence in tts_chunker.feed(clean_delta):
                                     await _speak_sentence(sentence)
                             yield {
                                 "type": "assistant_chunk",
                                 "turn_id": message_id,
                                 "message_id": message_id,
-                                "delta": chunk.delta,
+                                "delta": clean_delta,
                                 "provider": chunk.provider,
                             }
                             continue
-                        sniff_chunks.append((chunk.delta, chunk.provider))
+                        sniff_chunks.append((clean_delta, chunk.provider))
                         probe = "".join(parts).lstrip()
                         if probe and not (
                             probe[0] in {"{", "["}
@@ -3633,9 +3769,25 @@ def create_app(
                                     "provider": prov_s,
                                 }
                             sniff_chunks.clear()
+                    rem_vis, rem_thought = thought_stripper.flush()
+                    if rem_thought:
+                        yield _thought_ev(rem_thought)
+                    if rem_vis:
+                        parts.append(rem_vis)
+                        if streaming_live and can_stream_live:
+                            if tts_chunker is not None and not presence_flags["tts_muted"]:
+                                for sentence in tts_chunker.feed(rem_vis):
+                                    await _speak_sentence(sentence)
+                            yield {
+                                "type": "assistant_chunk",
+                                "turn_id": message_id,
+                                "message_id": message_id,
+                                "delta": rem_vis,
+                                "provider": last_provider,
+                            }
                 else:
                     initial = await llm_router.complete(loop_messages, profile=profile)
-                    parts.append(initial.text)
+                    parts.append(strip_thought_blocks(initial.text))
                     last_provider = initial.provider
                     last_model = initial.model
                     yield _stage_ev(
@@ -3645,7 +3797,7 @@ def create_app(
                         provider=last_model or last_provider,
                     )
 
-                turn_text = "".join(parts)
+                turn_text = strip_thought_blocks("".join(parts))
                 obs_masked, obs_uia_count, obs_pw_count, img_bytes_sent, img_fmt_sent = (
                     _extract_outbound_obs_context()
                 )
@@ -3741,6 +3893,12 @@ def create_app(
                         yield _thought_ev(
                             f"{t_name}: {'ok' if outcome.ok else (outcome.error_code or 'failed')}"
                         )
+                        if (
+                            not outcome.ok
+                            and outcome.error_code == "BackgroundUnsupported"
+                            and _current_execution_mode_str() == ExecutionMode.BACKGROUND.value
+                        ):
+                            pending_elevation_tasks[session_id] = text
                         tool_history.append(outcome)
                         batch_outcomes.append(outcome)
 
@@ -4082,6 +4240,10 @@ def create_app(
             media_type="application/javascript",
             headers={"Service-Worker-Allowed": "/"},
         )
+
+    @app.get("/favicon.ico", include_in_schema=False)
+    async def favicon() -> FileResponse:
+        return FileResponse(STATIC_DIR / "icon.svg", media_type="image/svg+xml")
 
     @app.get("/api/health")
     async def health() -> JSONResponse:
@@ -4439,6 +4601,8 @@ def create_app(
             raise HTTPException(
                 status_code=400, detail=redact_secrets(str(exc), config=config)
             ) from exc
+        if decision_norm == "approve":
+            _resume_execution_state(reason="approval_approved")
         event = _resolved_to_event(rec, decision_norm)
         await _broadcast(event)
         return JSONResponse(event)
@@ -6033,6 +6197,28 @@ def create_app(
                         "status": _current_presence_status(),
                     }
                 )
+            if updated_mode == ExecutionMode.DRIVE.value and pending_elevation_tasks:
+                queued_sid, queued_text = pending_elevation_tasks.popitem()
+
+                async def _continue_pending_task(
+                    q_sid: str = queued_sid, q_text: str = queued_text
+                ) -> None:
+                    try:
+                        async for ev in _stream_chat_turn(
+                            session_id=q_sid,
+                            text=q_text,
+                            profile=TaskProfile.FAST,
+                            turn_id=f"resume-{uuid.uuid4().hex[:8]}",
+                        ):
+                            await _broadcast(ev)
+                    except Exception as exc:
+                        logger.warning("mode_switch.pending_task_failed err=%s", exc)
+
+                t_cont = asyncio.create_task(
+                    _continue_pending_task(), name="sushi-pending-task-continue"
+                )
+                all_ws_tasks.add(t_cont)
+                t_cont.add_done_callback(all_ws_tasks.discard)
         elif action == "toggle_private_mode":
             next_priv = not bool(presence_flags["private_mode"])
             raw_hwnd = payload.text.strip()
@@ -7469,7 +7655,7 @@ def create_app(
             websocket,
             extra_allowed_hosts=extra_ws_hosts,
             allowed_ports=(config.port,),
-            allow_tailscale_hosts=(config.mode == SushiMode.SPLIT),
+            allow_tailscale_hosts=True,
         ):
             await websocket.close(
                 code=4403, reason="Host header forbidden (anti-DNS-rebinding)"
@@ -7992,6 +8178,8 @@ def create_app(
                             },
                         )
                         continue
+                    if decision == "approve":
+                        _resume_execution_state(reason="approval_approved")
                     await _broadcast(_resolved_to_event(resolved, decision))
                     continue
 

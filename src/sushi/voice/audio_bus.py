@@ -228,8 +228,11 @@ class AudioBus:
         rms_gate: float = 0.003,
         vad_threshold: float = 0.5,
         clock: Callable[[], float] | None = None,
+        device_info_fn: Callable[[int | str | None], tuple[int | None, str]] | None = None,
     ) -> None:
         self._device = device
+        self._device_info_fn = device_info_fn
+        self._resolved_device_info: tuple[int | None, str] | None = None
         self._detector = detector or DoubleClapDetector()
         self._vad_gate = vad_gate
         self._wake_engine = wake_engine
@@ -267,9 +270,45 @@ class AudioBus:
         self._capture_pause_hooks: list[Callable[[], None]] = []
         self._own_active_stream: Any = None
         self._silent_block_count = 0
+        self._non_silent_block_count = 0
+        self._pending_resume_silent_blocks = 0
         self._silence_warned = False
         self._silence_last_warn_at = -1e9
         self._silence_warn_cooldown_s = 300.0
+
+    def _get_active_device_info(self) -> tuple[int | None, str]:
+        if self._resolved_device_info is not None:
+            return self._resolved_device_info
+        if self._device_info_fn is not None:
+            try:
+                idx, name = self._device_info_fn(self._device)
+                self._resolved_device_info = (idx, str(name or "unknown"))
+                return self._resolved_device_info
+            except Exception as exc:
+                logger.debug("audio_bus.device_info_fn_failed err=%s", exc)
+        idx_out: int | None = self._device if isinstance(self._device, int) else None
+        name_out = str(self._device) if isinstance(self._device, str) and self._device else ""
+        try:
+            import sounddevice as sd
+
+            if self._device is not None:
+                info = sd.query_devices(self._device, "input")
+            else:
+                default_devs = sd.default.device
+                def_in = default_devs[0] if isinstance(default_devs, (tuple, list)) else None
+                if isinstance(def_in, int) and def_in >= 0:
+                    idx_out = def_in
+                info = sd.query_devices(kind="input")
+            if isinstance(info, dict):
+                if info.get("index") is not None:
+                    idx_out = int(info["index"])
+                if info.get("name"):
+                    name_out = str(info["name"])
+        except Exception:
+            if not name_out:
+                name_out = "default"
+        self._resolved_device_info = (idx_out, name_out or "default")
+        return self._resolved_device_info
 
     @property
     def silent_block_count(self) -> int:
@@ -491,26 +530,46 @@ class AudioBus:
         peak = float(np.max(np.abs(samples_f32))) if samples_f32.size else 0.0
         if rms < 1e-4 and peak < 5e-4:
             self._silent_block_count += 1
+            self._non_silent_block_count = 0
+            if self._silence_warned:
+                self._pending_resume_silent_blocks = max(
+                    self._pending_resume_silent_blocks, self._silent_block_count
+                )
             now = self._clock()
-            if self._silent_block_count >= 10 and (
-                not self._silence_warned
-                or (now - self._silence_last_warn_at) >= self._silence_warn_cooldown_s
+            if (
+                self._silent_block_count >= 10
+                and (now - self._silence_last_warn_at) >= self._silence_warn_cooldown_s
             ):
                 self._silence_warned = True
                 self._silence_last_warn_at = now
+                self._pending_resume_silent_blocks = self._silent_block_count
+                dev_idx, dev_name = self._get_active_device_info()
                 logger.warning(
-                    "audio_bus.silent_capture_detected blocks=%d "
+                    "audio_bus.silent_capture_detected blocks=%d device_name=%s device_index=%s "
                     "(check Windows mic mute or Realtek Stereo Mix selection)",
                     self._silent_block_count,
+                    dev_name,
+                    dev_idx,
                 )
         else:
-            if self._silence_warned:
-                logger.info(
-                    "audio_bus.audio_resumed after_silent_blocks=%d",
-                    self._silent_block_count,
+            if self._silent_block_count > 0:
+                self._pending_resume_silent_blocks = max(
+                    self._pending_resume_silent_blocks, self._silent_block_count
                 )
             self._silent_block_count = 0
-            self._silence_warned = False
+            self._non_silent_block_count += 1
+            if self._non_silent_block_count >= 2:
+                if self._silence_warned:
+                    dev_idx, dev_name = self._get_active_device_info()
+                    logger.info(
+                        "audio_bus.audio_resumed after_silent_blocks=%d "
+                        "device_name=%s device_index=%s",
+                        self._pending_resume_silent_blocks,
+                        dev_name,
+                        dev_idx,
+                    )
+                self._silence_warned = False
+                self._pending_resume_silent_blocks = 0
 
         clap_ev = self._detector.process_block(arr_i16)
         if clap_ev is not None and self._on_double_clap is not None:

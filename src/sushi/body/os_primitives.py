@@ -5,6 +5,7 @@ from __future__ import annotations
 import ctypes
 import logging
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -704,19 +705,112 @@ def list_windows(
         raise OSPrimitiveError("LIST_WINDOWS_FAILED", f"Failed to list windows: {exc}") from exc
 
 
+def _normalize_window_key(value: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "", value.casefold())
+
+
+def find_matching_window(
+    title_query: str,
+    *,
+    enum_windows_fn: Callable[[], list[tuple[int, str]]] | None = None,
+    enum_windows_with_pid_fn: Callable[[], list[tuple[int, str, int]]] | None = None,
+    proc_name_fn: Callable[[int], str] | None = None,
+) -> tuple[int, str] | None:
+    """Find best visible window matching title/alias/process name with punctuation normalization."""
+    needle_raw = title_query.strip().casefold()
+    needle_norm = _normalize_window_key(title_query)
+    if not needle_raw and not needle_norm:
+        return None
+
+    windows_with_pid: list[tuple[int, str, int]] = []
+    windows: list[tuple[int, str]]
+    if enum_windows_fn is not None:
+        windows = list_windows(enum_windows_fn=enum_windows_fn)
+    elif enum_windows_with_pid_fn is not None:
+        windows_with_pid = enum_windows_with_pid_fn()
+        windows = [(h, t) for h, t, _p in windows_with_pid]
+    elif _IS_WIN:
+        try:
+            windows_with_pid = _default_enum_windows_with_pid()
+            windows = [(h, t) for h, t, _p in windows_with_pid]
+        except OSPrimitiveError:
+            windows = []
+    else:
+        windows = list_windows()
+
+    # 1. Exact case-insensitive substring match on window title
+    for hwnd, title in windows:
+        if needle_raw in title.casefold():
+            return (hwnd, title)
+
+    # 2. Punctuation/hyphen/space-normalized substring match (e.g. Anti-Gravity -> Antigravity)
+    if needle_norm:
+        for hwnd, title in windows:
+            if needle_norm in _normalize_window_key(title):
+                return (hwnd, title)
+
+    # 3. Known app alias hints (e.g. calc -> calculator, chrome -> google chrome)
+    hint_terms: list[str] = []
+    for alias, hints in _APP_TITLE_HINTS.items():
+        alias_norm = _normalize_window_key(alias)
+        if alias_norm == needle_norm or (
+            len(needle_norm) >= 3 and alias_norm.startswith(needle_norm)
+        ):
+            hint_terms.extend(hints)
+            hint_terms.append(alias)
+    for hint in hint_terms:
+        h_norm = _normalize_window_key(hint)
+        if not h_norm:
+            continue
+        for hwnd, title in windows:
+            if h_norm in _normalize_window_key(title):
+                return (hwnd, title)
+
+    # 4. Process name match when PIDs are available
+    if windows_with_pid and needle_norm:
+        get_proc = proc_name_fn or _default_process_name
+        for hwnd, title, pid in windows_with_pid:
+            pname = get_proc(pid)
+            pbase = pname[:-4] if pname.endswith(".exe") else pname
+            p_norm = _normalize_window_key(pbase)
+            if p_norm and (needle_norm == p_norm or needle_norm in p_norm):
+                return (hwnd, title)
+
+    # 5. Fuzzy similarity fallback for minor spelling differences
+    if needle_norm and len(needle_norm) >= 4:
+        import difflib
+
+        best: tuple[float, int, str] | None = None
+        for hwnd, title in windows:
+            t_norm = _normalize_window_key(title)
+            if not t_norm:
+                continue
+            ratio = difflib.SequenceMatcher(None, needle_norm, t_norm).ratio()
+            token_ratios = [
+                difflib.SequenceMatcher(None, needle_norm, _normalize_window_key(tok)).ratio()
+                for tok in title.split()
+                if _normalize_window_key(tok)
+            ]
+            score = max([ratio, *token_ratios])
+            if score >= 0.72 and (best is None or score > best[0]):
+                best = (score, hwnd, title)
+        if best is not None:
+            return (best[1], best[2])
+    return None
+
+
 def focus_window_by_title(
     title_query: str,
     *,
     enum_windows_fn: Callable[[], list[tuple[int, str]]] | None = None,
     activate_hwnd_fn: Callable[[int], bool] | None = None,
 ) -> str:
-    """Focus the first visible window whose title contains `title_query`."""
-    needle = title_query.strip().casefold()
+    """Focus the first visible window matching `title_query` (fuzzy, normalized, process-aware)."""
+    needle = title_query.strip()
     if not needle:
         raise OSPrimitiveError("INVALID_WINDOW_QUERY", "Window title query cannot be empty.")
 
-    windows = list_windows(enum_windows_fn=enum_windows_fn)
-    match = next(((hwnd, title) for hwnd, title in windows if needle in title.casefold()), None)
+    match = find_matching_window(needle, enum_windows_fn=enum_windows_fn)
     if match is None:
         raise OSPrimitiveError(
             "WINDOW_NOT_FOUND", f"No visible window matching '{title_query}'."

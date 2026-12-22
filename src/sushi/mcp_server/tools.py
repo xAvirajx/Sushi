@@ -114,12 +114,22 @@ def _enumerate_windows(runtime: SushiMcpRuntime) -> list[tuple[int, str, str]]:
 def _resolve_window_by_query(
     runtime: SushiMcpRuntime, query: str
 ) -> tuple[int, str, str] | None:
+    import re
+
     needle = query.strip().casefold()
-    if not needle:
+    needle_norm = re.sub(r"[^a-z0-9]+", "", needle)
+    if not needle and not needle_norm:
         return None
-    for hwnd, proc, title in _enumerate_windows(runtime):
+    windows = _enumerate_windows(runtime)
+    for hwnd, proc, title in windows:
         if needle in title.casefold() or needle in proc.casefold():
             return (hwnd, proc, title)
+    if needle_norm:
+        for hwnd, proc, title in windows:
+            t_norm = re.sub(r"[^a-z0-9]+", "", title.casefold())
+            p_norm = re.sub(r"[^a-z0-9]+", "", proc.casefold())
+            if needle_norm in t_norm or needle_norm in p_norm:
+                return (hwnd, proc, title)
     return None
 
 
