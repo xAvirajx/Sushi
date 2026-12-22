@@ -3,17 +3,12 @@
     {
       "path": ".agents/skills",
       "include_only": [
-        "async-python-patterns",
-        "browser-automation",
-        "harness-ablation-audit",
-        "headless-batch-loop",
-        "mcp-builder",
-        "python-performance-optimization",
-        "security-auditor",
-        "surgical-patch",
-        "sushi-ui-system",
-        "systematic-debugging",
-        "test-driven-development",
+        "e2e-testing-patterns",
+        "fastapi-pro",
+        "frontend-design",
+        "liquid-glass",
+        "python-pro",
+        "security-review",
         "verification-before-completion",
         "vertical-slice-build"
       ]

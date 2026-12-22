@@ -9,7 +9,7 @@
 - Git push: Antigravity's sandbox proxy (`127.0.0.1:57954`) blocks `git push`; run `git push origin main` from normal Windows PowerShell.
 
 ## Locked Non-Negotiable Invariants
-- **Budget & Runtime:** Live RSS `<= 384 MB` (`500 MB` hard watchdog cap); Zone 1 Win32 `ctypes` delta `<= 25 MB` (zero `D3D11`/`DirectComposition`); zero `torch`/`torchaudio`; `< 50 ms` fast-path bypass; `₹0` local default (zero Azure runtime dependency); Windows Interactive Session 1 runtime (never Session 0).
+- **Budget & Runtime:** Live RSS `<= 1024 MiB` soft (`1536 MiB` hard watchdog cap, matching `src/sushi/core/config.py`); Zone 1 pure Win32 + Rust (`no WebView2`, zero `D3D11`/`DirectComposition`) delta `<= 150 MB`; unsigned builds; zero `torch`/`torchaudio`; `< 50 ms` fast-path bypass; `₹0` free router default (zero Azure runtime dependency), with opt-in user-selected local LLM endpoints (Ollama / LM Studio / custom OpenAI-compatible server) and paid/OAuth backends (never silently falling back from local/private mode to cloud without explicit user approval); Windows Interactive Session 1 runtime (never Session 0).
 - **Execution & Safety:** Strictly `shell=False`; fail-closed `SafetyGate` (`120s` Red TTL; extensions `Deny`-only); `skills.write_approval: true` & `memory.write_approval: true`; zero silent `except: pass`.
 - **Secrets & Protection:** Never read or print `.env*` (except `.env.example`), secrets, or credentials; redact tokens in logs. Never push directly to `main` from untrusted automation or modify/delete `"D:\sushi-v1-archive"`.
 - **Path-Scoped & Progressive Rules:** Consult `.claude/rules/` for domain rules and `docs/codebase-map/GRAPH_REPORT.md` before broad searches.

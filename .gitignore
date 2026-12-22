@@ -66,3 +66,9 @@ desktop.ini
 .vscode/
 *.swp
 *.swo
+
+# Local audit harness outputs & canary fixtures
+.audit-sandbox/
+opensky-ref/
+freefall/
+.playwright-mcp/

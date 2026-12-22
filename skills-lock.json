@@ -11,7 +11,7 @@
         "SKILL.md": "bd5ea0318db289267123870dd7a96806492730ad5bfa3fd3ad76b6fa881cfc63"
       },
       "ast10Tier": "yellow",
-      "pinnedAt": "2026-12-17T15:20:15.681263+00:00"
+      "pinnedAt": "2026-12-22T13:29:44.594188+00:00"
     },
     ".claude/skills/headless-batch-loop": {
       "source": "local",
@@ -23,7 +23,7 @@
         "SKILL.md": "d5681d410c8fb85fa4a8015bc8aaf9e970ffdc086d83e65c988af340b6e0c395"
       },
       "ast10Tier": "yellow",
-      "pinnedAt": "2026-12-17T15:20:15.681263+00:00"
+      "pinnedAt": "2026-12-22T13:29:44.594188+00:00"
     },
     ".claude/skills/vertical-slice-build": {
       "source": "local",
@@ -35,33 +35,44 @@
         "SKILL.md": "65ee424432c747e3cdc19514c6698c0ea988d6747f113c090c2a260a2ecfcff2"
       },
       "ast10Tier": "yellow",
-      "pinnedAt": "2026-12-17T15:20:15.681263+00:00"
+      "pinnedAt": "2026-12-22T13:29:44.594188+00:00"
     },
-    "async-python-patterns": {
+    "build-and-release": {
       "source": "local",
       "sourceType": "local",
       "commit": "local",
-      "skillPath": ".agents/skills/async-python-patterns/SKILL.md",
-      "computedHash": "41f4e235fb2237bed5613714f8aebd6a57775822e9321ef2e8840e90905bb4d1",
+      "skillPath": ".agents/skills/build-and-release/SKILL.md",
+      "computedHash": "57d8ce129e44089ad7e216093d91e3b9bd476f125f230d37e53fa458ae5bf499",
       "filesSha256": {
-        "resources/implementation-playbook.md": "1a1ff5b00ab550b74d407261352ba4b97a643d3a2f24416937be964554431d13",
-        "SKILL.md": "41f4e235fb2237bed5613714f8aebd6a57775822e9321ef2e8840e90905bb4d1"
+        "SKILL.md": "57d8ce129e44089ad7e216093d91e3b9bd476f125f230d37e53fa458ae5bf499"
       },
       "ast10Tier": "yellow",
-      "pinnedAt": "2026-12-17T15:20:15.681263+00:00"
+      "pinnedAt": "2026-12-22T13:29:44.594188+00:00"
     },
-    "browser-automation": {
+    "desktop-ops-automator": {
       "source": "local",
       "sourceType": "local",
       "commit": "local",
-      "skillPath": ".agents/skills/browser-automation/SKILL.md",
-      "computedHash": "921daacb9d70e954bf6cc608e8fb458b5da4b0930faa03870ac98f31b920a96e",
+      "skillPath": ".agents/skills/desktop-ops-automator/SKILL.md",
+      "computedHash": "8f97c7f4d4ade5c1a92e41164e0a73c6ca12d4ba406eb732ce0d098738948826",
       "filesSha256": {
-        "references/detailed-guide.md": "b479d1691b2d668dd754388f29a6212321a8931451b8d3db5ae8f9c509d80bd1",
-        "SKILL.md": "921daacb9d70e954bf6cc608e8fb458b5da4b0930faa03870ac98f31b920a96e"
+        "SKILL.md": "8f97c7f4d4ade5c1a92e41164e0a73c6ca12d4ba406eb732ce0d098738948826"
       },
       "ast10Tier": "yellow",
-      "pinnedAt": "2026-12-17T15:20:15.681263+00:00"
+      "pinnedAt": "2026-12-22T13:29:44.594188+00:00"
+    },
+    "e2e-testing-patterns": {
+      "source": "local",
+      "sourceType": "local",
+      "commit": "local",
+      "skillPath": ".agents/skills/e2e-testing-patterns/SKILL.md",
+      "computedHash": "083523d292ef72caaa9364680feea4c7b83f9d158eff668f9803fc21a135cd73",
+      "filesSha256": {
+        "resources/implementation-playbook.md": "6532a39beea7419dd260801da245b5bf6763f41a4ddf1d05f3a2105c963f6cbb",
+        "SKILL.md": "083523d292ef72caaa9364680feea4c7b83f9d158eff668f9803fc21a135cd73"
+      },
+      "ast10Tier": "yellow",
+      "pinnedAt": "2026-12-22T13:29:44.594188+00:00"
     },
     "fabric-analyze-claims": {
       "source": "local",
@@ -73,7 +84,7 @@
         "SKILL.md": "5fa2498fb17376ada35fce28d30739eda1afdc258d9e88e23214a69ddff4c109"
       },
       "ast10Tier": "green",
-      "pinnedAt": "2026-12-17T15:20:15.681263+00:00"
+      "pinnedAt": "2026-12-22T13:29:44.594188+00:00"
     },
     "fabric-extract-wisdom": {
       "source": "local",
@@ -85,7 +96,7 @@
         "SKILL.md": "749ddb88311b558e8bca22b55689afea081948f616526f24e701abc29a4d80af"
       },
       "ast10Tier": "green",
-      "pinnedAt": "2026-12-17T15:20:15.681263+00:00"
+      "pinnedAt": "2026-12-22T13:29:44.594188+00:00"
     },
     "fabric-rate-content": {
       "source": "local",
@@ -97,7 +108,7 @@
         "SKILL.md": "03510cf6a0817dd8764c1f0eff996dcfcf90184ce8cca0b6281aabd34873e9f8"
       },
       "ast10Tier": "green",
-      "pinnedAt": "2026-12-17T15:20:15.681263+00:00"
+      "pinnedAt": "2026-12-22T13:29:44.594188+00:00"
     },
     "fabric-secure-by-design": {
       "source": "local",
@@ -109,7 +120,7 @@
         "SKILL.md": "621227715087a9e7c4bc02b22d561e3e05d22316dacb24f19e7c34ae8584e7f3"
       },
       "ast10Tier": "green",
-      "pinnedAt": "2026-12-17T15:20:15.681263+00:00"
+      "pinnedAt": "2026-12-22T13:29:44.594188+00:00"
     },
     "fabric-youtube-transcript": {
       "source": "local",
@@ -121,7 +132,19 @@
         "SKILL.md": "d23a1a6bee3a293f8fe9036d087ab112bd2e9ab5228a50615377b9cf1df10762"
       },
       "ast10Tier": "green",
-      "pinnedAt": "2026-12-17T15:20:15.681263+00:00"
+      "pinnedAt": "2026-12-22T13:29:44.594188+00:00"
+    },
+    "fastapi-pro": {
+      "source": "local",
+      "sourceType": "local",
+      "commit": "local",
+      "skillPath": ".agents/skills/fastapi-pro/SKILL.md",
+      "computedHash": "df2e683523b2ded38ea8c06f0613fbd1e728a0e17d33de7217d3673b6f664da2",
+      "filesSha256": {
+        "SKILL.md": "df2e683523b2ded38ea8c06f0613fbd1e728a0e17d33de7217d3673b6f664da2"
+      },
+      "ast10Tier": "yellow",
+      "pinnedAt": "2026-12-22T13:29:44.594188+00:00"
     },
     "frontend-design": {
       "source": "local",
@@ -130,24 +153,11 @@
       "skillPath": ".agents/skills/frontend-design/SKILL.md",
       "computedHash": "d91970639e9f5c37682ac7ab60094d35f1c7c1f38d731bd56396563aee10c1d3",
       "filesSha256": {
-        "LICENSE.txt": "eb3d7b5485466acbd81f2b496f595ab637d2792e268206b27d99e793bdb67549",
+        "LICENSE.txt": "0d542e0c8804e39aa7f37eb00da5a762149dc682d7829451287e11b938e94594",
         "SKILL.md": "d91970639e9f5c37682ac7ab60094d35f1c7c1f38d731bd56396563aee10c1d3"
       },
       "ast10Tier": "yellow",
-      "pinnedAt": "2026-12-17T15:20:15.681263+00:00"
-    },
-    "glassmorphism": {
-      "source": "local",
-      "sourceType": "local",
-      "commit": "local",
-      "skillPath": ".agents/skills/glassmorphism/SKILL.md",
-      "computedHash": "aa8057f8e81f8dafa63ef80e5dc4870b4b74229c552a4958623da5bf25fb7b76",
-      "filesSha256": {
-        "DESIGN.md": "e4710ebe6db9278faf34048599af7aaa143eb51628e124366b502e362c5e3941",
-        "SKILL.md": "aa8057f8e81f8dafa63ef80e5dc4870b4b74229c552a4958623da5bf25fb7b76"
-      },
-      "ast10Tier": "yellow",
-      "pinnedAt": "2026-12-17T15:20:15.681263+00:00"
+      "pinnedAt": "2026-12-22T13:29:44.594188+00:00"
     },
     "harness-ablation-audit": {
       "source": "local",
@@ -159,7 +169,7 @@
         "SKILL.md": "bd5ea0318db289267123870dd7a96806492730ad5bfa3fd3ad76b6fa881cfc63"
       },
       "ast10Tier": "yellow",
-      "pinnedAt": "2026-12-17T15:20:15.681263+00:00"
+      "pinnedAt": "2026-12-22T13:29:44.594188+00:00"
     },
     "headless-batch-loop": {
       "source": "local",
@@ -171,7 +181,7 @@
         "SKILL.md": "d5681d410c8fb85fa4a8015bc8aaf9e970ffdc086d83e65c988af340b6e0c395"
       },
       "ast10Tier": "yellow",
-      "pinnedAt": "2026-12-17T15:20:15.681263+00:00"
+      "pinnedAt": "2026-12-22T13:29:44.594188+00:00"
     },
     "liquid-glass": {
       "source": "local",
@@ -180,37 +190,15 @@
       "skillPath": ".agents/skills/liquid-glass/SKILL.md",
       "computedHash": "1345110f2dd714a5241146b9e9f63e87a9d124c1067296d4e537696aadcd19cc",
       "filesSha256": {
-        "examples/web-app-patterns.md": "9d93b65fbdbf7a39fd3cc6480a93e09442010d0effff7e545666d295e95ba3ca",
-        "references/api-reference.md": "731e1fae447f50664648f0ad354b097e4146ec620247f9e3f0e75325f8ecc68e",
-        "references/migration-guide.md": "8170998eb99c534d0b046b46c5c01eed390408a32d9f40c130971be32cd77ab7",
-        "references/pitfalls-and-solutions.md": "43bd937bcc4c533433581b9654643762481e51a1397dd15db331f7d6e04b3f0a",
-        "references/platform-specifics.md": "295fd47eff80002a8dbf77b284279695dcf3b18d0b26cfd98590f8f562303fd3",
+        "examples/web-app-patterns.md": "74b716e29208d80fcdbab5c38f63f27794e885faa836c180d1281555141f4d29",
+        "references/api-reference.md": "ba026d12bd54794f6fd2142930b234645ec2a8d79a2085cb146a7cb6e2929fe4",
+        "references/migration-guide.md": "fb8f120d22dade5ecb0a2a04fcb9de56fc2b3779701e279f65d3284b7c08463c",
+        "references/pitfalls-and-solutions.md": "e587b5221ba7266c5e2fe91294b4f4977375ebee69cfe8f9e42aa45d25be123d",
+        "references/platform-specifics.md": "775459d242c97d9dc60350b7e579be4a14e9e9ca1b092354d8f04f4d3806d9c7",
         "SKILL.md": "1345110f2dd714a5241146b9e9f63e87a9d124c1067296d4e537696aadcd19cc"
       },
       "ast10Tier": "yellow",
-      "pinnedAt": "2026-12-17T15:20:15.681263+00:00"
-    },
-    "mcp-builder": {
-      "source": "local",
-      "sourceType": "local",
-      "commit": "local",
-      "skillPath": ".agents/skills/mcp-builder/SKILL.md",
-      "computedHash": "b483b56d6673134497e45489c317f26ae0f1429c194db0297e43073e17e6748c",
-      "filesSha256": {
-        "LICENSE.txt": "bc6b3af2f331cbc7fb0da1344efb2cbe5877a31498b4d70dbc7000f3405a1362",
-        "reference/evaluation.md": "8c99479f8a2d22a636c38e274537aac3610879e26f34e0709825077c4576f427",
-        "reference/mcp_best_practices.md": "80fb4369a349447cf18ecdd7494fe7938b6065377e9f08c077cec411093a3007",
-        "reference/node_mcp_server.md": "ee3c95d812e450f6168b734390d0c9ef6f8ebeef041d73a122c972dfbd4d476a",
-        "reference/node_mcp_server_v2.md": "49b2fe48f33910b743ae3a56353fffa5d5f252f531053f24f2da4e5914c0d3aa",
-        "reference/python_mcp_server.md": "2da52f77e675191014ca2e146a4b95aa04d0ca7dd7e2b100322df15ade685e80",
-        "scripts/connections.py": "9403668a2041568772082a8b334122c1f88daf0541fb393af4522d0094a47a6e",
-        "scripts/evaluation.py": "49ed1d17cdce5da101b210197740713f49b935c29d4f339542a14b132658e6f7",
-        "scripts/example_evaluation.xml": "9272b348ddcc4b06ba562367ccd0770e018158c0068ac5116d5e34aaeff8777a",
-        "scripts/requirements.txt": "d5d7558b2368ecea9dfeed7d1fbc71ee9e0750bebd1282faa527d528a344c3c7",
-        "SKILL.md": "b483b56d6673134497e45489c317f26ae0f1429c194db0297e43073e17e6748c"
-      },
-      "ast10Tier": "yellow",
-      "pinnedAt": "2026-12-17T15:20:15.681263+00:00"
+      "pinnedAt": "2026-12-22T13:29:44.594188+00:00"
     },
     "outskill-acr": {
       "source": "local",
@@ -222,7 +210,7 @@
         "SKILL.md": "a40e857d312a6d7b0dabb466560712bceacbc6d0a3a039ea86edc5a75d3cb5c6"
       },
       "ast10Tier": "green",
-      "pinnedAt": "2026-12-17T15:20:15.681263+00:00"
+      "pinnedAt": "2026-12-22T13:29:44.594188+00:00"
     },
     "outskill-analyst": {
       "source": "local",
@@ -234,75 +222,32 @@
         "SKILL.md": "bb04c630e7b9ded9fc70a9202bef689bed69a32d5ae457eba1b89d4926d8efc8"
       },
       "ast10Tier": "green",
-      "pinnedAt": "2026-12-17T15:20:15.681263+00:00"
+      "pinnedAt": "2026-12-22T13:29:44.594188+00:00"
     },
-    "python-performance-optimization": {
+    "python-pro": {
       "source": "local",
       "sourceType": "local",
       "commit": "local",
-      "skillPath": ".agents/skills/python-performance-optimization/SKILL.md",
-      "computedHash": "72669b14a652e7d9135dcbb185626f75aeb7cc0f798742a2e06228dfc7936244",
+      "skillPath": ".agents/skills/python-pro/SKILL.md",
+      "computedHash": "bedd80cea44840bacec1162a082f8631c8a4fd8905fecb65770f1ca5414d1b77",
       "filesSha256": {
-        "resources/implementation-playbook.md": "37515981b4ceb0c9d04d14ea3c619c4c17465edb8aa39c9245930728b55577de",
-        "SKILL.md": "72669b14a652e7d9135dcbb185626f75aeb7cc0f798742a2e06228dfc7936244"
+        "SKILL.md": "bedd80cea44840bacec1162a082f8631c8a4fd8905fecb65770f1ca5414d1b77"
       },
       "ast10Tier": "yellow",
-      "pinnedAt": "2026-12-17T15:20:15.681263+00:00"
+      "pinnedAt": "2026-12-22T13:29:44.594188+00:00"
     },
-    "security-auditor": {
+    "security-review": {
       "source": "local",
       "sourceType": "local",
       "commit": "local",
-      "skillPath": ".agents/skills/security-auditor/SKILL.md",
-      "computedHash": "708aab2b31ecab0f66039ce6f54a7176f44747932c8c7d811e41fc1ff7bb6b64",
+      "skillPath": ".agents/skills/security-review/SKILL.md",
+      "computedHash": "460454262962e521136e045019de00b4f5e9daa8ccd99ce334f5520dbe90f323",
       "filesSha256": {
-        "SKILL.md": "708aab2b31ecab0f66039ce6f54a7176f44747932c8c7d811e41fc1ff7bb6b64"
+        "cloud-infrastructure-security.md": "98419e575de23d9ea9eef052556fcf8502cf19f307af0a0597997fd1ddd0d6dd",
+        "SKILL.md": "460454262962e521136e045019de00b4f5e9daa8ccd99ce334f5520dbe90f323"
       },
       "ast10Tier": "yellow",
-      "pinnedAt": "2026-12-17T15:20:15.681263+00:00"
-    },
-    "surgical-patch": {
-      "source": "local",
-      "sourceType": "local",
-      "commit": "local",
-      "skillPath": ".agents/skills/surgical-patch/SKILL.md",
-      "computedHash": "81ea9f7b51409970099e04b98875dd65806cd35472f9a774b847030328187387",
-      "filesSha256": {
-        "agents/openai.yaml": "269d7ea7ce5a40499236f7b70d711727f5650a94686283b657076e3cbd56d92f",
-        "SKILL.md": "81ea9f7b51409970099e04b98875dd65806cd35472f9a774b847030328187387"
-      },
-      "ast10Tier": "yellow",
-      "pinnedAt": "2026-12-17T15:20:15.681263+00:00"
-    },
-    "systematic-debugging": {
-      "source": "local",
-      "sourceType": "local",
-      "commit": "local",
-      "skillPath": ".agents/skills/systematic-debugging/SKILL.md",
-      "computedHash": "51c6435d98c83c42c96ba7c35725a0b2c376cd487fb1a4e6bd0ddbe7e33ef202",
-      "filesSha256": {
-        "condition-based-waiting-example.ts": "40ae5ebe497fdf310200e43fe986552546d0a22837c0d39e855db1cfd33eb88e",
-        "condition-based-waiting.md": "e89fec8400d6cd50f43407cec9fab50976ba4d55d0ec2eb51c0bd68036b54c26",
-        "defense-in-depth.md": "1e175fb86fc357e58c6aebf5441e481e1b7868b4380c0456b63a17eefbd18ba7",
-        "find-polluter.sh": "dd7b8f13c4cc2a24b33ff87b18da9248f3e1c80a085c3316224f69ff0fa5c43c",
-        "root-cause-tracing.md": "75b933b6a8c40bdb2031b10f21654395b56ec6ab6bc7b018c18d3fe57aeb7fb8",
-        "SKILL.md": "51c6435d98c83c42c96ba7c35725a0b2c376cd487fb1a4e6bd0ddbe7e33ef202"
-      },
-      "ast10Tier": "yellow",
-      "pinnedAt": "2026-12-17T15:20:15.681263+00:00"
-    },
-    "test-driven-development": {
-      "source": "local",
-      "sourceType": "local",
-      "commit": "local",
-      "skillPath": ".agents/skills/test-driven-development/SKILL.md",
-      "computedHash": "64b03fce4aee5a97a93160cea8111f3ba13a17b7c001db4bd5836d67fd10705d",
-      "filesSha256": {
-        "SKILL.md": "64b03fce4aee5a97a93160cea8111f3ba13a17b7c001db4bd5836d67fd10705d",
-        "writing-good-tests.md": "51471c853306ff92ca8bb41dcaea05f31c0e46b03651f8f3c99754b7172f4ae1"
-      },
-      "ast10Tier": "yellow",
-      "pinnedAt": "2026-12-17T15:20:15.681263+00:00"
+      "pinnedAt": "2026-12-22T13:29:44.594188+00:00"
     },
     "verification-before-completion": {
       "source": "local",
@@ -314,7 +259,7 @@
         "SKILL.md": "2befe7fc55bcadaa3d97dd9e8efeb633d2561c0ebe74c5a8b17c4d9e7e4520b3"
       },
       "ast10Tier": "yellow",
-      "pinnedAt": "2026-12-17T15:20:15.681263+00:00"
+      "pinnedAt": "2026-12-22T13:29:44.594188+00:00"
     },
     "vertical-slice-build": {
       "source": "local",
@@ -326,7 +271,7 @@
         "SKILL.md": "65ee424432c747e3cdc19514c6698c0ea988d6747f113c090c2a260a2ecfcff2"
       },
       "ast10Tier": "yellow",
-      "pinnedAt": "2026-12-17T15:20:15.681263+00:00"
+      "pinnedAt": "2026-12-22T13:29:44.594188+00:00"
     }
   }
 }
