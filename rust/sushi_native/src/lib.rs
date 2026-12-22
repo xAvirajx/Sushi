@@ -12,6 +12,7 @@ pub mod honeytoken;
 pub mod hud_overlay;
 pub mod input_guard;
 pub mod js;
+pub mod pill_uia;
 pub mod port;
 pub mod screen_streamer;
 pub mod som_compositor;
@@ -754,7 +755,9 @@ fn native_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     crate::audio_dsp::register_submodule(m)?;
     crate::honeytoken::register_submodule(m)?;
     crate::hud_overlay::register_submodule(m)?;
+    crate::pill_uia::register_submodule(m)?;
     crate::screen_streamer::register_submodule(m)?;
+    crate::som_compositor::register_submodule(m)?;
     crate::uia_actions::register_submodule(m)?;
     crate::uia_tree::register_submodule(m)?;
     Ok(())

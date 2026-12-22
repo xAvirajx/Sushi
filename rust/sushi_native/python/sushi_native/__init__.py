@@ -168,6 +168,7 @@ input_guard = _native.input_guard
 audio_dsp = _native.audio_dsp
 honeytoken = _native.honeytoken
 hud_overlay = _native.hud_overlay
+pill_uia = _native.pill_uia
 screen_streamer = _native.screen_streamer
 uia_actions = _native.uia_actions
 uia_tree = _native.uia_tree
@@ -185,6 +186,7 @@ __all__ = [
     "input_guard",
     "is_injected_keyboard_flags",
     "is_injected_mouse_flags",
+    "pill_uia",
     "resample_mono_i16_bytes",
     "scan_honeytokens_plain",
     "screen_streamer",

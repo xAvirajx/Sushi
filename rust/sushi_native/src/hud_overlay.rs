@@ -207,11 +207,19 @@ pub struct DryRunSpec {
 }
 
 #[derive(Clone, Debug)]
+pub struct VirtualPointerSpec {
+    pub x: i32,
+    pub y: i32,
+    pub label: String,
+}
+
+#[derive(Clone, Debug)]
 enum HudScene {
     Empty,
     Guide(Vec<GuideStepSpec>),
     DryRun(DryRunSpec),
     Drive(String),
+    VirtualPointer(VirtualPointerSpec),
 }
 
 /// Clamp a callout rectangle `(x, y, w, h)` strictly inside monitor bounds `[mon_x..mon_x+mon_w, mon_y..mon_y+mon_h)`.
@@ -947,6 +955,65 @@ pub fn render_drive_scene_themed(
     (buf, pill)
 }
 
+/// Render a click-through secondary virtual pointer arrow & optional label pill.
+pub fn render_virtual_pointer_scene_themed(
+    w: usize,
+    h: usize,
+    origin_x: i32,
+    origin_y: i32,
+    dpi_scale: f32,
+    spec: &VirtualPointerSpec,
+    theme: &HudTheme,
+) -> (Vec<u8>, (i32, i32, i32, i32)) {
+    let mut buf = vec![0u8; w.saturating_mul(h).saturating_mul(4)];
+    if w == 0 || h == 0 || buf.is_empty() {
+        return (buf, (0, 0, 0, 0));
+    }
+    let scale = dpi_scale.clamp(0.75, 3.0);
+    let px = (spec.x - origin_x).clamp(0, w.saturating_sub(1) as i32);
+    let py = (spec.y - origin_y).clamp(0, h.saturating_sub(1) as i32);
+    let sz = (22.0 * scale).round();
+
+    // Subtle targeting ring at hotspot
+    draw_filled_circle(&mut buf, w, h, px as f32, py as f32, 4.5 * scale, theme.halo);
+    draw_filled_circle(&mut buf, w, h, px as f32, py as f32, 2.8 * scale, theme.accent_bright);
+
+    // Arrowhead triangle with dark halo
+    let tip = (px as f32, py as f32);
+    let p1 = (px as f32, py as f32 + sz);
+    let p2 = (px as f32 + sz * 0.72, py as f32 + sz * 0.62);
+    draw_filled_triangle(
+        &mut buf,
+        w,
+        h,
+        (tip.0 - 1.5, tip.1 - 1.5),
+        (p1.0 - 1.5, p1.1 + 2.0),
+        (p2.0 + 2.0, p2.1 + 1.0),
+        theme.halo,
+    );
+    draw_filled_triangle(&mut buf, w, h, tip, p1, p2, theme.accent_bright);
+
+    let lbl = if spec.label.trim().is_empty() {
+        "Sushi"
+    } else {
+        spec.label.trim()
+    };
+    let clamped = draw_callout_pill(
+        &mut buf,
+        w,
+        h,
+        origin_x,
+        origin_y,
+        spec.x + (sz * 0.9) as i32,
+        spec.y + (sz * 0.35) as i32,
+        lbl,
+        scale,
+        theme.accent_bright,
+        theme,
+    );
+    (buf, clamped)
+}
+
 #[cfg(windows)]
 mod win32_hud {
     use super::*;
@@ -1011,6 +1078,9 @@ mod win32_hud {
                 HudScene::Guide(steps) => render_guide_scene_themed(vw, vh, vx, vy, dpi, steps, theme).0,
                 HudScene::DryRun(spec) => render_dry_run_scene_themed(vw, vh, vx, vy, dpi, spec, theme).0,
                 HudScene::Drive(lbl) => render_drive_scene_themed(vw, vh, vx, vy, dpi, lbl, theme).0,
+                HudScene::VirtualPointer(spec) => {
+                    render_virtual_pointer_scene_themed(vw, vh, vx, vy, dpi, spec, theme).0
+                }
             };
             let bmi = BITMAPINFO {
                 bmiHeader: BITMAPINFOHEADER {
@@ -1452,6 +1522,34 @@ impl NativeHudOverlay {
             .map_err(crate::error)
     }
 
+    /// Show secondary virtual pointer indicator without moving the user's physical cursor.
+    #[pyo3(signature = (x, y, label = "Sushi", monitor_bounds = None, dpi_scale = None))]
+    fn show_virtual_pointer(
+        &self,
+        x: i32,
+        y: i32,
+        label: &str,
+        monitor_bounds: Option<(i32, i32, usize, usize)>,
+        dpi_scale: Option<f32>,
+    ) -> PyResult<(i32, i32, i32, i32)> {
+        let spec = VirtualPointerSpec {
+            x,
+            y,
+            label: label.to_string(),
+        };
+        let (mx, my, mw, mh, def_dpi) = match monitor_bounds {
+            Some((bx, by, bw, bh)) => (bx, by, bw.max(1), bh.max(1), dpi_scale.unwrap_or(1.0)),
+            None => win32_hud::query_virtual_bounds(),
+        };
+        let eff_dpi = dpi_scale.unwrap_or(def_dpi);
+        let theme = self.current_theme();
+        let (_, pill_rect) =
+            render_virtual_pointer_scene_themed(mw, mh, mx, my, eff_dpi, &spec, &theme);
+        self.update_scene(HudScene::VirtualPointer(spec), "virtual_pointer", vec![pill_rect])
+            .map_err(crate::error)?;
+        Ok(pill_rect)
+    }
+
     /// Immediately clear and hide the HUD overlay.
     fn clear(&self) -> PyResult<()> {
         self.update_scene(HudScene::Empty, "idle", Vec::new())
@@ -1598,6 +1696,30 @@ fn render_drive_bgra_py(
     render_drive_scene_themed(w, h, origin_x, origin_y, dpi_scale, label, &theme)
 }
 
+#[pyfunction]
+#[pyo3(name = "render_virtual_pointer_bgra", signature = (w, h, origin_x, origin_y, dpi_scale, x, y, label = "Sushi", accent = "teal", appearance = "dark"))]
+#[allow(clippy::too_many_arguments)]
+fn render_virtual_pointer_bgra_py(
+    w: usize,
+    h: usize,
+    origin_x: i32,
+    origin_y: i32,
+    dpi_scale: f32,
+    x: i32,
+    y: i32,
+    label: &str,
+    accent: &str,
+    appearance: &str,
+) -> (Vec<u8>, (i32, i32, i32, i32)) {
+    let spec = VirtualPointerSpec {
+        x,
+        y,
+        label: label.to_string(),
+    };
+    let theme = HudTheme::from_names(accent, appearance);
+    render_virtual_pointer_scene_themed(w, h, origin_x, origin_y, dpi_scale, &spec, &theme)
+}
+
 pub fn register_submodule(parent: &Bound<'_, PyModule>) -> PyResult<()> {
     let sub = PyModule::new(parent.py(), "hud_overlay")?;
     sub.add_class::<NativeHudOverlay>()?;
@@ -1613,6 +1735,7 @@ pub fn register_submodule(parent: &Bound<'_, PyModule>) -> PyResult<()> {
     sub.add_function(wrap_pyfunction!(render_guide_bgra_py, &sub)?)?;
     sub.add_function(wrap_pyfunction!(render_dry_run_bgra_py, &sub)?)?;
     sub.add_function(wrap_pyfunction!(render_drive_bgra_py, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(render_virtual_pointer_bgra_py, &sub)?)?;
     parent.add_submodule(&sub)?;
     Ok(())
 }
@@ -1671,5 +1794,25 @@ mod tests {
             },
         );
         assert!(d_buf.iter().any(|&v| v != 0));
+    }
+
+    #[test]
+    fn render_virtual_pointer_emits_pixels_and_clamps_label() {
+        let (buf, pill) = render_virtual_pointer_scene_themed(
+            320,
+            240,
+            0,
+            0,
+            1.0,
+            &VirtualPointerSpec {
+                x: 300,
+                y: 220,
+                label: "Click Save".to_string(),
+            },
+            &HudTheme::default(),
+        );
+        assert_eq!(buf.len(), 320 * 240 * 4);
+        assert!(buf.iter().any(|&v| v != 0));
+        assert!(pill.0 >= 8 && pill.1 >= 8 && pill.2 <= 312 && pill.3 <= 232);
     }
 }

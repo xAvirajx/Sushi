@@ -21,6 +21,7 @@ serde_json = { version = "1", features = ["preserve_order", "float_roundtrip", "
 mimalloc = { version = "0.1", optional = true, features = ["local_dynamic_tls"] }
 
 [target.'cfg(windows)'.dependencies]
+windows-core = "0.101"
 windows = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",

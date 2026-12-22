@@ -519,6 +519,70 @@ pub fn draw_som_overlay(
     placed_badges
 }
 
+/// Compute collision-free `[id]` badge rectangles without mutating any image buffer.
+pub fn compute_som_badge_rects(
+    width: usize,
+    height: usize,
+    boxes: &[SomBox],
+) -> Vec<(u32, i32, i32, i32, i32)> {
+    if width < 8 || height < 8 || boxes.is_empty() {
+        return Vec::new();
+    }
+    let fw = width as i32;
+    let fh = height as i32;
+    let mut placed_badges = Vec::with_capacity(boxes.len());
+    for &b in boxes {
+        let clamped = SomBox {
+            id: b.id,
+            left: b.left.clamp(0, fw - 1),
+            top: b.top.clamp(0, fh - 1),
+            right: b.right.clamp(0, fw),
+            bottom: b.bottom.clamp(0, fh),
+        };
+        if clamped.right - clamped.left < 2 || clamped.bottom - clamped.top < 2 {
+            continue;
+        }
+        let label = format!("[{}]", clamped.id);
+        let glyphs = label.chars().count() as i32;
+        let bw = (glyphs * GLYPH_WIDTH + (glyphs - 1).max(0) + 4).min(fw);
+        let bh = (GLYPH_HEIGHT + 4).min(fh);
+        let rect = choose_badge_rect(clamped, bw, bh, fw, fh, &placed_badges);
+        placed_badges.push((clamped.id, rect.0, rect.1, rect.2, rect.3));
+    }
+    placed_badges
+}
+
+#[cfg(feature = "python-module")]
+#[pyo3::pyfunction]
+#[pyo3(name = "compute_badge_rects", signature = (width, height, boxes))]
+fn compute_badge_rects_py(
+    width: usize,
+    height: usize,
+    boxes: Vec<(u32, i32, i32, i32, i32)>,
+) -> Vec<(u32, i32, i32, i32, i32)> {
+    let specs: Vec<SomBox> = boxes
+        .into_iter()
+        .map(|(id, left, top, right, bottom)| SomBox {
+            id,
+            left,
+            top,
+            right,
+            bottom,
+        })
+        .collect();
+    compute_som_badge_rects(width, height, &specs)
+}
+
+#[cfg(feature = "python-module")]
+pub fn register_submodule(parent: &pyo3::Bound<'_, pyo3::types::PyModule>) -> pyo3::PyResult<()> {
+    use pyo3::prelude::*;
+
+    let sub = PyModule::new(parent.py(), "som_compositor")?;
+    sub.add_function(wrap_pyfunction!(compute_badge_rects_py, &sub)?)?;
+    parent.add_submodule(&sub)?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -603,5 +667,30 @@ mod tests {
                 assert!(!rects_intersect(a, b));
             }
         }
+    }
+
+    #[test]
+    fn compute_som_badge_rects_matches_non_overlapping_layout() {
+        let boxes = vec![
+            SomBox {
+                id: 1,
+                left: 50,
+                top: 50,
+                right: 90,
+                bottom: 80,
+            },
+            SomBox {
+                id: 2,
+                left: 55,
+                top: 52,
+                right: 95,
+                bottom: 82,
+            },
+        ];
+        let rects = compute_som_badge_rects(320, 240, &boxes);
+        assert_eq!(rects.len(), 2);
+        let a = (rects[0].1, rects[0].2, rects[0].3, rects[0].4);
+        let b = (rects[1].1, rects[1].2, rects[1].3, rects[1].4);
+        assert!(!rects_intersect(a, b));
     }
 }
