@@ -547,3 +547,205 @@ async def test_fast_path_rejects_vague_delete_fillers_without_hitting_red_gate(
         mem.close()
 
 
+async def test_fast_path_opensky_commands_and_follow_up_context(tmp_path: Path) -> None:
+    """Opensky-style <50ms commands: label, screenshot, record, scroll + more, press, open."""
+    import pytest
+
+    from sushi.body.fast_path import FastPathError, FastPathRouter, OSHandlers
+    from sushi.body.safety import ApprovalDeniedError
+
+    mem = _make_memory(tmp_path)
+    try:
+        pushed_cards: list[dict[str, Any]] = []
+
+        async def _on_req(card: dict[str, Any]) -> None:
+            pushed_cards.append(card)
+
+        gate = SafetyGate(mem, on_approval_request=_on_req)
+        labels_called: list[bool] = []
+        shots_called: list[bool] = []
+        records_called: list[int] = []
+        scrolls_called: list[tuple[str, int]] = []
+        keys_called: list[str] = []
+        apps_called: list[str] = []
+        active_title = ["Desktop - Notes"]
+
+        handlers = OSHandlers(
+            label_fn=lambda: labels_called.append(True) or "Numbered labels active.",
+            screenshot_fn=lambda: shots_called.append(True)
+            or {"path": "screenshots/cap.png", "message": "Saved screenshot."},
+            record_fn=lambda secs: records_called.append(secs)
+            or {"seconds": secs, "message": f"Recorded {secs}s snippet."},
+            scroll_fn=lambda d, n: scrolls_called.append((d, n)) or f"Scrolled {d} {n}.",
+            press_key_fn=lambda k: keys_called.append(k) or f"Pressed {k}.",
+            launch_app_fn=lambda a: apps_called.append(a) or f"Launched {a}.",
+            active_window_title_fn=lambda: active_title[0],
+        )
+        router = FastPathRouter(safety_gate=gate, handlers=handlers)
+
+        # 1. label / show labels (GREEN)
+        r_label = await router.handle("label")
+        assert r_label.matched and r_label.intent == "show_labels"
+        assert r_label.tier == SafetyTier.GREEN
+        r_show_labels = await router.handle("show labels")
+        assert r_show_labels.matched and r_show_labels.intent == "show_labels"
+        assert len(labels_called) == 2
+
+        # 2. screenshot (GREEN) + sensitive window block
+        r_shot = await router.handle("screenshot")
+        assert r_shot.matched and r_shot.intent == "screenshot"
+        assert r_shot.tier == SafetyTier.GREEN
+        assert r_shot.data["path"] == "screenshots/cap.png"
+        assert len(shots_called) == 1
+
+        active_title[0] = "1Password - Vault"
+        with pytest.raises(FastPathError, match="PRIVACY_BLOCKED"):
+            await router.handle("screenshot")
+        active_title[0] = "Desktop - Notes"
+
+        # 3. record <N> bounded (YELLOW)
+        r_rec = await router.handle("record 3")
+        assert r_rec.matched and r_rec.intent == "record_snippet"
+        assert r_rec.tier == SafetyTier.YELLOW
+        assert r_rec.data["seconds"] == 3
+        r_rec_unit = await router.handle("record 5 seconds")
+        assert r_rec_unit.matched and r_rec_unit.data["seconds"] == 5
+        assert records_called == [3, 5]
+
+        with pytest.raises(FastPathError):
+            await router.handle("record 99")
+
+        # 4. scroll + "a little more" stateful follow-up context
+        r_miss_more = await router.handle("a little more", session_id="s-fresh")
+        assert r_miss_more.matched is False
+
+        r_scroll = await router.handle("scroll down 6", session_id="s-scroll")
+        assert r_scroll.matched and r_scroll.intent == "scroll"
+        r_more = await router.handle("a little more", session_id="s-scroll")
+        assert r_more.matched and r_more.intent == "scroll"
+        assert scrolls_called == [("down", 6), ("down", 3)]
+
+        r_more2 = await router.handle("scroll a bit more", session_id="s-scroll")
+        assert r_more2.matched and scrolls_called[-1] == ("down", 1)
+
+        # 5. press <key/combo> (YELLOW for safe keys, RED for dangerous hotkeys)
+        r_press = await router.handle("press enter")
+        assert r_press.matched and r_press.intent == "press_key"
+        assert r_press.tier == SafetyTier.YELLOW
+        r_combo = await router.handle("press ctrl c")
+        assert r_combo.matched and r_combo.intent == "press_key"
+        assert keys_called == ["enter", "ctrl+c"]
+
+        async def _deny_next() -> None:
+            while not pushed_cards:
+                await asyncio.sleep(0.005)
+            mem.resolve_approval(pushed_cards[-1]["request_id"], decision="deny")
+
+        deny_task = asyncio.create_task(_deny_next())
+        with pytest.raises(ApprovalDeniedError):
+            await router.handle("press alt+f4", session_id="s-press-red")
+        await deny_task
+        assert pushed_cards[-1]["tier"] == "red"
+
+        # Non-command prose starting with "press" must fall through
+        r_prose = await router.handle("press on the issue of climate change")
+        assert r_prose.matched is False
+
+        # 6. open friendly aliases (while powershell remains blocked)
+        r_notes = await router.handle("open notes")
+        assert r_notes.matched and r_notes.intent == "launch_app"
+        assert r_notes.data["app"] == "notepad"
+        r_files = await router.handle("open files")
+        assert r_files.matched and r_files.data["app"] == "explorer"
+        assert apps_called == ["notepad", "explorer"]
+        r_ps = await router.handle("open powershell")
+        assert r_ps.matched is False
+    finally:
+        mem.close()
+
+
+async def test_fast_path_undo_grammar_and_journal_integration(tmp_path: Path) -> None:
+    """Natural undo phrases match <50ms, run through SafetyGate(YELLOW), and avoid prose misses."""
+    from sushi.body.fast_path import FastPathRouter
+    from sushi.body.undo_journal import UndoJournal
+
+    mem = _make_memory(tmp_path)
+    try:
+        toasts: list[str] = []
+        gate = SafetyGate(mem, on_toast=lambda msg, _tier: toasts.append(msg))
+        vol_box = [70]
+        journal = UndoJournal(
+            handlers={
+                "set_volume": lambda e: vol_box.__setitem__(
+                    0, int(e.inverse_payload["previous_value"])
+                )
+            }
+        )
+        router = FastPathRouter(safety_gate=gate, undo_journal=journal)
+
+        for idx, phrase in enumerate(
+            (
+                "undo",
+                "undo that",
+                "undo last action",
+                "Hey Sushi, undo the last action!",
+                "please undo my last action",
+                "can you undo that",
+            )
+        ):
+            prior_val = 20 + idx
+            journal.record(
+                action_type="set_volume",
+                reversible=True,
+                inverse_payload={"previous_value": prior_val},
+            )
+            res = await router.handle(phrase, session_id="fp-undo")
+            assert res.matched is True, f"Expected undo match for: {phrase}"
+            assert res.intent == "undo"
+            assert res.tier == SafetyTier.YELLOW
+            assert res.latency_ms < 50.0
+            assert res.data["ok"] is True
+            assert vol_box[0] == prior_val
+
+        # Irreversible action reports refusal cleanly via fast-path
+        journal.record(action_type="whatsapp_send", reversible=False)
+        res_irrev = await router.handle("undo that", session_id="fp-undo")
+        assert res_irrev.matched is True
+        assert res_irrev.intent == "undo"
+        assert res_irrev.data["ok"] is False
+        assert res_irrev.data["error_code"] == "IRREVERSIBLE_ACTION"
+
+        # Non-command / compound / scoped undo phrases must fall through to LLM
+        for non_fast in (
+            "undo git commit",
+            "undo that and open notepad",
+            "how do I undo in photoshop",
+            "undo changes in config.py",
+            "undoable action",
+        ):
+            miss = await router.handle(non_fast, session_id="fp-undo")
+            assert miss.matched is False, f"Expected miss for: {non_fast}"
+
+        # OSHandlers.undo_fn override + unconfigured fallback
+        from sushi.body.fast_path import OSHandlers
+
+        router_cb = FastPathRouter(
+            safety_gate=gate,
+            handlers=OSHandlers(undo_fn=lambda: {"ok": True, "message": "Custom undo ok."}),
+        )
+        res_cb = await router_cb.handle("undo", session_id="fp-undo-cb")
+        assert res_cb.matched is True
+        assert res_cb.intent == "undo"
+        assert res_cb.reply == "Custom undo ok."
+
+        router_none = FastPathRouter(safety_gate=gate)
+        res_none = await router_none.handle("undo", session_id="fp-undo-none")
+        assert res_none.matched is True
+        assert res_none.data["ok"] is False
+        assert res_none.data["error_code"] == "UNDO_UNAVAILABLE"
+    finally:
+        mem.close()
+
+
+
+

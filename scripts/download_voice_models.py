@@ -79,7 +79,52 @@ def _file_sha256(path: Path) -> str:
     return h.hexdigest()
 
 
-def check_voice_models(models_dir: Path) -> dict[str, str]:
+def verify_wakeword_model(
+    model_path: Path,
+    *,
+    expected_sha256: str | None = None,
+    min_bytes: int = 1024,
+) -> dict[str, object]:
+    """Verify `hey_sushi.onnx` presence, minimum size, and optional SHA-256 digest."""
+    if not model_path.is_file():
+        return {
+            "status": "optional_untrained",
+            "path": str(model_path),
+            "bytes": 0,
+            "sha256": None,
+            "guide": "docs/hey_sushi_wakeword_training.md",
+        }
+    size = model_path.stat().st_size
+    if size < min_bytes:
+        return {
+            "status": "too_small",
+            "path": str(model_path),
+            "bytes": size,
+            "sha256": None,
+            "guide": "docs/hey_sushi_wakeword_training.md",
+        }
+    digest = _file_sha256(model_path)
+    if expected_sha256 and digest.lower() != expected_sha256.strip().lower():
+        return {
+            "status": "sha256_mismatch",
+            "path": str(model_path),
+            "bytes": size,
+            "sha256": digest,
+            "expected_sha256": expected_sha256.strip().lower(),
+        }
+    return {
+        "status": "ok",
+        "path": str(model_path),
+        "bytes": size,
+        "sha256": digest,
+    }
+
+
+def check_voice_models(
+    models_dir: Path,
+    *,
+    hey_sushi_sha256: str | None = None,
+) -> dict[str, str]:
     """Return status map (`ok` | `missing` | `too_small` | `sha256_mismatch`) for voice models."""
     statuses: dict[str, str] = {}
     for spec in DEFAULT_VOICE_MODELS:
@@ -92,8 +137,11 @@ def check_voice_models(models_dir: Path) -> dict[str, str]:
             statuses[spec.filename] = "sha256_mismatch"
         else:
             statuses[spec.filename] = "ok"
-    hey_sushi = models_dir / "hey_sushi.onnx"
-    statuses["hey_sushi.onnx"] = "ok" if hey_sushi.is_file() else "optional_untrained"
+    hey_info = verify_wakeword_model(
+        models_dir / "hey_sushi.onnx",
+        expected_sha256=hey_sushi_sha256,
+    )
+    statuses["hey_sushi.onnx"] = str(hey_info["status"])
     return statuses
 
 
@@ -143,11 +191,28 @@ def main() -> int:
     parser.add_argument("--models-dir", default="data/models", help="Target model directory.")
     parser.add_argument("--check", action="store_true", help="Check presence without downloading.")
     parser.add_argument("--force", action="store_true", help="Re-download existing models.")
+    parser.add_argument(
+        "--hey-sushi-sha256",
+        default=None,
+        help="Optional expected SHA-256 digest for data/models/hey_sushi.onnx.",
+    )
+    parser.add_argument(
+        "--verify-hey-sushi",
+        action="store_true",
+        help="Verify data/models/hey_sushi.onnx and print JSON metadata.",
+    )
     args = parser.parse_args()
 
     models_dir = Path(args.models_dir)
+    if args.verify_hey_sushi:
+        info = verify_wakeword_model(
+            models_dir / "hey_sushi.onnx",
+            expected_sha256=args.hey_sushi_sha256,
+        )
+        print(json.dumps(info, indent=2))
+        return 0 if info["status"] in {"ok", "optional_untrained"} else 1
     if args.check:
-        statuses = check_voice_models(models_dir)
+        statuses = check_voice_models(models_dir, hey_sushi_sha256=args.hey_sushi_sha256)
         print(json.dumps(statuses, indent=2))
         if statuses.get("hey_sushi.onnx") == "optional_untrained":
             print(

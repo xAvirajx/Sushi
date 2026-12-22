@@ -880,8 +880,8 @@ const sandbox = {
   console,
   setTimeout,
   clearTimeout,
-  setInterval,
-  clearInterval,
+  setInterval: () => 1,
+  clearInterval: () => {},
   URL,
   URLSearchParams,
 };
@@ -934,5 +934,6 @@ if (idMap.get("memory-vec-badge").textContent !== "VEC: FTS+GRAPH") {
         text=True,
         shell=False,
         check=False,
+        timeout=15.0,
     )
     assert proc.returncode == 0, proc.stderr or proc.stdout

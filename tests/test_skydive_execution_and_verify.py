@@ -212,12 +212,23 @@ async def test_skydive_executes_move_mouse_and_double_click_smoothly_without_sel
                         SimpleNamespace(
                             id="mm-1",
                             name="move_mouse",
-                            args={"x": 620, "y": 310, "speed": "normal"},
+                            args={
+                                "x": 620,
+                                "y": 310,
+                                "speed": "normal",
+                                "label": "Canvas",
+                                "process_name": "notepad.exe",
+                            },
                         ),
                         SimpleNamespace(
                             id="dc-1",
                             name="double_click",
-                            args={"x": 620, "y": 310},
+                            args={
+                                "x": 620,
+                                "y": 310,
+                                "label": "Canvas",
+                                "process_name": "notepad.exe",
+                            },
                         ),
                     ]
                 ),

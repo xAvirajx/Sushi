@@ -98,7 +98,10 @@ async def test_cua_mcp_lazy_spawn_fallback_and_idle_reap(tmp_path: Path) -> None
 
         # windows-mcp failure on unlabeled click falls back cleanly to cua-driver
         res_click = await bridge.execute(
-            UiaAction(tool_name="click", args={"x": 200, "y": 300, "label": "Canvas"})
+            UiaAction(
+                tool_name="click",
+                args={"x": 200, "y": 300, "label": "Canvas", "process_name": "notepad.exe"},
+            )
         )
         assert res_click.ok is True
         assert res_click.safety_tier == SafetyTier.YELLOW
@@ -308,15 +311,20 @@ async def test_cua_mcp_stdio_session_and_convenience_methods(
             safety_gate=gate,
             which_fn=lambda name: f"C:\\mock\\{name}.exe",
             enum_windows_fn=lambda: [(1, "Notepad")],
+            force_foreground_fn=lambda _h: True,
             session_factory=lambda driver, _cmd: asyncio.sleep(0, result=_FakeMcpSession(driver)),
             amber_countdown_s=0.0,
         )
         res_state = await bridge.get_desktop_state()
         assert res_state.ok is True
-        res_click = await bridge.click(label="Save Draft", x=10, y=20)
+        res_click = await bridge.click(label="Save Draft", x=10, y=20, window_title="Notepad")
         assert res_click.ok is True
         res_pref = await bridge.execute(
-            cua_mod.UiaAction(tool_name="click", args={"x": 5, "y": 5}, prefer_driver="cua-driver")
+            cua_mod.UiaAction(
+                tool_name="click",
+                args={"x": 5, "y": 5, "label": "Canvas", "process_name": "notepad.exe"},
+                prefer_driver="cua-driver",
+            )
         )
         assert res_pref.output["driver"] == "cua-driver"
         assert await cua_mod.reap_idle(bridge, force=True) == 2
@@ -412,10 +420,11 @@ async def test_cua_mcp_cross_task_reap_uses_same_owner_task_and_evicts_broken(
             safety_gate=gate,
             which_fn=lambda name: f"C:\\mock\\{name}.exe",
             enum_windows_fn=lambda: [(1, "Notepad")],
+            force_foreground_fn=lambda _h: True,
             session_factory=_factory,
             amber_countdown_s=0.0,
         )
-        out = await bridge2.click(x=10, y=20, label="Canvas")
+        out = await bridge2.click(x=10, y=20, label="Canvas", window_title="Notepad")
         assert out.output["driver"] == "cua-driver"
         assert broken_sess.closed is True
         assert bridge2.active_drivers == ("cua-driver",)

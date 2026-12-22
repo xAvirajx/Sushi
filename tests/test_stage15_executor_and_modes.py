@@ -260,7 +260,12 @@ async def test_background_dry_run_guide_and_drive_mode_contracts(tmp_path: Path)
 
         # Vision fallback when UIA #99 unavailable
         res_vis = await executor.execute(
-            DesktopAction(action_type="click", target_id=99, vision_coords=(888, 444)),
+            DesktopAction(
+                action_type="click",
+                target_id=99,
+                label="Canvas",
+                vision_coords=(888, 444),
+            ),
             mode=ExecutionMode.DRIVE,
         )
         assert res_vis.ok is True
@@ -485,7 +490,13 @@ async def test_def14_background_mode_vision_coords_returns_background_unsupporte
             mouse_click_fn=lambda x, y, **kw: os_calls.append(("click", (x, y))),
         )
         res1 = await ex1.execute(
-            DesktopAction(action_type="click", vision_coords=(500, 350)),
+            DesktopAction(
+                action_type="click",
+                label="canvas",
+                window_title="Sandbox - Chrome",
+                process_name="chrome.exe",
+                vision_coords=(500, 350),
+            ),
             mode=ExecutionMode.BACKGROUND,
         )
         assert res1.ok is False

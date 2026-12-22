@@ -154,6 +154,7 @@ async def test_cua_cursor_probe_detects_silent_noop_and_falls_back_to_win32_send
             safety_gate=gate,
             which_fn=lambda name: f"C:\\mock\\{name}.exe",
             enum_windows_fn=lambda: [(101, "Notepad")],
+            force_foreground_fn=lambda _h: True,
             session_factory=_factory,
             cursor_pos_fn=lambda: (500, 500),
             win32_mouse_click_fn=lambda x, y: (
@@ -164,7 +165,12 @@ async def test_cua_cursor_probe_detects_silent_noop_and_falls_back_to_win32_send
             amber_countdown_s=0.0,
         )
 
-        res = await bridge.execute(UiaAction(tool_name="click", args={"x": 320, "y": 240}))
+        res = await bridge.execute(
+            UiaAction(
+                tool_name="click",
+                args={"x": 320, "y": 240, "label": "Canvas", "process_name": "notepad.exe"},
+            )
+        )
         assert res.ok is True
         assert bridge.cua_degraded is True
         assert isinstance(bridge.cua_cursor_status, CuaCursorProbeResult)
@@ -193,6 +199,7 @@ async def test_cua_cursor_probe_detects_silent_noop_and_falls_back_to_win32_send
             safety_gate=gate,
             which_fn=lambda name: f"C:\\mock\\{name}.exe",
             enum_windows_fn=lambda: [(101, "Notepad")],
+            force_foreground_fn=lambda _h: True,
             session_factory=lambda driver, _c: asyncio.sleep(
                 0,
                 result=(
@@ -206,7 +213,7 @@ async def test_cua_cursor_probe_detects_silent_noop_and_falls_back_to_win32_send
             auto_probe_cua=True,
             amber_countdown_s=0.0,
         )
-        res_ok = await bridge_ok.click(x=111, y=222)
+        res_ok = await bridge_ok.click(x=111, y=222, label="Canvas", window_title="Notepad")
         assert res_ok.ok is True
         assert bridge_ok.cua_degraded is False
         assert bridge_ok.cua_cursor_status is not None
@@ -321,6 +328,7 @@ async def test_user_control_monitor_mouse_divergence_escape_sticky_bit_and_safet
             safety_gate=gate,
             which_fn=lambda name: f"C:\\mock\\{name}.exe",
             enum_windows_fn=lambda: [(101, "Notepad")],
+            force_foreground_fn=lambda _h: True,
             session_factory=lambda _d, _c: asyncio.sleep(0, result=sess),
             amber_countdown_s=0.4,
             consent_overlay=overlay,
@@ -329,7 +337,7 @@ async def test_user_control_monitor_mouse_divergence_escape_sticky_bit_and_safet
 
         # 1. Small cursor jitter (<= 15 px) + sticky 0x0001 Esc bit MUST NOT trip takeover
         cursor_box[0] = (508, 506)  # ~10 px <= 15 px
-        res_ok = await bridge.click(label="OK", x=10, y=20)
+        res_ok = await bridge.click(label="OK", x=10, y=20, window_title="Notepad")
         assert res_ok.ok is True
         assert takeovers == []
         assert overlay.is_active is False
@@ -344,7 +352,10 @@ async def test_user_control_monitor_mouse_divergence_escape_sticky_bit_and_safet
         mover = asyncio.create_task(_nudge_mouse())
         with pytest.raises(UserControlInterruptError) as exc_mouse:
             await bridge.execute(
-                UiaAction(tool_name="click", args={"label": "Save", "x": 10, "y": 20})
+                UiaAction(
+                    tool_name="click",
+                    args={"label": "Save", "x": 10, "y": 20, "process_name": "notepad.exe"},
+                )
             )
         await mover
         assert exc_mouse.value.error_code == "USER_CONTROL_TAKEN"
@@ -417,7 +428,11 @@ async def test_user_control_keyboard_activity_and_fast_path_latency_preserved(
             from sushi.body.safety import ExecutionRequest
 
             await gate.gate_and_execute(
-                ExecutionRequest(tool_name="click", tier_level=2, args={"x": 1, "y": 2}),
+                ExecutionRequest(
+                    tool_name="click",
+                    tier_level=2,
+                    args={"x": 1, "y": 2, "label": "Canvas", "process_name": "notepad.exe"},
+                ),
                 lambda: "clicked",
                 countdown_s=0.4,
                 user_control_monitor=monitor,

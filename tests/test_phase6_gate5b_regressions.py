@@ -465,7 +465,11 @@ async def test_p6_c4_safety_gate_blocks_user_control_and_deadzone_absorbs_mouse_
 
         with pytest.raises(UserControlInterruptError):
             await gate.gate_and_execute(
-                ExecutionRequest(tool_name="click", tier_level=2, args={"x": 1, "y": 2}),
+                ExecutionRequest(
+                    tool_name="click",
+                    tier_level=2,
+                    args={"x": 1, "y": 2, "label": "Canvas", "process_name": "notepad.exe"},
+                ),
                 _exec,
                 countdown_s=0.0,
             )
@@ -628,12 +632,32 @@ async def test_p6_h1_stdio_pid_tracked_cancel_propagated_and_cua_degraded_skips_
         # bool coords must NOT silently coerce True -> 1
         with pytest.raises((TypeError, ValueError, Exception)):
             await bridge.execute(
-                type("Act", (), {"tool_name": "click", "args": {"x": True, "y": False}, "session_id": "s", "source": "t", "summary": "s", "prefer_driver": "cua-driver"})()  # noqa: E501
+                type(
+                    "Act",
+                    (),
+                    {
+                        "tool_name": "click",
+                        "args": {
+                            "x": True,
+                            "y": False,
+                            "label": "Canvas",
+                            "process_name": "notepad.exe",
+                        },
+                        "session_id": "s",
+                        "source": "t",
+                        "summary": "s",
+                        "prefer_driver": "cua-driver",
+                    },
+                )()
             )
         from sushi.body.cua_mcp import UiaAction
 
         res = await bridge.execute(
-            UiaAction(tool_name="click", args={"x": 50, "y": 60}, prefer_driver="cua-driver")
+            UiaAction(
+                tool_name="click",
+                args={"x": 50, "y": 60, "label": "Canvas", "process_name": "notepad.exe"},
+                prefer_driver="cua-driver",
+            )
         )
         assert res.output["driver"] == "win32-sendinput"
         assert spawned == []
@@ -885,7 +909,11 @@ async def test_p6_h5_consent_overlay_non_blocking_async_and_virtual_bounds(
         tick_task = asyncio.create_task(_ticker())
         await asyncio.sleep(0.02)
         await gate.gate_and_execute(
-            ExecutionRequest(tool_name="click", tier_level=2, args={"x": 1, "y": 2}),
+            ExecutionRequest(
+                tool_name="click",
+                tier_level=2,
+                args={"x": 1, "y": 2, "label": "Canvas", "process_name": "notepad.exe"},
+            ),
             lambda: "ok",
             countdown_s=0.05,
             consent_overlay=overlay,
