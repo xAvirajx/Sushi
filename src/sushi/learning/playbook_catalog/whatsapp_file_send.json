@@ -1,0 +1,86 @@
+{
+  "id": "whatsapp-file-send",
+  "name": "WhatsApp Desktop File Send",
+  "app": "WhatsApp Desktop",
+  "description": "Use when attaching and preparing a local file to send to an approved contact in WhatsApp Desktop (always Red approval before external send). Don't use for bulk messaging, unknown recipients, or unapproved external file sharing.",
+  "risk_tier": "red",
+  "negative_trigger": "Don't use for bulk messaging, unknown recipients, or unapproved external file sharing.",
+  "version": 1,
+  "steps": [
+    {
+      "step_id": "focus-chat-search",
+      "action": "focus_input",
+      "description": "Focus the WhatsApp chat search bar to select the intended recipient chat.",
+      "uia_selector": {
+        "control_type": "Edit",
+        "name": "Search or start a new chat",
+        "automation_id": "SearchTextBox"
+      },
+      "vision_hint": "Search bar with magnifying glass icon at the top of the left chat list in WhatsApp Desktop",
+      "expected_state": "Recipient chat search input is focused and ready",
+      "risk_tier": "green"
+    },
+    {
+      "step_id": "click-attach",
+      "action": "click",
+      "description": "Open the attachment picker menu in the active conversation composer.",
+      "uia_selector": {
+        "control_type": "Button",
+        "name": "Attach",
+        "automation_id": "AttachButton"
+      },
+      "vision_hint": "Paperclip attach icon button to the left of the message text input in WhatsApp Desktop",
+      "expected_state": "Attachment menu with Document and Photos options is open",
+      "risk_tier": "amber"
+    },
+    {
+      "step_id": "choose-document-option",
+      "action": "click",
+      "description": "Select the Document attachment option to open the file picker.",
+      "uia_selector": {
+        "control_type": "MenuItem",
+        "name": "Document",
+        "automation_id": "AttachDocumentMenuItem"
+      },
+      "vision_hint": "'Document' icon and label in the open WhatsApp attachment popover",
+      "expected_state": "Local file picker dialog opens for selecting the approved document",
+      "risk_tier": "amber"
+    },
+    {
+      "step_id": "confirm-send-file",
+      "action": "click",
+      "description": "Send the attached file after explicit Red-tier user approval of recipient and filename.",
+      "uia_selector": {
+        "control_type": "Button",
+        "name": "Send",
+        "automation_id": "SendAttachmentButton"
+      },
+      "vision_hint": "Green circular paper-plane Send button at the bottom-right of the attachment preview screen",
+      "expected_state": "File message appears sent in the active chat thread",
+      "risk_tier": "red"
+    }
+  ],
+  "verify_checks": [
+    {
+      "check_id": "wa-attach-selector-present",
+      "description": "Attachment button UIA selector resolves cleanly.",
+      "kind": "selector_present",
+      "target": "click-attach",
+      "expected": "AttachButton"
+    },
+    {
+      "check_id": "wa-send-state-expected",
+      "description": "Final send step targets the verified sent message state.",
+      "kind": "state_expected",
+      "target": "confirm-send-file",
+      "expected": "sent"
+    },
+    {
+      "check_id": "wa-dry-run-safe",
+      "description": "Dry-run verification never sends external WhatsApp messages.",
+      "kind": "dry_run_safe",
+      "target": "whatsapp-file-send",
+      "expected": "dry_run"
+    }
+  ]
+}

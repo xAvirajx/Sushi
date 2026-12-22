@@ -18,6 +18,11 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+from sushi.core.config import (
+    DEFAULT_EXCLUDE_APPS,
+    is_immutable_exclude_app,
+    normalize_app_process_name,
+)
 from sushi.core.memory_graph import (
     VECTOR_DIM,
     EdgeRecord,
@@ -127,6 +132,32 @@ class KnowledgeNote:
     access_count: int = 0
     archived: bool = False
     last_accessed_at: str | None = None
+
+
+VALID_APP_TRUST_LEVELS: frozenset[str] = frozenset(
+    {"never_capture", "never_act", "always_ask", "normal"}
+)
+VALID_APP_TRUST_MATCH_MODES: frozenset[str] = frozenset({"substring", "exact", "glob"})
+MAX_APP_TRUST_PATTERN_CHARS = 256
+MAX_APP_TRUST_NOTES_CHARS = 500
+
+
+@dataclass(frozen=True, slots=True)
+class AppTrustRuleRecord:
+    """Persisted per-app / per-window-title trust rule in SQLite."""
+
+    rule_id: str
+    process_name: str
+    title_pattern: str
+    match_mode: str
+    trust_level: str
+    block_capture: bool
+    block_act: bool
+    always_ask: bool
+    locked: bool
+    notes: str
+    created_at: str
+    updated_at: str
 
 
 def compact_tool_output(raw_text: str, *, max_chars: int = MAX_TRACE_ENTRY_CHARS) -> str:
@@ -429,6 +460,38 @@ class MorningDigestRecord:
     created_at: str
 
 
+VALID_DAY_JOURNAL_KINDS: frozenset[str] = frozenset({"action", "outbound", "milestone"})
+
+
+@dataclass(frozen=True, slots=True)
+class DayJournalEntry:
+    """Persisted redacted day-journal entry for natural-time recall."""
+
+    entry_id: int
+    ts: str
+    kind: str
+    app_name: str
+    title: str
+    summary: str
+    source_ref: str
+    metadata: dict[str, Any]
+    redacted: bool = True
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize entry for API/UI JSON responses."""
+        return {
+            "id": self.entry_id,
+            "ts": self.ts,
+            "kind": self.kind,
+            "app_name": self.app_name,
+            "title": self.title,
+            "summary": self.summary,
+            "source_ref": self.source_ref,
+            "metadata": dict(self.metadata),
+            "redacted": self.redacted,
+        }
+
+
 def _utc_now() -> datetime:
     return datetime.now(UTC)
 
@@ -439,6 +502,22 @@ def _format_iso(dt: datetime) -> str:
 
 def _parse_iso(raw: str) -> datetime:
     return datetime.fromisoformat(raw)
+
+
+def _normalize_journal_ts(
+    value: str | datetime | None,
+    *,
+    default_now: Callable[[], datetime],
+) -> str:
+    if value is None:
+        dt = default_now()
+    elif isinstance(value, datetime):
+        dt = value
+    else:
+        dt = datetime.fromisoformat(str(value).strip())
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=UTC)
+    return dt.astimezone(UTC).isoformat(timespec="microseconds")
 
 
 def _sanitize_fts_query(query: str) -> str:
@@ -1040,6 +1119,81 @@ class MemoryStore:
 
         CREATE INDEX IF NOT EXISTS idx_morning_digests_created
             ON morning_digests(created_at DESC);
+
+        CREATE TABLE IF NOT EXISTS app_settings (
+            key TEXT PRIMARY KEY,
+            value_json TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS app_trust_rules (
+            id TEXT PRIMARY KEY,
+            process_name TEXT NOT NULL DEFAULT '',
+            title_pattern TEXT NOT NULL DEFAULT '',
+            match_mode TEXT NOT NULL DEFAULT 'substring',
+            trust_level TEXT NOT NULL,
+            block_capture INTEGER NOT NULL DEFAULT 0,
+            block_act INTEGER NOT NULL DEFAULT 0,
+            always_ask INTEGER NOT NULL DEFAULT 0,
+            locked INTEGER NOT NULL DEFAULT 0,
+            notes TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_app_trust_rules_proc
+            ON app_trust_rules(process_name, title_pattern);
+
+        CREATE TABLE IF NOT EXISTS day_journal (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            ts TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            app_name TEXT NOT NULL DEFAULT '',
+            title TEXT NOT NULL,
+            summary TEXT NOT NULL DEFAULT '',
+            source_ref TEXT NOT NULL DEFAULT '',
+            metadata_json TEXT NOT NULL DEFAULT '{}',
+            redacted INTEGER NOT NULL DEFAULT 1
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_day_journal_ts
+            ON day_journal(ts DESC);
+
+        CREATE INDEX IF NOT EXISTS idx_day_journal_kind_ts
+            ON day_journal(kind, ts DESC);
+
+        CREATE INDEX IF NOT EXISTS idx_day_journal_source_ref
+            ON day_journal(source_ref);
+
+        CREATE VIRTUAL TABLE IF NOT EXISTS day_journal_fts USING fts5(
+            app_name,
+            title,
+            summary,
+            source_ref,
+            content='day_journal',
+            content_rowid='id'
+        );
+
+        CREATE TRIGGER IF NOT EXISTS day_journal_ai AFTER INSERT ON day_journal BEGIN
+            INSERT INTO day_journal_fts(rowid, app_name, title, summary, source_ref)
+            VALUES (new.id, new.app_name, new.title, new.summary, new.source_ref);
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS day_journal_ad AFTER DELETE ON day_journal BEGIN
+            INSERT INTO day_journal_fts(
+                day_journal_fts, rowid, app_name, title, summary, source_ref
+            )
+            VALUES ('delete', old.id, old.app_name, old.title, old.summary, old.source_ref);
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS day_journal_au AFTER UPDATE ON day_journal BEGIN
+            INSERT INTO day_journal_fts(
+                day_journal_fts, rowid, app_name, title, summary, source_ref
+            )
+            VALUES ('delete', old.id, old.app_name, old.title, old.summary, old.source_ref);
+            INSERT INTO day_journal_fts(rowid, app_name, title, summary, source_ref)
+            VALUES (new.id, new.app_name, new.title, new.summary, new.source_ref);
+        END;
         """
         with self._lock:
             self._conn.executescript(schema)
@@ -1095,6 +1249,7 @@ class MemoryStore:
                     )
                     """
                 )
+            self._seed_immutable_app_trust_rules_unlocked()
             self._conn.commit()
 
     def close(self) -> None:
@@ -4437,3 +4592,742 @@ class MemoryStore:
             items=items_list,
             created_at=str(row["created_at"]),
         )
+
+    def get_setting(self, key: str, default: Any = None) -> Any:
+        """Read a non-secret JSON setting from SQLite `app_settings`."""
+        clean_key = key.strip()
+        if not clean_key:
+            return default
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT value_json FROM app_settings WHERE key = ?",
+                (clean_key,),
+            ).fetchone()
+        if row is None:
+            return default
+        try:
+            return json.loads(str(row["value_json"]))
+        except ValueError:
+            return default
+
+    def set_setting(self, key: str, value: Any) -> None:
+        """Persist a non-secret JSON setting into SQLite `app_settings`."""
+        clean_key = key.strip()
+        if not clean_key:
+            raise ValueError("Setting key cannot be empty.")
+        now_iso = datetime.now(UTC).isoformat()
+        encoded = json.dumps(value, ensure_ascii=False)
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO app_settings (key, value_json, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET
+                    value_json = excluded.value_json,
+                    updated_at = excluded.updated_at
+                """,
+                (clean_key, encoded, now_iso),
+            )
+            self._commit_unlocked()
+
+    def get_setup_state(self) -> dict[str, Any]:
+        """Return resumable Phase 1 onboarding state (never stores secrets)."""
+        default_state: dict[str, Any] = {
+            "setup_complete": False,
+            "setup_step": "welcome",
+            "chosen_profile": "balanced",
+            "ai_provider_ref": {
+                "mode": "free_router",
+                "provider": "free_router",
+                "keyring_account": "default",
+            },
+            "hold_to_talk_shortcut": "ctrl+space",
+        }
+        stored = self.get_setting("onboarding_setup_state", None)
+        if not isinstance(stored, dict):
+            return default_state
+        merged = dict(default_state)
+        if isinstance(stored.get("setup_complete"), bool):
+            merged["setup_complete"] = stored["setup_complete"]
+        step = str(stored.get("setup_step", "welcome")).strip().lower()
+        if step in {"welcome", "mic_test", "dry_run", "pick_ai", "shortcut", "practice", "ready"}:
+            merged["setup_step"] = step
+        profile = str(stored.get("chosen_profile", "balanced")).strip().lower()
+        if profile in {"fast", "balanced", "reasoning"}:
+            merged["chosen_profile"] = profile
+        shortcut = str(stored.get("hold_to_talk_shortcut", "ctrl+space")).strip().lower()
+        if shortcut:
+            merged["hold_to_talk_shortcut"] = shortcut[:32]
+        raw_ref = stored.get("ai_provider_ref")
+        if isinstance(raw_ref, dict):
+            merged["ai_provider_ref"] = {
+                "mode": str(raw_ref.get("mode", "free_router"))[:32],
+                "provider": str(raw_ref.get("provider", "free_router"))[:32],
+                "keyring_account": str(raw_ref.get("keyring_account", "default"))[:32],
+            }
+        return merged
+
+    def update_setup_state(self, patch: Mapping[str, Any]) -> dict[str, Any]:
+        """Update resumable onboarding state while strictly stripping any secret fields."""
+        state = self.get_setup_state()
+        if "setup_complete" in patch and isinstance(patch["setup_complete"], bool):
+            state["setup_complete"] = patch["setup_complete"]
+        if "setup_step" in patch:
+            step = str(patch["setup_step"]).strip().lower()
+            valid_steps = {
+                "welcome",
+                "mic_test",
+                "dry_run",
+                "pick_ai",
+                "shortcut",
+                "practice",
+                "ready",
+            }
+            if step in valid_steps:
+                state["setup_step"] = step
+        if "chosen_profile" in patch:
+            profile = str(patch["chosen_profile"]).strip().lower()
+            if profile in {"fast", "balanced", "reasoning"}:
+                state["chosen_profile"] = profile
+        if "hold_to_talk_shortcut" in patch:
+            shortcut = str(patch["hold_to_talk_shortcut"]).strip().lower()
+            if shortcut:
+                state["hold_to_talk_shortcut"] = shortcut[:32]
+        if "ai_provider_ref" in patch and isinstance(patch["ai_provider_ref"], Mapping):
+            raw_ref = patch["ai_provider_ref"]
+            state["ai_provider_ref"] = {
+                "mode": str(raw_ref.get("mode", state["ai_provider_ref"]["mode"]))[:32],
+                "provider": str(raw_ref.get("provider", state["ai_provider_ref"]["provider"]))[:32],
+                "keyring_account": str(
+                    raw_ref.get("keyring_account", state["ai_provider_ref"]["keyring_account"])
+                )[:32],
+            }
+        self.set_setting("onboarding_setup_state", state)
+        return state
+
+    def get_ai_settings(self) -> dict[str, Any]:
+        """Return persisted non-secret Phase 4 'Your AI' settings (default: ₹0 free router)."""
+        default_ai: dict[str, Any] = {
+            "ai_mode": "free_router",
+            "ai_provider": "free_router",
+            "ai_model": "",
+            "local_llm_backend": "ollama",
+            "local_llm_base_url": "http://127.0.0.1:11434/v1",
+            "local_llm_model": "",
+            "own_server_base_url": "",
+            "own_server_model": "",
+            "private_lock_local": False,
+        }
+        stored = self.get_setting("your_ai_settings", None)
+        if not isinstance(stored, dict):
+            return default_ai
+        merged = dict(default_ai)
+        mode = str(stored.get("ai_mode", "free_router")).strip().lower()
+        if mode in {"free_router", "api_key", "oauth", "local", "own_server"}:
+            merged["ai_mode"] = mode
+        for str_key, max_len in (
+            ("ai_provider", 64),
+            ("ai_model", 160),
+            ("local_llm_base_url", 512),
+            ("local_llm_model", 160),
+            ("own_server_base_url", 512),
+            ("own_server_model", 160),
+        ):
+            raw_val = stored.get(str_key)
+            if isinstance(raw_val, str):
+                merged[str_key] = raw_val.strip()[:max_len]
+        backend = str(stored.get("local_llm_backend", "ollama")).strip().lower()
+        if backend in {"ollama", "lmstudio"}:
+            merged["local_llm_backend"] = backend
+        if isinstance(stored.get("private_lock_local"), bool):
+            merged["private_lock_local"] = stored["private_lock_local"]
+        return merged
+
+    def update_ai_settings(self, patch: Mapping[str, Any]) -> dict[str, Any]:
+        """Persist non-secret 'Your AI' settings; hard-strips any key/token/secret fields."""
+        allowed_keys = {
+            "ai_mode",
+            "ai_provider",
+            "ai_model",
+            "local_llm_backend",
+            "local_llm_base_url",
+            "local_llm_model",
+            "own_server_base_url",
+            "own_server_model",
+            "private_lock_local",
+        }
+        state = self.get_ai_settings()
+        for key, value in patch.items():
+            if key not in allowed_keys:
+                continue
+            low_k = key.lower()
+            if any(bad in low_k for bad in ("secret", "token", "password", "api_key")):
+                continue
+            if key == "ai_mode" and isinstance(value, str):
+                norm = value.strip().lower()
+                if norm in {"free_router", "api_key", "oauth", "local", "own_server"}:
+                    state["ai_mode"] = norm
+            elif key == "local_llm_backend" and isinstance(value, str):
+                norm_b = value.strip().lower()
+                if norm_b in {"ollama", "lmstudio"}:
+                    state["local_llm_backend"] = norm_b
+            elif key == "private_lock_local" and isinstance(value, bool):
+                state["private_lock_local"] = value
+            elif isinstance(value, str):
+                max_len = 512 if "url" in key else (64 if key == "ai_provider" else 160)
+                state[key] = value.strip()[:max_len]
+        self.set_setting("your_ai_settings", state)
+        return state
+
+    def get_hold_to_talk_shortcut(self) -> str:
+        """Return configured global hold-to-talk shortcut (default `ctrl+space`)."""
+        stored = self.get_setting("hold_to_talk_shortcut", None)
+        if isinstance(stored, str) and stored.strip():
+            return stored.strip().lower()[:32]
+        setup_val = self.get_setup_state().get("hold_to_talk_shortcut")
+        if isinstance(setup_val, str) and setup_val.strip():
+            return setup_val.strip().lower()[:32]
+        return "ctrl+space"
+
+    def set_hold_to_talk_shortcut(self, shortcut: str) -> str:
+        """Persist the global hold-to-talk shortcut across `app_settings` and setup state."""
+        clean = str(shortcut or "").strip().lower()
+        if not clean:
+            raise ValueError("Hold-to-talk shortcut cannot be empty.")
+        tokens = [tok.strip() for tok in clean.split("+") if tok.strip()]
+        if not tokens:
+            raise ValueError(f"Invalid shortcut '{shortcut}'.")
+        normalized = "+".join(tokens)[:32]
+        self.set_setting("hold_to_talk_shortcut", normalized)
+        self.update_setup_state({"hold_to_talk_shortcut": normalized})
+        return normalized
+
+    def get_start_at_login(self) -> bool:
+        """Return explicit Start-at-login opt-in preference (defaults to False)."""
+        val = self.get_setting("start_at_login", False)
+        return bool(val) if isinstance(val, bool) else False
+
+    def set_start_at_login(self, enabled: bool) -> bool:
+        """Persist explicit Start-at-login toggle in SQLite `app_settings`."""
+        flag = bool(enabled)
+        self.set_setting("start_at_login", flag)
+        return flag
+
+    def get_language_settings(self) -> dict[str, str]:
+        """Return persisted UI and voice language codes (`en`, `hi`, `hinglish`)."""
+        from sushi.core.config import SUPPORTED_UI_LANGUAGES
+
+        raw = self.get_setting("language_settings", None)
+        ui_lang = "en"
+        voice_lang = "en"
+        if isinstance(raw, dict):
+            cand_ui = str(raw.get("ui_language") or "en").strip().lower()
+            cand_voice = str(raw.get("voice_language") or "en").strip().lower()
+            if cand_ui in SUPPORTED_UI_LANGUAGES:
+                ui_lang = cand_ui
+            if cand_voice in SUPPORTED_UI_LANGUAGES:
+                voice_lang = cand_voice
+        return {"ui_language": ui_lang, "voice_language": voice_lang}
+
+    def set_language_settings(
+        self,
+        *,
+        ui_language: str | None = None,
+        voice_language: str | None = None,
+    ) -> dict[str, str]:
+        """Validate and persist UI and voice language preferences in `app_settings`."""
+        from sushi.core.config import SUPPORTED_UI_LANGUAGES
+
+        current = self.get_language_settings()
+        if ui_language is not None:
+            cand = str(ui_language).strip().lower()
+            if cand not in SUPPORTED_UI_LANGUAGES:
+                raise ValueError(
+                    f"Unsupported UI language '{ui_language}'. "
+                    f"Expected one of: {', '.join(SUPPORTED_UI_LANGUAGES)}."
+                )
+            current["ui_language"] = cand
+        if voice_language is not None:
+            cand = str(voice_language).strip().lower()
+            if cand not in SUPPORTED_UI_LANGUAGES:
+                raise ValueError(
+                    f"Unsupported voice language '{voice_language}'. "
+                    f"Expected one of: {', '.join(SUPPORTED_UI_LANGUAGES)}."
+                )
+            current["voice_language"] = cand
+        self.set_setting("language_settings", current)
+        return current
+
+    def get_pending_update(self) -> dict[str, Any] | None:
+        """Return non-secret staged update metadata if an update awaits quit-time apply."""
+        raw = self.get_setting("pending_update", None)
+        return dict(raw) if isinstance(raw, dict) else None
+
+    def set_pending_update(self, payload: Mapping[str, Any] | None) -> None:
+        """Persist or clear staged quit-time update metadata in `app_settings`."""
+        if payload is None:
+            self.set_setting("pending_update", None)
+            return
+        safe = {
+            "version": str(payload.get("version", ""))[:32],
+            "installer_path": str(payload.get("installer_path", ""))[:512],
+            "sha256": str(payload.get("sha256", "")).lower()[:64],
+            "staged_at": str(payload.get("staged_at", ""))[:64],
+            "notes": str(payload.get("notes", ""))[:500],
+        }
+        self.set_setting("pending_update", safe)
+
+    def _seed_immutable_app_trust_rules_unlocked(self) -> None:
+        now_iso = _format_iso(self._now())
+        for app in DEFAULT_EXCLUDE_APPS:
+            norm_proc = normalize_app_process_name(app)
+            if not norm_proc:
+                continue
+            rule_id = f"builtin:{norm_proc}"
+            self._conn.execute(
+                """
+                INSERT INTO app_trust_rules (
+                    id, process_name, title_pattern, match_mode, trust_level,
+                    block_capture, block_act, always_ask, locked, notes,
+                    created_at, updated_at
+                )
+                VALUES (?, ?, '', 'substring', 'never_capture', 1, 1, 1, 1, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    process_name = excluded.process_name,
+                    title_pattern = '',
+                    match_mode = 'substring',
+                    trust_level = 'never_capture',
+                    block_capture = 1,
+                    block_act = 1,
+                    always_ask = 1,
+                    locked = 1,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    rule_id,
+                    norm_proc,
+                    "Built-in immutable password manager floor",
+                    now_iso,
+                    now_iso,
+                ),
+            )
+
+    @staticmethod
+    def _row_to_app_trust_rule(row: sqlite3.Row) -> AppTrustRuleRecord:
+        return AppTrustRuleRecord(
+            rule_id=str(row["id"]),
+            process_name=str(row["process_name"]),
+            title_pattern=str(row["title_pattern"]),
+            match_mode=str(row["match_mode"]),
+            trust_level=str(row["trust_level"]),
+            block_capture=bool(row["block_capture"]),
+            block_act=bool(row["block_act"]),
+            always_ask=bool(row["always_ask"]),
+            locked=bool(row["locked"]),
+            notes=str(row["notes"]),
+            created_at=str(row["created_at"]),
+            updated_at=str(row["updated_at"]),
+        )
+
+    def list_app_trust_rules(self) -> list[AppTrustRuleRecord]:
+        """List all persisted per-app / per-title trust rules (immutable floor first)."""
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT id, process_name, title_pattern, match_mode, trust_level,
+                       block_capture, block_act, always_ask, locked, notes,
+                       created_at, updated_at
+                FROM app_trust_rules
+                ORDER BY locked DESC, process_name ASC, title_pattern ASC, created_at ASC
+                """
+            ).fetchall()
+        return [self._row_to_app_trust_rule(row) for row in rows]
+
+    def get_app_trust_rule(self, rule_id: str) -> AppTrustRuleRecord | None:
+        """Fetch a single `app_trust_rules` row by `rule_id`."""
+        clean_id = str(rule_id or "").strip()
+        if not clean_id:
+            return None
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT id, process_name, title_pattern, match_mode, trust_level,
+                       block_capture, block_act, always_ask, locked, notes,
+                       created_at, updated_at
+                FROM app_trust_rules
+                WHERE id = ?
+                """,
+                (clean_id,),
+            ).fetchone()
+        return self._row_to_app_trust_rule(row) if row is not None else None
+
+    def upsert_app_trust_rule(
+        self,
+        *,
+        process_name: str = "",
+        title_pattern: str = "",
+        trust_level: str = "normal",
+        match_mode: str = "substring",
+        block_capture: bool | None = None,
+        block_act: bool | None = None,
+        always_ask: bool | None = None,
+        notes: str = "",
+        rule_id: str | None = None,
+    ) -> AppTrustRuleRecord:
+        """Create or update a user-editable app/title trust rule in SQLite."""
+        level = str(trust_level or "").strip().lower()
+        if level not in VALID_APP_TRUST_LEVELS:
+            raise ValueError(
+                f"Invalid trust_level '{trust_level}'. "
+                f"Expected one of: {', '.join(sorted(VALID_APP_TRUST_LEVELS))}."
+            )
+        mode = str(match_mode or "").strip().lower()
+        if mode not in VALID_APP_TRUST_MATCH_MODES:
+            raise ValueError(
+                f"Invalid match_mode '{match_mode}'. "
+                f"Expected one of: {', '.join(sorted(VALID_APP_TRUST_MATCH_MODES))}."
+            )
+        norm_proc = normalize_app_process_name(process_name)
+        if len(norm_proc) > MAX_APP_TRUST_PATTERN_CHARS:
+            raise ValueError(
+                f"process_name exceeds maximum length of {MAX_APP_TRUST_PATTERN_CHARS} chars."
+            )
+        clean_title = str(title_pattern or "").strip()
+        if len(clean_title) > MAX_APP_TRUST_PATTERN_CHARS:
+            raise ValueError(
+                f"title_pattern exceeds maximum length of {MAX_APP_TRUST_PATTERN_CHARS} chars."
+            )
+        if not norm_proc and not clean_title:
+            raise ValueError("At least one of process_name or title_pattern must be provided.")
+
+        eff_block_capture = (level == "never_capture") or bool(block_capture)
+        eff_block_act = (level == "never_act") or bool(block_act)
+        eff_always_ask = (level == "always_ask") or bool(always_ask)
+        clean_notes = redact_secrets(
+            str(notes or "").strip(), extra_secrets=self._secrets
+        )[:MAX_APP_TRUST_NOTES_CHARS]
+        clean_id = str(rule_id).strip() if rule_id is not None else ""
+
+        if is_immutable_exclude_app(norm_proc, clean_title):
+            raise ValueError(
+                "Built-in password manager apps (DEFAULT_EXCLUDE_APPS) are immutable "
+                "at never_capture + never_act and cannot be modified or downgraded."
+            )
+        if clean_id.lower().startswith("builtin:"):
+            raise ValueError(f"Built-in immutable trust rule '{clean_id}' cannot be modified.")
+
+        now_iso = _format_iso(self._now())
+        with self._lock:
+            if clean_id:
+                existing_by_id = self._conn.execute(
+                    "SELECT id, locked, created_at FROM app_trust_rules WHERE id = ?",
+                    (clean_id,),
+                ).fetchone()
+                if existing_by_id is not None and bool(existing_by_id["locked"]):
+                    raise ValueError(
+                        f"Built-in immutable trust rule '{clean_id}' cannot be modified."
+                    )
+                created_at = (
+                    str(existing_by_id["created_at"]) if existing_by_id is not None else now_iso
+                )
+            else:
+                existing_match = self._conn.execute(
+                    """
+                    SELECT id, locked, created_at FROM app_trust_rules
+                    WHERE process_name = ? AND title_pattern = ? AND match_mode = ?
+                    LIMIT 1
+                    """,
+                    (norm_proc, clean_title, mode),
+                ).fetchone()
+                if existing_match is not None:
+                    if bool(existing_match["locked"]):
+                        raise ValueError(
+                            f"Built-in immutable trust rule '{existing_match['id']}' "
+                            "cannot be modified."
+                        )
+                    clean_id = str(existing_match["id"])
+                    created_at = str(existing_match["created_at"])
+                else:
+                    clean_id = f"rule_{uuid.uuid4().hex[:12]}"
+                    created_at = now_iso
+
+            self._conn.execute(
+                """
+                INSERT INTO app_trust_rules (
+                    id, process_name, title_pattern, match_mode, trust_level,
+                    block_capture, block_act, always_ask, locked, notes,
+                    created_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    process_name = excluded.process_name,
+                    title_pattern = excluded.title_pattern,
+                    match_mode = excluded.match_mode,
+                    trust_level = excluded.trust_level,
+                    block_capture = excluded.block_capture,
+                    block_act = excluded.block_act,
+                    always_ask = excluded.always_ask,
+                    notes = excluded.notes,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    clean_id,
+                    norm_proc,
+                    clean_title,
+                    mode,
+                    level,
+                    int(eff_block_capture),
+                    int(eff_block_act),
+                    int(eff_always_ask),
+                    clean_notes,
+                    created_at,
+                    now_iso,
+                ),
+            )
+            self._commit_unlocked()
+            row = self._conn.execute(
+                """
+                SELECT id, process_name, title_pattern, match_mode, trust_level,
+                       block_capture, block_act, always_ask, locked, notes,
+                       created_at, updated_at
+                FROM app_trust_rules
+                WHERE id = ?
+                """,
+                (clean_id,),
+            ).fetchone()
+        assert row is not None
+        return self._row_to_app_trust_rule(row)
+
+    def delete_app_trust_rule(self, rule_id: str) -> bool:
+        """Delete a user-created trust rule; raises ValueError for immutable built-in rules."""
+        clean_id = str(rule_id or "").strip()
+        if not clean_id:
+            return False
+        if clean_id.lower().startswith("builtin:") or is_immutable_exclude_app(clean_id):
+            raise ValueError(
+                f"Cannot delete immutable built-in password manager trust rule '{clean_id}'."
+            )
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT id, process_name, title_pattern, locked FROM app_trust_rules WHERE id = ?",
+                (clean_id,),
+            ).fetchone()
+            if row is None:
+                return False
+            if bool(row["locked"]) or is_immutable_exclude_app(
+                str(row["process_name"]), str(row["title_pattern"])
+            ):
+                raise ValueError(
+                    f"Cannot delete immutable built-in password manager trust rule '{clean_id}'."
+                )
+            self._conn.execute("DELETE FROM app_trust_rules WHERE id = ?", (clean_id,))
+            self._commit_unlocked()
+        return True
+
+    @staticmethod
+    def _row_to_day_journal_entry(row: sqlite3.Row) -> DayJournalEntry:
+        raw_meta = str(row["metadata_json"] or "{}")
+        try:
+            parsed_meta = json.loads(raw_meta)
+        except ValueError:
+            parsed_meta = {}
+        meta = dict(parsed_meta) if isinstance(parsed_meta, dict) else {}
+        return DayJournalEntry(
+            entry_id=int(row["id"]),
+            ts=str(row["ts"]),
+            kind=str(row["kind"]),
+            app_name=str(row["app_name"]),
+            title=str(row["title"]),
+            summary=str(row["summary"]),
+            source_ref=str(row["source_ref"]),
+            metadata=meta,
+            redacted=bool(row["redacted"]),
+        )
+
+    def add_day_journal_entry(
+        self,
+        *,
+        kind: str,
+        title: str,
+        summary: str = "",
+        app_name: str = "",
+        source_ref: str = "",
+        metadata: Mapping[str, Any] | None = None,
+        ts: str | datetime | None = None,
+        redacted: bool = True,
+    ) -> DayJournalEntry:
+        """Persist a redacted day-journal entry and update `day_journal_fts` via trigger."""
+        norm_kind = str(kind or "").strip().lower()
+        if norm_kind not in VALID_DAY_JOURNAL_KINDS:
+            raise ValueError(
+                f"Invalid day_journal kind '{kind}'. "
+                f"Expected one of: {', '.join(sorted(VALID_DAY_JOURNAL_KINDS))}."
+            )
+        raw_title = str(title or "").strip()
+        if not raw_title:
+            raise ValueError("day_journal title cannot be empty.")
+
+        norm_ts = _normalize_journal_ts(ts, default_now=self._now)
+        safe_app = redact_secrets(str(app_name or "").strip(), extra_secrets=self._secrets)
+        safe_title = redact_secrets(raw_title, extra_secrets=self._secrets)
+        safe_summary = redact_secrets(str(summary or "").strip(), extra_secrets=self._secrets)
+        safe_source_ref = redact_secrets(
+            str(source_ref or "").strip(), extra_secrets=self._secrets
+        )
+        raw_meta = dict(metadata) if metadata is not None else {}
+        safe_meta = redact_value(raw_meta, extra_secrets=self._secrets)
+        meta_dict = safe_meta if isinstance(safe_meta, dict) else {}
+        meta_json = json.dumps(meta_dict, ensure_ascii=False, default=_json_default)
+        is_redacted = bool(redacted) or (
+            safe_app != str(app_name or "").strip()
+            or safe_title != raw_title
+            or safe_summary != str(summary or "").strip()
+            or safe_source_ref != str(source_ref or "").strip()
+            or safe_meta != raw_meta
+        )
+
+        with self._lock:
+            cursor = self._conn.execute(
+                """
+                INSERT INTO day_journal (
+                    ts, kind, app_name, title, summary, source_ref, metadata_json, redacted
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    norm_ts,
+                    norm_kind,
+                    safe_app,
+                    safe_title,
+                    safe_summary,
+                    safe_source_ref,
+                    meta_json,
+                    int(is_redacted),
+                ),
+            )
+            self._commit_unlocked()
+            entry_id = int(cursor.lastrowid or 0)
+        return DayJournalEntry(
+            entry_id=entry_id,
+            ts=norm_ts,
+            kind=norm_kind,
+            app_name=safe_app,
+            title=safe_title,
+            summary=safe_summary,
+            source_ref=safe_source_ref,
+            metadata=meta_dict,
+            redacted=is_redacted,
+        )
+
+    def has_day_journal_source_ref(self, source_ref: str) -> bool:
+        """Return True if a `day_journal` row already exists with the given `source_ref`."""
+        clean_ref = redact_secrets(str(source_ref or "").strip(), extra_secrets=self._secrets)
+        if not clean_ref:
+            return False
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT 1 FROM day_journal WHERE source_ref = ? LIMIT 1",
+                (clean_ref,),
+            ).fetchone()
+        return row is not None
+
+    def _build_day_journal_filters(
+        self,
+        *,
+        alias: str,
+        since: str | datetime | None,
+        until: str | datetime | None,
+        kind: str | None,
+    ) -> tuple[list[str], list[Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if since is not None:
+            clauses.append(f"{alias}ts >= ?")
+            params.append(_normalize_journal_ts(since, default_now=self._now))
+        if until is not None:
+            clauses.append(f"{alias}ts <= ?")
+            params.append(_normalize_journal_ts(until, default_now=self._now))
+        if kind is not None:
+            norm_kind = str(kind).strip().lower()
+            if norm_kind not in VALID_DAY_JOURNAL_KINDS:
+                raise ValueError(
+                    f"Invalid day_journal kind '{kind}'. "
+                    f"Expected one of: {', '.join(sorted(VALID_DAY_JOURNAL_KINDS))}."
+                )
+            clauses.append(f"{alias}kind = ?")
+            params.append(norm_kind)
+        return clauses, params
+
+    def search_day_journal(
+        self,
+        query: str,
+        since: str | datetime | None = None,
+        until: str | datetime | None = None,
+        kind: str | None = None,
+        limit: int = 20,
+    ) -> list[DayJournalEntry]:
+        """Search `day_journal_fts` with sanitized FTS5 query and optional time/kind filters."""
+        fts_query = _sanitize_fts_query(query)
+        if not fts_query or limit <= 0:
+            return []
+        clauses, params = self._build_day_journal_filters(
+            alias="d.", since=since, until=until, kind=kind
+        )
+        where_sql = " AND ".join(["day_journal_fts MATCH ?", *clauses])
+        sql = f"""
+            SELECT d.id, d.ts, d.kind, d.app_name, d.title, d.summary,
+                   d.source_ref, d.metadata_json, d.redacted
+            FROM day_journal_fts f
+            JOIN day_journal d ON d.id = f.rowid
+            WHERE {where_sql}
+            ORDER BY bm25(day_journal_fts) ASC, d.ts DESC, d.id DESC
+            LIMIT ?
+        """
+        full_params: list[Any] = [fts_query, *params, int(limit)]
+        with self._lock:
+            rows = self._conn.execute(sql, full_params).fetchall()
+        return [self._row_to_day_journal_entry(row) for row in rows]
+
+    def list_day_journal(
+        self,
+        since: str | datetime | None = None,
+        until: str | datetime | None = None,
+        kind: str | None = None,
+        limit: int = 50,
+    ) -> list[DayJournalEntry]:
+        """List newest-first `day_journal` entries with optional time/kind filters."""
+        if limit <= 0:
+            return []
+        clauses, params = self._build_day_journal_filters(
+            alias="", since=since, until=until, kind=kind
+        )
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        sql = f"""
+            SELECT id, ts, kind, app_name, title, summary,
+                   source_ref, metadata_json, redacted
+            FROM day_journal
+            {where_sql}
+            ORDER BY ts DESC, id DESC
+            LIMIT ?
+        """
+        full_params: list[Any] = [*params, int(limit)]
+        with self._lock:
+            rows = self._conn.execute(sql, full_params).fetchall()
+        return [self._row_to_day_journal_entry(row) for row in rows]
+
+    def delete_day_journal_entry(self, entry_id: int) -> bool:
+        """Delete a single `day_journal` row by ID (trigger removes it from FTS5)."""
+        with self._lock:
+            cursor = self._conn.execute(
+                "DELETE FROM day_journal WHERE id = ?",
+                (int(entry_id),),
+            )
+            self._commit_unlocked()
+            return int(cursor.rowcount or 0) > 0
+
+    def clear_day_journal(self) -> int:
+        """Delete all `day_journal` rows (triggers clear `day_journal_fts`)."""
+        with self._lock:
+            cursor = self._conn.execute("DELETE FROM day_journal")
+            self._commit_unlocked()
+            return int(cursor.rowcount or 0)

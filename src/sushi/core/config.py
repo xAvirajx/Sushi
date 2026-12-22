@@ -2,17 +2,24 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
+import logging
 import math
 import os
 import re
+import secrets
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
+from typing import TYPE_CHECKING
 from urllib.parse import urlparse
 
 from dotenv import dotenv_values
+
+if TYPE_CHECKING:
+    from sushi.config.keyring_store import CredentialKeyringStore
 
 
 class SushiMode(StrEnum):
@@ -21,6 +28,25 @@ class SushiMode(StrEnum):
     LOCAL = "local"
     HYBRID = "hybrid"
     SPLIT = "split"
+
+
+class AiMode(StrEnum):
+    """Supported Phase 4 'Your AI' backend selection modes."""
+
+    FREE_ROUTER = "free_router"
+    API_KEY = "api_key"
+    OAUTH = "oauth"
+    LOCAL = "local"
+    OWN_SERVER = "own_server"
+
+
+DEFAULT_OLLAMA_BASE_URL = "http://127.0.0.1:11434/v1"
+DEFAULT_LMSTUDIO_BASE_URL = "http://127.0.0.1:1234/v1"
+SUPPORTED_LOCAL_LLM_BACKENDS: frozenset[str] = frozenset({"ollama", "lmstudio"})
+SUPPORTED_AI_MODES: frozenset[str] = frozenset(m.value for m in AiMode)
+SUPPORTED_API_KEY_PROVIDERS: frozenset[str] = frozenset(
+    {"gemini", "groq", "openrouter", "nvidia_nim", "openai", "anthropic"}
+)
 
 
 class ConfigError(ValueError):
@@ -38,6 +64,7 @@ class BannedModelError(ValueError):
 HARD_MAX_RAM_MB = 1536
 DEFAULT_TARGET_RAM_MB = 1024
 DEFAULT_MAX_RAM_MB = 1536
+DEFAULT_PROTECTED_PREFIXES: tuple[str, ...] = (r"D:\sushi-v1-archive",)
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8090
 DEFAULT_MCP_HOST = "127.0.0.1"
@@ -56,9 +83,20 @@ DEFAULT_EXCLUDE_APPS: tuple[str, ...] = (
     "1Password.exe",
     "KeePassXC.exe",
 )
+IMMUTABLE_EXCLUDE_APPS: frozenset[str] = frozenset(
+    app.strip().casefold() for app in DEFAULT_EXCLUDE_APPS if app.strip()
+)
+_IMMUTABLE_EXCLUDE_STEMS: frozenset[str] = frozenset(
+    app[:-4] if app.endswith(".exe") else app for app in IMMUTABLE_EXCLUDE_APPS
+)
+_IMMUTABLE_EXCLUDE_TITLE_RE = re.compile(
+    r"\b(?:keepassxc|keepass|bitwarden|1password)(?:\.exe)?\b",
+    re.IGNORECASE,
+)
 SUPPORTED_STT_MODELS: frozenset[str] = frozenset(
     {"tiny.en", "base.en", "small.en", "medium", "tiny", "base", "small", "medium.en"}
 )
+SUPPORTED_UI_LANGUAGES: tuple[str, ...] = ("en", "hi", "hinglish")
 
 BANNED_PROVIDERS: tuple[str, ...] = (
     "github",
@@ -164,6 +202,23 @@ class OverflowProviderConfig:
     extra_headers: tuple[tuple[str, str], ...] = ()
 
 
+def normalize_app_process_name(raw: str) -> str:
+    """Return normalized lowercase executable basename."""
+    cleaned = str(raw or "").strip()
+    if not cleaned:
+        return ""
+    basename = cleaned.replace("\\", "/").rsplit("/", 1)[-1].strip()
+    return basename.casefold()
+
+
+def is_immutable_exclude_app(process_name: str = "", window_title: str = "") -> bool:
+    """Return True if process_name or window_title matches the built-in password manager floor."""
+    proc = normalize_app_process_name(process_name)
+    if proc in IMMUTABLE_EXCLUDE_APPS or proc in _IMMUTABLE_EXCLUDE_STEMS:
+        return True
+    return bool(window_title and _IMMUTABLE_EXCLUDE_TITLE_RE.search(window_title))
+
+
 def merge_exclude_apps(raw_csv: str | Sequence[str] = "") -> tuple[str, ...]:
     """Merge `DEFAULT_EXCLUDE_APPS` with user-configured apps (case-insensitive unique)."""
     items: list[str] = list(DEFAULT_EXCLUDE_APPS)
@@ -225,6 +280,7 @@ class SushiConfig:
     host: str = DEFAULT_HOST
     port: int = DEFAULT_PORT
     app_secret: str = ""
+    local_auto_auth: bool = True
 
     # Verified Late-2026 Free LLM Stack
     gemini_api_key: str = ""
@@ -248,6 +304,8 @@ class SushiConfig:
     openai_compat_base_url: str = ""
     openai_compat_model: str = "gpt-4.1-mini"
     stt_model: str = "tiny.en"
+    ui_language: str = "en"
+    voice_language: str = "en"
 
     groq_api_key: str = ""
     groq_fast_model: str = "openai/gpt-oss-120b"
@@ -290,6 +348,7 @@ class SushiConfig:
     relay_drain_interval_s: int = 30
 
     # Locked constitutional security defaults
+    protected_prefixes: tuple[str, ...] = DEFAULT_PROTECTED_PREFIXES
     skills_write_approval: bool = True
     memory_write_approval: bool = True
     max_verification_attempts: int = 3
@@ -353,9 +412,25 @@ class SushiConfig:
     azure_foundry_api_key: str = ""
     azure_foundry_model: str = "gpt-4o-mini"
 
+    # Phase 4: 'Your AI' Multi-Backend Selection & Local Privacy Lock (₹0 free router default)
+    ai_mode: str = AiMode.FREE_ROUTER.value
+    ai_provider: str = "free_router"
+    ai_model: str = ""
+    local_llm_backend: str = "ollama"
+    local_llm_base_url: str = DEFAULT_OLLAMA_BASE_URL
+    local_llm_model: str = ""
+    own_server_base_url: str = ""
+    own_server_model: str = ""
+    own_server_api_key: str = ""
+    oauth_provider: str = "chatgpt"
+    oauth_access_token: str = ""
+    private_lock_local: bool = False
+    allow_cloud_fallback_from_local: bool = False
+
     # Phase 8 Native Windows Presence, Voice Stack & Side-Panel (ADR-012)
     tray_enabled: bool = False
     pill_hotkey: str = "ctrl+alt+s"
+    pill_focus_hotkey: str = "ctrl+alt+shift+p"
     skydive_hotkey: str = "ctrl+alt+v"
     extension_id: str = ""
     extension_origins: str = ""
@@ -655,6 +730,16 @@ class SushiConfig:
             raise ConfigError(
                 f"Unsupported SUSHI_STT_MODEL='{self.stt_model}'. Expected one of: {supported}."
             )
+        if self.ui_language.strip().lower() not in SUPPORTED_UI_LANGUAGES:
+            raise ConfigError(
+                f"Unsupported SUSHI_UI_LANGUAGE='{self.ui_language}'. "
+                f"Expected one of: {', '.join(SUPPORTED_UI_LANGUAGES)}."
+            )
+        if self.voice_language.strip().lower() not in SUPPORTED_UI_LANGUAGES:
+            raise ConfigError(
+                f"Unsupported SUSHI_VOICE_LANGUAGE='{self.voice_language}'. "
+                f"Expected one of: {', '.join(SUPPORTED_UI_LANGUAGES)}."
+            )
 
         region_norm = self.bedrock_region.strip().lower()
         if not region_norm or not _AWS_REGION_RE.fullmatch(region_norm):
@@ -692,8 +777,57 @@ class SushiConfig:
             )
         if self.azure_foundry_model.strip():
             validate_model_allowed(self.azure_foundry_model)
+        ai_mode_norm = self.ai_mode.strip().lower()
+        if ai_mode_norm not in SUPPORTED_AI_MODES:
+            raise ConfigError(
+                f"Invalid SUSHI_AI_MODE='{self.ai_mode}'. "
+                f"Expected one of: {', '.join(sorted(SUPPORTED_AI_MODES))}."
+            )
+        if self.ai_model.strip():
+            validate_model_allowed(self.ai_model, provider=self.ai_provider or None)
+        local_backend_norm = self.local_llm_backend.strip().lower()
+        if local_backend_norm not in SUPPORTED_LOCAL_LLM_BACKENDS:
+            raise ConfigError(
+                f"Invalid SUSHI_LOCAL_LLM_BACKEND='{self.local_llm_backend}'. "
+                "Expected one of: ollama, lmstudio."
+            )
+        if self.local_llm_model.strip():
+            validate_model_allowed(self.local_llm_model, provider=local_backend_norm)
+        if self.local_llm_base_url.strip():
+            parsed_local = urlparse(self.local_llm_base_url.strip())
+            local_host = (parsed_local.hostname or "").lower()
+            if (
+                parsed_local.scheme.lower() not in {"http", "https"}
+                or local_host not in {"127.0.0.1", "localhost", "::1"}
+                or parsed_local.username is not None
+                or parsed_local.password is not None
+            ):
+                raise ConfigError(
+                    "SUSHI_LOCAL_LLM_BASE_URL must be a loopback http(s) URL "
+                    "(127.0.0.1, localhost, or ::1)."
+                )
+        if self.own_server_model.strip():
+            validate_model_allowed(self.own_server_model, provider="own_server")
+        if self.own_server_base_url.strip():
+            parsed_own = urlparse(self.own_server_base_url.strip())
+            own_host = (parsed_own.hostname or "").lower()
+            is_own_loopback = own_host in {"127.0.0.1", "localhost", "::1"}
+            if (
+                not parsed_own.netloc
+                or parsed_own.username is not None
+                or parsed_own.password is not None
+                or (
+                    parsed_own.scheme.lower() != "https"
+                    and not (parsed_own.scheme.lower() == "http" and is_own_loopback)
+                )
+            ):
+                raise ConfigError(
+                    "SUSHI_OWN_SERVER_BASE_URL must use https:// (or loopback http://)."
+                )
         if not self.pill_hotkey.strip():
             raise ConfigError("SUSHI_PILL_HOTKEY cannot be empty.")
+        if not self.pill_focus_hotkey.strip():
+            raise ConfigError("SUSHI_PILL_FOCUS_HOTKEY cannot be empty.")
         if not self.skydive_hotkey.strip():
             raise ConfigError("SUSHI_SKYDIVE_HOTKEY cannot be empty.")
         if not math.isfinite(self.wakeword_threshold) or not (0.0 < self.wakeword_threshold <= 1.0):
@@ -803,13 +937,54 @@ class SushiConfig:
                 )
 
 
+def ensure_local_device_secret(
+    data_dir: Path,
+    *,
+    keyring_store: CredentialKeyringStore | None = None,
+) -> str:
+    """Load or mint a random per-device signing secret via Credential Manager or local key file."""
+    if keyring_store is not None:
+        existing = keyring_store.get_api_key("sushi_device_secret")
+        if existing:
+            return existing
+        minted = secrets.token_urlsafe(32)
+        try:
+            keyring_store.set_api_key("sushi_device_secret", minted)
+            return minted
+        except Exception as exc:
+            logging.getLogger(__name__).warning(
+                "config.device_secret_keyring_fallback err=%s", type(exc).__name__
+            )
+
+    key_file = data_dir / ".device_secret"
+    if key_file.is_file():
+        try:
+            stored = key_file.read_text(encoding="utf-8").strip()
+            if stored:
+                return stored
+        except OSError as exc:
+            logging.getLogger(__name__).warning(
+                "config.device_secret_read_failed err=%s", type(exc).__name__
+            )
+
+    minted = secrets.token_urlsafe(32)
+    data_dir.mkdir(parents=True, exist_ok=True)
+    key_file.write_text(minted, encoding="utf-8")
+    with contextlib.suppress(OSError):
+        os.chmod(key_file, 0o600)
+    return minted
+
+
 def load_config(
     env_file: Path | str | None = ".env",
     environ: Mapping[str, str] | None = None,
+    *,
+    keyring_store: CredentialKeyringStore | None = None,
 ) -> SushiConfig:
     """Load, merge, and validate Project Sushi configuration.
 
-    Precedence: explicit `environ` (or `os.environ` when omitted) overrides `env_file`.
+    Precedence: explicit `environ` (or `os.environ` when omitted) overrides `env_file`,
+    with optional fallback to Windows Credential Manager (`CredentialKeyringStore`).
     """
     merged: dict[str, str] = {}
     if env_file is not None:
@@ -823,9 +998,30 @@ def load_config(
     for key, value in source_env.items():
         merged[key] = value
 
+    active_keyring = keyring_store
+    if (
+        active_keyring is None
+        and environ is None
+        and not os.environ.get("PYTEST_CURRENT_TEST")
+        and merged.get("SUSHI_DISABLE_KEYRING", "").strip() != "1"
+    ):
+        from sushi.config.keyring_store import CredentialKeyringStore
+
+        active_keyring = CredentialKeyringStore()
+
     def get(key: str, default: str = "") -> str:
         raw = merged.get(key)
         return default if raw is None or raw == "" else raw.strip()
+
+    def get_secret(key: str, provider_slug: str, default: str = "") -> str:
+        val = get(key, "")
+        if val:
+            return val
+        if active_keyring is not None:
+            stored = active_keyring.get_api_key(provider_slug)
+            if stored:
+                return stored
+        return default
 
     def get_alias(primary: str, alias: str, default: str = "") -> str:
         for src in (source_env, merged):
@@ -856,7 +1052,11 @@ def load_config(
         host=get("SUSHI_HOST", DEFAULT_HOST),
         port=_parse_int(get("SUSHI_PORT", str(DEFAULT_PORT)), field_name="SUSHI_PORT"),
         app_secret=get("SUSHI_APP_SECRET", ""),
-        gemini_api_key=get("GEMINI_API_KEY", ""),
+        local_auto_auth=_parse_bool(
+            get("SUSHI_LOCAL_AUTO_AUTH", "true"),
+            field_name="SUSHI_LOCAL_AUTO_AUTH",
+        ),
+        gemini_api_key=get_secret("GEMINI_API_KEY", "gemini", ""),
         gemini_api_key_2=get("GEMINI_API_KEY_2", ""),
         gemini_api_key_3=get("GEMINI_API_KEY_3", ""),
         primary_model=get("SUSHI_PRIMARY_MODEL", "gemini-3.8-flash"),
@@ -873,22 +1073,24 @@ def load_config(
             if a.strip()
         )
         or ("acct1", "acct2", "acct3"),
-        anthropic_api_key=get("ANTHROPIC_API_KEY", ""),
+        anthropic_api_key=get_secret("ANTHROPIC_API_KEY", "anthropic", ""),
         anthropic_model=get("SUSHI_ANTHROPIC_MODEL", "claude-sonnet-4-5"),
         anthropic_base_url=get("SUSHI_ANTHROPIC_BASE_URL", "https://api.anthropic.com").rstrip(
             "/"
         ),
-        openai_api_key=get("OPENAI_API_KEY", ""),
+        openai_api_key=get_secret("OPENAI_API_KEY", "openai", ""),
         openai_compat_base_url=get("SUSHI_OPENAI_COMPAT_BASE_URL", "").rstrip("/"),
         openai_compat_model=get("SUSHI_OPENAI_COMPAT_MODEL", "gpt-4.1-mini"),
         stt_model=get("SUSHI_STT_MODEL", "tiny.en"),
-        groq_api_key=get("GROQ_API_KEY", ""),
+        ui_language=get("SUSHI_UI_LANGUAGE", "en").strip().lower() or "en",
+        voice_language=get("SUSHI_VOICE_LANGUAGE", "en").strip().lower() or "en",
+        groq_api_key=get_secret("GROQ_API_KEY", "groq", ""),
         groq_fast_model=get("SUSHI_GROQ_FAST_MODEL", "openai/gpt-oss-120b"),
         groq_critic_model=get("SUSHI_GROQ_CRITIC_MODEL", "qwen/qwen3.8-27b"),
         groq_stt_model=get("SUSHI_GROQ_STT_MODEL", "whisper-large-v3"),
-        openrouter_api_key=get("OPENROUTER_API_KEY", ""),
+        openrouter_api_key=get_secret("OPENROUTER_API_KEY", "openrouter", ""),
         openrouter_model=get("SUSHI_OPENROUTER_MODEL", "openrouter/free"),
-        nvidia_nim_api_key=get("NVIDIA_NIM_API_KEY", ""),
+        nvidia_nim_api_key=get_secret("NVIDIA_NIM_API_KEY", "nvidia_nim", ""),
         nvidia_nim_model=get("SUSHI_NVIDIA_NIM_MODEL", "qwen/qwen2.5-72b-instruct"),
         cloudflare_account_id=get("CLOUDFLARE_ACCOUNT_ID", ""),
         cloudflare_api_token=get("CLOUDFLARE_API_TOKEN", ""),
@@ -927,6 +1129,21 @@ def load_config(
         relay_drain_interval_s=_parse_int(
             get("SUSHI_RELAY_DRAIN_INTERVAL_S", "30"),
             field_name="SUSHI_RELAY_DRAIN_INTERVAL_S",
+        ),
+        protected_prefixes=tuple(
+            dict.fromkeys(
+                [
+                    *DEFAULT_PROTECTED_PREFIXES,
+                    *(
+                        p.strip()
+                        for p in re.split(
+                            r"[,;]",
+                            get("SUSHI_PROTECTED_PREFIXES", ""),
+                        )
+                        if p.strip()
+                    ),
+                ]
+            )
         ),
         skills_write_approval=_parse_bool(
             get("SUSHI_SKILLS_WRITE_APPROVAL", "true"),
@@ -1071,11 +1288,31 @@ def load_config(
         azure_foundry_endpoint=get("AZURE_FOUNDRY_ENDPOINT", "").rstrip("/"),
         azure_foundry_api_key=get("AZURE_FOUNDRY_API_KEY", ""),
         azure_foundry_model=get("AZURE_FOUNDRY_MODEL", "gpt-4o-mini"),
+        ai_mode=get("SUSHI_AI_MODE", AiMode.FREE_ROUTER.value).lower(),
+        ai_provider=get("SUSHI_AI_PROVIDER", "free_router").lower(),
+        ai_model=get("SUSHI_AI_MODEL", ""),
+        local_llm_backend=get("SUSHI_LOCAL_LLM_BACKEND", "ollama").lower(),
+        local_llm_base_url=get("SUSHI_LOCAL_LLM_BASE_URL", DEFAULT_OLLAMA_BASE_URL).rstrip("/"),
+        local_llm_model=get("SUSHI_LOCAL_LLM_MODEL", ""),
+        own_server_base_url=get("SUSHI_OWN_SERVER_BASE_URL", "").rstrip("/"),
+        own_server_model=get("SUSHI_OWN_SERVER_MODEL", ""),
+        own_server_api_key=get_secret("SUSHI_OWN_SERVER_API_KEY", "own_server", ""),
+        oauth_provider=get("SUSHI_OAUTH_PROVIDER", "chatgpt").lower(),
+        oauth_access_token=get_secret("SUSHI_OAUTH_ACCESS_TOKEN", "chatgpt_oauth", ""),
+        private_lock_local=_parse_bool(
+            get("SUSHI_PRIVATE_LOCK_LOCAL", "false"),
+            field_name="SUSHI_PRIVATE_LOCK_LOCAL",
+        ),
+        allow_cloud_fallback_from_local=_parse_bool(
+            get("SUSHI_ALLOW_CLOUD_FALLBACK_FROM_LOCAL", "false"),
+            field_name="SUSHI_ALLOW_CLOUD_FALLBACK_FROM_LOCAL",
+        ),
         tray_enabled=_parse_bool(
             get("SUSHI_TRAY_ENABLED", "true"),
             field_name="SUSHI_TRAY_ENABLED",
         ),
         pill_hotkey=get("SUSHI_PILL_HOTKEY", "ctrl+alt+s"),
+        pill_focus_hotkey=get("SUSHI_PILL_FOCUS_HOTKEY", "ctrl+alt+shift+p"),
         skydive_hotkey=get("SUSHI_SKYDIVE_HOTKEY", "ctrl+alt+v"),
         extension_id=get("SUSHI_EXTENSION_ID", ""),
         extension_origins=get("SUSHI_EXTENSION_ORIGINS", ""),

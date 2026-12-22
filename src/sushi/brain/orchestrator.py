@@ -203,6 +203,7 @@ class BrainOrchestrator:
             prompt_summary=prompt_summary,
             image_bytes=image_bytes,
             image_format=obs.image_format,
+            source_app=obs.window.process_name if obs.window is not None else "",
         )
 
     async def _emit_step(self, rec: OrchestratorStepRecord) -> None:

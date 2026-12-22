@@ -566,7 +566,16 @@ class _TextCardPrim:
     text_color: tuple[int, int, int, int]
 
 
-_Primitive = _CirclePrim | _BoxPrim | _ArrowPrim | _TextCardPrim
+@dataclass(frozen=True, slots=True)
+class _VirtualPointerPrim:
+    x: float
+    y: float
+    label: str | None
+    color: tuple[int, int, int, int]
+    normalized: bool = True
+
+
+_Primitive = _CirclePrim | _BoxPrim | _ArrowPrim | _TextCardPrim | _VirtualPointerPrim
 
 
 class AnnotationOverlay:
@@ -599,7 +608,30 @@ class AnnotationOverlay:
         self._wda_affinity: int = 0
         self._primitives: list[_Primitive] = []
         self._ttl_timer: threading.Timer | None = None
+        self._pointer_ttl_timer: threading.Timer | None = None
+        self._virtual_pointer_enabled: bool = False
         self._closed: bool = False
+
+    @property
+    def virtual_pointer_enabled(self) -> bool:
+        """True when optional secondary virtual pointer rendering is enabled."""
+        with self._lock:
+            return self._virtual_pointer_enabled
+
+    def set_virtual_pointer_enabled(self, enabled: bool) -> bool:
+        """Enable or disable the secondary click-through virtual pointer overlay."""
+        flag = bool(enabled)
+        with self._lock:
+            self._virtual_pointer_enabled = flag
+            if not flag:
+                self._cancel_pointer_ttl_locked()
+                had_ptr = any(isinstance(p, _VirtualPointerPrim) for p in self._primitives)
+                if had_ptr:
+                    self._primitives = [
+                        p for p in self._primitives if not isinstance(p, _VirtualPointerPrim)
+                    ]
+                    self._render_locked()
+        return flag
 
     @property
     def primitive_count(self) -> int:
@@ -650,6 +682,11 @@ class AnnotationOverlay:
         if self._ttl_timer is not None:
             self._ttl_timer.cancel()
             self._ttl_timer = None
+
+    def _cancel_pointer_ttl_locked(self) -> None:
+        if self._pointer_ttl_timer is not None:
+            self._pointer_ttl_timer.cancel()
+            self._pointer_ttl_timer = None
 
     def _render_locked(self) -> None:
         from PIL import Image, ImageDraw, ImageFont
@@ -726,6 +763,13 @@ class AnnotationOverlay:
                     h,
                     dpi_scale,
                 )
+            elif isinstance(prim, _VirtualPointerPrim):
+                if prim.normalized:
+                    px, py = map_normalized_coord(prim.x, prim.y, width=w, height=h)
+                else:
+                    px = max(0, min(w - 1, round(prim.x - ox)))
+                    py = max(0, min(h - 1, round(prim.y - oy)))
+                self._draw_virtual_pointer(canvas, font, px, py, prim.label, prim.color, dpi_scale)
 
         premul = _premultiply_bgra(canvas)
         canvas.close()
@@ -843,6 +887,106 @@ class AnnotationOverlay:
         )
         draw.text((rx0 + pad_x, ry0 + pad_y - bbox[1]), text, fill=text_color, font=font)
 
+    def _draw_virtual_pointer(
+        self,
+        canvas: Any,
+        font: Any,
+        px: int,
+        py: int,
+        label: str | None,
+        color: tuple[int, int, int, int],
+        dpi_scale: float,
+    ) -> None:
+        from PIL import Image, ImageDraw
+
+        size = scale_for_dpi(26.0, dpi_scale)
+        pad = scale_for_dpi(6.0, dpi_scale)
+        bx0 = max(0, px - pad)
+        by0 = max(0, py - pad)
+        bx1 = min(canvas.width, px + size + pad)
+        by1 = min(canvas.height, py + size + pad)
+        bw, bh = max(1, bx1 - bx0), max(1, by1 - by0)
+        ss = Image.new("RGBA", (bw * 2, bh * 2), (0, 0, 0, 0))
+        sd = ImageDraw.Draw(ss)
+        lx, ly = (px - bx0) * 2, (py - by0) * 2
+        s = size * 2
+        poly = [
+            (lx, ly),
+            (lx, ly + int(s * 0.88)),
+            (lx + int(s * 0.24), ly + int(s * 0.66)),
+            (lx + int(s * 0.42), ly + int(s * 0.96)),
+            (lx + int(s * 0.56), ly + int(s * 0.88)),
+            (lx + int(s * 0.38), ly + int(s * 0.58)),
+            (lx + int(s * 0.68), ly + int(s * 0.56)),
+        ]
+        # Dark outer halo + crisp accent pointer arrow (does not move physical mouse)
+        sd.polygon(poly, fill=color, outline=(12, 18, 22, 245))
+        halo_ring = max(4, scale_for_dpi(3.0, dpi_scale) * 2)
+        sd.ellipse(
+            [lx - halo_ring, ly - halo_ring, lx + halo_ring, ly + halo_ring],
+            outline=color,
+            width=max(2, scale_for_dpi(1.5, dpi_scale) * 2),
+        )
+        aa = ss.resize((bw, bh), Image.Resampling.LANCZOS)
+        canvas.alpha_composite(aa, (bx0, by0))
+        ss.close()
+        aa.close()
+        if label:
+            pill_cx = min(canvas.width - 24, px + size + scale_for_dpi(28.0, dpi_scale))
+            pill_y = max(8, min(canvas.height - 28, py + scale_for_dpi(6.0, dpi_scale)))
+            self._draw_label_pill(canvas, font, label, pill_cx, pill_y, dpi_scale)
+
+    def show_virtual_pointer(
+        self,
+        x: float,
+        y: float,
+        *,
+        label: str | None = None,
+        color: str | None = None,
+        normalized: bool = True,
+        ttl_ms: int | None = 1500,
+    ) -> str:
+        """Render a click-through secondary pointer indicator without moving the real cursor."""
+        rgba = parse_overlay_color(color) if color is not None else self._accent_rgba
+        with self._lock:
+            if not self._virtual_pointer_enabled:
+                return "Virtual pointer disabled"
+            self._cancel_pointer_ttl_locked()
+            self._primitives = [
+                p for p in self._primitives if not isinstance(p, _VirtualPointerPrim)
+            ]
+            self._primitives.append(
+                _VirtualPointerPrim(
+                    x=float(x),
+                    y=float(y),
+                    label=label.strip() if label else None,
+                    color=rgba,
+                    normalized=bool(normalized),
+                )
+            )
+            self._render_locked()
+            if ttl_ms is not None and int(ttl_ms) > 0:
+                timer = threading.Timer(int(ttl_ms) / 1000.0, self.clear_virtual_pointer)
+                timer.daemon = True
+                timer.start()
+                self._pointer_ttl_timer = timer
+        return f"Moved virtual pointer to ({x}, {y})"
+
+    def clear_virtual_pointer(self) -> str:
+        """Remove only the secondary virtual pointer primitive and hide if overlay is empty."""
+        with self._lock:
+            self._cancel_pointer_ttl_locked()
+            before = len(self._primitives)
+            self._primitives = [
+                p for p in self._primitives if not isinstance(p, _VirtualPointerPrim)
+            ]
+            if len(self._primitives) != before:
+                if self._primitives:
+                    self._render_locked()
+                elif self._hwnd:
+                    self._backend.set_visible(self._hwnd, False)
+        return "Cleared virtual pointer"
+
     def draw_circle(
         self,
         x: float,
@@ -923,6 +1067,7 @@ class AnnotationOverlay:
         """Instantly clear all annotations and hide the overlay (`0` visible pixels)."""
         with self._lock:
             self._cancel_ttl_locked()
+            self._cancel_pointer_ttl_locked()
             self._primitives.clear()
             if self._hwnd:
                 self._backend.set_visible(self._hwnd, False)
@@ -933,6 +1078,18 @@ class AnnotationOverlay:
         act = action.strip().lower()
         if act in ("clear_overlay", "coach_clear"):
             return self.clear_overlay()
+        if act == "clear_virtual_pointer":
+            return self.clear_virtual_pointer()
+        if act == "virtual_pointer":
+            raw_ttl = args.get("ttl_ms", 1500)
+            return self.show_virtual_pointer(
+                x=float(args.get("x", 500)),
+                y=float(args.get("y", 500)),
+                label=str(args["label"]) if args.get("label") else None,
+                color=str(args["color"]) if args.get("color") else None,
+                normalized=bool(args.get("normalized", True)),
+                ttl_ms=int(raw_ttl) if raw_ttl is not None else None,
+            )
         if act in ("show_overlay_text", "coach_text"):
             return self.show_overlay_text(
                 text=str(args.get("text") or ""),
@@ -976,6 +1133,7 @@ class AnnotationOverlay:
         with self._lock:
             self._closed = True
             self._cancel_ttl_locked()
+            self._cancel_pointer_ttl_locked()
             self._primitives.clear()
             hwnd = self._hwnd
             self._hwnd = 0

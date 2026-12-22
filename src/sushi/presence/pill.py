@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import ctypes
+import inspect
 import json
 import logging
+import os
 import re
 import sys
 import threading
@@ -13,7 +16,7 @@ import time
 from collections.abc import Callable
 from ctypes import wintypes
 from pathlib import Path
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
 import numpy as np
 
@@ -24,6 +27,10 @@ from sushi.ui.themes import (
     UIThemeState,
     apply_ui_theme_patch,
 )
+
+if TYPE_CHECKING:
+    from sushi.body.focus_guard import FocusGuardProtocol
+    from sushi.body.undo_journal import UndoJournal
 
 logger = logging.getLogger(__name__)
 
@@ -57,11 +64,14 @@ _KEYEVENTF_KEYUP = 0x0002
 
 WM_DESTROY = 0x0002
 WM_CLOSE = 0x0010
+WM_KILLFOCUS = 0x0008
 WM_PAINT = 0x000F
 WM_SETCURSOR = 0x0020
 WM_MOUSEACTIVATE = 0x0021
+WM_GETOBJECT = 0x003D
 WM_NCHITTEST = 0x0084
 WM_HOTKEY = 0x0312
+UIA_ROOT_OBJECT_ID = -25
 _HTCLIENT = 1
 _IDC_ARROW = 32512
 _PILL_BG_COLORREF = 0x000F1215  # #15120F Deep Espresso in COLORREF (0x00BBGGRR)
@@ -74,13 +84,29 @@ WM_KEYDOWN = 0x0100
 WM_APP_PILL_RENDER = 0x8011
 WM_APP_PILL_NOACTIVATE = 0x8012
 WM_APP_PILL_CLEAR_EDIT = 0x8013
+WM_APP_PILL_FOCUS_CHIP = 0x8014
 WM_COMMAND = 0x0111
 CMD_PILL_STOP = 1001
 CMD_PILL_CIRCLE = 1002
 CMD_PILL_SKYDIVE = 1003
 CMD_PILL_MODE = 1004
 CMD_PILL_PRIVATE = 1005
+CMD_PILL_UNDO = 1006
+CMD_PILL_FOCUS = 1007
+CMD_PILL_TYPE = 1008
 MA_NOACTIVATE = 3
+
+
+def _load_native_pill_uia() -> Any | None:
+    """Return `sushi_native.pill_uia` when compiled and not disabled via env."""
+    if os.environ.get("SUSHI_DISABLE_RUST_NATIVE") == "1":
+        return None
+    try:
+        import sushi_native
+
+        return getattr(sushi_native, "pill_uia", None)
+    except Exception:
+        return None
 
 EXECUTION_MODE_ORDER: tuple[str, ...] = ("background", "guide", "dry_run", "drive")
 _MODE_CHIP_LABELS: dict[str, str] = {
@@ -164,8 +190,14 @@ def _premultiply_bgra(img: Any) -> bytes:
     rgb = (arr[..., :3] * alpha + 127) // 255
     bgra = np.concatenate((rgb[..., ::-1], alpha), axis=-1).astype(np.uint8)
     return bgra.tobytes()
+VK_TAB = 0x09
 VK_RETURN = 0x0D
+VK_SHIFT = 0x10
 VK_ESCAPE = 0x1B
+VK_SPACE = 0x20
+VK_LEFT = 0x25
+VK_RIGHT = 0x27
+VK_Z = 0x5A
 MOD_ALT = 0x0001
 MOD_CONTROL = 0x0002
 MOD_SHIFT = 0x0004
@@ -355,10 +387,26 @@ class _HeadlessPillBackend:
         self.state = PresenceState.IDLE
         self.label = ""
         self.edit_text = ""
+        self.focus_quiet = False
         self._on_stop: Callable[[], None] | None = None
+        self._on_undo: Callable[[], Any] | None = None
+        self._undo_hotkey: str = "ctrl+shift+z"
+        self._on_focus_toggle: Callable[[], Any] | None = None
 
     def set_on_stop(self, on_stop: Callable[[], None] | None) -> None:
         self._on_stop = on_stop
+
+    def set_on_undo(
+        self, on_undo: Callable[[], Any] | None, *, hotkey: str = "ctrl+shift+z"
+    ) -> None:
+        self._on_undo = on_undo
+        self._undo_hotkey = hotkey
+
+    def set_on_focus_toggle(self, on_focus_toggle: Callable[[], Any] | None) -> None:
+        self._on_focus_toggle = on_focus_toggle
+
+    def set_focus_guard_display(self, quiet: bool) -> None:
+        self.focus_quiet = bool(quiet)
 
     def create_pill_window(
         self,
@@ -542,6 +590,8 @@ class _Win32PillBackend:
     _HOTKEY_ID = 7701
     _CIRCLE_HOTKEY_ID = 7702
     _SKYDIVE_HOTKEY_ID = 7703
+    _UNDO_HOTKEY_ID = 7704
+    _FOCUS_HOTKEY_ID = 7705
 
     def __init__(self) -> None:
         if not _IS_WIN:
@@ -564,6 +614,8 @@ class _Win32PillBackend:
         self._mode_rects: dict[int, tuple[int, int, int, int]] = {}
         self._private_rects: dict[int, tuple[int, int, int, int]] = {}
         self._ask_rects: dict[int, tuple[int, int, int, int]] = {}
+        self._undo_rects: dict[int, tuple[int, int, int, int]] = {}
+        self._focus_rects: dict[int, tuple[int, int, int, int]] = {}
         self._drag_origin: dict[int, tuple[int, int, int, int, bool]] = {}
         self._position_path: Path | None = None
         self._theme_state: UIThemeState = DEFAULT_UI_THEME
@@ -584,10 +636,20 @@ class _Win32PillBackend:
         self._skydive_hotkey: str = "ctrl+alt+v"
         self._on_mode_cycle: Callable[[], None] | None = None
         self._on_private_toggle: Callable[[], None] | None = None
+        self._on_undo: Callable[[], None] | None = None
+        self._undo_hotkey: str = "ctrl+shift+z"
+        self._focus_hotkey: str = "ctrl+alt+shift+p"
+        self._on_focus_toggle: Callable[[], None] | None = None
         self._execution_mode: str = "background"
         self._private_mode: bool = False
+        self._focus_quiet: bool = False
         self._wda_affinity: dict[int, int] = {}
         self._wda_retried: set[int] = set()
+        self._pill_uia: Any | None = _load_native_pill_uia()
+        self._focused_chip_id: dict[int, str | None] = {}
+        self._kbd_nav_active: set[int] = set()
+        self._prev_foreground_hwnd: dict[int, int] = {}
+        self._last_render_params: dict[int, tuple[PresenceState, str, bool, float]] = {}
 
     def set_on_mode_cycle(self, on_mode_cycle: Callable[[], None] | None) -> None:
         """Register callback invoked when the inline mode chip (`BG/GUIDE/DRY/DRIVE`) is clicked."""
@@ -604,6 +666,30 @@ class _Win32PillBackend:
     def set_private_mode_display(self, enabled: bool) -> None:
         """Store Private Mode flag displayed on the Pill shield chip."""
         self._private_mode = bool(enabled)
+
+    def set_on_undo(
+        self,
+        on_undo: Callable[[], None] | None,
+        *,
+        hotkey: str = "ctrl+shift+z",
+    ) -> None:
+        """Register callback and global hotkey (`Ctrl+Shift+Z`) for the inline `[Undo]` chip."""
+        self._on_undo = on_undo
+        self._undo_hotkey = hotkey
+
+    def set_on_focus_toggle(self, on_focus_toggle: Callable[[], None] | None) -> None:
+        """Register callback invoked when the inline Focus Guard `[Quiet/Focus]` chip is clicked."""
+        self._on_focus_toggle = on_focus_toggle
+
+    def set_focus_hotkey(self, hotkey: str) -> None:
+        """Configure global hotkey that activates Pill keyboard chip navigation."""
+        clean = str(hotkey or "").strip()
+        if clean:
+            self._focus_hotkey = clean
+
+    def set_focus_guard_display(self, quiet: bool) -> None:
+        """Store FocusGuard quiet flag displayed on the Pill focus chip."""
+        self._focus_quiet = bool(quiet)
 
     def set_theme_state(self, state: UIThemeState) -> None:
         """Update active Liquid Glass theme state and refresh DWM composition."""
@@ -692,6 +778,14 @@ class _Win32PillBackend:
         """Return inline `[Sky]` hit-test rectangle `(x1, y1, x2, y2)` or None."""
         return self._skydive_rects.get(hwnd)
 
+    def get_undo_rect(self, hwnd: int) -> tuple[int, int, int, int] | None:
+        """Return inline `[Undo]` hit-test rectangle `(x1, y1, x2, y2)` or None."""
+        return self._undo_rects.get(hwnd)
+
+    def get_focus_rect(self, hwnd: int) -> tuple[int, int, int, int] | None:
+        """Return inline `[Focus/Quiet]` hit-test rectangle `(x1, y1, x2, y2)` or None."""
+        return self._focus_rects.get(hwnd)
+
     def _dispatch_action(self, cb: Callable[[], None] | None) -> None:
         """Invoke pill callbacks without blocking the Win32 GetMessageW/DispatchMessageW loop."""
         if cb is None:
@@ -739,6 +833,14 @@ class _Win32PillBackend:
         """Return True when client coordinate `(x, y)` lies inside the inline Type/Ask chip."""
         return self._rect_contains(self._ask_rects.get(hwnd), x, y)
 
+    def hit_test_undo(self, hwnd: int, x: int, y: int) -> bool:
+        """Return True when client coordinate `(x, y)` lies inside the inline `[Undo]` chip."""
+        return self._rect_contains(self._undo_rects.get(hwnd), x, y)
+
+    def hit_test_focus(self, hwnd: int, x: int, y: int) -> bool:
+        """Return True when client coordinate `(x, y)` lies inside the Focus Guard chip."""
+        return self._rect_contains(self._focus_rects.get(hwnd), x, y)
+
     def _is_on_action_chip(self, hwnd: int, x: int, y: int) -> bool:
         return (
             self.hit_test_stop(hwnd, x, y)
@@ -747,7 +849,246 @@ class _Win32PillBackend:
             or self.hit_test_mode(hwnd, x, y)
             or self.hit_test_private(hwnd, x, y)
             or self.hit_test_ask(hwnd, x, y)
+            or self.hit_test_undo(hwnd, x, y)
+            or self.hit_test_focus(hwnd, x, y)
         )
+
+    def _build_uia_chip_specs(self, hwnd: int) -> list[Any]:
+        """Build ordered UIA chip specs strictly from live `_render_pill_ui` hit-rects."""
+        pill_uia = self._pill_uia
+        if pill_uia is None:
+            return []
+        spec_cls = getattr(pill_uia, "PillChipSpec", None)
+        if spec_cls is None:
+            return []
+        mode_lbl = _MODE_CHIP_LABELS.get(self._execution_mode, "Background")
+        focused_id = self._focused_chip_id.get(hwnd)
+        entries: tuple[
+            tuple[str, str, str, int, dict[int, tuple[int, int, int, int]], bool, bool, bool],
+            ...,
+        ] = (
+            (
+                "focus",
+                "Focus",
+                "Focus Guard: Quiet" if self._focus_quiet else "Focus Guard: Off",
+                CMD_PILL_FOCUS,
+                self._focus_rects,
+                self._on_focus_toggle is not None,
+                True,
+                self._focus_quiet,
+            ),
+            (
+                "undo",
+                "Undo",
+                f"Undo last action ({self._undo_hotkey})",
+                CMD_PILL_UNDO,
+                self._undo_rects,
+                self._on_undo is not None,
+                False,
+                False,
+            ),
+            (
+                "type",
+                "Type",
+                "Type a command to Sushi",
+                CMD_PILL_TYPE,
+                self._ask_rects,
+                self._on_click is not None,
+                False,
+                False,
+            ),
+            (
+                "voice",
+                "Voice",
+                f"Toggle voice mode ({self._skydive_hotkey})",
+                CMD_PILL_SKYDIVE,
+                self._skydive_rects,
+                self._on_skydive is not None,
+                False,
+                False,
+            ),
+            (
+                "circle",
+                "Circle",
+                f"Circle to search ({self._circle_hotkey})",
+                CMD_PILL_CIRCLE,
+                self._circle_rects,
+                self._on_circle is not None,
+                False,
+                False,
+            ),
+            (
+                "mode",
+                "Mode",
+                f"Mode: {mode_lbl}",
+                CMD_PILL_MODE,
+                self._mode_rects,
+                self._on_mode_cycle is not None,
+                False,
+                False,
+            ),
+            (
+                "private",
+                "Private",
+                "Private Mode: On" if self._private_mode else "Private Mode: Off",
+                CMD_PILL_PRIVATE,
+                self._private_rects,
+                self._on_private_toggle is not None,
+                True,
+                self._private_mode,
+            ),
+            (
+                "stop",
+                "Stop",
+                "Emergency Stop: Abort active task",
+                CMD_PILL_STOP,
+                self._stop_rects,
+                self._on_stop is not None,
+                False,
+                False,
+            ),
+        )
+        specs: list[Any] = []
+        for chip_id, name, help_text, cmd_id, rect_map, enabled, is_toggle, toggle_state in entries:
+            rect = rect_map.get(hwnd)
+            if rect is None:
+                continue
+            specs.append(
+                spec_cls(
+                    chip_id=chip_id,
+                    automation_id=f"sushi.pill.{chip_id}",
+                    name=name,
+                    help_text=help_text,
+                    command_id=cmd_id,
+                    rect_client=rect,
+                    is_enabled=enabled,
+                    is_toggle=is_toggle,
+                    toggle_state=toggle_state,
+                    has_keyboard_focus=(focused_id == chip_id),
+                )
+            )
+        return specs
+
+    def _sync_uia_chips(self, hwnd: int, *, visible: bool = True) -> None:
+        pill_uia = self._pill_uia
+        if pill_uia is None:
+            return
+        with contextlib.suppress(Exception):
+            pill_uia.sync_chips(hwnd, self._build_uia_chip_specs(hwnd), visible)
+
+    def _ordered_chip_ids(self, hwnd: int) -> list[str]:
+        return [s.chip_id for s in self._build_uia_chip_specs(hwnd)]
+
+    def _repaint_cached_state(self, hwnd: int) -> None:
+        params = self._last_render_params.get(hwnd)
+        if params is not None:
+            self._render_pill_ui(hwnd, *params)
+
+    def _enter_chip_keyboard_nav(self, hwnd: int, *, chip_index: int = 0) -> bool:
+        chip_ids = self._ordered_chip_ids(hwnd)
+        if not chip_ids:
+            return False
+        if hwnd not in self._kbd_nav_active:
+            fg = int(self._u32.GetForegroundWindow() or 0)
+            edit_hwnd = self._edit_hwnds.get(hwnd, 0)
+            if fg and fg != hwnd and fg != edit_hwnd:
+                self._prev_foreground_hwnd[hwnd] = fg
+            self._kbd_nav_active.add(hwnd)
+        focused_id = chip_ids[chip_index % len(chip_ids)]
+        self._focused_chip_id[hwnd] = focused_id
+        self._noactivate = False
+        cur_style = int(self._u32.GetWindowLongPtrW(hwnd, GWL_EXSTYLE))
+        self._u32.SetWindowLongPtrW(hwnd, GWL_EXSTYLE, cur_style & ~WS_EX_NOACTIVATE)
+        self._u32.SetWindowPos(
+            hwnd,
+            wintypes.HWND(_HWND_TOPMOST),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_FRAMECHANGED,
+        )
+        self._u32.SetForegroundWindow(hwnd)
+        self._u32.SetFocus(hwnd)
+        self._repaint_cached_state(hwnd)
+        if self._pill_uia is not None:
+            with contextlib.suppress(Exception):
+                self._pill_uia.set_focused_chip(hwnd, focused_id)
+        return True
+
+    def _exit_chip_keyboard_nav(self, hwnd: int, *, restore_foreground: bool = True) -> None:
+        self._kbd_nav_active.discard(hwnd)
+        self._focused_chip_id[hwnd] = None
+        if self._pill_uia is not None:
+            with contextlib.suppress(Exception):
+                self._pill_uia.set_focused_chip(hwnd, None)
+        self._noactivate = True
+        cur_style = int(self._u32.GetWindowLongPtrW(hwnd, GWL_EXSTYLE))
+        self._u32.SetWindowLongPtrW(hwnd, GWL_EXSTYLE, cur_style | WS_EX_NOACTIVATE)
+        self._u32.SetWindowPos(
+            hwnd,
+            None,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        )
+        self._repaint_cached_state(hwnd)
+        prev_fg = self._prev_foreground_hwnd.pop(hwnd, 0)
+        if restore_foreground and prev_fg and prev_fg != hwnd:
+            is_win = getattr(self._u32, "IsWindow", None)
+            if not callable(is_win) or bool(is_win(prev_fg)):
+                self._u32.SetForegroundWindow(prev_fg)
+
+    def _cycle_focused_chip(self, hwnd: int, step: int) -> str | None:
+        chip_ids = self._ordered_chip_ids(hwnd)
+        if not chip_ids:
+            return None
+        cur_id = self._focused_chip_id.get(hwnd)
+        cur_idx = chip_ids.index(cur_id) if cur_id in chip_ids else 0
+        next_id = chip_ids[(cur_idx + step) % len(chip_ids)]
+        self._focused_chip_id[hwnd] = next_id
+        self._repaint_cached_state(hwnd)
+        if self._pill_uia is not None:
+            with contextlib.suppress(Exception):
+                self._pill_uia.set_focused_chip(hwnd, next_id)
+        return next_id
+
+    def _invoke_focused_chip(self, hwnd: int) -> bool:
+        chip_id = self._focused_chip_id.get(hwnd)
+        if not chip_id:
+            return False
+        if chip_id == "type":
+            self._exit_chip_keyboard_nav(hwnd, restore_foreground=False)
+            self._dispatch_action(self._on_click)
+            return True
+        dispatch_map: dict[str, Callable[[], None] | None] = {
+            "focus": self._on_focus_toggle,
+            "undo": self._on_undo,
+            "voice": self._on_skydive,
+            "circle": self._on_circle,
+            "mode": self._on_mode_cycle,
+            "private": self._on_private_toggle,
+            "stop": self._on_stop,
+        }
+        cb = dispatch_map.get(chip_id)
+        if cb is None:
+            return False
+        self._dispatch_action(cb)
+        return True
+
+    def _trigger_undo_if_hit(self, hwnd: int, x: int, y: int) -> bool:
+        if self.hit_test_undo(hwnd, x, y):
+            self._dispatch_action(self._on_undo)
+            return True
+        return False
+
+    def _trigger_focus_if_hit(self, hwnd: int, x: int, y: int) -> bool:
+        if self.hit_test_focus(hwnd, x, y):
+            self._dispatch_action(self._on_focus_toggle)
+            return True
+        return False
 
     def _trigger_mode_if_hit(self, hwnd: int, x: int, y: int) -> bool:
         if self.hit_test_mode(hwnd, x, y):
@@ -899,6 +1240,12 @@ class _Win32PillBackend:
         u32.RegisterHotKey.restype = wintypes.BOOL
         u32.UnregisterHotKey.argtypes = [wintypes.HWND, ctypes.c_int]
         u32.UnregisterHotKey.restype = wintypes.BOOL
+        if hasattr(u32, "GetKeyState"):
+            u32.GetKeyState.argtypes = [ctypes.c_int]
+            u32.GetKeyState.restype = ctypes.c_short
+        if hasattr(u32, "IsWindow"):
+            u32.IsWindow.argtypes = [wintypes.HWND]
+            u32.IsWindow.restype = wintypes.BOOL
         u32.GetMessageW.argtypes = [
             ctypes.POINTER(wintypes.MSG), wintypes.HWND, wintypes.UINT, wintypes.UINT
         ]
@@ -1032,6 +1379,13 @@ class _Win32PillBackend:
         cls_name = f"{self._CLASS_NAME}_{self._ui_thread_ident}"
 
         def _wndproc(hwnd: int, msg: int, wparam: int, lparam: int) -> int:
+            if msg == WM_GETOBJECT and ctypes.c_int32(lparam).value == UIA_ROOT_OBJECT_ID:
+                pill_uia = self._pill_uia
+                if pill_uia is not None:
+                    with contextlib.suppress(Exception):
+                        uia_res = pill_uia.handle_wm_getobject(hwnd, wparam, lparam)
+                        if uia_res is not None:
+                            return int(uia_res)
             if msg == WM_NCHITTEST:
                 return _HTCLIENT
             if msg == WM_SETCURSOR:
@@ -1065,6 +1419,10 @@ class _Win32PillBackend:
                         return 0
                     if self._trigger_circle_if_hit(hwnd, lx, ly):
                         return 0
+                    if self._trigger_undo_if_hit(hwnd, lx, ly):
+                        return 0
+                    if self._trigger_focus_if_hit(hwnd, lx, ly):
+                        return 0
                     self._dispatch_action(self._on_click)
                 return 0
             if msg == WM_CAPTURECHANGED:
@@ -1087,6 +1445,15 @@ class _Win32PillBackend:
                 if cmd_id == CMD_PILL_PRIVATE and self._on_private_toggle is not None:
                     self._dispatch_action(self._on_private_toggle)
                     return 0
+                if cmd_id == CMD_PILL_UNDO and self._on_undo is not None:
+                    self._dispatch_action(self._on_undo)
+                    return 0
+                if cmd_id == CMD_PILL_FOCUS and self._on_focus_toggle is not None:
+                    self._dispatch_action(self._on_focus_toggle)
+                    return 0
+                if cmd_id == CMD_PILL_TYPE and self._on_click is not None:
+                    self._dispatch_action(self._on_click)
+                    return 0
             if msg == WM_HOTKEY and wparam == self._HOTKEY_ID and self._on_hotkey is not None:
                 self._dispatch_action(self._on_hotkey)
                 return 0
@@ -1103,6 +1470,48 @@ class _Win32PillBackend:
                 and self._on_skydive is not None
             ):
                 self._dispatch_action(self._on_skydive)
+                return 0
+            if (
+                msg == WM_HOTKEY
+                and wparam == self._UNDO_HOTKEY_ID
+                and self._on_undo is not None
+            ):
+                self._dispatch_action(self._on_undo)
+                return 0
+            if msg == WM_HOTKEY and wparam == self._FOCUS_HOTKEY_ID:
+                if hwnd in self._kbd_nav_active:
+                    self._exit_chip_keyboard_nav(hwnd, restore_foreground=True)
+                else:
+                    self._enter_chip_keyboard_nav(hwnd, chip_index=0)
+                return 0
+            if msg == WM_APP_PILL_FOCUS_CHIP:
+                if wparam:
+                    self._enter_chip_keyboard_nav(hwnd, chip_index=int(lparam))
+                else:
+                    self._exit_chip_keyboard_nav(hwnd, restore_foreground=True)
+                return 0
+            if msg == WM_KEYDOWN and hwnd in self._kbd_nav_active:
+                vk = int(wparam)
+                if vk == VK_TAB:
+                    get_key = getattr(self._u32, "GetKeyState", None)
+                    shift_down = bool(callable(get_key) and (int(get_key(VK_SHIFT)) & 0x8000))
+                    self._cycle_focused_chip(hwnd, -1 if shift_down else 1)
+                    return 0
+                if vk == VK_RIGHT:
+                    self._cycle_focused_chip(hwnd, 1)
+                    return 0
+                if vk == VK_LEFT:
+                    self._cycle_focused_chip(hwnd, -1)
+                    return 0
+                if vk in (VK_RETURN, VK_SPACE):
+                    self._invoke_focused_chip(hwnd)
+                    return 0
+                if vk == VK_ESCAPE:
+                    self._exit_chip_keyboard_nav(hwnd, restore_foreground=True)
+                    return 0
+            if msg == WM_KILLFOCUS and hwnd in self._kbd_nav_active:
+                if int(wparam or 0) != self._edit_hwnds.get(hwnd, -1):
+                    self._exit_chip_keyboard_nav(hwnd, restore_foreground=False)
                 return 0
             if msg == WM_PAINT:
                 self._paint_cached_surface(hwnd)
@@ -1127,6 +1536,9 @@ class _Win32PillBackend:
                 self._clear_edit_text_ui(hwnd)
                 return 0
             if msg == WM_CLOSE:
+                if self._pill_uia is not None:
+                    with contextlib.suppress(Exception):
+                        self._pill_uia.unregister_pill(hwnd)
                 self._u32.DestroyWindow(hwnd)
                 return 0
             if msg == WM_DESTROY:
@@ -1174,6 +1586,9 @@ class _Win32PillBackend:
         self._wda_affinity[hwnd] = apply_window_capture_exclusion(
             self._u32, hwnd, k32=self._k32
         )
+        if self._pill_uia is not None:
+            with contextlib.suppress(Exception):
+                self._pill_uia.register_pill(hwnd, "Sushi Pill")
 
         edit_hwnd = int(
             self._u32.CreateWindowExW(
@@ -1194,6 +1609,12 @@ class _Win32PillBackend:
         if self._on_skydive is not None and self._skydive_hotkey.strip():
             s_mods, s_vk = _parse_hotkey(self._skydive_hotkey)
             self._u32.RegisterHotKey(hwnd, self._SKYDIVE_HOTKEY_ID, s_mods, s_vk)
+        if self._on_undo is not None and self._undo_hotkey.strip():
+            u_mods, u_vk = _parse_hotkey(self._undo_hotkey)
+            self._u32.RegisterHotKey(hwnd, self._UNDO_HOTKEY_ID, u_mods, u_vk)
+        if self._focus_hotkey.strip():
+            f_mods, f_vk = _parse_hotkey(self._focus_hotkey)
+            self._u32.RegisterHotKey(hwnd, self._FOCUS_HOTKEY_ID, f_mods, f_vk)
         return hwnd
 
     def _uses_lwa_bitblt(self) -> bool:
@@ -1293,6 +1714,7 @@ class _Win32PillBackend:
     ) -> None:
         from PIL import Image, ImageDraw
 
+        self._last_render_params[hwnd] = (state, label, input_visible, dpi_scale)
         pal: NativeThemePalette = self._theme_state.palette
         reduce_tx = self._theme_state.reduce_transparency
         bg_rgba = pal.effective_bg_rgba(reduce_transparency=reduce_tx)
@@ -1324,6 +1746,8 @@ class _Win32PillBackend:
         has_skydive = self._on_skydive is not None
         has_mode = self._on_mode_cycle is not None
         has_priv = self._on_private_toggle is not None
+        has_undo = self._on_undo is not None
+        has_focus = self._on_focus_toggle is not None
         has_ask = bool(has_mode or has_priv or has_skydive or has_circle)
         mode_lbl = _MODE_CHIP_LABELS.get(self._execution_mode, "Background")
         pad_est = max(4, int(round((6 if active_stage else 5) * dpi_scale)))
@@ -1350,9 +1774,13 @@ class _Win32PillBackend:
             stop_w_est
             + mode_chip_w
             + ((max(56, int(round(60 * dpi_scale))) + pad_est) if has_priv else 0)
+            + ((max(46, int(round(48 * dpi_scale))) + pad_est) if has_undo else 0)
+            + ((max(48, int(round(50 * dpi_scale))) + pad_est) if has_focus else 0)
             + ((max(42, int(round(44 * dpi_scale))) + pad_est) if has_ask else 0)
         )
-        has_any_controls = bool(has_circle or has_skydive or has_mode or has_priv)
+        has_any_controls = bool(
+            has_circle or has_skydive or has_mode or has_priv or has_undo or has_focus
+        )
         if input_visible:
             w = max(w_base, int(round(320 * dpi_scale)))
             h = max(h_base, int(round(42 * dpi_scale)))
@@ -1485,6 +1913,8 @@ class _Win32PillBackend:
             self._mode_rects.pop(hwnd, None)
             self._private_rects.pop(hwnd, None)
             self._ask_rects.pop(hwnd, None)
+            self._undo_rects.pop(hwnd, None)
+            self._focus_rects.pop(hwnd, None)
         else:
             pad = max(4, int(round((6 if active_stage else 5) * dpi_scale)))
             right_edge = w
@@ -1538,11 +1968,41 @@ class _Win32PillBackend:
             else:
                 self._ask_rects.pop(hwnd, None)
 
+            if has_undo:
+                uw = max(46, int(round(48 * dpi_scale)))
+                ux1, uy1, ux2, uy2 = right_edge - uw - pad, pad, right_edge - pad, h - pad
+                self._undo_rects[hwnd] = (ux1, uy1, ux2, uy2)
+                right_edge = ux1
+            else:
+                self._undo_rects.pop(hwnd, None)
+
+            if has_focus:
+                fw = max(48, int(round(50 * dpi_scale)))
+                fx1, fy1, fx2, fy2 = right_edge - fw - pad, pad, right_edge - pad, h - pad
+                self._focus_rects[hwnd] = (fx1, fy1, fx2, fy2)
+                right_edge = fx1
+            else:
+                self._focus_rects.pop(hwnd, None)
+
             max_chars = max(5, (right_edge - (text_x // ss) - 6) // 6)
             disp_main = txt[:max_chars]
             mb0, mby0, mb1, mby1 = draw.textbbox((0, 0), disp_main, font=font_main)
             main_y = sh // 2 - (mby1 - mby0) // 2 - mby0
             draw.text((text_x, main_y), disp_main, fill=ink_rgba, font=font_main)
+
+            if has_focus:
+                _draw_chip(
+                    self._focus_rects[hwnd],
+                    "Quiet" if self._focus_quiet else "Focus",
+                    pal.accent_soft_rgba if self._focus_quiet else chip_fill_rgba,
+                    accent_rgba if self._focus_quiet else rim_rgba,
+                    accent_rgba if self._focus_quiet else muted_rgba,
+                )
+
+            if has_undo:
+                _draw_chip(
+                    self._undo_rects[hwnd], "Undo", chip_fill_rgba, rim_rgba, ink_rgba
+                )
 
             if has_ask:
                 _draw_chip(self._ask_rects[hwnd], "Type", chip_fill_rgba, rim_rgba, muted_rgba)
@@ -1577,6 +2037,35 @@ class _Win32PillBackend:
 
             if has_stop:
                 _draw_chip(self._stop_rects[hwnd], "Stop", stop_bg, stop_rim, stop_rim)
+
+            focused_chip = self._focused_chip_id.get(hwnd)
+            if focused_chip:
+                focus_rect_map: dict[str, dict[int, tuple[int, int, int, int]]] = {
+                    "focus": self._focus_rects,
+                    "undo": self._undo_rects,
+                    "type": self._ask_rects,
+                    "voice": self._skydive_rects,
+                    "circle": self._circle_rects,
+                    "mode": self._mode_rects,
+                    "private": self._private_rects,
+                    "stop": self._stop_rects,
+                }
+                f_rect = focus_rect_map.get(focused_chip, {}).get(hwnd)
+                if f_rect is not None:
+                    fx1, fy1, fx2, fy2 = f_rect
+                    fr_px = max(5 * ss, ((fy2 - fy1) * ss) // 2 + 2 * ss)
+                    chips_draw.rounded_rectangle(
+                        (
+                            max(0, fx1 * ss - 2 * ss),
+                            max(0, fy1 * ss - 2 * ss),
+                            min(sw - 1, fx2 * ss + 2 * ss),
+                            min(sh - 1, fy2 * ss + 2 * ss),
+                        ),
+                        radius=fr_px,
+                        fill=None,
+                        outline=ink_rgba,
+                        width=2 * ss,
+                    )
 
         img_hi.alpha_composite(chips_img)
         img_hi.alpha_composite(text_img)
@@ -1659,6 +2148,7 @@ class _Win32PillBackend:
                     SWP_NOZORDER | SWP_NOACTIVATE,
                 )
             self._u32.ShowWindow(edit_hwnd, SW_SHOW if input_visible else SW_HIDE)
+        self._sync_uia_chips(hwnd, visible=True)
 
     def set_noactivate(self, hwnd: int, noactivate: bool) -> None:
         if threading.get_ident() != self._ui_thread_ident:
@@ -1784,6 +2274,13 @@ class _Win32PillBackend:
             self._focus_sync_event.set()
 
     def _cleanup_pill_handle(self, hwnd: int) -> None:
+        if self._pill_uia is not None:
+            with contextlib.suppress(Exception):
+                self._pill_uia.unregister_pill(hwnd)
+        self._focused_chip_id.pop(hwnd, None)
+        self._kbd_nav_active.discard(hwnd)
+        self._prev_foreground_hwnd.pop(hwnd, None)
+        self._last_render_params.pop(hwnd, None)
         self._edit_hwnds.pop(hwnd, None)
         self._last_surface.pop(hwnd, None)
         self._stop_rects.pop(hwnd, None)
@@ -1791,6 +2288,9 @@ class _Win32PillBackend:
         self._skydive_rects.pop(hwnd, None)
         self._mode_rects.pop(hwnd, None)
         self._private_rects.pop(hwnd, None)
+        self._ask_rects.pop(hwnd, None)
+        self._undo_rects.pop(hwnd, None)
+        self._focus_rects.pop(hwnd, None)
         self._drag_origin.pop(hwnd, None)
         self._wda_affinity.pop(hwnd, None)
         self._wda_retried.discard(hwnd)
@@ -1804,6 +2304,10 @@ class _Win32PillBackend:
                 self._u32.UnregisterHotKey(hwnd, self._CIRCLE_HOTKEY_ID)
             with contextlib.suppress(Exception):
                 self._u32.UnregisterHotKey(hwnd, self._SKYDIVE_HOTKEY_ID)
+            with contextlib.suppress(Exception):
+                self._u32.UnregisterHotKey(hwnd, self._UNDO_HOTKEY_ID)
+            with contextlib.suppress(Exception):
+                self._u32.UnregisterHotKey(hwnd, self._FOCUS_HOTKEY_ID)
             with contextlib.suppress(Exception):
                 self._u32.UnregisterClassW(cls_name, self._k32.GetModuleHandleW(None))
 
@@ -1821,6 +2325,10 @@ class _Win32PillBackend:
             with contextlib.suppress(Exception):
                 self._u32.UnregisterHotKey(hwnd, self._SKYDIVE_HOTKEY_ID)
             with contextlib.suppress(Exception):
+                self._u32.UnregisterHotKey(hwnd, self._UNDO_HOTKEY_ID)
+            with contextlib.suppress(Exception):
+                self._u32.UnregisterHotKey(hwnd, self._FOCUS_HOTKEY_ID)
+            with contextlib.suppress(Exception):
                 self._u32.DestroyWindow(hwnd)
         self._cleanup_pill_handle(hwnd)
 
@@ -1836,6 +2344,8 @@ class PresencePill:
         hotkey: str = "ctrl+alt+s",
         circle_hotkey: str = "ctrl+alt+c",
         skydive_hotkey: str = "ctrl+alt+v",
+        undo_hotkey: str = "ctrl+shift+z",
+        focus_hotkey: str = "ctrl+alt+shift+p",
         width: int = 180,
         height: int = 28,
         on_submit: Callable[[str], None] | None = None,
@@ -1845,6 +2355,10 @@ class PresencePill:
         on_skydive: Callable[[], None] | None = None,
         on_mode_change: Callable[[str], None] | None = None,
         on_private_toggle: Callable[[bool], None] | None = None,
+        on_undo: Callable[[], Any] | None = None,
+        on_focus_toggle: Callable[[bool], None] | None = None,
+        undo_journal: UndoJournal | None = None,
+        focus_guard: FocusGuardProtocol | None = None,
         position_path: Path | None = None,
         initial_theme: UIThemeState | None = None,
     ) -> None:
@@ -1860,8 +2374,11 @@ class PresencePill:
         if callable(theme_setter):
             theme_setter(self._theme_state)
         self._hotkey = hotkey
+        self._hold_to_talk_shortcut = "ctrl+space"
         self._circle_hotkey = circle_hotkey
         self._skydive_hotkey = skydive_hotkey
+        self._undo_hotkey = undo_hotkey
+        self._focus_hotkey = focus_hotkey
         self._width = width
         self._height = height
         self._on_submit_cb = on_submit
@@ -1871,6 +2388,10 @@ class PresencePill:
         self._on_skydive_cb = on_skydive
         self._on_mode_change_cb = on_mode_change
         self._on_private_toggle_cb = on_private_toggle
+        self._on_undo_cb = on_undo
+        self._on_focus_toggle_cb = on_focus_toggle
+        self._undo_journal = undo_journal
+        self._focus_guard = focus_guard
 
         self._lock = threading.RLock()
         self._stop_event = threading.Event()
@@ -1915,6 +2436,19 @@ class PresencePill:
                     set_priv_fn = getattr(self._backend, "set_on_private_toggle", None)
                     if callable(set_priv_fn):
                         set_priv_fn(self.toggle_private_mode)
+                    set_undo_fn = getattr(self._backend, "set_on_undo", None)
+                    if callable(set_undo_fn):
+                        set_undo_fn(self._handle_undo_dispatch, hotkey=self._undo_hotkey)
+                    set_focus_fn = getattr(self._backend, "set_on_focus_toggle", None)
+                    if callable(set_focus_fn):
+                        set_focus_fn(self._handle_focus_toggle_dispatch)
+                    set_focus_hk_fn = getattr(self._backend, "set_focus_hotkey", None)
+                    if callable(set_focus_hk_fn):
+                        set_focus_hk_fn(self._focus_hotkey)
+                    if self._focus_guard is not None:
+                        set_fg_disp = getattr(self._backend, "set_focus_guard_display", None)
+                        if callable(set_fg_disp):
+                            set_fg_disp(self._focus_guard.is_quiet)
                     hwnd = self._backend.create_pill_window(
                         PILL_EX_STYLE_IDLE,
                         self._width,
@@ -1960,6 +2494,19 @@ class PresencePill:
             self._backend.render_pill(hwnd, self._state, self._label, False, 1.0)
         if cleaned and self._on_submit_cb is not None:
             self._on_submit_cb(cleaned)
+
+    def set_hold_to_talk_shortcut(self, shortcut: str) -> str:
+        """Update the hold-to-talk shortcut displayed/tracked by the floating pill."""
+        clean = str(shortcut or "ctrl+space").strip().lower()[:32] or "ctrl+space"
+        with self._lock:
+            self._hold_to_talk_shortcut = clean
+        return clean
+
+    @property
+    def hold_to_talk_shortcut(self) -> str:
+        """Current configured hold-to-talk shortcut."""
+        with self._lock:
+            return self._hold_to_talk_shortcut
 
     @property
     def state(self) -> PresenceState:
@@ -2022,7 +2569,144 @@ class PresencePill:
             theme_setter(next_state)
         self._refresh_pill_display()
 
-    def _refresh_pill_display(self) -> None:
+    @property
+    def focus_guard(self) -> FocusGuardProtocol:
+        """Active FocusGuard instance for this pill."""
+        if self._focus_guard is not None:
+            return self._focus_guard
+        from sushi.body.focus_guard import get_focus_guard
+
+        return get_focus_guard()
+
+    def _is_focus_suppressed(self, *, urgent: bool = False) -> bool:
+        if urgent:
+            return False
+        guard = self.focus_guard
+        return guard.should_suppress_overlays(urgent=urgent) or guard.should_suppress_popups(
+            urgent=urgent
+        )
+
+    def focus_status(self) -> dict[str, Any]:
+        """Return current FocusGuard quiet status, reason, override, and queued count."""
+        snap = self.focus_guard.state
+        return {
+            "is_quiet": snap.is_quiet,
+            "reason": str(snap.reason) if snap.reason is not None else None,
+            "detail": snap.detail,
+            "manual_override": snap.manual_override,
+            "queued_count": snap.queued_count,
+        }
+
+    def toggle_focus_guard(self) -> bool:
+        """Toggle FocusGuard manual quiet override and sync Pill backend state."""
+        snap = self.focus_guard.toggle_manual_override()
+        set_fg_disp = getattr(self._backend, "set_focus_guard_display", None)
+        if callable(set_fg_disp):
+            set_fg_disp(snap.is_quiet)
+        if self._on_focus_toggle_cb is not None:
+            self._on_focus_toggle_cb(snap.is_quiet)
+        self._refresh_pill_display(urgent=True)
+        return snap.is_quiet
+
+    def set_focus_guard_override(self, enabled: bool | None) -> bool:
+        """Set (`True`/`False`) or clear (`None`) FocusGuard manual override."""
+        if enabled is None:
+            snap = self.focus_guard.clear_manual_override()
+        else:
+            snap = self.focus_guard.set_manual_override(enabled)
+        set_fg_disp = getattr(self._backend, "set_focus_guard_display", None)
+        if callable(set_fg_disp):
+            set_fg_disp(snap.is_quiet)
+        if self._on_focus_toggle_cb is not None:
+            self._on_focus_toggle_cb(snap.is_quiet)
+        self._refresh_pill_display(urgent=True)
+        return snap.is_quiet
+
+    def _handle_focus_toggle_dispatch(self) -> None:
+        self.toggle_focus_guard()
+
+    @property
+    def undo_journal(self) -> UndoJournal | None:
+        """Optional UndoJournal wired to the Pill bar Undo button / Ctrl+Shift+Z."""
+        with self._lock:
+            return self._undo_journal
+
+    def set_undo_journal(self, journal: UndoJournal | None) -> None:
+        """Attach or replace the UndoJournal used by the Pill Undo control."""
+        with self._lock:
+            self._undo_journal = journal
+
+    def set_on_undo(self, callback: Callable[[], Any] | None) -> None:
+        """Attach or replace the custom Undo callback invoked by Pill Undo / Ctrl+Shift+Z."""
+        with self._lock:
+            self._on_undo_cb = callback
+
+    @staticmethod
+    def _run_coro_sync(coro: Any) -> Any:
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return asyncio.run(coro)
+        result_box: list[Any] = []
+        err_box: list[BaseException] = []
+
+        def _runner() -> None:
+            try:
+                result_box.append(asyncio.run(coro))
+            except BaseException as exc:
+                err_box.append(exc)
+
+        thread = threading.Thread(target=_runner, name="sushi-pill-undo-sync", daemon=True)
+        thread.start()
+        thread.join(timeout=10.0)
+        if err_box:
+            raise err_box[0]
+        return result_box[0] if result_box else None
+
+    async def trigger_undo_async(self) -> Any:
+        """Invoke custom `on_undo` or `UndoJournal.undo_last()` asynchronously."""
+        with self._lock:
+            cb = self._on_undo_cb
+            journal = self._undo_journal
+        if cb is not None:
+            res = cb()
+            if inspect.isawaitable(res):
+                return await res
+            return res
+        if journal is None:
+            return None
+        undo_res = await journal.undo_last()
+        msg = getattr(undo_res, "message", "") or (
+            "Undone" if getattr(undo_res, "ok", False) else "Undo unavailable"
+        )
+        self.show_state(PresenceState.IDLE, msg[:36], urgent=True)
+        return undo_res
+
+    def trigger_undo(self) -> Any:
+        """Invoke custom `on_undo` or `UndoJournal.undo_last()` synchronously."""
+        with self._lock:
+            cb = self._on_undo_cb
+            journal = self._undo_journal
+        if cb is not None:
+            res = cb()
+            if inspect.isawaitable(res):
+                return self._run_coro_sync(res)
+            return res
+        if journal is None:
+            return None
+        undo_res = self._run_coro_sync(journal.undo_last())
+        msg = getattr(undo_res, "message", "") or (
+            "Undone" if getattr(undo_res, "ok", False) else "Undo unavailable"
+        )
+        self.show_state(PresenceState.IDLE, msg[:36], urgent=True)
+        return undo_res
+
+    def _handle_undo_dispatch(self) -> None:
+        self.trigger_undo()
+
+    def _refresh_pill_display(self, *, urgent: bool = False) -> None:
+        if self._is_focus_suppressed(urgent=urgent):
+            return
         with self._lock:
             hwnd = self._hwnd
             st = self._state
@@ -2103,9 +2787,10 @@ class PresencePill:
         with self._lock:
             return self._skydive_active
 
-    def set_skydive_badge(self, badge: str = "", *, active: bool = False) -> None:
+    def set_skydive_badge(
+        self, badge: str = "", *, active: bool = False, urgent: bool = False
+    ) -> None:
         """Update Pill Skydive mode badge and active flag."""
-        hwnd = self._ensure_started()
         with self._lock:
             self._skydive_badge = badge.strip()
             self._skydive_active = bool(active)
@@ -2113,6 +2798,9 @@ class PresencePill:
             lbl = self._label
             input_vis = self._input_visible
             active_badge = self._skydive_badge if self._skydive_active else self._mode_badge
+        if self._is_focus_suppressed(urgent=urgent):
+            return
+        hwnd = self._ensure_started()
         if hwnd and not input_vis:
             combined = f"{active_badge} {lbl}".strip() if active_badge else lbl
             self._backend.render_pill(hwnd, st, combined, False, 1.0)
@@ -2142,7 +2830,9 @@ class PresencePill:
             return f"{self._mode_badge} {tts_tag}"
         return tts_tag
 
-    def set_voice_badges(self, mode_badge: str = "", *, tts_muted: bool = False) -> None:
+    def set_voice_badges(
+        self, mode_badge: str = "", *, tts_muted: bool = False, urgent: bool = False
+    ) -> None:
         """Update Pill voice mode (`[ONE-SHOT]` / `[LIVE JARVIS]`) and TTS badge."""
         with self._lock:
             self._mode_badge = mode_badge.strip()
@@ -2151,14 +2841,17 @@ class PresencePill:
             lbl = self._label
             input_vis = self._input_visible
             hwnd = self._hwnd
+        if self._is_focus_suppressed(urgent=urgent):
+            return
         if hwnd and not input_vis:
             clean_badge = _BRACKET_TAG_RE.sub("", self._mode_badge).strip()
             combined = f"{clean_badge} {lbl}".strip() if clean_badge else lbl
             self._backend.render_pill(hwnd, st, combined, False, 1.0)
 
-    def show_state(self, state: PresenceState, label: str = "") -> None:
-        """Render live status on the pill without ever stealing window focus."""
-        hwnd = self._ensure_started()
+    def show_state(
+        self, state: PresenceState, label: str = "", *, urgent: bool = False
+    ) -> None:
+        """Render live status on the pill, suppressing non-urgent overlays during FocusGuard."""
         with self._lock:
             self._state = state
             clean_lbl = _BRACKET_TAG_RE.sub("", label).strip() if label else ""
@@ -2167,9 +2860,52 @@ class PresencePill:
             raw_badge = self._skydive_badge if self._skydive_active else self._mode_badge
             clean_badge = _BRACKET_TAG_RE.sub("", raw_badge).strip()
             input_vis = self._input_visible
+        if self._is_focus_suppressed(urgent=urgent):
+            logger.debug("pill.overlay_suppressed_by_focus_guard state=%s", state)
+            return
+        hwnd = self._ensure_started()
         if hwnd:
             display = f"{clean_badge} {lbl}".strip() if (clean_badge and not input_vis) else lbl
             self._backend.render_pill(hwnd, state, display, input_vis, 1.0)
+
+    def show_toast(
+        self,
+        title: str,
+        message: str = "",
+        *,
+        state: PresenceState = PresenceState.IDLE,
+        urgent: bool = False,
+    ) -> bool:
+        """Display a pill toast update, or defer it to FocusGuard queue when quiet."""
+        guard = self.focus_guard
+        if self._is_focus_suppressed(urgent=urgent):
+            guard.enqueue_notification(
+                title=title,
+                message=message,
+                category="pill_toast",
+                urgent=urgent,
+            )
+            logger.info("pill.toast_suppressed_by_focus_guard title=%s", title)
+            return False
+        text = f"{title}: {message}".strip(": ") if message else title
+        self.show_state(state, text, urgent=True)
+        return True
+
+    def flush_queued_toasts(self) -> int:
+        """Drain and display queued pill toasts once FocusGuard quiet mode ends."""
+        guard = self.focus_guard
+        if guard.is_quiet:
+            return 0
+        items = guard.drain_queued_notifications(category="pill_toast")
+        if items:
+            latest = items[-1]
+            text = (
+                f"{latest.title}: {latest.message}".strip(": ")
+                if latest.message
+                else latest.title
+            )
+            self.show_state(PresenceState.IDLE, text, urgent=True)
+        return len(items)
 
     def focus(self) -> None:
         """Explicitly clear `WS_EX_NOACTIVATE` and focus the native `EDIT` bar."""

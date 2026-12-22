@@ -46,7 +46,8 @@ _DAY_NAMES: dict[str, int] = {
 
 _TIME_PART_RE = re.compile(r"(\d{1,2})(?::(\d{2}))?\s*(am|pm)?", re.IGNORECASE)
 _INTERVAL_RE = re.compile(
-    r"^(?:interval:|every\s+)(\d+)\s*(seconds?|secs?|s|minutes?|mins?|m|hours?|hrs?|h)$",
+    r"^(?:interval:(\d+)(s|seconds?|secs?|m|minutes?|mins?|h|hours?|hrs?)?|"
+    r"every\s+(\d+)\s*(seconds?|secs?|s|minutes?|mins?|m|hours?|hrs?|h))$",
     re.IGNORECASE,
 )
 _DAILY_RE = re.compile(
@@ -66,6 +67,10 @@ _WEEKLY_RE = re.compile(
 _MONTHLY_RE = re.compile(
     r"^monthly(?:\s+on(?:\s+the)?)?\s+(\d{1,2})(?:st|nd|rd|th)?"
     r"(?:\s+(?:at\s+)?(.+?))?(?:\s+ist)?$",
+    re.IGNORECASE,
+)
+_AT_TIME_RE = re.compile(
+    r"^(?:tomorrow\s+)?at\s+(.+?)(?:\s+ist)?$",
     re.IGNORECASE,
 )
 
@@ -202,8 +207,8 @@ def parse_schedule_spec(raw: str) -> ParsedSchedule:
     # Direct interval
     m_int = _INTERVAL_RE.match(cleaned)
     if m_int:
-        qty = int(m_int.group(1))
-        unit = m_int.group(2).lower()
+        qty = int(m_int.group(1) or m_int.group(3))
+        unit = (m_int.group(2) or m_int.group(4) or "s").lower()
         if qty <= 0:
             raise ScheduleParseError("Interval quantity must be positive.")
         mult = 1 if unit.startswith("s") else (60 if unit.startswith("m") else 3600)
@@ -241,6 +246,11 @@ def parse_schedule_spec(raw: str) -> ParsedSchedule:
             raise ScheduleParseError(f"Monthly day out of range: {dom}.")
         hour, minute = _parse_time_hm(m_monthly.group(2), default_hour=9, default_min=0)
         return ParsedSchedule(raw=cleaned, cron_expr=f"{minute} {hour} {dom} * *")
+
+    m_at = _AT_TIME_RE.match(cleaned)
+    if m_at:
+        hour, minute = _parse_time_hm(m_at.group(1))
+        return ParsedSchedule(raw=cleaned, cron_expr=f"{minute} {hour} * * *")
 
     raise ScheduleParseError(f"Unrecognized schedule expression '{raw}'.")
 

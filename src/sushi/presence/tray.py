@@ -16,6 +16,7 @@ from enum import StrEnum
 from typing import TYPE_CHECKING, Any, Protocol
 
 if TYPE_CHECKING:
+    from sushi.body.focus_guard import FocusGuardProtocol
     from sushi.presence.deck_launcher import DeckLauncherProtocol
 
 logger = logging.getLogger(__name__)
@@ -94,11 +95,14 @@ class TrayMenuItem:
 DEFAULT_TRAY_MENU: tuple[TrayMenuItem, ...] = (
     TrayMenuItem("open_pwa", "Open Workbench"),
     TrayMenuItem("type_ask", "Type / Ask (Pill)"),
+    TrayMenuItem("open_settings", "Settings"),
+    TrayMenuItem("open_setup", "Setup Wizard"),
     TrayMenuItem("circle_search", "Circle to Search (Ctrl+Alt+C)"),
     TrayMenuItem("toggle_wake", "Toggle Voice Wake"),
     TrayMenuItem("toggle_live", "Toggle Live Voice"),
     TrayMenuItem("toggle_screen_share", "Screen Share (1 FPS)"),
     TrayMenuItem("mute_tts", "Mute / Unmute TTS"),
+    TrayMenuItem("toggle_focus_guard", "Focus Guard: Toggle Quiet Mode"),
     TrayMenuItem("show_pairing_code", "Show 6-Digit Pairing Code"),
     TrayMenuItem("sep", "", is_separator=True),
     TrayMenuItem("quit", "Quit Sushi"),
@@ -192,6 +196,9 @@ class _HeadlessTrayBackend:
     def delete_tray_icon(self, handle: int) -> None:
         del handle
         self.deleted = True
+
+    def set_menu_items(self, menu_items: Sequence[TrayMenuItem]) -> None:
+        del menu_items
 
 
 _WNDPROC_TYPE = ctypes.WINFUNCTYPE(
@@ -406,12 +413,18 @@ class _Win32TrayBackend:
         nid.uVersion = NOTIFYICON_VERSION_4
         return nid
 
+    def set_menu_items(self, menu_items: Sequence[TrayMenuItem]) -> None:
+        with self._lock:
+            self._menu_items = list(menu_items)
+
     def _show_context_menu(self, hwnd: int) -> None:
+        with self._lock:
+            menu_items = list(self._menu_items)
         hmenu = self._u32.CreatePopupMenu()
         if not hmenu:
             return
         try:
-            for idx, item in enumerate(self._menu_items, start=100):
+            for idx, item in enumerate(menu_items, start=100):
                 if item.is_separator:
                     self._u32.AppendMenuW(hmenu, MF_SEPARATOR, 0, None)
                 else:
@@ -605,6 +618,7 @@ class TrayController:
         menu_items: Sequence[TrayMenuItem] = DEFAULT_TRAY_MENU,
         deck_launcher: DeckLauncherProtocol | None = None,
         pwa_url: str = "http://127.0.0.1:8090/",
+        focus_guard: FocusGuardProtocol | None = None,
     ) -> None:
         self._headless = headless or (not _IS_WIN and backend is None)
         self._backend: TrayBackendProtocol = backend or (
@@ -615,6 +629,7 @@ class TrayController:
         self._menu_items = tuple(menu_items)
         self._deck_launcher = deck_launcher
         self._pwa_url = pwa_url
+        self._focus_guard = focus_guard
         self._lock = threading.RLock()
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
@@ -635,12 +650,51 @@ class TrayController:
         with self._lock:
             return self._thread is not None and self._thread.is_alive()
 
+    @property
+    def focus_guard(self) -> FocusGuardProtocol:
+        """Active FocusGuard instance for this tray controller."""
+        if self._focus_guard is not None:
+            return self._focus_guard
+        from sushi.body.focus_guard import get_focus_guard
+
+        return get_focus_guard()
+
+    def focus_status(self) -> dict[str, Any]:
+        """Return current FocusGuard quiet status, reason, override, and queue count."""
+        snap = self.focus_guard.state
+        return {
+            "is_quiet": snap.is_quiet,
+            "reason": str(snap.reason) if snap.reason is not None else None,
+            "detail": snap.detail,
+            "manual_override": snap.manual_override,
+            "queued_count": snap.queued_count,
+        }
+
+    def effective_menu_items(self) -> tuple[TrayMenuItem, ...]:
+        """Return tray menu items with live FocusGuard quiet state reflected in the label."""
+        snap = self.focus_guard.state
+        if snap.is_quiet:
+            reason_label = str(snap.reason or "quiet")
+            fg_label = f"Focus Guard: Quiet On ({reason_label})"
+        elif snap.manual_override is False:
+            fg_label = "Focus Guard: Override Off (Allow)"
+        else:
+            fg_label = "Focus Guard: Auto (Off)"
+        return tuple(
+            TrayMenuItem(item.action, fg_label, is_separator=item.is_separator)
+            if item.action == "toggle_focus_guard"
+            else item
+            for item in self._menu_items
+        )
+
     def _tooltip_text(self) -> str:
         with self._lock:
             state_val = self._state.value.replace("_", " ").title()
             detail = self._detail
-        base = f"Sushi — {state_val}"
-        return f"{base}: {detail}"[:127] if detail else base
+        snap = self.focus_guard.state
+        quiet_suffix = f" [Quiet: {snap.reason}]" if snap.is_quiet and snap.reason else ""
+        base = f"Sushi — {state_val}{quiet_suffix}"
+        return f"{base}: {detail}"[:127] if detail else base[:127]
 
     def _get_or_create_deck_launcher(self) -> DeckLauncherProtocol | None:
         if self._deck_launcher is not None:
@@ -661,6 +715,26 @@ class TrayController:
                     launcher.launch_or_focus(self._pwa_url)
                 except Exception as exc:
                     logger.warning("tray.open_pwa_launch_failed err=%s", exc)
+        elif act == "open_setup":
+            launcher = self._get_or_create_deck_launcher()
+            if launcher is not None:
+                try:
+                    setup_url = f"{self._pwa_url.rstrip('/')}/?setup=1"
+                    launcher.launch_or_focus(setup_url)
+                except Exception as exc:
+                    logger.warning("tray.open_setup_launch_failed err=%s", exc)
+        elif act in ("toggle_focus_guard", "focus_guard_toggle"):
+            self.focus_guard.toggle_manual_override()
+            set_menu_fn = getattr(self._backend, "set_menu_items", None)
+            if callable(set_menu_fn):
+                with contextlib.suppress(Exception):
+                    set_menu_fn(self.effective_menu_items())
+            with self._lock:
+                cur_handle = self._handle
+                cur_state = self._state
+            if cur_handle:
+                with contextlib.suppress(Exception):
+                    self._backend.update_tray_icon(cur_handle, cur_state, self._tooltip_text())
         elif act in ("quit", "exit_app") and self._deck_launcher is not None:
             try:
                 self._deck_launcher.close_deck()
@@ -678,6 +752,11 @@ class TrayController:
             cur_handle = self._handle
             cur_state = self._state
         tooltip = self._tooltip_text()
+        menu_items = self.effective_menu_items()
+        set_menu_fn = getattr(self._backend, "set_menu_items", None)
+        if callable(set_menu_fn):
+            with contextlib.suppress(Exception):
+                set_menu_fn(menu_items)
         readd_fn = getattr(self._backend, "readd_tray_icon", None)
         if callable(readd_fn) and cur_handle:
             readd_fn(cur_handle, cur_state, tooltip)
@@ -686,7 +765,7 @@ class TrayController:
             self._handle = self._backend.create_tray_icon(
                 tooltip,
                 cur_state,
-                self._menu_items,
+                menu_items,
                 self._handle_command,
                 self._handle_taskbar_created,
                 self._handle_click,
@@ -714,7 +793,7 @@ class TrayController:
                     handle = self._backend.create_tray_icon(
                         self._tooltip_text(),
                         self._state,
-                        self._menu_items,
+                        self.effective_menu_items(),
                         self._handle_command,
                         self._handle_taskbar_created,
                         self._handle_click,
@@ -759,15 +838,42 @@ class TrayController:
         self.show_alert(
             "Sushi Side-Panel Pairing Code",
             f"Enter code {code} in the Chrome/Edge Side-Panel (expires in {int(ttl_s)}s).",
+            urgent=True,
         )
 
-    def show_alert(self, title: str, message: str) -> None:
-        """Show a native tray notification without stealing focus."""
+    def show_alert(self, title: str, message: str, *, urgent: bool = False) -> None:
+        """Show a native tray notification without stealing focus, respecting FocusGuard."""
+        guard = self.focus_guard
+        if guard.should_suppress_popups(urgent=urgent):
+            guard.enqueue_notification(
+                title=title,
+                message=message,
+                category="tray_alert",
+                urgent=urgent,
+            )
+            logger.info(
+                "tray.alert_suppressed_by_focus_guard reason=%s title=%s", guard.reason, title
+            )
+            return
         with self._lock:
             handle = self._handle
         if handle:
             with contextlib.suppress(Exception):
                 self._backend.show_balloon(handle, title, message)
+
+    def flush_queued_alerts(self) -> int:
+        """Deliver queued tray alerts once FocusGuard quiet mode has ended."""
+        guard = self.focus_guard
+        if guard.is_quiet:
+            return 0
+        items = guard.drain_queued_notifications(category="tray_alert")
+        with self._lock:
+            handle = self._handle
+        for item in items:
+            if handle:
+                with contextlib.suppress(Exception):
+                    self._backend.show_balloon(handle, item.title, item.message)
+        return len(items)
 
     def stop(self) -> None:
         """Deterministically delete tray icon (`NIM_DELETE`) and close Deck Job Object."""

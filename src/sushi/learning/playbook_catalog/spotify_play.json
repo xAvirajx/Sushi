@@ -1,0 +1,73 @@
+{
+  "id": "spotify-play",
+  "name": "Spotify Play Track or Playlist",
+  "app": "Spotify",
+  "description": "Use when searching for and starting playback of a track, album, or playlist in the Spotify desktop app. Don't use for account billing changes, deleting playlists, or modifying privacy settings.",
+  "risk_tier": "green",
+  "negative_trigger": "Don't use for account billing changes, deleting playlists, or modifying privacy settings.",
+  "version": 1,
+  "steps": [
+    {
+      "step_id": "focus-search",
+      "action": "focus_input",
+      "description": "Focus the top search bar in Spotify Desktop.",
+      "uia_selector": {
+        "control_type": "Edit",
+        "name": "What do you want to play?",
+        "automation_id": "SpotifySearchInput"
+      },
+      "vision_hint": "Rounded search input box at the top-center of Spotify labeled 'What do you want to play?'",
+      "expected_state": "Spotify search box is focused and ready for query text",
+      "risk_tier": "green"
+    },
+    {
+      "step_id": "select-top-result",
+      "action": "click",
+      "description": "Select the matching track or playlist card from search results.",
+      "uia_selector": {
+        "control_type": "Group",
+        "name": "Top result",
+        "automation_id": "SpotifyTopResultCard"
+      },
+      "vision_hint": "'Top result' card at the top-left of the Spotify search results view",
+      "expected_state": "Target track or playlist detail view is highlighted",
+      "risk_tier": "green"
+    },
+    {
+      "step_id": "click-play",
+      "action": "click",
+      "description": "Click the Play button to begin audio playback.",
+      "uia_selector": {
+        "control_type": "Button",
+        "name": "Play",
+        "automation_id": "SpotifyPlayButton"
+      },
+      "vision_hint": "Green circular Play button with a black right-pointing triangle icon",
+      "expected_state": "Playback begins and the Play button toggles to Pause",
+      "risk_tier": "green"
+    }
+  ],
+  "verify_checks": [
+    {
+      "check_id": "spotify-play-selector-present",
+      "description": "Spotify Play button selector resolves cleanly.",
+      "kind": "selector_present",
+      "target": "click-play",
+      "expected": "SpotifyPlayButton"
+    },
+    {
+      "check_id": "spotify-playback-state",
+      "description": "Verify final expected state indicates active playback.",
+      "kind": "state_expected",
+      "target": "click-play",
+      "expected": "Pause"
+    },
+    {
+      "check_id": "spotify-dry-run-safe",
+      "description": "Dry-run verification does not trigger real desktop audio playback.",
+      "kind": "dry_run_safe",
+      "target": "spotify-play",
+      "expected": "dry_run"
+    }
+  ]
+}

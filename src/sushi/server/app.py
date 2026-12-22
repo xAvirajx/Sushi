@@ -5,12 +5,14 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import dataclasses
 import hashlib
 import hmac
 import importlib.util
 import inspect
 import json
 import logging
+import os
 import re
 import secrets
 import sys
@@ -20,6 +22,7 @@ import uuid
 from collections import OrderedDict, deque
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
+from dataclasses import replace as dataclass_replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
@@ -65,7 +68,9 @@ from sushi.body.desktop_tools import (
 )
 from sushi.body.executor import ActionExecutor
 from sushi.body.fast_path import FastPathError, FastPathRouter, OSHandlers
+from sushi.body.focus_guard import FocusGuard, FocusGuardProtocol
 from sushi.body.modes import ExecutionMode
+from sushi.body.plan_store import EditablePlanStore, default_orchestra_plan_steps
 from sushi.body.proactive_monitor import ProactiveMonitor
 from sushi.body.safety import (
     ExecutionRequest,
@@ -75,8 +80,16 @@ from sushi.body.safety import (
     SafetyTier,
 )
 from sushi.body.spotify_fast import SpotifyFastController
+from sushi.body.undo_journal import UndoJournal
 from sushi.body.user_control import UserControlEvent, UserControlMonitor
-from sushi.body.vision_grounding import VisionGroundingEngine
+from sushi.body.vision_grounding import (
+    DEFAULT_MAX_IMAGE_BYTES,
+    RegionActionMode,
+    VisionGroundingEngine,
+    VisionGroundingError,
+    VisionPrivacyBlockedError,
+    VisionRegionResult,
+)
 from sushi.body.watchdog import process_tree_rss_mb
 from sushi.body.windows_mcp import WindowsMcpAdapter
 from sushi.bridge import AntigravityBridge
@@ -86,18 +99,26 @@ from sushi.channels.urgent_alerts import (
     build_gather_response_twiml,
     verify_twilio_signature,
 )
+from sushi.config.keyring_store import CredentialKeyringStore
 from sushi.connectors.calendar import CalendarConnector
 from sushi.connectors.canva import register_canva_connector
 from sushi.connectors.gmail import GmailConnector
 from sushi.connectors.google_oauth import GoogleOAuthClient
 from sushi.core.config import (
+    DEFAULT_EXCLUDE_APPS,
+    DEFAULT_LMSTUDIO_BASE_URL,
+    DEFAULT_OLLAMA_BASE_URL,
     BannedModelError,
+    ConfigError,
     SecurityPolicyError,
     SushiConfig,
     SushiMode,
+    ensure_local_device_secret,
     validate_model_allowed,
 )
+from sushi.core.day_journal import DayJournalService
 from sushi.core.honeytoken import HoneytokenRegistry
+from sushi.core.local_file_index import LocalFileIndex
 from sushi.core.memory import (
     MAX_MEMORY_MD_CHARS,
     MAX_USER_MD_CHARS,
@@ -106,12 +127,15 @@ from sushi.core.memory import (
     MemoryStore,
 )
 from sushi.core.memory_graph import EmbeddingProvider, MemoryExtractionWorker
-from sushi.core.outbound_log import OutboundPayloadLog
+from sushi.core.outbound_log import OutboundPayloadLog, build_plain_digest
 from sushi.core.privacy_guard import (
+    CloudFallbackBlockedError,
     PrivacyBlockedError,
     PrivacyRouterGuard,
     is_azure_foundry_configured,
     is_cloudflare_configured,
+    is_loopback_http_url,
+    is_own_server_configured,
 )
 from sushi.core.redaction import (
     collect_configured_secrets,
@@ -126,8 +150,13 @@ from sushi.core.router import (
     RouterExhaustedError,
     TaskProfile,
 )
+from sushi.core.task_inbox import BackgroundTaskInbox
+from sushi.core.updater import QuitTimeUpdater, UpdateDeferredError, UpdateError
+from sushi.learning.correction_learner import CorrectionLearner
+from sushi.learning.playbooks import PlaybookLibrary
 from sushi.learning.skill_distiller import SkillDistiller
 from sushi.learning.skill_loader import RuntimeSkillLoader
+from sushi.learning.watch_recorder import WatchSessionRecorder
 from sushi.mcp.hub import McpHub
 from sushi.orchestra import (
     OrchestraBusyError,
@@ -138,14 +167,20 @@ from sushi.orchestra import (
     OrchestraRequest,
     OrchestraScaffoldError,
 )
+from sushi.presence.autostart import apply_start_at_login
 from sushi.presence.circle_search import (
+    SCREEN_REGION_CHIPS,
     CircleCaptureResult,
     CircleToSearchController,
+    RegionCaptureResult,
+    check_circle_privacy,
 )
 from sushi.presence.deck_launcher import DeckLauncher, DeckLauncherProtocol
 from sushi.presence.dpi_and_dll import OrtShadowingError, init_dpi_and_ort_dll_guard
+from sushi.presence.hold_to_talk import HoldToTalkMonitor, parse_shortcut_spec
 from sushi.presence.pill import PresencePill, PresencePillProtocol
 from sushi.presence.red_modal import NativeRedModal
+from sushi.presence.settings_dialog import NativeSettingsDialog
 from sushi.presence.tray import PairingTicket, PresenceState, TrayController, TrayControllerProtocol
 from sushi.relay.client import RelayClient
 from sushi.relay.middleware import (
@@ -156,6 +191,13 @@ from sushi.relay.middleware import (
     verify_origin_headers,
 )
 from sushi.relay.wake_drain import WakeDrainWorker
+from sushi.safety.app_trust import (
+    AppTrustActionBlockedError,
+    AppTrustCaptureBlockedError,
+    AppTrustImmutableError,
+    AppTrustManager,
+)
+from sushi.safety.gate import AppTrustBlockedError
 from sushi.scheduler import (
     LocalTriggerEngine,
     MorningBriefAssembler,
@@ -163,6 +205,7 @@ from sushi.scheduler import (
 )
 from sushi.scheduler.overnight_digest import OvernightDigestRunner
 from sushi.server.auth import (
+    LOCAL_DEVICE_COOKIE_TTL_SECONDS,
     SESSION_COOKIE_NAME,
     SESSION_TTL_SECONDS,
     TAILSCALE_SESSION_TTL_SECONDS,
@@ -175,12 +218,15 @@ from sushi.server.auth import (
     is_browser_extension_origin,
     is_https_connection,
     is_mobile_client_request,
+    is_strict_local_device_request,
     is_trusted_tailscale_serve_user,
     sign_session_token,
     verify_app_secret,
     verify_session_token,
 )
 from sushi.server.mobile_routes import create_mobile_router
+from sushi.server.phase7_routes import create_phase7_router
+from sushi.server.wave4_routes import create_wave4_router
 from sushi.ui.guide_hud import GuideHud
 from sushi.ui.themes import (
     UIThemeState,
@@ -201,11 +247,14 @@ from sushi.verification.evidence import (
     truncate_excerpt,
     wrap_untrusted_block,
 )
+from sushi.voice.speaker_profile import SpeakerProfileVerifier
 
 logger = logging.getLogger(__name__)
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 MAX_JSON_BODY_BYTES = 65_536  # 64 KiB cap for JSON control/chat payloads
+MAX_REGION_ACTION_JSON_BYTES = 786_432  # 768 KiB cap for <=512 KiB base64 region actions
+MAX_REGION_CACHE_ENTRIES = 16
 MAX_SIDEPANEL_CONTEXT_BYTES = 16_384  # 16 KiB cap for sanitized Side-Panel DOM context
 MAX_SIDEPANEL_CONTEXTS = 16
 _AMBER_SENSITIVE_RE = re.compile(
@@ -265,10 +314,20 @@ class SecurityHeadersAndCsrfMiddleware:
         if origin not in self.allowed_extension_origins:
             return False
         referer = req.headers.get("referer", "").strip().lower()
-        return not referer or referer == origin or referer.startswith(f"{origin}/")
+        return (
+            not referer
+            or referer == origin
+            or referer.startswith((f"{origin}/", f"{origin}?", f"{origin}#"))
+        )
 
     def _apply_security_headers(
-        self, headers: MutableHeaders, *, path: str, cors_origin: str | None = None
+        self,
+        headers: MutableHeaders,
+        *,
+        path: str,
+        cors_origin: str | None = None,
+        is_preflight: bool = False,
+        allow_private_network: bool = False,
     ) -> None:
         headers["X-Content-Type-Options"] = "nosniff"
         headers["X-Frame-Options"] = "DENY"
@@ -282,9 +341,17 @@ class SecurityHeadersAndCsrfMiddleware:
             headers["Cache-Control"] = "no-cache, must-revalidate"
         if cors_origin:
             headers["Access-Control-Allow-Origin"] = cors_origin
-            headers["Access-Control-Allow-Headers"] = "Authorization, Content-Type"
-            headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
-            headers["Vary"] = "Origin"
+            headers["Access-Control-Allow-Headers"] = (
+                "Authorization, Content-Type, X-Requested-With"
+            )
+            headers["Access-Control-Allow-Methods"] = "GET, POST, DELETE, OPTIONS"
+            if is_preflight:
+                headers["Access-Control-Max-Age"] = "600"
+            if allow_private_network:
+                headers["Access-Control-Allow-Private-Network"] = "true"
+                headers["Vary"] = "Origin, Access-Control-Request-Private-Network"
+            else:
+                headers["Vary"] = "Origin"
 
     def _is_signed_hybrid_probe(
         self, scope: Scope, req: Request, *, method: str, path: str
@@ -339,6 +406,11 @@ class SecurityHeadersAndCsrfMiddleware:
             if self._is_pinned_extension_origin(req)
             else None
         )
+        allow_pna = bool(
+            cors_origin
+            and req.headers.get("access-control-request-private-network", "").strip().lower()
+            == "true"
+        )
 
         if path.startswith("/api/") and "origin" in req.headers and not (
             self._is_pinned_extension_origin(req)
@@ -360,13 +432,19 @@ class SecurityHeadersAndCsrfMiddleware:
         if method == "OPTIONS" and path.startswith("/api/"):
             hdrs = MutableHeaders()
             hdrs["Content-Length"] = "0"
-            self._apply_security_headers(hdrs, path=path, cors_origin=cors_origin)
+            self._apply_security_headers(
+                hdrs,
+                path=path,
+                cors_origin=cors_origin,
+                is_preflight=True,
+                allow_private_network=allow_pna,
+            )
             await send({"type": "http.response.start", "status": 204, "headers": hdrs.raw})
             await send({"type": "http.response.body", "body": b"", "more_body": False})
             return
 
         if (
-            method == "POST"
+            method in {"POST", "PUT", "PATCH", "DELETE"}
             and path.startswith("/api/")
             and not (
                 self._is_pinned_extension_origin(req)
@@ -378,7 +456,7 @@ class SecurityHeadersAndCsrfMiddleware:
             )
         ):
             body = json.dumps(
-                {"detail": "Cross-origin POST request forbidden."}
+                {"detail": f"Cross-origin {method} request forbidden."}
             ).encode("utf-8")
             hdrs = MutableHeaders()
             hdrs["Content-Type"] = "application/json"
@@ -523,6 +601,215 @@ class OvernightTodoCreatePayload(BaseModel):
     target_path_or_url: str = Field(default="", max_length=1024)
 
 
+class SetupStatePayload(BaseModel):
+    """JSON body for POST /api/setup/state (resumable non-secret onboarding state)."""
+
+    setup_complete: bool | None = None
+    setup_step: str | None = Field(default=None, max_length=32)
+    chosen_profile: str | None = Field(default=None, max_length=32)
+    hold_to_talk_shortcut: str | None = Field(default=None, max_length=32)
+    ai_provider_ref: dict[str, str] | None = None
+
+
+class SetupProviderKeyPayload(BaseModel):
+    """JSON body for POST /api/setup/provider-key (writes to OS Credential Manager)."""
+
+    provider: Literal["gemini", "groq", "openrouter", "nvidia_nim", "openai", "anthropic"]
+    api_key: str = Field(min_length=4, max_length=512)
+    account: str = Field(default="default", max_length=64)
+
+
+class SetupDryRunPayload(BaseModel):
+    """JSON body for POST /api/setup/dry-run."""
+
+    command: Literal["system status", "scroll down"] = "system status"
+
+
+class StartupSettingsPayload(BaseModel):
+    """JSON body for POST /api/settings/startup."""
+
+    hold_to_talk_shortcut: str | None = Field(default=None, max_length=32)
+    start_at_login: bool | None = None
+
+
+class AiSettingsPayload(BaseModel):
+    """JSON body for POST /api/settings/ai (secrets stored in CredentialKeyringStore only)."""
+
+    ai_mode: Literal["free_router", "api_key", "oauth", "local", "own_server"] | None = None
+    ai_provider: str | None = Field(default=None, max_length=64)
+    ai_model: str | None = Field(default=None, max_length=160)
+    api_key: str | None = Field(default=None, max_length=512)
+    oauth_token: str | None = Field(default=None, max_length=2048)
+    local_llm_backend: Literal["ollama", "lmstudio"] | None = None
+    local_llm_base_url: str | None = Field(default=None, max_length=512)
+    local_llm_model: str | None = Field(default=None, max_length=160)
+    own_server_base_url: str | None = Field(default=None, max_length=512)
+    own_server_model: str | None = Field(default=None, max_length=160)
+    own_server_api_key: str | None = Field(default=None, max_length=512)
+    private_lock_local: bool | None = None
+
+
+class AiHealthCheckPayload(BaseModel):
+    """JSON body for POST /api/settings/ai/health ('Test this model')."""
+
+    provider: str = Field(default="", max_length=64)
+    model: str = Field(default="", max_length=160)
+    base_url: str = Field(default="", max_length=512)
+    api_key: str = Field(default="", max_length=512)
+
+
+class UpdateCheckPayload(BaseModel):
+    """JSON body for POST /api/updates/check."""
+
+    manifest_url: str | None = Field(default=None, max_length=512)
+
+
+class UndoRequestPayload(BaseModel):
+    """JSON body for POST /api/undo."""
+
+    action_id: str | None = Field(default=None, max_length=128)
+
+
+class RegionCapturePayload(BaseModel):
+    """JSON body for POST /api/region/capture."""
+
+    x1: float = 0.0
+    y1: float = 0.0
+    x2: float = 400.0
+    y2: float = 300.0
+    dpi_scale: float | None = Field(default=None, gt=0.0, le=8.0)
+    coords_are_logical: bool = False
+    window_title: str = Field(default="", max_length=512)
+    process_name: str = Field(default="", max_length=256)
+
+
+class RegionActionPayload(BaseModel):
+    """JSON body for POST /api/region/action."""
+
+    region_id: str | None = Field(default=None, max_length=64)
+    image_b64: str | None = Field(default=None, max_length=720_000)
+    action_id: RegionActionMode
+    prompt: str | None = Field(default=None, max_length=4000)
+    target_language: str | None = Field(default=None, max_length=64)
+    window_title: str = Field(default="", max_length=512)
+    process_name: str = Field(default="", max_length=256)
+    hwnd: int = Field(default=0, ge=0)
+    dpi_scale: float | None = Field(default=None, gt=0.0, le=8.0)
+    logical_coords: bool = False
+    profile: str = Field(default="fast", max_length=32)
+    session_id: str = Field(default="default", max_length=128)
+
+
+class FocusGuardActionPayload(BaseModel):
+    """JSON body for POST /api/focus-guard."""
+
+    action: Literal["toggle", "enable", "disable", "clear", "drain"] | None = None
+    manual_override: bool | None = None
+    force: bool = False
+
+
+class TrustRuleUpsertPayload(BaseModel):
+    """JSON body for POST /api/trust-rules."""
+
+    process_name: str = Field(default="", max_length=256)
+    title_pattern: str = Field(default="", max_length=256)
+    trust_level: str = Field(default="normal", max_length=32)
+    match_mode: str = Field(default="substring", max_length=32)
+    block_capture: bool | None = None
+    block_act: bool | None = None
+    always_ask: bool | None = None
+    notes: str = Field(default="", max_length=500)
+    rule_id: str | None = Field(default=None, max_length=128)
+
+
+class OutboundBlockAppPayload(BaseModel):
+    """JSON body for POST /api/outbound-log/block-app."""
+
+    process_name: str = Field(min_length=1, max_length=256)
+    notes: str = Field(default="Blocked from privacy digest", max_length=500)
+
+
+class CorrectionCompletePayload(BaseModel):
+    """JSON body for POST /api/learning/corrections/complete."""
+
+    prompt_id: str | None = Field(default=None, max_length=128)
+    manual_note: str = Field(default="", max_length=480)
+
+
+class CorrectionDecidePayload(BaseModel):
+    """JSON body for POST /api/learning/corrections/decide."""
+
+    prompt_id: str = Field(min_length=1, max_length=128)
+    decision: Literal["dismiss", "remember_memory", "remember_skill"]
+    note: str = Field(default="", max_length=480)
+    goal: str = Field(default="", max_length=180)
+    steps_summary: str = Field(default="", max_length=2000)
+
+
+class WatchStartPayload(BaseModel):
+    """JSON body for POST /api/learning/watch/start."""
+
+    goal: str = Field(default="", max_length=180)
+    session_id: str = Field(default="default", max_length=128)
+    consent: bool = False
+
+
+class WatchStepPayload(BaseModel):
+    """JSON body for POST /api/learning/watch/step."""
+
+    process_name: str = Field(default="", max_length=128)
+    window_title: str = Field(default="", max_length=256)
+    control_name: str = Field(default="", max_length=120)
+    control_type: str = Field(default="", max_length=64)
+    action_kind: str = Field(default="click", max_length=40)
+    value_summary: str = Field(default="", max_length=240)
+    is_password: bool = False
+
+
+class WatchStopPayload(BaseModel):
+    """JSON body for POST /api/learning/watch/stop."""
+
+    save: bool = True
+    goal: str = Field(default="", max_length=180)
+
+
+class ClipboardChipsTogglePayload(BaseModel):
+    """JSON body for POST /api/proactive/clipboard-chips."""
+
+    enabled: bool = False
+
+
+def _serialize_vision_region_result(res: VisionRegionResult) -> dict[str, Any]:
+    target_dict = dataclasses.asdict(res.target) if res.target is not None else None
+    grounding_dict = (
+        {
+            "ok": res.grounding_result.ok,
+            "steps_used": res.grounding_result.steps_used,
+            "verified_delta": res.grounding_result.verified_delta,
+            "error_code": res.grounding_result.error_code,
+            "message": res.grounding_result.message,
+        }
+        if res.grounding_result is not None
+        else None
+    )
+    return {
+        "ok": res.ok,
+        "action": res.action,
+        "text": res.text,
+        "provider": res.provider,
+        "model": res.model,
+        "mime_type": res.mime_type,
+        "width": res.width,
+        "height": res.height,
+        "dpi_scale": res.dpi_scale,
+        "target": target_dict,
+        "grounding_result": grounding_dict,
+        "outbound_entry": res.outbound_entry,
+        "error_code": res.error_code,
+        "message": res.message,
+    }
+
+
 def _approval_to_event(
     record: ApprovalRecord, *, browser_approve_allowed: bool = True
 ) -> dict[str, Any]:
@@ -621,10 +908,15 @@ def create_app(
     tray_controller: TrayControllerProtocol | None = None,
     presence_pill: PresencePillProtocol | None = None,
     circle_controller: CircleToSearchController | None = None,
+    undo_journal: UndoJournal | None = None,
+    focus_guard: FocusGuardProtocol | None = None,
+    app_trust: AppTrustManager | None = None,
+    vision_engine: VisionGroundingEngine | None = None,
     red_modal: NativeRedModal | None = None,
     deck_launcher: DeckLauncherProtocol | None = None,
     on_quit: Callable[[], None] | None = None,
     clock: Callable[[], float] | None = None,
+    keyring_store: CredentialKeyringStore | None = None,
 ) -> FastAPI:
     """Build and configure the FastAPI application for the Sushi PWA."""
     config.validate()
@@ -649,6 +941,26 @@ def create_app(
     if expired_orphans:
         logger.info("server.expired_orphaned_approvals count=%d", expired_orphans)
     llm_router = router or LLMRouter(config)
+    active_keyring = keyring_store or CredentialKeyringStore()
+    runtime_config_box: list[SushiConfig] = [config]
+    local_device_secret_box: list[str] = [""]
+
+    def _effective_signing_secret() -> str:
+        cur = runtime_config_box[0]
+        if cur.app_secret:
+            return cur.app_secret
+        if cur.local_auto_auth:
+            if not local_device_secret_box[0]:
+                minted = ensure_local_device_secret(
+                    cur.data_dir,
+                    keyring_store=keyring_store,
+                )
+                local_device_secret_box[0] = minted
+                memory_store.register_redaction_secrets((minted,))
+                install_root_redaction_filter(cur, extra_secrets=(minted,))
+            return local_device_secret_box[0]
+        return ""
+
     voice_http = stt_client or httpx.AsyncClient(timeout=30.0)
     rate_limiter = IPRateLimiter(clock=clock)
     pairing_rate_limiter = IPRateLimiter(clock=clock)
@@ -664,7 +976,37 @@ def create_app(
         async with lock:
             await sock.send_json(payload)
 
+    live_step_history: deque[dict[str, Any]] = deque(maxlen=25)
+    active_plan_store = EditablePlanStore()
+    active_speaker_verifier = SpeakerProfileVerifier(
+        profile_path=Path(config.data_dir) / "voice" / "speaker_profile.json"
+    )
+
+    def _record_live_step(payload: dict[str, Any]) -> None:
+        ev_type = str(payload.get("type") or "")
+        if ev_type == "turn_stage":
+            label = str(payload.get("label") or payload.get("stage") or "").strip()
+            if label:
+                live_step_history.append(
+                    {
+                        "stage": str(payload.get("stage") or "THINKING"),
+                        "label": redact_secrets(label[:140], config=config),
+                        "at": datetime.now(UTC).isoformat(),
+                    }
+                )
+        elif ev_type == "orchestra_stage_changed":
+            stage = str(payload.get("stage") or "").strip()
+            if stage:
+                live_step_history.append(
+                    {
+                        "stage": stage.upper(),
+                        "label": f"Orchestra: {stage} (attempt {payload.get('attempt', 1)})",
+                        "at": datetime.now(UTC).isoformat(),
+                    }
+                )
+
     async def _broadcast(payload: dict[str, Any]) -> None:
+        _record_live_step(payload)
         stale: list[WebSocket] = []
         is_approval_req = payload.get("type") == "approval_request"
         for sock in list(active_sockets):
@@ -693,13 +1035,30 @@ def create_app(
     )
     active_honeytoken_registry.plant_decoys()
 
+    active_app_trust = app_trust or AppTrustManager(
+        memory_store,
+        extra_exclude_apps=config.exclude_apps,
+    )
+    active_focus_guard: FocusGuardProtocol = focus_guard or FocusGuard()
+    active_undo_journal = undo_journal or UndoJournal(
+        workspace_dir=Path(config.data_dir) / "workspace",
+        trash_dir=Path(config.data_dir) / "trash",
+    )
+    active_privacy_guard = PrivacyRouterGuard()
+    active_outbound_log = OutboundPayloadLog(secrets=collect_configured_secrets(config))
+
     active_safety_gate = safety_gate or SafetyGate(
         memory_store,
         on_approval_request=_broadcast,
         on_approval_resolved=_broadcast_approval_resolved,
         default_ttl_seconds=config.approval_ttl_s,
         honeytoken_scanner=active_honeytoken_registry.scanner,
+        app_trust=active_app_trust,
     )
+    if safety_gate is not None and (
+        app_trust is not None or active_safety_gate.app_trust is None
+    ):
+        active_safety_gate.set_app_trust(active_app_trust)
     if active_safety_gate._honeytoken_scanner is None:
         active_safety_gate.set_honeytoken_scanner(active_honeytoken_registry.scanner)
     if (
@@ -735,21 +1094,203 @@ def create_app(
             return dict(res)
         return {}
 
+    fast_path_hooks_ref: dict[str, Any] = {}
+    active_numbered_controls: dict[int, dict[str, Any]] = {}
+    sidepanel_amber_confirms: dict[str, asyncio.Event] = {}
+
+    async def _fast_path_label_cb() -> str:
+        active_numbered_controls.clear()
+        rendered_count = 0
+        obs = fast_path_hooks_ref.get("observer")
+        overlay = fast_path_hooks_ref.get("overlay")
+        if obs is not None and hasattr(obs, "observe"):
+            with contextlib.suppress(Exception):
+                snap = await asyncio.to_thread(obs.observe)
+                controls = getattr(snap, "controls", ()) or ()
+                for ctrl in controls[:25]:
+                    cid = int(getattr(ctrl, "id", 0) or 0)
+                    if cid <= 0:
+                        continue
+                    active_numbered_controls[cid] = {
+                        "id": cid,
+                        "name": str(getattr(ctrl, "name", "") or ""),
+                        "control_type": str(getattr(ctrl, "control_type", "") or ""),
+                        "bbox_screen": getattr(ctrl, "bbox_screen", (0, 0, 0, 0)),
+                    }
+                    rendered_count += 1
+        await _broadcast(
+            {
+                "type": "voice_numbers",
+                "enabled": True,
+                "controls": list(active_numbered_controls.values()),
+            }
+        )
+        if overlay is not None:
+            with contextlib.suppress(Exception):
+                msg = (
+                    f"Screen labels active ({rendered_count})"
+                    if rendered_count
+                    else "Screen labels active"
+                )
+                overlay.handle_tool_action(
+                    "coach_text",
+                    {"text": msg, "position": "top-center"},
+                )
+        if rendered_count:
+            return f"Showing {rendered_count} numbered screen labels."
+        return "Showing numbered screen labels."
+
+    async def _fast_path_hide_label_cb() -> str:
+        active_numbered_controls.clear()
+        await _broadcast({"type": "voice_numbers", "enabled": False})
+        overlay = fast_path_hooks_ref.get("overlay")
+        if overlay is not None:
+            with contextlib.suppress(Exception):
+                overlay.clear_overlay()
+        return "Numbered screen labels hidden."
+
+    def _resolve_number_label_cb(num: int) -> str:
+        entry = active_numbered_controls.get(int(num))
+        if not entry:
+            return ""
+        return str(entry.get("name") or entry.get("control_type") or "")
+
+    async def _fast_path_click_number_cb(num: int) -> str:
+        await _broadcast({"type": "voice_number_click", "number": int(num)})
+        entry = active_numbered_controls.get(int(num))
+        if entry:
+            lbl = str(entry.get("name") or entry.get("control_type") or f"#{num}")
+            return f"Triggered numbered control #{num} ({lbl})."
+        return f"Triggered numbered control #{num}."
+
+    async def _fast_path_allow_amber_cb() -> dict[str, Any]:
+        if sidepanel_amber_confirms:
+            action_id, confirm_ev = next(reversed(list(sidepanel_amber_confirms.items())))
+            confirm_ev.set()
+            memory_store.log_audit(
+                "amber_voice_confirmed",
+                "voice",
+                {"action_id": action_id},
+            )
+            await _broadcast(
+                {"type": "sidepanel_amber_confirmed", "action_id": action_id, "source": "voice"}
+            )
+            return {
+                "confirmed": True,
+                "action_id": action_id,
+                "message": "Confirmed Amber countdown action.",
+            }
+        pending_red = [
+            rec for rec in memory_store.list_pending_approvals() if rec.tier == "red"
+        ]
+        if pending_red:
+            return {
+                "confirmed": False,
+                "blocked_red": True,
+                "pending_red_count": len(pending_red),
+                "message": (
+                    "Red-tier approvals (pay, delete, send, or skill/memory writes) "
+                    "require a physical click or key press — voice confirmation is "
+                    "only allowed for Amber countdown actions."
+                ),
+            }
+        return {
+            "confirmed": False,
+            "blocked_red": False,
+            "message": "No Amber countdown action is waiting.",
+        }
+
+    def _fast_path_active_title() -> str:
+        obs = fast_path_hooks_ref.get("observer")
+        if obs is not None and hasattr(obs, "get_active_window_title"):
+            with contextlib.suppress(Exception):
+                return str(obs.get_active_window_title() or "")
+        return ""
+
     active_os_handlers = os_handlers or OSHandlers(
         workspace_dir=Path(config.data_dir) / "workspace",
         spotify_play_fn=active_spotify_controller.play_text,
         media_control_fn=active_spotify_controller.control,
+        label_fn=_fast_path_label_cb,
+        hide_label_fn=_fast_path_hide_label_cb,
+        click_number_fn=_fast_path_click_number_cb,
+        resolve_number_label_fn=_resolve_number_label_cb,
+        allow_amber_fn=_fast_path_allow_amber_cb,
+        active_window_title_fn=_fast_path_active_title,
+        undo_fn=active_undo_journal.undo_last,
         ui_theme_fn=_fast_path_theme_cb,
     )
+    async def _fast_path_watch_start(goal: str) -> str:
+        await _broadcast(
+            {
+                "type": "watch_recorder_state",
+                "recording": False,
+                "consent_required": True,
+                "goal": goal,
+                "step_count": 0,
+            }
+        )
+        return (
+            f"Ready to watch '{goal}'. Click Start watching in the bar to confirm "
+            "(password fields and blocked apps stay hidden)."
+        )
+
+    async def _fast_path_watch_stop() -> str:
+        if not active_watch_recorder.is_recording:
+            return "Watch recording is not active."
+        res = await active_watch_recorder.finish_and_propose()
+        if res.get("scan_passed"):
+            return (
+                f"Stopped watching. Draft skill '{res.get('skill_name', '')}' passed safety scan "
+                "and awaits approval."
+            )
+        return "Stopped watching. The draft did not pass the safety scan and was not saved."
+
+    wave4_schedule_refs: dict[str, Any] = {}
+
+    def _fast_path_schedule_cron(spec: Any) -> Any:
+        cron_eng = wave4_schedule_refs.get("cron")
+        if cron_eng is None:
+            raise RuntimeError("PersonalCronEngine not initialized.")
+        return cron_eng.register_job(
+            job_id=spec.suggested_id,
+            name=spec.task_text[:60],
+            schedule=spec.schedule_expr,
+            prompt=spec.task_text,
+            timezone_name=spec.timezone_name,
+            next_run_at=datetime.fromisoformat(spec.next_run_iso),
+        )
+
+    def _fast_path_schedule_trigger(spec: Any) -> Any:
+        trig_eng = wave4_schedule_refs.get("triggers")
+        if trig_eng is None:
+            raise RuntimeError("LocalTriggerEngine not initialized.")
+        return trig_eng.register_event_trigger(
+            rule_id=spec.suggested_id,
+            source="local_event",
+            event_type=spec.trigger_event,
+            action_prompt=spec.task_text,
+        )
+
     fast_path_router = fast_path or FastPathRouter(
         safety_gate=active_safety_gate,
         handlers=active_os_handlers,
         spotify_controller=active_spotify_controller,
+        undo_journal=active_undo_journal,
+        on_watch_start=_fast_path_watch_start,
+        on_watch_stop=_fast_path_watch_stop,
+        on_schedule_cron=_fast_path_schedule_cron,
+        on_schedule_trigger=_fast_path_schedule_trigger,
     )
     active_consent_overlay = Win32ConsentOverlay(headless=(sys.platform != "win32"))
 
     async def _on_physical_user_control(ev: UserControlEvent) -> None:
         active_safety_gate.record_user_control(ev)
+        with contextlib.suppress(Exception):
+            active_correction_learner.record_takeover(
+                reason=ev.reason,
+                action_summary=f"User took manual control ({ev.reason}).",
+            )
         sky_sess = active_skydive_session or getattr(app.state, "skydive_session", None)
         if sky_sess is not None and getattr(sky_sess, "is_running", False):
             steer_fn = getattr(sky_sess, "steer", None)
@@ -781,13 +1322,16 @@ def create_app(
         consent_overlay=active_consent_overlay,
         user_control_monitor=active_user_control_monitor,
     )
-    active_vision_engine = VisionGroundingEngine(
+    active_vision_engine = vision_engine or VisionGroundingEngine(
         config=config,
         router=llm_router,
         safety_gate=active_safety_gate,
         consent_overlay=active_consent_overlay,
         user_control_monitor=active_user_control_monitor,
         amber_countdown_s=config.amber_countdown_s,
+        outbound_log=active_outbound_log,
+        privacy_guard=active_privacy_guard,
+        app_trust=active_app_trust,
     )
     desktop_dispatcher = DesktopToolDispatcher(
         safety_gate=active_safety_gate,
@@ -805,8 +1349,21 @@ def create_app(
         safety_gate=active_safety_gate,
         on_draft_proposed=_broadcast,
     )
+    active_correction_learner = CorrectionLearner(
+        config=config,
+        memory=memory_store,
+        skill_distiller=active_skill_distiller,
+        app_trust=active_app_trust,
+        on_prompt=_broadcast,
+        on_approval_event=_broadcast,
+    )
+    active_watch_recorder = WatchSessionRecorder(
+        config=config,
+        skill_distiller=active_skill_distiller,
+        app_trust=active_app_trust,
+        on_state_change=_broadcast,
+    )
     active_skill_loader = RuntimeSkillLoader()
-    active_privacy_guard = PrivacyRouterGuard()
     active_embedding_provider = EmbeddingProvider(gemini_api_key=config.gemini_api_key)
     active_memory_extractor = MemoryExtractionWorker(
         memory=memory_store,
@@ -839,6 +1396,8 @@ def create_app(
     active_proactive_monitor = ProactiveMonitor(
         config=config,
         pwa_emit_fn=_broadcast,
+        focus_guard=active_focus_guard,
+        app_trust=active_app_trust,
     )
     active_mcp_hub = McpHub(config=config, safety_gate=active_safety_gate)
     register_canva_connector(active_mcp_hub, config)
@@ -897,10 +1456,38 @@ def create_app(
         gmail=active_gmail_connector,
         inbox_service=active_inbox_service,
     )
+    wave4_schedule_refs["cron"] = active_personal_cron
+    wave4_schedule_refs["triggers"] = active_local_triggers
     active_urgent_cascade = UrgentCallCascade(
         config=config,
         memory=memory_store,
         on_status=_broadcast,
+    )
+    phase7_secrets = collect_configured_secrets(config)
+    active_day_journal = DayJournalService(
+        memory_store,
+        outbound_log=active_outbound_log,
+        secrets=phase7_secrets,
+    )
+    # Omit live VerificationPipeline here so dry-run self-tests use deterministic checks
+    # and never burn LLM critic quota or hang on interactive escalation_waiter.
+    active_playbook_library = PlaybookLibrary(
+        memory=memory_store,
+        skills_write_approval=config.skills_write_approval,
+    )
+    active_local_file_index = LocalFileIndex(
+        db_path=memory_store._db_path,  # noqa: SLF001
+        memory_store=memory_store,
+        config=config,
+        extra_secrets=phase7_secrets,
+    )
+    active_task_inbox = BackgroundTaskInbox(
+        orchestra_engine=active_orchestra_engine,
+        roster_runner=active_roster_runner,
+        inbox_service=active_inbox_service,
+        personal_cron=active_personal_cron,
+        memory=memory_store,
+        config=config,
     )
 
     active_relay_client: RelayClient | None = None
@@ -942,20 +1529,27 @@ def create_app(
     active_offline_stt = OfflineSttEngine(config=config, reaper=active_speech_reaper)
     presence_headless = (not config.tray_enabled) or (sys.platform != "win32")
     active_annotation_overlay = AnnotationOverlay(headless=presence_headless)
-    active_outbound_log = OutboundPayloadLog(secrets=collect_configured_secrets(config))
     active_guide_hud = GuideHud(headless=presence_headless)
     from sushi.vision.observer import DesktopObserver
 
-    active_observer = DesktopObserver(exclude_apps=config.exclude_apps)
+    active_observer = DesktopObserver(exclude_apps=active_app_trust.effective_exclude_apps())
     with contextlib.suppress(Exception):
-        active_observer.set_exclude_apps(config.exclude_apps)
-    active_action_executor = ActionExecutor(
-        safety_gate=active_safety_gate,
-        observer=active_observer,
-        overlay=active_annotation_overlay,
-        guide_hud=active_guide_hud,
-        default_mode=ExecutionMode.BACKGROUND,
-    )
+        active_observer.set_exclude_apps(active_app_trust.effective_exclude_apps())
+    fast_path_hooks_ref["overlay"] = active_annotation_overlay
+    fast_path_hooks_ref["observer"] = active_observer
+    executor_kwargs: dict[str, Any] = {
+        "safety_gate": active_safety_gate,
+        "observer": active_observer,
+        "overlay": active_annotation_overlay,
+        "guide_hud": active_guide_hud,
+        "default_mode": ExecutionMode.BACKGROUND,
+    }
+    executor_sig = inspect.signature(ActionExecutor.__init__).parameters
+    if "undo_journal" in executor_sig:
+        executor_kwargs["undo_journal"] = active_undo_journal
+    if "app_trust" in executor_sig:
+        executor_kwargs["app_trust"] = active_app_trust
+    active_action_executor = ActionExecutor(**executor_kwargs)
     silero_model_path = Path(config.data_dir) / "models" / "silero_vad.onnx"
     shared_vad_gate: SileroVadGate | None = None
     if silero_model_path.is_file():
@@ -1115,6 +1709,10 @@ def create_app(
     active_circle_controller = circle_controller or CircleToSearchController(
         headless=presence_headless,
         privacy_guard=active_privacy_guard,
+        app_trust=active_app_trust,
+        vision_engine=active_vision_engine,
+        router=llm_router,
+        outbound_log=active_outbound_log,
         on_query=_on_circle_query,
         on_privacy_blocked=_on_circle_privacy_blocked,
     )
@@ -1228,7 +1826,22 @@ def create_app(
                 except Exception as exc:
                     logger.warning("server.open_pwa_deck_failed err=%s", exc)
             active_tray.show_alert("Sushi Workbench", f"Open http://127.0.0.1:{config.port}/")
+        elif act == "open_settings":
+            active_settings_dialog.open(
+                current_shortcut=memory_store.get_hold_to_talk_shortcut(),
+                start_at_login=memory_store.get_start_at_login(),
+            )
+        elif act == "open_setup":
+            if active_deck_launcher is not None:
+                try:
+                    active_deck_launcher.launch_or_focus(
+                        f"http://127.0.0.1:{config.port}/?setup=1"
+                    )
+                except Exception as exc:
+                    logger.warning("server.open_setup_deck_failed err=%s", exc)
         elif act in ("quit", "exit_app"):
+            active_hold_to_talk.stop()
+            active_settings_dialog.close()
             if active_deck_launcher is not None:
                 with contextlib.suppress(Exception):
                     active_deck_launcher.close_deck()
@@ -1257,22 +1870,208 @@ def create_app(
         and getattr(active_safety_gate, "_red_modal", None) is None
     ):
         active_safety_gate._red_modal = gate_red_modal
-    active_pill = presence_pill or PresencePill(
-        headless=presence_headless,
-        hotkey=config.pill_hotkey,
-        circle_hotkey="ctrl+alt+c",
-        skydive_hotkey=config.skydive_hotkey,
-        on_submit=_handle_pill_submit,
-        on_barge_in=_handle_pill_barge_in,
-        on_stop=_handle_pill_stop,
-        on_circle=_trigger_circle_search,
-        on_skydive=_trigger_skydive_toggle,
-        on_mode_change=_handle_pill_mode_change,
-        on_private_toggle=_handle_pill_private_toggle,
-        position_path=Path(config.data_dir) / "pill_position.json",
-    )
+    pill_kwargs: dict[str, Any] = {
+        "headless": presence_headless,
+        "hotkey": config.pill_hotkey,
+        "circle_hotkey": "ctrl+alt+c",
+        "skydive_hotkey": config.skydive_hotkey,
+        "on_submit": _handle_pill_submit,
+        "on_barge_in": _handle_pill_barge_in,
+        "on_stop": _handle_pill_stop,
+        "on_circle": _trigger_circle_search,
+        "on_skydive": _trigger_skydive_toggle,
+        "on_mode_change": _handle_pill_mode_change,
+        "on_private_toggle": _handle_pill_private_toggle,
+        "position_path": Path(config.data_dir) / "pill_position.json",
+    }
+    pill_sig = inspect.signature(PresencePill.__init__).parameters
+    if "focus_guard" in pill_sig:
+        pill_kwargs["focus_guard"] = active_focus_guard
+    if "undo_journal" in pill_sig:
+        pill_kwargs["undo_journal"] = active_undo_journal
+    if "on_undo" in pill_sig:
+        pill_kwargs["on_undo"] = active_undo_journal.undo_last
+    if "focus_hotkey" in pill_sig:
+        pill_kwargs["focus_hotkey"] = config.pill_focus_hotkey
+    active_pill = presence_pill or PresencePill(**pill_kwargs)
     active_deck_launcher: DeckLauncherProtocol | None = deck_launcher or (
         DeckLauncher() if (not presence_headless and tray_controller is None) else None
+    )
+    active_updater = QuitTimeUpdater(
+        current_version="1.0.0",
+        data_dir=Path(config.data_dir),
+        memory=memory_store,
+        manifest_url=os.environ.get("SUSHI_UPDATE_MANIFEST_URL", ""),
+    )
+    voice_mode_controller_ref: list[VoiceModeController] = []
+    ptt_state: dict[str, Any] = {
+        "release_event": None,
+        "task": None,
+    }
+
+    def _apply_startup_settings_sync(
+        *,
+        shortcut: str | None = None,
+        start_at_login: bool | None = None,
+    ) -> dict[str, Any]:
+        if shortcut is not None:
+            norm_shortcut = active_hold_to_talk.update_shortcut(shortcut)
+            memory_store.set_hold_to_talk_shortcut(norm_shortcut)
+            set_ptt_fn = getattr(active_pill, "set_hold_to_talk_shortcut", None)
+            if callable(set_ptt_fn):
+                set_ptt_fn(norm_shortcut)
+        if start_at_login is not None:
+            prev_flag = memory_store.get_start_at_login()
+            next_flag = bool(start_at_login)
+            if next_flag != prev_flag:
+                res = apply_start_at_login(next_flag)
+                if not res.ok:
+                    logger.warning("startup.autostart_toggle_failed err=%s", res.detail)
+            memory_store.set_start_at_login(next_flag)
+        return {
+            "hold_to_talk_shortcut": memory_store.get_hold_to_talk_shortcut(),
+            "start_at_login": memory_store.get_start_at_login(),
+        }
+
+    def _on_settings_dialog_save(shortcut: str, start_login: bool) -> None:
+        _apply_startup_settings_sync(shortcut=shortcut, start_at_login=start_login)
+
+    def _on_settings_open_workbench() -> None:
+        if active_deck_launcher is not None:
+            with contextlib.suppress(Exception):
+                active_deck_launcher.launch_or_focus(f"http://127.0.0.1:{config.port}/")
+
+    def _on_settings_check_updates() -> None:
+        try:
+            res = active_updater.check_and_stage()
+            if res.staged:
+                active_tray.show_alert(
+                    "Sushi Update Ready",
+                    f"Version {res.version} downloaded and will install when you quit Sushi.",
+                )
+            else:
+                active_tray.show_alert(
+                    "Sushi Updates",
+                    f"Sushi {res.current_version} is up to date.",
+                )
+        except Exception as exc:
+            logger.warning("updater.check_failed err=%s", exc)
+
+    active_settings_dialog = NativeSettingsDialog(
+        headless=presence_headless,
+        on_save=_on_settings_dialog_save,
+        on_open_workbench=_on_settings_open_workbench,
+        on_check_updates=_on_settings_check_updates,
+    )
+
+    async def _run_hold_to_talk_capture(release_ev: asyncio.Event) -> None:
+        from sushi.voice.clap_vad import SAMPLE_RATE, pcm_to_wav_bytes
+        from sushi.voice.wispr_bridge import EmptyDictationError, WisprBridge
+
+        if not active_audio_bus.is_running:
+            with contextlib.suppress(Exception):
+                active_audio_bus.start()
+        vmc = voice_mode_controller_ref[0] if voice_mode_controller_ref else None
+        if vmc is not None:
+            await vmc.start_one_shot(source="hold_to_talk")
+        else:
+            active_audio_bus.set_mode(AudioBusMode.ACTIVE_STT)
+
+        active_pill.show_state(PresenceState.LISTENING, "Listening...")
+        active_tray.set_state(PresenceState.LISTENING, "Listening...")
+
+        pcm_chunks: list[bytes] = []
+
+        async def _collect() -> None:
+            async for chunk in active_audio_bus.subscribe_mic("hold_to_talk"):
+                pcm_chunks.append(chunk)
+                if release_ev.is_set() or len(pcm_chunks) >= 1875:
+                    break
+
+        collect_task = asyncio.create_task(_collect(), name="sushi-ptt-collect")
+        try:
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(release_ev.wait(), timeout=60.0)
+            await asyncio.sleep(0.05)
+        finally:
+            if not collect_task.done():
+                collect_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await collect_task
+            if vmc is not None:
+                await vmc.finish_one_shot()
+
+        if not pcm_chunks:
+            active_pill.show_state(PresenceState.IDLE, "Ready")
+            active_tray.set_state(PresenceState.IDLE, "Ready")
+            return
+
+        import numpy as _np
+
+        pcm_arr = _np.frombuffer(b"".join(pcm_chunks), dtype=_np.int16)
+        if pcm_arr.size == 0:
+            active_pill.show_state(PresenceState.IDLE, "Ready")
+            active_tray.set_state(PresenceState.IDLE, "Ready")
+            return
+
+        wav_bytes = pcm_to_wav_bytes(pcm_arr, sample_rate=SAMPLE_RATE)
+        active_pill.show_state(PresenceState.THINKING, "Thinking...")
+        active_tray.set_state(PresenceState.THINKING, "Thinking...")
+        bridge = WisprBridge(
+            config=config,
+            fast_path=fast_path_router,
+            offline_stt_engine=active_offline_stt,
+            presence_pill=active_pill,
+            agent_fallback_fn=_voice_agent_fallback,
+            http_client=voice_http,
+        )
+        try:
+            res = await bridge.capture_and_route(wav_bytes=wav_bytes)
+            if res.text.strip():
+                await _broadcast(
+                    {"type": "voice_transcript", "text": res.text, "source": "hold_to_talk"}
+                )
+        except EmptyDictationError:
+            logger.info("hold_to_talk.empty_dictation")
+        except Exception as exc:
+            logger.warning("hold_to_talk.route_failed err=%s", exc)
+        finally:
+            active_pill.show_state(PresenceState.IDLE, "Ready")
+            active_tray.set_state(PresenceState.IDLE, "Ready")
+
+    def _on_ptt_press() -> None:
+        if app_loop is None or app_loop.is_closed():
+            return
+
+        def _start_cap() -> None:
+            existing = ptt_state.get("task")
+            if existing is not None and not existing.done():
+                return
+            rel_ev = asyncio.Event()
+            ptt_state["release_event"] = rel_ev
+            ptt_state["task"] = asyncio.create_task(
+                _run_hold_to_talk_capture(rel_ev),
+                name="sushi-hold-to-talk-turn",
+            )
+
+        with contextlib.suppress(RuntimeError):
+            app_loop.call_soon_threadsafe(_start_cap)
+
+    def _on_ptt_release() -> None:
+        rel_ev = ptt_state.get("release_event")
+        if rel_ev is not None and app_loop is not None and not app_loop.is_closed():
+            with contextlib.suppress(RuntimeError):
+                app_loop.call_soon_threadsafe(rel_ev.set)
+
+    initial_ptt_shortcut = memory_store.get_hold_to_talk_shortcut()
+    set_init_ptt = getattr(active_pill, "set_hold_to_talk_shortcut", None)
+    if callable(set_init_ptt):
+        set_init_ptt(initial_ptt_shortcut)
+    active_hold_to_talk = HoldToTalkMonitor(
+        shortcut=initial_ptt_shortcut,
+        headless=presence_headless,
+        on_press=_on_ptt_press,
+        on_release=_on_ptt_release,
     )
     active_tray = tray_controller or TrayController(
         headless=presence_headless,
@@ -1280,6 +2079,7 @@ def create_app(
         on_click=lambda: active_pill.show_state(PresenceState.IDLE, "Ready"),
         deck_launcher=active_deck_launcher,
         pwa_url=f"http://127.0.0.1:{config.port}/",
+        focus_guard=active_focus_guard,
     )
     def _on_bus_double_clap(_ev: Any) -> None:
         tts_q = getattr(active_tts_engine, "_queue", None)
@@ -1308,6 +2108,10 @@ def create_app(
         ),
         vad_gate=shared_vad_gate,
         wake_engine=active_wake_engine,
+        speaker_verifier=active_speaker_verifier,
+        on_speaker_rejected=lambda res: _schedule_on_loop(
+            lambda: _broadcast({"type": "speaker_rejected", **res.to_dict()})
+        ),
         output_backend=_HeadlessOutputBackend() if presence_headless else None,
         on_double_clap=_on_bus_double_clap,
     )
@@ -1315,6 +2119,7 @@ def create_app(
         config=config,
         reaper=active_speech_reaper,
         audio_bus=active_audio_bus,
+        focus_guard=active_focus_guard,
     )
     detected_mic_device = "default"
     with contextlib.suppress(Exception):
@@ -1444,6 +2249,11 @@ def create_app(
                     )
                 )
         with contextlib.suppress(Exception):
+            active_correction_learner.record_takeover(
+                reason=reason,
+                action_summary=f"Stopped via {reason}.",
+            )
+        with contextlib.suppress(Exception):
             active_guide_hud.clear()
         with contextlib.suppress(Exception):
             active_annotation_overlay.clear_overlay()
@@ -1478,6 +2288,9 @@ def create_app(
         reason: str = "explicit_resume",
     ) -> dict[str, Any]:
         res = _resume_execution_state(reason=reason)
+        if res.get("was_stopped"):
+            with contextlib.suppress(Exception):
+                await active_correction_learner.complete_takeover()
         await _broadcast(
             {
                 "type": "user_control_changed",
@@ -2024,6 +2837,9 @@ def create_app(
     async def lifespan(fastapi_app: FastAPI) -> AsyncIterator[None]:
         nonlocal app_loop
         app_loop = asyncio.get_running_loop()
+        fastapi_app.state.app_trust = active_app_trust
+        fastapi_app.state.focus_guard = active_focus_guard
+        fastapi_app.state.undo_journal = active_undo_journal
         fastapi_app.state.wake_drain_worker = wake_drain_worker
         fastapi_app.state.wake_worker = active_wake_worker
         fastapi_app.state.proactive_monitor = active_proactive_monitor
@@ -2049,6 +2865,10 @@ def create_app(
         fastapi_app.state.wake_engine = active_wake_engine
         fastapi_app.state.orchestra_engine = active_orchestra_engine
         fastapi_app.state.inbox_service = active_inbox_service
+        fastapi_app.state.day_journal = active_day_journal
+        fastapi_app.state.playbook_library = active_playbook_library
+        fastapi_app.state.local_file_index = active_local_file_index
+        fastapi_app.state.task_inbox = active_task_inbox
         fastapi_app.state.embedding_provider = active_embedding_provider
         fastapi_app.state.memory_extractor = active_memory_extractor
         active_whatsapp_service: WhatsAppService | None = whatsapp_service
@@ -2099,6 +2919,7 @@ def create_app(
             active_tray.start()
             active_pill.show_state(PresenceState.IDLE, "Ready")
             active_double_esc_monitor.start()
+            active_hold_to_talk.start()
         if wake_drain_worker is not None:
             wake_drain_worker.start()
         if active_wake_worker is not None:
@@ -2138,6 +2959,7 @@ def create_app(
                     await sp_task
             sidepanel_amber_tasks.clear()
             sidepanel_amber_aborts.clear()
+            sidepanel_amber_confirms.clear()
             for sock in list(active_sockets):
                 with contextlib.suppress(Exception):
                     await sock.close()
@@ -2184,6 +3006,8 @@ def create_app(
             await _run_cleanup_step("proactive_monitor.stop", active_proactive_monitor.stop)
             await _run_cleanup_step("user_control_monitor.stop", active_user_control_monitor.stop)
             await _run_cleanup_step("consent_overlay.close", active_consent_overlay.close)
+            await _run_cleanup_step("hold_to_talk.stop", active_hold_to_talk.stop)
+            await _run_cleanup_step("settings_dialog.close", active_settings_dialog.close)
             await _run_cleanup_step("presence_pill.close", active_pill.close)
             await _run_cleanup_step("tray_controller.stop", active_tray.stop)
             if active_deck_launcher is not None:
@@ -2203,6 +3027,9 @@ def create_app(
             await _run_cleanup_step("escalation_waiter.close", active_escalation_waiter.close)
             if owns_safety_gate:
                 await _run_cleanup_step("safety_gate.close", active_safety_gate.close)
+            with contextlib.suppress(UpdateDeferredError, Exception):
+                active_updater.apply_staged_on_quit(active_tasks=len(active_turn_tasks))
+            await _run_cleanup_step("local_file_index.close", active_local_file_index.close)
             if owns_memory:
                 await _run_cleanup_step("memory_store.close", memory_store.close)
 
@@ -2221,6 +3048,9 @@ def create_app(
     app.state.wake_worker = active_wake_worker
     app.state.audio_bus = active_audio_bus
     app.state.safety_gate = active_safety_gate
+    app.state.app_trust = active_app_trust
+    app.state.focus_guard = active_focus_guard
+    app.state.undo_journal = active_undo_journal
     app.state.fast_path = fast_path_router
     app.state.cua_bridge = active_cua_bridge
     app.state.vision_engine = active_vision_engine
@@ -2235,9 +3065,18 @@ def create_app(
     app.state.overnight_runner = active_overnight_runner
     app.state.urgent_cascade = active_urgent_cascade
     app.state.skill_distiller = active_skill_distiller
+    app.state.correction_learner = active_correction_learner
+    app.state.watch_recorder = active_watch_recorder
+    app.state.day_journal = active_day_journal
+    app.state.playbook_library = active_playbook_library
+    app.state.local_file_index = active_local_file_index
+    app.state.task_inbox = active_task_inbox
     app.state.skill_loader = active_skill_loader
     app.state.tray_controller = active_tray
     app.state.presence_pill = active_pill
+    app.state.hold_to_talk_monitor = active_hold_to_talk
+    app.state.settings_dialog = active_settings_dialog
+    app.state.updater = active_updater
     app.state.annotation_overlay = active_annotation_overlay
     app.state.guide_hud = active_guide_hud
     app.state.outbound_log = active_outbound_log
@@ -2257,6 +3096,8 @@ def create_app(
     app.state.wake_engine = active_wake_engine
     app.state.presence_flags = presence_flags
     app.state.sidepanel_contexts = sidepanel_contexts
+    app.state.config = runtime_config_box[0]
+    app.state.keyring_store = active_keyring
     extra_hosts_list: list[str] = []
     if config.mode == SushiMode.HYBRID and config.relay_url:
         parsed_relay = urlparse(config.relay_url)
@@ -2290,6 +3131,7 @@ def create_app(
     app.state.active_sockets = active_sockets
     app.state.socket_locks = socket_locks
     app.state.ws_tasks = all_ws_tasks
+    app.state.fast_path = fast_path_router
     if config.mode == SushiMode.HYBRID:
         signed_webhook_paths: list[str] = []
         if config.twilio_auth_token.strip():
@@ -2327,8 +3169,37 @@ def create_app(
                 status_code=403, detail="Untrusted Tailscale identity header."
             )
         token = request.cookies.get(SESSION_COOKIE_NAME)
-        if not verify_session_token(token, config.app_secret):
+        if not verify_session_token(token, _effective_signing_secret()):
             raise HTTPException(status_code=401, detail="Authentication required.")
+
+    app.include_router(
+        create_phase7_router(
+            config=config,
+            require_cookie_auth=_require_cookie_auth,
+            day_journal=active_day_journal,
+            playbook_library=active_playbook_library,
+            local_file_index=active_local_file_index,
+            task_inbox=active_task_inbox,
+            get_inbox_service=lambda: getattr(app.state, "inbox_service", active_inbox_service),
+        )
+    )
+    def _wave4_auth(request: Request) -> None:
+        _require_cookie_or_bearer_auth(request)
+
+    app.include_router(
+        create_wave4_router(
+            config=config,
+            memory=memory_store,
+            require_auth=_wave4_auth,
+            plan_store=active_plan_store,
+            speaker_verifier=active_speaker_verifier,
+            fast_path_router=fast_path_router,
+            get_presence_status=lambda: _current_presence_status(),
+            get_live_steps=lambda: list(live_step_history),
+            broadcast=_broadcast,
+            approval_to_event=_approval_to_event,
+        )
+    )
 
     def _require_bearer_auth(request: Request) -> None:
         auth_hdr = request.headers.get("authorization", "").strip()
@@ -2348,7 +3219,7 @@ def create_app(
                 status_code=403, detail="Untrusted Tailscale identity header."
             )
         token = request.cookies.get(SESSION_COOKIE_NAME)
-        if verify_session_token(token, config.app_secret):
+        if verify_session_token(token, _effective_signing_secret()):
             return
         auth_hdr = request.headers.get("authorization", "").strip()
         if auth_hdr.lower().startswith("bearer "):
@@ -2922,15 +3793,27 @@ def create_app(
             yield _stage_ev("ERROR", safe_err[:60], tier="T3", provider="honeytoken")
             return
         except PrivacyBlockedError as exc:
+            is_local_lock = isinstance(exc, CloudFallbackBlockedError)
             logger.warning("chat.privacy_blocked categories=%s", ",".join(exc.categories))
             yield {
                 "type": "privacy_blocked",
                 "session_id": session_id,
                 "categories": list(exc.categories),
                 "redacted_preview": exc.redacted_preview,
-                "actions": ["retry_redacted", "cancel"],
+                "cloud_fallback_blocked": is_local_lock,
+                "message": redact_secrets(str(exc), config=runtime_config_box[0]),
+                "actions": (
+                    ["open_ai_settings", "cancel"]
+                    if is_local_lock
+                    else ["retry_redacted", "cancel"]
+                ),
             }
-            yield _stage_ev("ERROR", "Privacy guard blocked", tier=turn_tier, provider="privacy")
+            yield _stage_ev(
+                "ERROR",
+                "Local lock blocked cloud" if is_local_lock else "Privacy guard blocked",
+                tier=turn_tier,
+                provider="privacy",
+            )
             return
         except (RouterExhaustedError, MidStreamError, BannedModelError) as exc:
             err_code = type(exc).__name__
@@ -3225,6 +4108,8 @@ def create_app(
 
     @app.get("/api/auth/me")
     async def auth_me(request: Request, response: Response) -> JSONResponse:
+        setup_state = memory_store.get_setup_state()
+        setup_complete = bool(setup_state.get("setup_complete", False))
         if has_tailscale_identity_header(request):
             ts_user = is_trusted_tailscale_serve_user(
                 request, config.tailscale_allowed_users
@@ -3233,10 +4118,11 @@ def create_app(
                 raise HTTPException(
                     status_code=403, detail="Untrusted Tailscale identity header."
                 )
+            signing_secret = _effective_signing_secret()
             token = request.cookies.get(SESSION_COOKIE_NAME)
-            if not verify_session_token(token, config.app_secret) and config.app_secret:
+            if not verify_session_token(token, signing_secret) and signing_secret:
                 new_token = sign_session_token(
-                    config.app_secret,
+                    signing_secret,
                     ttl_seconds=TAILSCALE_SESSION_TTL_SECONDS,
                 )
                 response.set_cookie(
@@ -3249,11 +4135,52 @@ def create_app(
                     path="/",
                 )
             return JSONResponse(
-                {"authenticated": True, "user": ts_user, "auth_method": "tailscale"},
+                {
+                    "authenticated": True,
+                    "user": ts_user,
+                    "auth_method": "tailscale",
+                    "setup_complete": setup_complete,
+                },
                 headers=dict(response.headers),
             )
-        _require_cookie_auth(request)
-        return JSONResponse({"authenticated": True})
+
+        signing_secret = _effective_signing_secret()
+        token = request.cookies.get(SESSION_COOKIE_NAME)
+        if verify_session_token(token, signing_secret):
+            return JSONResponse(
+                {
+                    "authenticated": True,
+                    "auth_method": "cookie",
+                    "setup_complete": setup_complete,
+                }
+            )
+
+        if config.local_auto_auth and is_strict_local_device_request(
+            request, allowed_ports=(config.port,)
+        ):
+            device_token = sign_session_token(
+                signing_secret,
+                ttl_seconds=LOCAL_DEVICE_COOKIE_TTL_SECONDS,
+            )
+            response.set_cookie(
+                key=SESSION_COOKIE_NAME,
+                value=device_token,
+                max_age=LOCAL_DEVICE_COOKIE_TTL_SECONDS,
+                httponly=True,
+                samesite="lax",
+                secure=is_https_connection(request),
+                path="/",
+            )
+            return JSONResponse(
+                {
+                    "authenticated": True,
+                    "auth_method": "local_device",
+                    "setup_complete": setup_complete,
+                },
+                headers=dict(response.headers),
+            )
+
+        raise HTTPException(status_code=401, detail="Authentication required.")
 
     @app.post("/api/auth/login")
     async def auth_login(request: Request, response: Response) -> JSONResponse:
@@ -3316,6 +4243,147 @@ def create_app(
     async def auth_logout(response: Response) -> JSONResponse:
         response.delete_cookie(key=SESSION_COOKIE_NAME, path="/")
         return JSONResponse({"authenticated": False}, headers=dict(response.headers))
+
+    def _configured_provider_names() -> list[str]:
+        cur = runtime_config_box[0]
+        configured: list[str] = []
+        checks = (
+            ("gemini", cur.gemini_api_key),
+            ("groq", cur.groq_api_key),
+            ("openrouter", cur.openrouter_api_key),
+            ("nvidia_nim", cur.nvidia_nim_api_key),
+            ("openai", cur.openai_api_key),
+            ("anthropic", cur.anthropic_api_key),
+        )
+        for slug, val in checks:
+            if val or (keyring_store is not None and active_keyring.has_api_key(slug)):
+                configured.append(slug)
+        return configured
+
+    @app.get("/api/setup/state")
+    async def get_setup_state_endpoint(request: Request) -> JSONResponse:
+        _require_cookie_auth(request)
+        state = memory_store.get_setup_state()
+        return JSONResponse(
+            {
+                **state,
+                "configured_providers": _configured_provider_names(),
+                "free_router_available": True,
+            }
+        )
+
+    @app.post("/api/setup/state")
+    async def update_setup_state_endpoint(request: Request) -> JSONResponse:
+        _require_cookie_auth(request)
+        payload = await _read_json_payload(request, SetupStatePayload)
+        patch: dict[str, Any] = {}
+        if payload.setup_complete is not None:
+            patch["setup_complete"] = payload.setup_complete
+        if payload.setup_step is not None:
+            patch["setup_step"] = payload.setup_step
+        if payload.chosen_profile is not None:
+            patch["chosen_profile"] = payload.chosen_profile
+        if payload.hold_to_talk_shortcut is not None:
+            try:
+                norm_sc = active_hold_to_talk.update_shortcut(payload.hold_to_talk_shortcut)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            patch["hold_to_talk_shortcut"] = norm_sc
+            memory_store.set_hold_to_talk_shortcut(norm_sc)
+            set_ptt_fn = getattr(active_pill, "set_hold_to_talk_shortcut", None)
+            if callable(set_ptt_fn):
+                set_ptt_fn(norm_sc)
+        if payload.ai_provider_ref is not None:
+            patch["ai_provider_ref"] = payload.ai_provider_ref
+        updated = memory_store.update_setup_state(patch)
+        return JSONResponse(
+            {
+                **updated,
+                "configured_providers": _configured_provider_names(),
+                "free_router_available": True,
+            }
+        )
+
+    @app.post("/api/setup/provider-key")
+    async def save_setup_provider_key(request: Request) -> JSONResponse:
+        _require_cookie_auth(request)
+        if not is_strict_local_device_request(request, allowed_ports=(config.port,)):
+            raise HTTPException(
+                status_code=403,
+                detail="API keys can only be stored from the local device.",
+            )
+        payload = await _read_json_payload(request, SetupProviderKeyPayload)
+        clean_key = payload.api_key.strip()
+        if not clean_key:
+            raise HTTPException(status_code=400, detail="API key cannot be empty.")
+
+        active_keyring.set_api_key(payload.provider, clean_key, account=payload.account)
+
+        cur = runtime_config_box[0]
+        if payload.provider == "gemini":
+            updated_cfg = dataclass_replace(cur, gemini_api_key=clean_key)
+        elif payload.provider == "groq":
+            updated_cfg = dataclass_replace(cur, groq_api_key=clean_key)
+        elif payload.provider == "openrouter":
+            updated_cfg = dataclass_replace(cur, openrouter_api_key=clean_key)
+        elif payload.provider == "nvidia_nim":
+            updated_cfg = dataclass_replace(cur, nvidia_nim_api_key=clean_key)
+        elif payload.provider == "openai":
+            updated_cfg = dataclass_replace(cur, openai_api_key=clean_key)
+        else:
+            updated_cfg = dataclass_replace(cur, anthropic_api_key=clean_key)
+        runtime_config_box[0] = updated_cfg
+        app.state.config = updated_cfg
+        llm_router._config = updated_cfg  # noqa: SLF001
+
+        extra = [s for s in (local_device_secret_box[0], clean_key) if s]
+        memory_store.register_redaction_secrets((clean_key,))
+        install_root_redaction_filter(updated_cfg, extra_secrets=tuple(extra))
+
+        memory_store.update_setup_state(
+            {
+                "ai_provider_ref": {
+                    "mode": "api_key",
+                    "provider": payload.provider,
+                    "keyring_account": payload.account,
+                }
+            }
+        )
+        return JSONResponse(
+            {
+                "saved": True,
+                "provider": payload.provider,
+                "account": payload.account,
+                "configured_providers": _configured_provider_names(),
+            }
+        )
+
+    @app.post("/api/setup/dry-run")
+    async def setup_dry_run_endpoint(request: Request) -> JSONResponse:
+        _require_cookie_auth(request)
+        payload = await _read_json_payload(request, SetupDryRunPayload)
+        if payload.command == "scroll down":
+            return JSONResponse(
+                {
+                    "ok": True,
+                    "command": "scroll down",
+                    "preview_only": True,
+                    "reply": (
+                        "Preview: would scroll the active window down 3 clicks (no input sent)."
+                    ),
+                    "latency_ms": 0.4,
+                }
+            )
+        fp_res = await fast_path_router.handle("system status")
+        return JSONResponse(
+            {
+                "ok": bool(fp_res.matched),
+                "command": "system status",
+                "preview_only": False,
+                "reply": fp_res.reply or "System ready.",
+                "latency_ms": round(fp_res.latency_ms, 2),
+            }
+        )
 
     @app.get("/api/approvals")
     async def list_approvals(request: Request) -> JSONResponse:
@@ -3465,6 +4533,16 @@ def create_app(
                 status_code=400, detail=redact_secrets(str(exc), config=config)
             ) from exc
         dumped = state.model_dump()
+        if state.stage.value == "awaiting_grill":
+            draft = active_plan_store.create_plan(
+                kind="orchestra",
+                title=payload.goal[:120],
+                session_id=payload.session_id,
+                steps=default_orchestra_plan_steps(payload.goal),
+                metadata={"orchestra_run_id": state.run_id},
+            )
+            dumped["plan"] = draft.to_dict()
+            await _broadcast({"type": "plan_created", "plan": draft.to_dict()})
         if idem_key:
             orchestra_idempotency_cache[idem_key] = dumped
             while len(orchestra_idempotency_cache) > 64:
@@ -4700,6 +5778,7 @@ def create_app(
         stop_live_fn=lambda: _stop_live_session(),
         on_mode_changed=_sync_voice_mode_badges,
     )
+    voice_mode_controller_ref.append(voice_mode_controller)
 
     def _current_presence_status() -> dict[str, Any]:
         state_val = getattr(active_tray, "state", PresenceState.IDLE)
@@ -4738,6 +5817,7 @@ def create_app(
             "target_ram_mb": config.target_ram_mb,
             "max_ram_mb": config.max_ram_mb,
             "ui_theme": current_ui_theme.to_dict(),
+            "speaker_check": active_speaker_verifier.status(),
         }
 
     @app.post("/api/presence/pair/create")
@@ -4903,6 +5983,27 @@ def create_app(
             return JSONResponse(status)
         elif action == "circle_search":
             _trigger_circle_search()
+        elif action in {"show_voice_numbers", "toggle_voice_numbers"}:
+            msg = await _fast_path_label_cb()
+            status = _current_presence_status()
+            status["message"] = msg
+            return JSONResponse(status)
+        elif action == "hide_voice_numbers":
+            msg = await _fast_path_hide_label_cb()
+            status = _current_presence_status()
+            status["message"] = msg
+            return JSONResponse(status)
+        elif action == "click_voice_number":
+            raw_args = getattr(payload, "args", None)
+            raw_num = int(raw_args.get("number") or 0) if isinstance(raw_args, dict) else 0
+            if raw_num < 1 or raw_num > 250:
+                raise HTTPException(
+                    status_code=400, detail="Valid element number (1..250) required."
+                )
+            fp_res = await fast_path_router.handle(f"click {raw_num}")
+            return JSONResponse(
+                {"ok": fp_res.matched, "reply": fp_res.reply, "tier": fp_res.tier.value}
+            )
         elif action == "stop_speaking":
             active_tts_engine.barge_in(reason="pill_stop")
             if active_live_session is not None and (
@@ -5003,8 +6104,137 @@ def create_app(
                 "entries": entries,
                 "count": len(entries),
                 "max_entries": active_outbound_log.max_entries,
+                "digest": build_plain_digest(entries),
             }
         )
+
+    @app.post("/api/outbound-log/block-app")
+    async def outbound_log_block_app(request: Request) -> JSONResponse:
+        _require_cookie_auth(request)
+        payload = await _read_json_payload(request, OutboundBlockAppPayload)
+        process_name = payload.process_name.strip()
+        if not process_name:
+            raise HTTPException(status_code=400, detail="process_name is required.")
+        try:
+            rule = active_app_trust.set_rule(
+                process_name=process_name,
+                trust_level="never_capture",
+                notes=payload.notes.strip(),
+            )
+        except AppTrustImmutableError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        with contextlib.suppress(Exception):
+            active_observer.set_exclude_apps(active_app_trust.effective_exclude_apps())
+        return JSONResponse({"ok": True, "rule": rule.to_dict()})
+
+    @app.get("/api/learning/corrections")
+    async def list_correction_prompts(
+        request: Request, include_resolved: bool = False
+    ) -> JSONResponse:
+        _require_cookie_auth(request)
+        return JSONResponse(
+            {"prompts": active_correction_learner.list_prompts(include_resolved=include_resolved)}
+        )
+
+    @app.post("/api/learning/corrections/complete")
+    async def complete_correction_prompt(request: Request) -> JSONResponse:
+        _require_cookie_auth(request)
+        payload = await _read_json_payload(request, CorrectionCompletePayload)
+        prompt = await active_correction_learner.complete_takeover(
+            prompt_id=(payload.prompt_id or "").strip() or None,
+            manual_note=payload.manual_note,
+        )
+        return JSONResponse(
+            {"ok": prompt is not None, "prompt": prompt.to_dict() if prompt else None}
+        )
+
+    @app.post("/api/learning/corrections/decide")
+    async def decide_correction_prompt(request: Request) -> JSONResponse:
+        _require_cookie_auth(request)
+        payload = await _read_json_payload(request, CorrectionDecidePayload)
+        try:
+            res = await active_correction_learner.decide(
+                payload.prompt_id.strip(),
+                decision=payload.decision,
+                note=payload.note,
+                goal=payload.goal,
+                steps_summary=payload.steps_summary,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except SecurityPolicyError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except ApprovalError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return JSONResponse(res)
+
+    @app.get("/api/learning/watch/status")
+    async def watch_recorder_status(request: Request) -> JSONResponse:
+        _require_cookie_auth(request)
+        return JSONResponse(active_watch_recorder.status())
+
+    @app.post("/api/learning/watch/start")
+    async def watch_recorder_start(request: Request) -> JSONResponse:
+        _require_cookie_auth(request)
+        payload = await _read_json_payload(request, WatchStartPayload)
+        try:
+            status = active_watch_recorder.start(
+                goal=payload.goal.strip(),
+                session_id=payload.session_id.strip() or "default",
+                consent=payload.consent,
+            )
+        except PermissionError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        await _broadcast({"type": "watch_recorder_state", **status})
+        return JSONResponse(status)
+
+    @app.post("/api/learning/watch/step")
+    async def watch_recorder_step(request: Request) -> JSONResponse:
+        _require_cookie_auth(request)
+        payload = await _read_json_payload(request, WatchStepPayload)
+        step = active_watch_recorder.record_step(
+            process_name=payload.process_name,
+            window_title=payload.window_title,
+            control_name=payload.control_name,
+            control_type=payload.control_type,
+            action_kind=payload.action_kind,
+            value_summary=payload.value_summary,
+            is_password=payload.is_password,
+        )
+        return JSONResponse(
+            {
+                "ok": True,
+                "recorded": step is not None,
+                "step": step.to_dict() if step is not None else None,
+                "status": active_watch_recorder.status(),
+            }
+        )
+
+    @app.post("/api/learning/watch/stop")
+    async def watch_recorder_stop(request: Request) -> JSONResponse:
+        _require_cookie_auth(request)
+        payload = await _read_json_payload(request, WatchStopPayload)
+        if not payload.save:
+            cancelled = active_watch_recorder.cancel()
+            await _broadcast({"type": "watch_recorder_state", **cancelled})
+            return JSONResponse(cancelled)
+        result = await active_watch_recorder.finish_and_propose(
+            goal_override=payload.goal,
+        )
+        return JSONResponse(result)
+
+    @app.post("/api/proactive/clipboard-chips")
+    async def toggle_clipboard_chips(request: Request) -> JSONResponse:
+        _require_cookie_auth(request)
+        payload = await _read_json_payload(request, ClipboardChipsTogglePayload)
+        state = active_proactive_monitor.set_clipboard_chips_enabled(payload.enabled)
+        return JSONResponse({"ok": True, "clipboard_chips_enabled": state})
 
     @app.post("/api/emergency-stop")
     async def emergency_stop_endpoint(request: Request) -> JSONResponse:
@@ -5023,6 +6253,50 @@ def create_app(
         _require_cookie_or_bearer_auth(request)
         return JSONResponse({"action_speed": get_action_speed()})
 
+    @app.get("/api/settings/language")
+    async def get_language_settings_endpoint(request: Request) -> JSONResponse:
+        from sushi.core.config import SUPPORTED_UI_LANGUAGES
+        from sushi.voice.stt_worker import resolve_stt_language_arg
+
+        _require_cookie_or_bearer_auth(request)
+        saved = memory_store.get_language_settings()
+        return JSONResponse(
+            {
+                **saved,
+                "stt_language_code": resolve_stt_language_arg(saved["voice_language"]),
+                "supported_languages": list(SUPPORTED_UI_LANGUAGES),
+            }
+        )
+
+    @app.post("/api/settings/language")
+    async def set_language_settings_endpoint(request: Request) -> JSONResponse:
+        from sushi.core.config import SUPPORTED_UI_LANGUAGES
+        from sushi.voice.stt_worker import resolve_stt_language_arg
+
+        _require_cookie_or_bearer_auth(request)
+        body = await request.json()
+        raw_ui = body.get("ui_language") if isinstance(body, dict) else None
+        raw_voice = body.get("voice_language") if isinstance(body, dict) else None
+        try:
+            saved = memory_store.set_language_settings(
+                ui_language=str(raw_ui) if raw_ui is not None else None,
+                voice_language=str(raw_voice) if raw_voice is not None else None,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        runtime_config_box[0] = dataclass_replace(
+            runtime_config_box[0],
+            ui_language=saved["ui_language"],
+            voice_language=saved["voice_language"],
+        )
+        out = {
+            **saved,
+            "stt_language_code": resolve_stt_language_arg(saved["voice_language"]),
+            "supported_languages": list(SUPPORTED_UI_LANGUAGES),
+        }
+        await _broadcast({"type": "language_updated", **out})
+        return JSONResponse({"ok": True, **out})
+
     @app.post("/api/settings/action-speed")
     async def set_action_speed_setting(request: Request) -> JSONResponse:
         _require_cookie_or_bearer_auth(request)
@@ -5033,6 +6307,362 @@ def create_app(
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return JSONResponse({"ok": True, "action_speed": updated})
+
+    @app.get("/api/settings/startup")
+    async def get_startup_settings(request: Request) -> JSONResponse:
+        _require_cookie_or_bearer_auth(request)
+        return JSONResponse(
+            {
+                "hold_to_talk_shortcut": memory_store.get_hold_to_talk_shortcut(),
+                "start_at_login": memory_store.get_start_at_login(),
+            }
+        )
+
+    @app.post("/api/settings/startup")
+    async def update_startup_settings(request: Request) -> JSONResponse:
+        _require_cookie_or_bearer_auth(request)
+        payload = await _read_json_payload(request, StartupSettingsPayload)
+        if payload.hold_to_talk_shortcut is not None:
+            try:
+                parse_shortcut_spec(payload.hold_to_talk_shortcut)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+        res = _apply_startup_settings_sync(
+            shortcut=payload.hold_to_talk_shortcut,
+            start_at_login=payload.start_at_login,
+        )
+        return JSONResponse({"ok": True, **res})
+
+    def _build_ai_settings_snapshot() -> dict[str, Any]:
+        cur = runtime_config_box[0]
+        persisted = memory_store.get_ai_settings()
+        has_own_key = bool(cur.own_server_api_key) or (
+            keyring_store is not None and active_keyring.has_api_key("own_server")
+        )
+        has_oauth = bool(cur.oauth_access_token) or (
+            keyring_store is not None and active_keyring.has_api_key("chatgpt_oauth")
+        )
+        return {
+            "ai_mode": cur.ai_mode or persisted["ai_mode"],
+            "ai_provider": cur.ai_provider or persisted["ai_provider"],
+            "ai_model": cur.ai_model,
+            "local_llm_backend": cur.local_llm_backend,
+            "local_llm_base_url": cur.local_llm_base_url,
+            "local_llm_model": cur.local_llm_model,
+            "own_server_base_url": cur.own_server_base_url,
+            "own_server_model": cur.own_server_model,
+            "private_lock_local": bool(cur.private_lock_local),
+            "has_own_server_key": has_own_key,
+            "has_oauth_token": has_oauth,
+            "configured_providers": _configured_provider_names(),
+            "free_router_available": True,
+        }
+
+    @app.get("/api/settings/ai")
+    async def get_ai_settings_endpoint(request: Request) -> JSONResponse:
+        _require_cookie_or_bearer_auth(request)
+        return JSONResponse(_build_ai_settings_snapshot())
+
+    @app.post("/api/settings/ai")
+    async def update_ai_settings_endpoint(request: Request) -> JSONResponse:
+        _require_cookie_or_bearer_auth(request)
+        payload = await _read_json_payload(request, AiSettingsPayload)
+        touches_credentials_or_endpoint = any(
+            val is not None
+            for val in (
+                payload.api_key,
+                payload.oauth_token,
+                payload.own_server_api_key,
+                payload.own_server_base_url,
+                payload.local_llm_base_url,
+            )
+        )
+        if touches_credentials_or_endpoint and not is_strict_local_device_request(
+            request, allowed_ports=(config.port,)
+        ):
+            raise HTTPException(
+                status_code=403,
+                detail="AI credentials and server endpoints can only be updated locally.",
+            )
+
+        cur = runtime_config_box[0]
+        updates: dict[str, Any] = {}
+        new_secrets: list[str] = []
+
+        if payload.ai_mode is not None:
+            updates["ai_mode"] = payload.ai_mode
+        if payload.ai_provider is not None:
+            norm_prov = payload.ai_provider.strip().lower()
+            try:
+                validate_model_allowed("", provider=norm_prov)
+            except BannedModelError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            updates["ai_provider"] = norm_prov
+        if payload.ai_model is not None:
+            clean_model = payload.ai_model.strip()
+            if clean_model:
+                try:
+                    validate_model_allowed(
+                        clean_model,
+                        provider=updates.get("ai_provider", cur.ai_provider) or None,
+                    )
+                except BannedModelError as exc:
+                    raise HTTPException(status_code=400, detail=str(exc)) from exc
+            updates["ai_model"] = clean_model
+        if payload.local_llm_backend is not None:
+            updates["local_llm_backend"] = payload.local_llm_backend
+        if payload.local_llm_base_url is not None:
+            clean_local_url = payload.local_llm_base_url.strip().rstrip("/")
+            if clean_local_url and not is_loopback_http_url(clean_local_url):
+                raise HTTPException(
+                    status_code=400,
+                    detail="Local model URL must use loopback (127.0.0.1, localhost, or ::1).",
+                )
+            updates["local_llm_base_url"] = clean_local_url or (
+                DEFAULT_LMSTUDIO_BASE_URL
+                if (payload.local_llm_backend or cur.local_llm_backend) == "lmstudio"
+                else DEFAULT_OLLAMA_BASE_URL
+            )
+        if payload.local_llm_model is not None:
+            clean_local_model = payload.local_llm_model.strip()
+            if clean_local_model:
+                try:
+                    validate_model_allowed(
+                        clean_local_model,
+                        provider=updates.get("local_llm_backend", cur.local_llm_backend),
+                    )
+                except BannedModelError as exc:
+                    raise HTTPException(status_code=400, detail=str(exc)) from exc
+            updates["local_llm_model"] = clean_local_model
+        if payload.own_server_base_url is not None:
+            clean_own_url = payload.own_server_base_url.strip().rstrip("/")
+            if clean_own_url and not is_own_server_configured(clean_own_url, "check"):
+                raise HTTPException(
+                    status_code=400,
+                    detail="Own server URL must use https:// (or loopback http://).",
+                )
+            updates["own_server_base_url"] = clean_own_url
+        if payload.own_server_model is not None:
+            clean_own_model = payload.own_server_model.strip()
+            if clean_own_model:
+                try:
+                    validate_model_allowed(clean_own_model, provider="own_server")
+                except BannedModelError as exc:
+                    raise HTTPException(status_code=400, detail=str(exc)) from exc
+            updates["own_server_model"] = clean_own_model
+        if payload.private_lock_local is not None:
+            updates["private_lock_local"] = payload.private_lock_local
+
+        # Secrets go strictly to CredentialKeyringStore — NEVER SQLite, logs, or responses.
+        if payload.api_key is not None and payload.api_key.strip():
+            eff_prov = str(updates.get("ai_provider", cur.ai_provider)).strip().lower()
+            allowed_key_provs = {
+                "gemini",
+                "groq",
+                "openrouter",
+                "nvidia_nim",
+                "openai",
+                "anthropic",
+            }
+            if eff_prov not in allowed_key_provs:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Unsupported API key provider '{eff_prov}'.",
+                )
+            clean_api_key = payload.api_key.strip()
+            active_keyring.set_api_key(eff_prov, clean_api_key)
+            key_attr = f"{eff_prov}_api_key"
+            updates[key_attr] = clean_api_key
+            new_secrets.append(clean_api_key)
+
+        if payload.own_server_api_key is not None and payload.own_server_api_key.strip():
+            clean_srv_key = payload.own_server_api_key.strip()
+            active_keyring.set_api_key("own_server", clean_srv_key)
+            updates["own_server_api_key"] = clean_srv_key
+            new_secrets.append(clean_srv_key)
+
+        if payload.oauth_token is not None and payload.oauth_token.strip():
+            clean_oauth = payload.oauth_token.strip()
+            active_keyring.set_api_key("chatgpt_oauth", clean_oauth)
+            updates["oauth_access_token"] = clean_oauth
+            new_secrets.append(clean_oauth)
+
+        try:
+            updated_cfg = dataclass_replace(cur, **updates)
+            updated_cfg.validate()
+        except (ConfigError, BannedModelError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        runtime_config_box[0] = updated_cfg
+        app.state.config = updated_cfg
+        llm_router._config = updated_cfg  # noqa: SLF001
+
+        if new_secrets:
+            memory_store.register_redaction_secrets(tuple(new_secrets))
+            extra = tuple(
+                s for s in (local_device_secret_box[0], *new_secrets) if s
+            )
+            install_root_redaction_filter(updated_cfg, extra_secrets=extra)
+
+        non_secret_patch = {
+            "ai_mode": updated_cfg.ai_mode,
+            "ai_provider": updated_cfg.ai_provider,
+            "ai_model": updated_cfg.ai_model,
+            "local_llm_backend": updated_cfg.local_llm_backend,
+            "local_llm_base_url": updated_cfg.local_llm_base_url,
+            "local_llm_model": updated_cfg.local_llm_model,
+            "own_server_base_url": updated_cfg.own_server_base_url,
+            "own_server_model": updated_cfg.own_server_model,
+            "private_lock_local": updated_cfg.private_lock_local,
+        }
+        memory_store.update_ai_settings(non_secret_patch)
+        memory_store.update_setup_state(
+            {
+                "ai_provider_ref": {
+                    "mode": updated_cfg.ai_mode,
+                    "provider": updated_cfg.ai_provider,
+                    "keyring_account": "default",
+                }
+            }
+        )
+        return JSONResponse({"ok": True, **_build_ai_settings_snapshot()})
+
+    @app.post("/api/settings/ai/oauth/disconnect")
+    async def disconnect_oauth_endpoint(request: Request) -> JSONResponse:
+        _require_cookie_or_bearer_auth(request)
+        if not is_strict_local_device_request(request, allowed_ports=(config.port,)):
+            raise HTTPException(
+                status_code=403,
+                detail="Disconnecting sign-in is restricted to the local device.",
+            )
+        active_keyring.delete_api_key("chatgpt_oauth")
+        cur = runtime_config_box[0]
+        updated_cfg = dataclass_replace(cur, oauth_access_token="")
+        runtime_config_box[0] = updated_cfg
+        app.state.config = updated_cfg
+        llm_router._config = updated_cfg  # noqa: SLF001
+        return JSONResponse({"ok": True, **_build_ai_settings_snapshot()})
+
+    @app.get("/api/settings/ai/local-models")
+    async def list_local_models_endpoint(
+        request: Request,
+        backend: str = "ollama",
+        base_url: str = "",
+    ) -> JSONResponse:
+        _require_cookie_or_bearer_auth(request)
+        norm_b = backend.strip().lower() or "ollama"
+        if norm_b not in {"ollama", "lmstudio"}:
+            raise HTTPException(
+                status_code=400, detail="Backend must be 'ollama' or 'lmstudio'."
+            )
+        eff_base = base_url.strip().rstrip("/") or (
+            DEFAULT_LMSTUDIO_BASE_URL if norm_b == "lmstudio" else DEFAULT_OLLAMA_BASE_URL
+        )
+        if not is_loopback_http_url(eff_base):
+            raise HTTPException(
+                status_code=400,
+                detail="Local model URL must use loopback (127.0.0.1, localhost, or ::1).",
+            )
+        try:
+            models = await llm_router.list_local_models(backend=norm_b, base_url=eff_base)
+            return JSONResponse(
+                {"ok": True, "backend": norm_b, "base_url": eff_base, "models": models}
+            )
+        except Exception as exc:
+            return JSONResponse(
+                {
+                    "ok": False,
+                    "backend": norm_b,
+                    "base_url": eff_base,
+                    "models": [],
+                    "error": redact_secrets(str(exc), config=runtime_config_box[0]),
+                }
+            )
+
+    @app.post("/api/settings/ai/health")
+    async def ai_health_check_endpoint(request: Request) -> JSONResponse:
+        _require_cookie_or_bearer_auth(request)
+        payload = await _read_json_payload(request, AiHealthCheckPayload)
+        if (payload.api_key.strip() or payload.base_url.strip()) and not (
+            is_strict_local_device_request(request, allowed_ports=(config.port,))
+        ):
+            raise HTTPException(
+                status_code=403,
+                detail="Testing custom endpoints or keys is restricted to the local device.",
+            )
+        cur = runtime_config_box[0]
+        eff_provider = payload.provider.strip().lower()
+        if not eff_provider:
+            if cur.ai_mode == "local":
+                eff_provider = cur.local_llm_backend
+            elif cur.ai_mode == "own_server":
+                eff_provider = "own_server"
+            elif cur.ai_mode == "oauth":
+                eff_provider = "chatgpt_oauth"
+            elif cur.ai_mode == "api_key":
+                eff_provider = cur.ai_provider
+            else:
+                eff_provider = "gemini"
+        eff_model = payload.model.strip()
+        if not eff_model:
+            if eff_provider in {"ollama", "lmstudio"}:
+                eff_model = cur.local_llm_model
+            elif eff_provider == "own_server":
+                eff_model = cur.own_server_model
+            else:
+                eff_model = cur.ai_model
+        res = await llm_router.check_model_health(
+            provider=eff_provider,
+            model=eff_model,
+            base_url=payload.base_url.strip(),
+            api_key=payload.api_key.strip(),
+        )
+        return JSONResponse(
+            {
+                "ok": res.ok,
+                "provider": res.provider,
+                "model": res.model,
+                "latency_ms": res.latency_ms,
+                "message": res.message,
+                "banned": res.banned,
+                "discovered_models": list(res.discovered_models),
+            }
+        )
+
+    @app.get("/api/updates/status")
+    async def get_update_status_endpoint(request: Request) -> JSONResponse:
+        _require_cookie_or_bearer_auth(request)
+        return JSONResponse(active_updater.get_status())
+
+    @app.post("/api/updates/check")
+    async def check_updates_endpoint(request: Request) -> JSONResponse:
+        _require_cookie_or_bearer_auth(request)
+        payload = await _read_json_payload(request, UpdateCheckPayload)
+        try:
+            res = await asyncio.to_thread(
+                active_updater.check_and_stage,
+                manifest_url=payload.manifest_url,
+            )
+        except UpdateError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return JSONResponse(res.to_dict())
+
+    @app.post("/api/lifecycle/shutdown")
+    async def lifecycle_shutdown_endpoint(request: Request) -> JSONResponse:
+        if not is_strict_local_device_request(request, allowed_ports=(config.port,)):
+            raise HTTPException(status_code=403, detail="Shutdown restricted to local device.")
+        launcher_token = os.environ.get("SUSHI_LAUNCHER_SHUTDOWN_TOKEN", "").strip()
+        provided_token = request.headers.get("x-sushi-launcher-token", "").strip()
+        if launcher_token and hmac.compare_digest(provided_token, launcher_token):
+            pass
+        else:
+            _require_cookie_or_bearer_auth(request)
+        active_hold_to_talk.stop()
+        active_settings_dialog.close()
+        srv = getattr(app.state, "uvicorn_server", None)
+        if srv is not None:
+            srv.should_exit = True
+        return JSONResponse({"ok": True, "shutting_down": True})
 
     @app.post("/api/settings/overlay-colors")
     async def set_overlay_colors_setting(request: Request) -> JSONResponse:
@@ -5072,6 +6702,266 @@ def create_app(
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return JSONResponse(updated)
+
+    region_capture_cache: OrderedDict[str, RegionCaptureResult] = OrderedDict()
+
+    @app.get("/api/undo")
+    async def get_undo_journal(
+        request: Request, limit: int = Query(default=20, ge=1, le=50)
+    ) -> JSONResponse:
+        _require_cookie_auth(request)
+        entries = [
+            entry.to_dict()
+            for entry in active_undo_journal.list_entries(
+                limit=limit, newest_first=True, include_undone=True
+            )
+        ]
+        latest = active_undo_journal.peek_latest()
+        can_undo = bool(latest is not None and latest.reversible and not latest.undone)
+        return JSONResponse({"entries": entries, "can_undo": can_undo})
+
+    @app.post("/api/undo")
+    async def trigger_undo_endpoint(request: Request) -> JSONResponse:
+        _require_cookie_auth(request)
+        raw_body = await request.body()
+        action_id: str | None = None
+        if raw_body.strip():
+            payload = await _read_json_payload(request, UndoRequestPayload)
+            if payload.action_id and payload.action_id.strip():
+                action_id = payload.action_id.strip()
+        result = (
+            await active_undo_journal.undo_entry(action_id)
+            if action_id is not None
+            else await active_undo_journal.undo_last()
+        )
+        return JSONResponse(result.to_dict())
+
+    @app.get("/api/region/chips")
+    async def get_region_chips_endpoint(request: Request) -> JSONResponse:
+        _require_cookie_auth(request)
+        return JSONResponse({"chips": [chip.to_dict() for chip in SCREEN_REGION_CHIPS]})
+
+    @app.post("/api/region/capture")
+    async def capture_region_endpoint(request: Request) -> JSONResponse:
+        _require_cookie_auth(request)
+        payload = await _read_json_payload(request, RegionCapturePayload)
+        for val in (payload.x1, payload.y1, payload.x2, payload.y2):
+            if not (val == val and abs(val) != float("inf")):
+                raise HTTPException(status_code=400, detail="Region coordinates must be finite.")
+        try:
+            captured = await asyncio.to_thread(
+                active_circle_controller.capture_region,
+                payload.x1,
+                payload.y1,
+                payload.x2,
+                payload.y2,
+                dpi_scale=payload.dpi_scale,
+                coords_are_logical=payload.coords_are_logical,
+                window_title=payload.window_title,
+                process_name=payload.process_name,
+                app_trust=active_app_trust,
+            )
+        except (VisionPrivacyBlockedError, AppTrustCaptureBlockedError) as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except (ValueError, RuntimeError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        region_id = f"reg_{uuid.uuid4().hex[:12]}"
+        region_capture_cache[region_id] = captured
+        region_capture_cache.move_to_end(region_id)
+        while len(region_capture_cache) > MAX_REGION_CACHE_ENTRIES:
+            region_capture_cache.popitem(last=False)
+        return JSONResponse(
+            {
+                "region_id": region_id,
+                "descriptor": captured.to_descriptor_dict(),
+            }
+        )
+
+    @app.post("/api/region/action")
+    async def dispatch_region_action_endpoint(request: Request) -> JSONResponse:
+        _require_cookie_auth(request)
+        payload = await _read_json_payload(
+            request, RegionActionPayload, max_bytes=MAX_REGION_ACTION_JSON_BYTES
+        )
+        region_or_bytes: RegionCaptureResult | bytes
+        eff_title = payload.window_title.strip()
+        eff_proc = payload.process_name.strip()
+        if payload.region_id:
+            cached = region_capture_cache.get(payload.region_id.strip())
+            if cached is None:
+                raise HTTPException(
+                    status_code=404,
+                    detail=f"Region '{payload.region_id}' not found or expired.",
+                )
+            region_or_bytes = cached
+            if not eff_title:
+                eff_title = cached.window_title
+            if not eff_proc:
+                eff_proc = cached.process_name
+        elif payload.image_b64 is not None:
+            try:
+                raw_img = base64.b64decode(payload.image_b64.strip(), validate=True)
+            except Exception as exc:
+                raise HTTPException(status_code=400, detail="Invalid base64 image_b64.") from exc
+            if not raw_img:
+                raise HTTPException(status_code=400, detail="Empty image_b64 payload.")
+            if len(raw_img) > DEFAULT_MAX_IMAGE_BYTES:
+                raise HTTPException(
+                    status_code=413,
+                    detail=f"Decoded image exceeds {DEFAULT_MAX_IMAGE_BYTES} byte limit.",
+                )
+            region_or_bytes = raw_img
+        else:
+            raise HTTPException(
+                status_code=400,
+                detail="Provide either region_id or image_b64.",
+            )
+
+        try:
+            check_circle_privacy(
+                window_titles=[eff_title] if eff_title else [],
+                privacy_guard=active_privacy_guard,
+                app_trust=active_app_trust,
+                process_names=[eff_proc] if eff_proc else [],
+            )
+            if payload.action_id == "click_act":
+                active_app_trust.check_action_allowed(
+                    process_name=eff_proc,
+                    window_title=eff_title,
+                )
+            res = await active_circle_controller.dispatch_region_action(
+                region_or_bytes,
+                action_id=payload.action_id,
+                prompt=payload.prompt,
+                target_language=payload.target_language,
+                window_title=eff_title or None,
+                process_name=eff_proc or None,
+                hwnd=payload.hwnd,
+                dpi_scale=payload.dpi_scale,
+                logical_coords=payload.logical_coords,
+                vision_engine=active_vision_engine,
+                router=llm_router,
+                outbound_log=active_outbound_log,
+                app_trust=active_app_trust,
+                profile=_parse_profile(payload.profile),
+                session_id=payload.session_id,
+            )
+        except (
+            VisionPrivacyBlockedError,
+            AppTrustCaptureBlockedError,
+            AppTrustActionBlockedError,
+            AppTrustBlockedError,
+            PrivacyBlockedError,
+            SafetyError,
+        ) as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except (VisionGroundingError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return JSONResponse(_serialize_vision_region_result(res))
+
+    def _serialize_focus_guard_state(
+        st: Any, *, drained: list[dict[str, Any]] | None = None
+    ) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "is_quiet": bool(st.is_quiet),
+            "reason": st.reason.value if st.reason is not None else None,
+            "detail": str(getattr(st, "detail", "") or ""),
+            "manual_override": st.manual_override,
+            "queued_count": int(st.queued_count),
+        }
+        if drained is not None:
+            out["drained"] = drained
+        return out
+
+    @app.get("/api/focus-guard")
+    async def get_focus_guard_endpoint(request: Request) -> JSONResponse:
+        _require_cookie_auth(request)
+        st = active_focus_guard.refresh()
+        return JSONResponse(_serialize_focus_guard_state(st))
+
+    @app.post("/api/focus-guard")
+    async def update_focus_guard_endpoint(request: Request) -> JSONResponse:
+        _require_cookie_auth(request)
+        payload = await _read_json_payload(request, FocusGuardActionPayload)
+        drained: list[dict[str, Any]] = []
+        if payload.action == "toggle":
+            st = active_focus_guard.toggle_manual_override()
+        elif payload.action == "enable" or payload.manual_override is True:
+            st = active_focus_guard.set_manual_override(True)
+        elif payload.action == "disable" or payload.manual_override is False:
+            st = active_focus_guard.set_manual_override(False)
+        elif payload.action == "clear":
+            st = active_focus_guard.clear_manual_override()
+        elif payload.action == "drain":
+            items = active_focus_guard.drain_queued_notifications(force=payload.force)
+            drained = [
+                {
+                    "title": item.title,
+                    "message": item.message,
+                    "category": item.category,
+                    "urgent": item.urgent,
+                    "payload": dict(item.payload),
+                    "created_at": item.created_at,
+                }
+                for item in items
+            ]
+            st = active_focus_guard.state
+        else:
+            raise HTTPException(
+                status_code=400, detail="Provide 'action' or 'manual_override'."
+            )
+        return JSONResponse({"ok": True, **_serialize_focus_guard_state(st, drained=drained)})
+
+    @app.get("/api/trust-rules")
+    async def list_trust_rules_endpoint(request: Request) -> JSONResponse:
+        _require_cookie_auth(request)
+        rules = [rule.to_dict() for rule in active_app_trust.list_rules()]
+        return JSONResponse(
+            {
+                "rules": rules,
+                "immutable_apps": list(DEFAULT_EXCLUDE_APPS),
+            }
+        )
+
+    @app.post("/api/trust-rules")
+    async def upsert_trust_rule_endpoint(request: Request) -> JSONResponse:
+        _require_cookie_auth(request)
+        payload = await _read_json_payload(request, TrustRuleUpsertPayload)
+        try:
+            rule = active_app_trust.set_rule(
+                process_name=payload.process_name,
+                title_pattern=payload.title_pattern,
+                trust_level=payload.trust_level,
+                match_mode=payload.match_mode,
+                block_capture=payload.block_capture,
+                block_act=payload.block_act,
+                always_ask=payload.always_ask,
+                notes=payload.notes,
+                rule_id=payload.rule_id,
+            )
+        except AppTrustImmutableError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        with contextlib.suppress(Exception):
+            active_observer.set_exclude_apps(active_app_trust.effective_exclude_apps())
+        return JSONResponse({"ok": True, "rule": rule.to_dict()})
+
+    @app.delete("/api/trust-rules/{rule_id}")
+    async def delete_trust_rule_endpoint(rule_id: str, request: Request) -> JSONResponse:
+        _require_cookie_auth(request)
+        try:
+            deleted = active_app_trust.delete_rule(rule_id)
+        except AppTrustImmutableError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if not deleted:
+            raise HTTPException(status_code=404, detail=f"Trust rule '{rule_id}' not found.")
+        with contextlib.suppress(Exception):
+            active_observer.set_exclude_apps(active_app_trust.effective_exclude_apps())
+        return JSONResponse({"ok": True, "deleted": True, "rule_id": rule_id})
 
     @app.post("/api/sidepanel/context")
     async def sidepanel_context(request: Request) -> JSONResponse:
@@ -5179,7 +7069,9 @@ def create_app(
 
         action_id = str(uuid.uuid4())
         abort_ev = asyncio.Event()
+        confirm_ev = asyncio.Event()
         sidepanel_amber_aborts[action_id] = abort_ev
+        sidepanel_amber_confirms[action_id] = confirm_ev
         countdown_s = max(0.05, float(config.amber_countdown_s or 4.0))
         await _broadcast(
             {
@@ -5221,6 +7113,7 @@ def create_app(
                     _execute_amber_action,
                     countdown_s=countdown_s,
                     abort_event=abort_ev,
+                    confirm_event=confirm_ev,
                 )
                 await _broadcast(
                     {
@@ -5247,6 +7140,7 @@ def create_app(
                 raise
             finally:
                 sidepanel_amber_aborts.pop(action_id, None)
+                sidepanel_amber_confirms.pop(action_id, None)
 
         amber_task = asyncio.create_task(_run_amber(), name=f"sidepanel-amber-{action_id}")
         sidepanel_amber_tasks.add(amber_task)
@@ -5268,6 +7162,17 @@ def create_app(
         if ev is not None:
             ev.set()
         return JSONResponse({"action_id": action_id, "cancelled": cancelled})
+
+    @app.post("/api/sidepanel/amber/{action_id}/confirm")
+    async def sidepanel_amber_confirm_http(action_id: str, request: Request) -> JSONResponse:
+        _require_cookie_or_bearer_auth(request)
+        ev = sidepanel_amber_confirms.get(action_id)
+        confirmed = ev is not None
+        if ev is not None:
+            ev.set()
+            memory_store.log_audit("amber_confirmed", "http", {"action_id": action_id})
+            await _broadcast({"type": "sidepanel_amber_confirmed", "action_id": action_id})
+        return JSONResponse({"action_id": action_id, "confirmed": confirmed})
 
     async def _read_twilio_params_and_verify(request: Request) -> dict[str, str]:
         raw_cl = request.headers.get("content-length")
@@ -5437,10 +7342,18 @@ def create_app(
             )
 
         try:
+            from sushi.voice.stt_worker import resolve_stt_language_arg
+
+            stt_data: dict[str, str] = {"model": config.groq_stt_model}
+            lang_code = resolve_stt_language_arg(
+                memory_store.get_language_settings().get("voice_language", "en")
+            )
+            if lang_code:
+                stt_data["language"] = lang_code
             groq_res = await voice_http.post(
                 GROQ_STT_URL,
                 headers={"Authorization": f"Bearer {config.groq_api_key}"},
-                data={"model": config.groq_stt_model},
+                data=stt_data,
                 files={"file": (filename, raw_bytes, content_type)},
                 timeout=30.0,
             )
@@ -5563,13 +7476,20 @@ def create_app(
             )
             return None
 
-        if not config.app_secret:
+        signing_secret = _effective_signing_secret()
+        is_local_device_ws = bool(
+            config.local_auto_auth
+            and is_strict_local_device_request(
+                websocket, allowed_ports=(config.port,), require_origin=True
+            )
+        )
+        if not signing_secret and not is_local_device_ws:
             await websocket.close(code=4401, reason="Server secret not configured")
             return None
 
         origin_present = bool(websocket.headers.get("origin", "").strip())
         cookie_token = websocket.cookies.get(SESSION_COOKIE_NAME)
-        has_valid_cookie = verify_session_token(cookie_token, config.app_secret)
+        has_valid_cookie = verify_session_token(cookie_token, signing_secret)
         if not origin_present and has_valid_cookie:
             await websocket.close(
                 code=4403, reason="Origin required for cookie-authenticated WebSocket"
@@ -5597,7 +7517,7 @@ def create_app(
             return None
 
         await websocket.accept()
-        authenticated = origin_present and has_valid_cookie
+        authenticated = (origin_present and has_valid_cookie) or is_local_device_ws
         if not authenticated:
             try:
                 first_raw = await asyncio.wait_for(

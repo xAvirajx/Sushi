@@ -171,6 +171,35 @@ class LocalTriggerEngine:
             status="buffered",
         )
 
+    def register_event_trigger(
+        self,
+        *,
+        rule_id: str,
+        source: str = "local_event",
+        event_type: str,
+        action_prompt: str,
+        match_criteria: dict[str, Any] | None = None,
+        enabled: bool = True,
+    ) -> TriggerRuleRecord:
+        """Persist a local natural-language event trigger rule in SQLite `trigger_rules`."""
+        criteria = dict(match_criteria or {})
+        criteria["event_type"] = event_type.strip().lower()
+        criteria["action_prompt"] = action_prompt.strip()[:400]
+        rec = self._memory.upsert_trigger_rule(
+            rule_id=rule_id,
+            source=source.strip() or "local_event",
+            match_criteria=criteria,
+            action="notify_event",
+            buffer_minutes=0,
+            enabled=enabled,
+        )
+        self._memory.log_audit(
+            "local_trigger_registered",
+            source,
+            {"rule_id": rule_id, "event_type": criteria["event_type"]},
+        )
+        return rec
+
     def cancel_buffered_reply(self, item_id: str) -> bool:
         """Instantly cancel a buffered reply before dispatch is claimed."""
         return self._memory.update_trigger_item_status(

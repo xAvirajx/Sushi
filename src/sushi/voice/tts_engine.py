@@ -16,6 +16,7 @@ from typing import Any, Literal, Protocol
 
 import httpx
 
+from sushi.body.focus_guard import FocusGuardProtocol, get_focus_guard
 from sushi.core.config import SushiConfig
 from sushi.voice.audio_bus import AudioBus, BargeInEvent
 from sushi.voice.reaper import IdleModelReaper, SpeechWorkerKind, _default_spawn_worker
@@ -141,6 +142,7 @@ def recommend_tts_backend(
     text: str,
     config: SushiConfig,
     *,
+    voice_language: str | None = None,
     phonon_ram_mb: float | None = None,
     phonon_rtf: float | None = None,
 ) -> str:
@@ -151,7 +153,11 @@ def recommend_tts_backend(
         and config.tts_cloud_api_key.strip()
         and config.tts_voice_id.strip()
     )
-    is_hinglish = bool(_DEVANAGARI_RE.search(text) or _HINGLISH_HINT_RE.search(text))
+    eff_lang = (voice_language or getattr(config, "voice_language", "en") or "en").strip().lower()
+    is_hinglish = (
+        eff_lang in {"hi", "hinglish"}
+        or bool(_DEVANAGARI_RE.search(text) or _HINGLISH_HINT_RE.search(text))
+    )
     exceeds_budget = (phonon_ram_mb is not None and phonon_ram_mb > 220.0) or (
         phonon_rtf is not None and phonon_rtf > 1.0
     )
@@ -313,6 +319,7 @@ class LocalTtsEngine:
         stream_fn: Callable[[str, asyncio.Event], AsyncIterator[PcmChunk]] | None = None,
         cloud_adapter: CloudCloneTtsAdapter | None = None,
         timeout_s: float = 45.0,
+        focus_guard: FocusGuardProtocol | None = None,
     ) -> None:
         self._config = config
         self._reaper = reaper or IdleModelReaper(idle_ttl_s=config.speech_idle_ttl_s)
@@ -320,11 +327,15 @@ class LocalTtsEngine:
         self._stream_fn = stream_fn
         self._cloud_adapter = cloud_adapter
         self._timeout_s = float(timeout_s)
+        self._focus_guard = focus_guard
         self._io_lock = asyncio.Lock()
         self._active_cancel_event: asyncio.Event | None = None
-        self._queue: asyncio.Queue[str] | None = None
+        self._queue: asyncio.Queue[tuple[str, bool]] | None = None
         self._queue_task: asyncio.Task[None] | None = None
         self._queue_gen = 0
+
+    def _get_focus_guard(self) -> FocusGuardProtocol:
+        return self._focus_guard if self._focus_guard is not None else get_focus_guard()
 
     def _has_local_piper_asset(self) -> bool:
         models_dir = Path(self._config.data_dir) / "models"
@@ -419,10 +430,15 @@ class LocalTtsEngine:
         text: str,
         *,
         cancel_event: asyncio.Event,
+        urgent: bool = False,
     ) -> AsyncIterator[PcmChunk]:
-        """Yield synthesized PCM chunks while respecting `cancel_event` immediately."""
+        """Yield synthesized PCM chunks while respecting `cancel_event` and FocusGuard."""
         cleaned = strip_markdown_for_tts(text)
         if not cleaned:
+            return
+        guard = self._get_focus_guard()
+        if guard.should_suppress_tts(urgent=urgent):
+            logger.info("tts.suppressed_by_focus_guard reason=%s", guard.reason)
             return
         if self._stream_fn is not None:
             async for chunk in self._stream_fn(cleaned, cancel_event):
@@ -471,20 +487,27 @@ class LocalTtsEngine:
         text: str,
         *,
         cancel_event: asyncio.Event | None = None,
+        urgent: bool = False,
     ) -> None:
         """Synthesize `text` and stream it through `AudioBus` playback."""
         cleaned = strip_markdown_for_tts(text)
         if not cleaned:
             return
+        guard = self._get_focus_guard()
+        if guard.should_suppress_tts(urgent=urgent):
+            logger.info("tts.speak_suppressed_by_focus_guard reason=%s", guard.reason)
+            return
         ev = cancel_event or asyncio.Event()
         self._active_cancel_event = ev
         if self._audio_bus is None:
-            async for _chunk in self.synthesize_stream(cleaned, cancel_event=ev):
+            async for _chunk in self.synthesize_stream(
+                cleaned, cancel_event=ev, urgent=urgent
+            ):
                 if ev.is_set():
                     break
             return
 
-        stream = self.synthesize_stream(cleaned, cancel_event=ev).__aiter__()
+        stream = self.synthesize_stream(cleaned, cancel_event=ev, urgent=urgent).__aiter__()
         try:
             first_chunk = await stream.__anext__()
         except StopAsyncIteration:
@@ -506,10 +529,14 @@ class LocalTtsEngine:
             _chained(), sample_rate=first_chunk.sample_rate, cancel_event=ev
         )
 
-    async def enqueue_speak(self, text: str) -> None:
+    async def enqueue_speak(self, text: str, *, urgent: bool = False) -> None:
         """Queue non-blocking sentence TTS playback without stalling the caller."""
         cleaned = strip_markdown_for_tts(text)
         if not cleaned:
+            return
+        guard = self._get_focus_guard()
+        if guard.should_suppress_tts(urgent=urgent):
+            logger.info("tts.enqueue_suppressed_by_focus_guard reason=%s", guard.reason)
             return
         if self._queue is None:
             self._queue = asyncio.Queue(maxsize=64)
@@ -522,15 +549,15 @@ class LocalTtsEngine:
             with contextlib.suppress(asyncio.QueueEmpty):
                 self._queue.get_nowait()
                 self._queue.task_done()
-        await self._queue.put(cleaned)
+        await self._queue.put((cleaned, urgent))
 
     async def _drain_queue(self, gen: int) -> None:
         assert self._queue is not None
         while not self._queue.empty() and self._queue_gen == gen:
-            next_text = await self._queue.get()
+            next_text, is_urgent = await self._queue.get()
             try:
                 if self._queue_gen == gen:
-                    await self.speak(next_text)
+                    await self.speak(next_text, urgent=is_urgent)
             except Exception as exc:
                 logger.warning("tts.queued_speak_failed err=%s", exc)
             finally:

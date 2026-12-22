@@ -467,12 +467,35 @@ class WisprBridge:
             self._offline_stt = OfflineSttEngine(config=self._config)
         return self._offline_stt
 
+    def _wav_is_silent(self, wav_bytes: bytes) -> bool:
+        import io as _io
+        import wave as _wave
+
+        import numpy as _np
+
+        from sushi.voice.clap_vad import is_silent_audio_pcm
+
+        if not wav_bytes:
+            return True
+        try:
+            with _wave.open(_io.BytesIO(wav_bytes), "rb") as wf:
+                raw = wf.readframes(wf.getnframes())
+                if not raw:
+                    return True
+                pcm = _np.frombuffer(raw, dtype=_np.int16)
+                return is_silent_audio_pcm(pcm)
+        except Exception:
+            return False
+
+    def _voice_language(self) -> str:
+        return (getattr(self._config, "voice_language", "en") or "en").strip().lower() or "en"
+
     async def _run_local_stt(self, wav_bytes: bytes, *, t0: float) -> DictationResult:
         from sushi.voice.stt_engine import SpeechWorkerError
 
         engine = self._ensure_offline_stt()
         try:
-            local_text = await engine.transcribe(wav_bytes, language="en")
+            local_text = await engine.transcribe(wav_bytes, language=self._voice_language())
         except SpeechWorkerError as exc:
             raise VoiceBackendError(str(exc)) from exc
         return await self.handle_dictated_text(
@@ -608,11 +631,23 @@ class WisprBridge:
         if mode == "local_whisper":
             if wav_bytes is None:
                 raise VoiceBackendError("VOICE_BACKEND=local_whisper requires captured WAV bytes.")
+            if self._wav_is_silent(wav_bytes):
+                self._reset_pill_idle()
+                logger.info("wispr_bridge.silent_noop reason=silent_capture")
+                return DictationResult(
+                    text="",
+                    backend="noop",
+                    fallback_used=False,
+                    latency_ms=(time.perf_counter() - t0) * 1000.0,
+                    silent_noop=True,
+                )
             if self._offline_stt is None:
                 from sushi.voice.stt_engine import OfflineSttEngine
 
                 self._offline_stt = OfflineSttEngine(config=self._config)
-            local_text = await self._offline_stt.transcribe(wav_bytes, language="en")
+            local_text = await self._offline_stt.transcribe(
+                wav_bytes, language=self._voice_language()
+            )
             return await self.handle_dictated_text(
                 local_text, backend="local_whisper", fallback_used=False, started_at=t0
             )

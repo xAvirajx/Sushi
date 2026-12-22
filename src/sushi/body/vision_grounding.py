@@ -20,11 +20,13 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from sushi.body.safety import ExecutionRequest, SafetyError, SafetyGate, SafetyTier
 from sushi.core.config import SushiConfig, validate_model_allowed
+from sushi.core.privacy_guard import PrivacyRouterGuard
 from sushi.core.router import ChatMessage, ImagePart, LLMRouter, TaskProfile
 
 if TYPE_CHECKING:
     from sushi.body.consent_overlay import ConsentOverlayProtocol
     from sushi.body.user_control import UserControlMonitor
+    from sushi.core.outbound_log import OutboundPayloadLog
 
 logger = logging.getLogger(__name__)
 
@@ -50,6 +52,34 @@ _GROUNDING_SYSTEM_PROMPT = (
     '{"found": true, "label": "<name>", "box_2d": [ymin, xmin, ymax, xmax], "confidence": 0.95} '
     'or {"found": false, "label": "<name>", "confidence": 0.0}.'
 )
+
+RegionActionMode = Literal["explain", "summarize", "translate", "click_act", "ask"]
+VALID_REGION_ACTION_MODES: tuple[RegionActionMode, ...] = (
+    "explain",
+    "summarize",
+    "translate",
+    "click_act",
+    "ask",
+)
+
+_REGION_SYSTEM_PROMPTS: dict[str, str] = {
+    "explain": (
+        "You are analyzing a user-selected screen region. Explain what is shown clearly, "
+        "accurately, and concisely."
+    ),
+    "summarize": (
+        "You are analyzing a user-selected screen region. Summarize the key information "
+        "and structure shown in the region concisely."
+    ),
+    "translate": (
+        "You are analyzing a user-selected screen region. Transcribe and translate all "
+        "visible text accurately into the requested target language."
+    ),
+    "ask": (
+        "You are analyzing a user-selected screen region. Answer the user's question "
+        "based strictly on what is visible in the region."
+    ),
+}
 
 
 class VisionPrivacyBlockedError(RuntimeError):
@@ -140,6 +170,26 @@ class VisionGroundingResult:
     after_b64: str | None
     steps_used: int
     verified_delta: bool
+    error_code: str | None = None
+    message: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class VisionRegionResult:
+    """Result of analyzing or acting on a cropped screen region."""
+
+    ok: bool
+    action: RegionActionMode
+    text: str
+    provider: str = ""
+    model: str = ""
+    mime_type: Literal["image/png", "image/jpeg"] = "image/png"
+    width: int = 0
+    height: int = 0
+    dpi_scale: float = 1.0
+    target: VisionTarget | None = None
+    grounding_result: VisionGroundingResult | None = None
+    outbound_entry: dict[str, Any] | None = None
     error_code: str | None = None
     message: str = ""
 
@@ -362,6 +412,106 @@ def assert_window_privacy_allowed(*titles: str) -> None:
             )
 
 
+def _invoke_app_trust_callback(
+    fn: Callable[..., Any],
+    *,
+    window_title: str,
+    process_name: str,
+) -> bool:
+    """Call `is_capture_allowed` or custom callback safely across flexible signatures."""
+    sig = inspect.signature(fn)
+    params = sig.parameters
+    accepts_kwargs = any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+    )
+    if accepts_kwargs or ("window_title" in params or "process_name" in params):
+        kwargs: dict[str, Any] = {}
+        if accepts_kwargs or "process_name" in params:
+            kwargs["process_name"] = process_name
+        if accepts_kwargs or "window_title" in params:
+            kwargs["window_title"] = window_title
+        return bool(fn(**kwargs))
+
+    positional = [
+        p
+        for p in params.values()
+        if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+    ]
+    has_varargs = any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in params.values())
+    if has_varargs or len(positional) >= 2:
+        return bool(fn(process_name or window_title, window_title))
+    if len(positional) == 1:
+        return bool(fn(process_name or window_title))
+    return bool(fn())
+
+
+def assert_app_trust_capture_allowed(
+    app_trust: Any | None,
+    *,
+    window_title: str = "",
+    process_name: str = "",
+) -> None:
+    """Fail closed with `VISION_PRIVACY_BLOCKED` if `app_trust` denies capture."""
+    if app_trust is None:
+        return
+    if hasattr(app_trust, "is_capture_allowed") and callable(app_trust.is_capture_allowed):
+        checker: Callable[..., Any] = app_trust.is_capture_allowed
+    elif callable(app_trust):
+        checker = app_trust
+    else:
+        raise VisionPrivacyBlockedError(
+            "Invalid app_trust checker configured for screen capture; failing closed."
+        )
+
+    try:
+        allowed = _invoke_app_trust_callback(
+            checker,
+            window_title=window_title,
+            process_name=process_name,
+        )
+    except VisionPrivacyBlockedError:
+        raise
+    except Exception as exc:
+        raise VisionPrivacyBlockedError(
+            f"AppTrust capture check failed closed: {exc}"
+        ) from exc
+
+    if not allowed:
+        target = process_name or window_title or "active window"
+        raise VisionPrivacyBlockedError(
+            f"Screen capture blocked by AppTrust policy for '{target}'."
+        )
+
+
+def assert_app_trust_action_allowed(
+    app_trust: Any | None,
+    *,
+    window_title: str = "",
+    process_name: str = "",
+) -> bool:
+    """Enforce `never_act` before clicking and return True if `always_ask` requires Red."""
+    if app_trust is None:
+        return False
+    if hasattr(app_trust, "check_action_allowed") and callable(app_trust.check_action_allowed):
+        app_trust.check_action_allowed(process_name=process_name, window_title=window_title)
+    elif hasattr(app_trust, "is_action_allowed") and callable(app_trust.is_action_allowed):
+        allowed = bool(
+            app_trust.is_action_allowed(process_name=process_name, window_title=window_title)
+        )
+        if not allowed:
+            from sushi.safety.app_trust import AppTrustActionBlockedError
+
+            target = process_name or window_title or "active window"
+            raise AppTrustActionBlockedError(
+                f"GUI action blocked by AppTrust policy for '{target}'."
+            )
+    if hasattr(app_trust, "requires_red_approval") and callable(app_trust.requires_red_approval):
+        return bool(
+            app_trust.requires_red_approval(process_name=process_name, window_title=window_title)
+        )
+    return False
+
+
 def _default_foreground_window_info() -> tuple[str, int]:
     if not _IS_WIN:
         return ("", 0)
@@ -407,7 +557,7 @@ def _encode_rgb_bounded(
     img = Image.frombytes("RGB", (width, height), rgb)
     resized_img: Image.Image | None = None
     try:
-        active_img = img
+        active_img: Image.Image = img
         if max(width, height) > max_edge_px:
             scale = max_edge_px / float(max(width, height))
             new_w = max(1, int(round(width * scale)))
@@ -430,6 +580,130 @@ def _encode_rgb_bounded(
     raise VisionGroundingError(
         f"Captured image exceeded max byte cap ({max_bytes} bytes) even after JPEG compression."
     )
+
+
+def _ensure_pil_formats(image_mod: Any) -> None:
+    image_mod.preinit()
+    if "PNG" not in image_mod.SAVE:
+        import importlib
+
+        from PIL import PngImagePlugin
+
+        importlib.reload(PngImagePlugin)
+    if "JPEG" not in image_mod.SAVE:
+        import importlib
+
+        from PIL import JpegImagePlugin
+
+        importlib.reload(JpegImagePlugin)
+
+
+def _prepare_region_image_bytes(
+    image_bytes: bytes,
+    *,
+    max_edge_px: int = DEFAULT_MAX_EDGE_PX,
+    max_bytes: int = DEFAULT_MAX_IMAGE_BYTES,
+) -> tuple[Literal["image/png", "image/jpeg"], bytes, int, int]:
+    """Validate and bound cropped region image bytes, closing all PIL resources."""
+    if not image_bytes:
+        raise VisionGroundingError("Region image bytes cannot be empty.")
+    if max_edge_px <= 0 or max_bytes <= 0:
+        raise ValueError("max_edge_px and max_bytes must be positive.")
+
+    from PIL import Image
+
+    _ensure_pil_formats(Image)
+
+    with Image.open(io.BytesIO(image_bytes)) as img:
+        img.load()
+        orig_w, orig_h = img.size
+        if orig_w <= 0 or orig_h <= 0:
+            raise VisionGroundingError(f"Invalid region dimensions {orig_w}x{orig_h}.")
+
+        fmt = (img.format or "").upper()
+        if (
+            max(orig_w, orig_h) <= max_edge_px
+            and len(image_bytes) <= max_bytes
+            and fmt in {"PNG", "JPEG"}
+        ):
+            mime: Literal["image/png", "image/jpeg"] = (
+                "image/jpeg" if fmt == "JPEG" else "image/png"
+            )
+            return (mime, image_bytes, orig_w, orig_h)
+
+        resized_img: Image.Image | None = None
+        rgb_img: Image.Image | None = None
+        try:
+            active_img: Image.Image = img
+            if max(orig_w, orig_h) > max_edge_px:
+                scale = max_edge_px / float(max(orig_w, orig_h))
+                new_w = max(1, int(round(orig_w * scale)))
+                new_h = max(1, int(round(orig_h * scale)))
+                resized_img = img.resize((new_w, new_h), Image.Resampling.LANCZOS)
+                active_img = resized_img
+            out_w, out_h = active_img.size
+
+            with io.BytesIO() as buf:
+                active_img.save(buf, format="PNG", optimize=True)
+                png_data = buf.getvalue()
+            if len(png_data) <= max_bytes:
+                return ("image/png", png_data, out_w, out_h)
+
+            rgb_img = active_img.convert("RGB")
+            rgb_bytes = rgb_img.tobytes()
+        finally:
+            if rgb_img is not None:
+                rgb_img.close()
+            if resized_img is not None:
+                resized_img.close()
+
+    return _encode_rgb_bounded(
+        rgb_bytes,
+        out_w,
+        out_h,
+        max_edge_px=max_edge_px,
+        max_bytes=max_bytes,
+    )
+
+
+def build_region_prompt(
+    action: RegionActionMode,
+    *,
+    prompt: str | None = None,
+    target_language: str | None = None,
+) -> tuple[str, str]:
+    """Build deterministic `(system_prompt, user_prompt)` for a Screen-Region action mode."""
+    if action not in VALID_REGION_ACTION_MODES:
+        raise ValueError(
+            f"Unsupported region action '{action}'. Expected one of {VALID_REGION_ACTION_MODES}."
+        )
+
+    cleaned_prompt = (prompt or "").strip()
+    if action == "ask":
+        if not cleaned_prompt:
+            raise VisionGroundingError("Prompt is required for 'ask' region action.")
+        return (_REGION_SYSTEM_PROMPTS["ask"], cleaned_prompt)
+
+    if action == "translate":
+        lang = (target_language or "").strip() or "English"
+        base = f"Translate all visible text in this selected screen region into {lang}."
+        if cleaned_prompt:
+            base = f"{base} Additional instructions: {cleaned_prompt}"
+        return (_REGION_SYSTEM_PROMPTS["translate"], base)
+
+    if action == "explain":
+        base = cleaned_prompt or (
+            "Explain what is shown in this selected screen region clearly and concisely."
+        )
+        return (_REGION_SYSTEM_PROMPTS["explain"], base)
+
+    if action == "summarize":
+        base = cleaned_prompt or "Summarize the key points visible in this selected screen region."
+        return (_REGION_SYSTEM_PROMPTS["summarize"], base)
+
+    # click_act
+    target_desc = cleaned_prompt or "the primary interactive target in this selected region"
+    return (_GROUNDING_SYSTEM_PROMPT, f"Locate UI target: {target_desc}")
 
 
 def map_normalized_point_to_physical(
@@ -574,6 +848,106 @@ def _default_win32_mouse_click(x: int, y: int) -> None:
         raise VisionGroundingError(str(exc)) from exc
 
 
+async def execute_region_analysis(
+    image_bytes: bytes,
+    *,
+    router: LLMRouter,
+    action: RegionActionMode = "explain",
+    prompt: str | None = None,
+    target_language: str | None = None,
+    window_title: str = "",
+    process_name: str = "",
+    hwnd: int = 0,
+    dpi_scale: float = 1.0,
+    profile: TaskProfile = TaskProfile.FAST,
+    model_override: str | None = None,
+    privacy_guard: PrivacyRouterGuard | None = None,
+    app_trust: Any | None = None,
+    outbound_log: OutboundPayloadLog | None = None,
+    max_edge_px: int = DEFAULT_MAX_EDGE_PX,
+    max_bytes: int = DEFAULT_MAX_IMAGE_BYTES,
+) -> VisionRegionResult:
+    """Analyze a cropped screen region using Cloud Vision with privacy checks & outbound logging."""
+    if action == "click_act":
+        raise VisionGroundingError(
+            "click_act requires VisionGroundingEngine.act_on_region with SafetyGate enforcement."
+        )
+    if model_override:
+        validate_model_allowed(model_override)
+
+    guard = privacy_guard or PrivacyRouterGuard()
+    assert_window_privacy_allowed(window_title, process_name)
+    for field_val in (window_title, process_name, prompt or "", target_language or ""):
+        if field_val.strip():
+            scan = guard.scan_text(field_val)
+            if scan.sensitive:
+                cats = ", ".join(scan.categories) if scan.categories else "sensitive"
+                raise VisionPrivacyBlockedError(
+                    f"Screen-region dispatch blocked by PrivacyRouterGuard ({cats})."
+                )
+    assert_app_trust_capture_allowed(
+        app_trust,
+        window_title=window_title,
+        process_name=process_name,
+    )
+
+    sys_prompt, user_prompt = build_region_prompt(
+        action,
+        prompt=prompt,
+        target_language=target_language,
+    )
+    mime_type, prepared_bytes, out_w, out_h = _prepare_region_image_bytes(
+        image_bytes,
+        max_edge_px=max_edge_px,
+        max_bytes=max_bytes,
+    )
+    data_b64 = base64.b64encode(prepared_bytes).decode("ascii")
+    messages = [
+        ChatMessage(role="system", content=sys_prompt),
+        ChatMessage(
+            role="user",
+            content=user_prompt,
+            has_image=True,
+            images=(ImagePart(mime_type=mime_type, data_b64=data_b64, detail="high"),),
+        ),
+    ]
+    response = await router.complete(
+        messages,
+        profile=profile,
+        model_override=model_override,
+        exclude_providers=("bedrock", "groq", "nvidia_nim", "cloudflare"),
+        requires_vision=True,
+    )
+    outbound_entry: dict[str, Any] | None = None
+    if outbound_log is not None:
+        outbound_entry = outbound_log.record(
+            provider=response.provider,
+            model=response.model,
+            role=f"vision_region_{action}",
+            execution_mode="region_action",
+            private_mode=False,
+            private_app_hwnd=hwnd or None,
+            masked_apps=(window_title,) if window_title else (),
+            prompt_summary=user_prompt,
+            image_bytes=prepared_bytes,
+            image_format="jpeg" if mime_type == "image/jpeg" else "png",
+            source_app=process_name,
+        )
+    return VisionRegionResult(
+        ok=True,
+        action=action,
+        text=response.text.strip(),
+        provider=response.provider,
+        model=response.model,
+        mime_type=mime_type,
+        width=out_w,
+        height=out_h,
+        dpi_scale=dpi_scale,
+        outbound_entry=outbound_entry,
+        message=f"Region {action} completed via {response.provider}/{response.model}.",
+    )
+
+
 class VisionGroundingEngine:
     """Tier 3 Cloud Vision grounding with DPI mapping, privacy gate, and re-verification."""
 
@@ -596,6 +970,9 @@ class VisionGroundingEngine:
         amber_countdown_s: float | None = None,
         max_edge_px: int = DEFAULT_MAX_EDGE_PX,
         max_image_bytes: int = DEFAULT_MAX_IMAGE_BYTES,
+        outbound_log: OutboundPayloadLog | None = None,
+        privacy_guard: PrivacyRouterGuard | None = None,
+        app_trust: Any | None = None,
     ) -> None:
         self._config = config
         self._router = router
@@ -613,6 +990,9 @@ class VisionGroundingEngine:
         )
         self._max_edge_px = max_edge_px
         self._max_image_bytes = max_image_bytes
+        self._outbound_log = outbound_log
+        self._privacy_guard = privacy_guard or PrivacyRouterGuard()
+        self._app_trust = app_trust
         self._steps_used = 0
         self._dpi_initialized = False
         self._dpi_awareness_ok = True
@@ -634,9 +1014,38 @@ class VisionGroundingEngine:
                 logger.warning("vision_grounding.dpi_awareness_unavailable_falling_back")
             self._dpi_initialized = True
 
-    def _check_privacy(self, window_title: str) -> tuple[str, int]:
+    def _check_privacy(
+        self,
+        window_title: str,
+        *,
+        process_name: str = "",
+        app_trust: Any | None = None,
+    ) -> tuple[str, int]:
         fg_title, fg_hwnd = self._foreground_title_fn()
-        assert_window_privacy_allowed(window_title, fg_title)
+        assert_window_privacy_allowed(window_title, fg_title, process_name)
+        for text_val in (window_title, fg_title, process_name):
+            if text_val.strip() and self._privacy_guard.scan_text(text_val).sensitive:
+                raise VisionPrivacyBlockedError(
+                    f"Cloud Vision blocked for sensitive context '{text_val.strip()}'."
+                )
+        eff_trust = app_trust if app_trust is not None else self._app_trust
+        if eff_trust is not None:
+            assert_app_trust_capture_allowed(
+                eff_trust,
+                window_title=window_title or fg_title,
+                process_name=process_name,
+            )
+            if (
+                fg_title
+                and fg_title != window_title
+                and fg_title
+                not in {"Sushi Pill", "Sushi Tray", "Sushi Circle Overlay", "Sushi Circle Prompt"}
+            ):
+                assert_app_trust_capture_allowed(
+                    eff_trust,
+                    window_title=fg_title,
+                    process_name=process_name,
+                )
         return (fg_title, fg_hwnd)
 
     def _finalize_frame(
@@ -884,15 +1293,67 @@ class VisionGroundingEngine:
             model_override=model_override,
         )
 
+        await self._gate_and_click_target(
+            target,
+            window_title=window_title or before.window_title,
+            hwnd=before.hwnd,
+            session_id=session_id,
+        )
+
+        after = self.capture(hwnd=hwnd, window_title=window_title, monitor_id=monitor_id)
+        verified_delta = after.data_b64 != before.data_b64
+        return VisionGroundingResult(
+            ok=verified_delta,
+            target=target,
+            before_b64=before.data_b64,
+            after_b64=after.data_b64,
+            steps_used=self._steps_used,
+            verified_delta=verified_delta,
+            error_code=None if verified_delta else "VISION_NO_UI_DELTA",
+            message=(
+                f"Clicked '{target.label}' at ({target.x}, {target.y}) with verified UI delta."
+                if verified_delta
+                else f"Clicked '{target.label}' at ({target.x}, {target.y}); no UI pixel delta."
+            ),
+        )
+
+    async def _gate_and_click_target(
+        self,
+        target: VisionTarget,
+        *,
+        window_title: str,
+        hwnd: int,
+        session_id: str,
+        process_name: str = "",
+        app_trust: Any | None = None,
+        requires_red: bool = False,
+    ) -> None:
+        eff_trust = (
+            app_trust
+            if app_trust is not None
+            else (
+                self._app_trust
+                if self._app_trust is not None
+                else getattr(self._safety_gate, "app_trust", None)
+            )
+        )
+        if assert_app_trust_action_allowed(
+            eff_trust,
+            window_title=window_title,
+            process_name=process_name,
+        ):
+            requires_red = True
+
         req = ExecutionRequest(
             tool_name="vision_click",
             tier_level=3,
             args={
                 "label": target.label,
-                "window_title": window_title or before.window_title,
+                "window_title": window_title,
+                "process_name": process_name,
                 "x": target.x,
                 "y": target.y,
-                "hwnd": before.hwnd,
+                "hwnd": hwnd,
             },
             session_id=session_id,
             source="vision_grounding",
@@ -919,12 +1380,13 @@ class VisionGroundingEngine:
                 req,
                 _perform_click,
                 countdown_s=self._amber_countdown_s,
+                min_tier=SafetyTier.RED if requires_red else None,
                 consent_overlay=self._consent_overlay,
                 user_control_monitor=self._user_control_monitor,
             )
         else:
             req_tier = SafetyGate.classify_request(req)
-            if self._click_fn is None or req_tier == SafetyTier.RED:
+            if self._click_fn is None or req_tier == SafetyTier.RED or requires_red:
                 raise SafetyError(
                     "SAFETY_GATE_REQUIRED",
                     "Tier 3 Vision hardware or Red-tier clicks require an active SafetyGate.",
@@ -942,21 +1404,226 @@ class VisionGroundingEngine:
 
         self._steps_used += 1
 
-        after = self.capture(hwnd=hwnd, window_title=window_title, monitor_id=monitor_id)
-        verified_delta = after.data_b64 != before.data_b64
-        return VisionGroundingResult(
-            ok=verified_delta,
-            target=target,
-            before_b64=before.data_b64,
-            after_b64=after.data_b64,
-            steps_used=self._steps_used,
-            verified_delta=verified_delta,
-            error_code=None if verified_delta else "VISION_NO_UI_DELTA",
-            message=(
-                f"Clicked '{target.label}' at ({target.x}, {target.y}) with verified UI delta."
-                if verified_delta
-                else f"Clicked '{target.label}' at ({target.x}, {target.y}); no UI pixel delta."
+    async def analyze_region(
+        self,
+        image_bytes: bytes,
+        *,
+        action: RegionActionMode = "explain",
+        prompt: str | None = None,
+        target_language: str | None = None,
+        window_title: str = "",
+        process_name: str = "",
+        hwnd: int = 0,
+        bbox: tuple[int, int, int, int] | None = None,
+        dpi_scale: float = 1.0,
+        logical_coords: bool = False,
+        profile: TaskProfile = TaskProfile.FAST,
+        model_override: str | None = None,
+        session_id: str = "default",
+        app_trust: Any | None = None,
+        outbound_log: OutboundPayloadLog | None = None,
+    ) -> VisionRegionResult:
+        """Analyze or act on a cropped DPI-scaled PNG region with privacy & outbound logging."""
+        if action not in VALID_REGION_ACTION_MODES:
+            raise ValueError(
+                f"Unsupported region action '{action}'. "
+                f"Expected one of {VALID_REGION_ACTION_MODES}."
+            )
+        if action == "click_act":
+            return await self.act_on_region(
+                image_bytes,
+                prompt=prompt,
+                window_title=window_title,
+                process_name=process_name,
+                hwnd=hwnd,
+                bbox=bbox,
+                dpi_scale=dpi_scale,
+                logical_coords=logical_coords,
+                profile=profile,
+                model_override=model_override,
+                session_id=session_id,
+                app_trust=app_trust,
+                outbound_log=outbound_log,
+            )
+
+        fg_title, fg_hwnd = self._check_privacy(
+            window_title,
+            process_name=process_name,
+            app_trust=app_trust,
+        )
+        eff_title = window_title or fg_title
+        eff_hwnd = hwnd if hwnd > 0 else fg_hwnd
+        eff_log = outbound_log if outbound_log is not None else self._outbound_log
+        eff_trust = app_trust if app_trust is not None else self._app_trust
+
+        return await execute_region_analysis(
+            image_bytes,
+            router=self._router,
+            action=action,
+            prompt=prompt,
+            target_language=target_language,
+            window_title=eff_title,
+            process_name=process_name,
+            hwnd=eff_hwnd,
+            dpi_scale=dpi_scale,
+            profile=profile,
+            model_override=model_override,
+            privacy_guard=self._privacy_guard,
+            app_trust=eff_trust,
+            outbound_log=eff_log,
+            max_edge_px=self._max_edge_px,
+            max_bytes=self._max_image_bytes,
+        )
+
+    async def act_on_region(
+        self,
+        image_bytes: bytes,
+        *,
+        prompt: str | None = None,
+        window_title: str = "",
+        process_name: str = "",
+        hwnd: int = 0,
+        bbox: tuple[int, int, int, int] | None = None,
+        dpi_scale: float = 1.0,
+        logical_coords: bool = False,
+        profile: TaskProfile = TaskProfile.FAST,
+        model_override: str | None = None,
+        session_id: str = "default",
+        app_trust: Any | None = None,
+        outbound_log: OutboundPayloadLog | None = None,
+    ) -> VisionRegionResult:
+        """Ground a target inside a cropped region, map DPI coords, and click via SafetyGate."""
+        if model_override:
+            validate_model_allowed(model_override)
+        fg_title, fg_hwnd = self._check_privacy(
+            window_title,
+            process_name=process_name,
+            app_trust=app_trust,
+        )
+        eff_title = window_title or fg_title
+        eff_hwnd = hwnd if hwnd > 0 else fg_hwnd
+        eff_trust = (
+            app_trust
+            if app_trust is not None
+            else (
+                self._app_trust
+                if self._app_trust is not None
+                else getattr(self._safety_gate, "app_trust", None)
+            )
+        )
+        requires_red = assert_app_trust_action_allowed(
+            eff_trust,
+            window_title=eff_title,
+            process_name=process_name,
+        )
+
+        if prompt and self._privacy_guard.scan_text(prompt).sensitive:
+            raise VisionPrivacyBlockedError(
+                "Screen-region action blocked by PrivacyRouterGuard."
+            )
+
+        max_steps = self._config.vision_max_steps
+        if self._steps_used >= max_steps:
+            raise VisionStepLimitError(self._steps_used, max_steps)
+
+        self._ensure_dpi()
+        sys_prompt, user_prompt = build_region_prompt("click_act", prompt=prompt)
+        mime_type, prepared_bytes, out_w, out_h = _prepare_region_image_bytes(
+            image_bytes,
+            max_edge_px=self._max_edge_px,
+            max_bytes=self._max_image_bytes,
+        )
+        data_b64 = base64.b64encode(prepared_bytes).decode("ascii")
+        messages = [
+            ChatMessage(role="system", content=sys_prompt),
+            ChatMessage(
+                role="user",
+                content=user_prompt,
+                has_image=True,
+                images=(ImagePart(mime_type=mime_type, data_b64=data_b64, detail="high"),),
             ),
+        ]
+        response = await self._router.complete(
+            messages,
+            profile=profile,
+            model_override=model_override,
+            exclude_providers=("bedrock", "groq", "nvidia_nim", "cloudflare"),
+            requires_vision=True,
+        )
+
+        eff_log = outbound_log if outbound_log is not None else self._outbound_log
+        outbound_entry: dict[str, Any] | None = None
+        if eff_log is not None:
+            outbound_entry = eff_log.record(
+                provider=response.provider,
+                model=response.model,
+                role="vision_region_click_act",
+                execution_mode="region_action",
+                private_mode=False,
+                private_app_hwnd=eff_hwnd or None,
+                masked_apps=(eff_title,) if eff_title else (),
+                prompt_summary=user_prompt,
+                image_bytes=prepared_bytes,
+                image_format="jpeg" if mime_type == "image/jpeg" else "png",
+            )
+
+        parsed = parse_vision_target_json(response.text)
+        if bbox is not None:
+            x1, y1, x2, y2 = bbox
+            origin_left = min(x1, x2)
+            origin_top = min(y1, y2)
+            region_w = max(1, abs(x2 - x1))
+            region_h = max(1, abs(y2 - y1))
+        else:
+            origin_left, origin_top = 0, 0
+            region_w, region_h = out_w, out_h
+
+        phys_x, phys_y = map_normalized_point_to_physical(
+            parsed.norm_x,
+            parsed.norm_y,
+            origin_left=origin_left,
+            origin_top=origin_top,
+            region_width=region_w,
+            region_height=region_h,
+            dpi_scale=dpi_scale,
+            logical_coords=logical_coords,
+        )
+        eff_region_w = max(1, round(region_w * dpi_scale)) if logical_coords else region_w
+        eff_region_h = max(1, round(region_h * dpi_scale)) if logical_coords else region_h
+        box_w = max(1, round((parsed.norm_width / 1000.0) * eff_region_w))
+        box_h = max(1, round((parsed.norm_height / 1000.0) * eff_region_h))
+        target = VisionTarget(
+            x=phys_x,
+            y=phys_y,
+            width=box_w,
+            height=box_h,
+            confidence=parsed.confidence,
+            label=parsed.label,
+            monitor_id=1,
+            dpi_scale=dpi_scale,
+        )
+        await self._gate_and_click_target(
+            target,
+            window_title=eff_title,
+            hwnd=eff_hwnd,
+            session_id=session_id,
+            process_name=process_name,
+            app_trust=eff_trust,
+            requires_red=requires_red,
+        )
+        return VisionRegionResult(
+            ok=True,
+            action="click_act",
+            text=f"Clicked '{target.label}' at ({target.x}, {target.y}).",
+            provider=response.provider,
+            model=response.model,
+            mime_type=mime_type,
+            width=out_w,
+            height=out_h,
+            dpi_scale=dpi_scale,
+            target=target,
+            outbound_entry=outbound_entry,
+            message=f"Clicked '{target.label}' at ({target.x}, {target.y}).",
         )
 
 

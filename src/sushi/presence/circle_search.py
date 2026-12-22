@@ -6,22 +6,35 @@ import contextlib
 import ctypes
 import io
 import logging
+import math
 import sys
 import threading
 import time
 from collections.abc import Callable, Sequence
 from ctypes import wintypes
 from dataclasses import dataclass
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 import numpy as np
 
 from sushi.body.vision_grounding import (
     _SENSITIVE_WINDOW_RE,
     DEFAULT_MAX_IMAGE_BYTES,
+    VALID_REGION_ACTION_MODES,
+    RegionActionMode,
+    VisionGroundingEngine,
+    VisionGroundingError,
     VisionPrivacyBlockedError,
+    VisionRegionResult,
+    _query_monitor_dpi_scale,
+    assert_app_trust_capture_allowed,
+    execute_region_analysis,
 )
 from sushi.core.privacy_guard import PrivacyRouterGuard
+from sushi.core.router import LLMRouter, TaskProfile
+
+if TYPE_CHECKING:
+    from sushi.core.outbound_log import OutboundPayloadLog
 from sushi.presence.pill import (
     _BITMAPINFO,
     _BITMAPINFOHEADER,
@@ -308,6 +321,233 @@ class CircleCaptureResult:
     elapsed_ms: int
 
 
+@dataclass(frozen=True, slots=True)
+class RegionActionChip:
+    """Descriptor for a Screen-Region floating action chip."""
+
+    action_id: RegionActionMode
+    label: str
+    prompt: str
+    requires_input: bool = False
+    requires_safety_gate: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize chip descriptor to a JSON-safe dict for UI/WebSocket consumers."""
+        return {
+            "action_id": self.action_id,
+            "label": self.label,
+            "prompt": self.prompt,
+            "requires_input": self.requires_input,
+            "requires_safety_gate": self.requires_safety_gate,
+        }
+
+
+SCREEN_REGION_CHIPS: tuple[RegionActionChip, ...] = (
+    RegionActionChip(
+        action_id="explain",
+        label="Explain",
+        prompt="Explain what is shown in this selected screen region clearly and concisely.",
+    ),
+    RegionActionChip(
+        action_id="summarize",
+        label="Summarize",
+        prompt="Summarize the key points visible in this selected screen region.",
+    ),
+    RegionActionChip(
+        action_id="translate",
+        label="Translate",
+        prompt="Translate all visible text in this selected screen region accurately.",
+    ),
+    RegionActionChip(
+        action_id="click_act",
+        label="Click / Act",
+        prompt="Locate and interact with the primary interactive target in this selected region.",
+        requires_safety_gate=True,
+    ),
+    RegionActionChip(
+        action_id="ask",
+        label="Ask",
+        prompt="",
+        requires_input=True,
+    ),
+)
+
+_REGION_CHIP_MAP: dict[str, RegionActionChip] = {
+    chip.action_id: chip for chip in SCREEN_REGION_CHIPS
+}
+
+
+def get_region_chip(action_id: str) -> RegionActionChip:
+    """Return the `RegionActionChip` descriptor for `action_id` or raise `ValueError`."""
+    cleaned = action_id.strip().lower()
+    chip = _REGION_CHIP_MAP.get(cleaned)
+    if chip is None:
+        raise ValueError(
+            f"Unsupported region chip action '{action_id}'. "
+            f"Expected one of {VALID_REGION_ACTION_MODES}."
+        )
+    return chip
+
+
+@dataclass(frozen=True, slots=True)
+class RegionChipAnchor:
+    """Clamped viewport anchor coordinates for the floating Screen-Region chip bar."""
+
+    x: int
+    y: int
+    placement: Literal["below", "above", "inside"]
+    width: int
+    height: int
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize anchor metadata to a JSON-safe dict."""
+        return {
+            "x": self.x,
+            "y": self.y,
+            "placement": self.placement,
+            "width": self.width,
+            "height": self.height,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class RegionCaptureResult:
+    """In-memory DPI-normalized cropped PNG and anchored Screen-Region action chips."""
+
+    image_bytes: bytes
+    mime_type: str
+    bbox: tuple[int, int, int, int]
+    logical_bbox: tuple[int, int, int, int]
+    dpi_scale: float
+    chips: tuple[RegionActionChip, ...]
+    anchor: RegionChipAnchor
+    window_title: str = ""
+    process_name: str = ""
+    elapsed_ms: int = 0
+
+    def to_descriptor_dict(self) -> dict[str, Any]:
+        """JSON-safe descriptor for UI/WS chip rendering (never includes raw image bytes)."""
+        return {
+            "bbox": list(self.bbox),
+            "logical_bbox": list(self.logical_bbox),
+            "dpi_scale": self.dpi_scale,
+            "anchor": self.anchor.to_dict(),
+            "chips": [chip.to_dict() for chip in self.chips],
+            "window_title": self.window_title,
+            "process_name": self.process_name,
+            "elapsed_ms": self.elapsed_ms,
+        }
+
+
+def normalize_region_bbox(
+    x1: int | float,
+    y1: int | float,
+    x2: int | float,
+    y2: int | float,
+    screen_width: int,
+    screen_height: int,
+    *,
+    dpi_scale: float = 1.0,
+    coords_are_logical: bool = False,
+    origin_left: int = 0,
+    origin_top: int = 0,
+    min_size: int = 1,
+) -> tuple[int, int, int, int]:
+    """Normalize drag-box `(x1, y1, x2, y2)` with optional DPI scaling and screen clamping."""
+    if screen_width <= 0 or screen_height <= 0:
+        raise ValueError("Screen dimensions must be positive.")
+    if not math.isfinite(dpi_scale) or dpi_scale <= 0.0:
+        raise ValueError(f"Invalid DPI scale {dpi_scale}.")
+    for coord in (x1, y1, x2, y2):
+        if isinstance(coord, bool) or not math.isfinite(float(coord)):
+            raise ValueError("Region coordinates must be finite numbers.")
+
+    lx1 = min(float(x1), float(x2)) - origin_left
+    lx2 = max(float(x1), float(x2)) - origin_left
+    ly1 = min(float(y1), float(y2)) - origin_top
+    ly2 = max(float(y1), float(y2)) - origin_top
+
+    if coords_are_logical:
+        px1 = round(lx1 * dpi_scale)
+        py1 = round(ly1 * dpi_scale)
+        px2 = round(lx2 * dpi_scale)
+        py2 = round(ly2 * dpi_scale)
+    else:
+        px1 = round(lx1)
+        py1 = round(ly1)
+        px2 = round(lx2)
+        py2 = round(ly2)
+
+    left = max(0, min(screen_width - 1, px1))
+    top = max(0, min(screen_height - 1, py1))
+    right = max(0, min(screen_width, px2))
+    bottom = max(0, min(screen_height, py2))
+
+    eff_min = max(1, int(min_size))
+    if right - left < eff_min:
+        right = min(screen_width, left + eff_min)
+        if right - left < eff_min:
+            left = max(0, right - eff_min)
+    if bottom - top < eff_min:
+        bottom = min(screen_height, top + eff_min)
+        if bottom - top < eff_min:
+            top = max(0, bottom - eff_min)
+    return (left, top, right, bottom)
+
+
+def compute_region_chip_anchor(
+    bbox: tuple[int, int, int, int],
+    bounds: tuple[int, int, int, int],
+    *,
+    bar_width: int = 440,
+    bar_height: int = 44,
+    margin: int = 8,
+) -> RegionChipAnchor:
+    """Compute clamped `(x, y, placement)` for Screen-Region action chips near `bbox`."""
+    mon_left, mon_top, mon_w, mon_h = bounds
+    x1, y1, x2, y2 = bbox
+    left = min(x1, x2)
+    top = min(y1, y2)
+    bottom = max(y1, y2)
+
+    eff_w = min(bar_width, max(1, mon_w - 2 * margin))
+    eff_h = min(bar_height, max(1, mon_h - 2 * margin))
+    max_x = max(mon_left, mon_left + mon_w - eff_w - margin)
+    px = max(mon_left + margin, min(max_x, mon_left + left))
+    if mon_w <= 2 * margin:
+        px = mon_left
+
+    below_y = mon_top + bottom + margin
+    if below_y + eff_h <= mon_top + mon_h - margin:
+        return RegionChipAnchor(
+            x=px,
+            y=below_y,
+            placement="below",
+            width=eff_w,
+            height=eff_h,
+        )
+
+    above_y = mon_top + top - eff_h - margin
+    if above_y >= mon_top + margin:
+        return RegionChipAnchor(
+            x=px,
+            y=above_y,
+            placement="above",
+            width=eff_w,
+            height=eff_h,
+        )
+
+    max_y = max(mon_top + margin, mon_top + mon_h - eff_h - margin)
+    inside_y = max(mon_top + margin, min(max_y, mon_top + bottom - eff_h - margin))
+    return RegionChipAnchor(
+        x=px,
+        y=inside_y,
+        placement="inside",
+        width=eff_w,
+        height=eff_h,
+    )
+
+
 def compute_stroke_bbox(
     points: Sequence[tuple[int, int]],
     screen_width: int,
@@ -375,29 +615,68 @@ def check_circle_privacy(
     *,
     window_titles: Sequence[str] | None = None,
     privacy_guard: PrivacyRouterGuard | None = None,
+    app_trust: Any | None = None,
+    process_names: Sequence[str] | None = None,
 ) -> None:
     """Fail closed with `VisionPrivacyBlockedError` if any visible non-Sushi window is sensitive."""
     guard = privacy_guard or PrivacyRouterGuard()
     if window_titles is None:
         titles: list[str] = []
         if _IS_WIN:
-            with contextlib.suppress(Exception):
+            try:
                 from sushi.body.os_primitives import list_windows
 
                 for _hwnd, raw_title in list_windows():
                     t = str(raw_title or "").strip()
                     if t and t not in titles:
                         titles.append(t)
+            except Exception as exc:
+                logger.warning("circle_search.list_windows_failed err=%s", exc)
     else:
         titles = [str(t or "").strip() for t in window_titles if str(t or "").strip()]
 
+    procs = [str(p or "").strip() for p in (process_names or ()) if str(p or "").strip()]
+    sushi_titles = {"Sushi Pill", "Sushi Tray", "Sushi Circle Overlay", "Sushi Circle Prompt"}
+
     for title in titles:
-        if title in {"Sushi Pill", "Sushi Tray", "Sushi Circle Overlay", "Sushi Circle Prompt"}:
+        if title in sushi_titles:
             continue
         if _SENSITIVE_WINDOW_RE.search(title) or guard.scan_text(title).sensitive:
             raise VisionPrivacyBlockedError(
                 f"Circle-to-Search blocked for sensitive window '{title}'."
             )
+
+    for proc in procs:
+        if _SENSITIVE_WINDOW_RE.search(proc) or guard.scan_text(proc).sensitive:
+            raise VisionPrivacyBlockedError(
+                f"Circle-to-Search blocked for sensitive process '{proc}'."
+            )
+
+    if app_trust is not None:
+        non_sushi_titles = [t for t in titles if t not in sushi_titles]
+        if not non_sushi_titles and not procs:
+            assert_app_trust_capture_allowed(app_trust, window_title="", process_name="")
+        elif non_sushi_titles:
+            for idx, title in enumerate(non_sushi_titles):
+                proc = procs[idx] if idx < len(procs) else (procs[0] if len(procs) == 1 else "")
+                assert_app_trust_capture_allowed(
+                    app_trust,
+                    window_title=title,
+                    process_name=proc,
+                )
+            for extra_proc in procs[len(non_sushi_titles) :]:
+                assert_app_trust_capture_allowed(
+                    app_trust,
+                    window_title="",
+                    process_name=extra_proc,
+                )
+        else:
+            for proc in procs:
+                assert_app_trust_capture_allowed(
+                    app_trust,
+                    window_title="",
+                    process_name=proc,
+                )
 
 
 def _capture_active_monitor_image() -> tuple[Any, tuple[int, int, int, int]]:
@@ -987,7 +1266,7 @@ class _Win32CircleOverlayBackend:
 
 
 class CircleToSearchController:
-    """On-demand Freehand Circle-to-Search orchestrator (0 MB idle RAM)."""
+    """On-demand Freehand Circle-to-Search & Screen-Region orchestrator (0 MB idle RAM)."""
 
     def __init__(
         self,
@@ -995,6 +1274,10 @@ class CircleToSearchController:
         headless: bool = False,
         backend: CircleOverlayBackendProtocol | None = None,
         privacy_guard: PrivacyRouterGuard | None = None,
+        app_trust: Any | None = None,
+        vision_engine: VisionGroundingEngine | None = None,
+        router: LLMRouter | None = None,
+        outbound_log: OutboundPayloadLog | None = None,
         on_query: Callable[[CircleCaptureResult], None] | None = None,
         on_privacy_blocked: Callable[[str], None] | None = None,
         auto_submit_s: float | None = 1.5,
@@ -1005,6 +1288,10 @@ class CircleToSearchController:
             _HeadlessCircleOverlayBackend() if self._headless else _Win32CircleOverlayBackend()
         )
         self._privacy_guard = privacy_guard or PrivacyRouterGuard()
+        self._app_trust = app_trust
+        self._vision_engine = vision_engine
+        self._router = router
+        self._outbound_log = outbound_log
         self._on_query = on_query
         self._on_privacy_blocked = on_privacy_blocked
         self._auto_submit_s = auto_submit_s
@@ -1017,10 +1304,20 @@ class CircleToSearchController:
         with self._lock:
             return self._active
 
+    def _notify_privacy_blocked(self, message: str) -> None:
+        logger.warning("circle_search.privacy_blocked err=%s", message)
+        if self._on_privacy_blocked is not None:
+            try:
+                self._on_privacy_blocked(message)
+            except Exception as exc:
+                logger.debug("circle_search.privacy_callback_failed err=%s", exc)
+
     def trigger(
         self,
         *,
         window_titles: Sequence[str] | None = None,
+        process_names: Sequence[str] | None = None,
+        app_trust: Any | None = None,
         override_prompt: str | None = None,
         override_action_id: str = "custom",
     ) -> CircleCaptureResult | None:
@@ -1032,10 +1329,13 @@ class CircleToSearchController:
 
         started = time.monotonic()
         screenshot = None
+        eff_trust = app_trust if app_trust is not None else self._app_trust
         try:
             check_circle_privacy(
                 window_titles=window_titles,
                 privacy_guard=self._privacy_guard,
+                app_trust=eff_trust,
+                process_names=process_names,
             )
             screenshot, bounds = self._backend.capture_screen()
             _, _, mon_w, mon_h = bounds
@@ -1075,10 +1375,7 @@ class CircleToSearchController:
                 self._on_query(result)
             return result
         except VisionPrivacyBlockedError as exc:
-            logger.warning("circle_search.privacy_blocked err=%s", exc.message)
-            if self._on_privacy_blocked is not None:
-                with contextlib.suppress(Exception):
-                    self._on_privacy_blocked(exc.message)
+            self._notify_privacy_blocked(exc.message)
             raise
         finally:
             if screenshot is not None:
@@ -1086,3 +1383,212 @@ class CircleToSearchController:
                     screenshot.close()
             with self._lock:
                 self._active = False
+
+    def capture_region(
+        self,
+        x1: int | float,
+        y1: int | float,
+        x2: int | float,
+        y2: int | float,
+        *,
+        dpi_scale: float | None = None,
+        coords_are_logical: bool = False,
+        window_titles: Sequence[str] | None = None,
+        process_names: Sequence[str] | None = None,
+        window_title: str = "",
+        process_name: str = "",
+        app_trust: Any | None = None,
+        max_bytes: int = DEFAULT_MAX_IMAGE_BYTES,
+    ) -> RegionCaptureResult:
+        """Capture drag-box `(x1, y1, x2, y2)` with DPI normalization, privacy gate, and chips."""
+        with self._lock:
+            if self._active:
+                raise RuntimeError("Circle/Region capture session already active.")
+            self._active = True
+
+        started = time.monotonic()
+        screenshot = None
+        eff_trust = app_trust if app_trust is not None else self._app_trust
+        eff_titles: list[str] | None = list(window_titles) if window_titles is not None else None
+        if window_title.strip():
+            eff_titles = [*(eff_titles or []), window_title.strip()]
+        eff_procs: list[str] | None = list(process_names) if process_names is not None else None
+        if process_name.strip():
+            eff_procs = [*(eff_procs or []), process_name.strip()]
+
+        try:
+            check_circle_privacy(
+                window_titles=eff_titles,
+                privacy_guard=self._privacy_guard,
+                app_trust=eff_trust,
+                process_names=eff_procs,
+            )
+            screenshot, bounds = self._backend.capture_screen()
+            mon_left, mon_top, mon_w, mon_h = bounds
+            img_w, img_h = getattr(screenshot, "size", (mon_w, mon_h))
+            eff_dpi = (
+                float(dpi_scale)
+                if dpi_scale is not None
+                else (_query_monitor_dpi_scale(mon_left, mon_top) if coords_are_logical else 1.0)
+            )
+            logical_bbox = normalize_region_bbox(
+                x1,
+                y1,
+                x2,
+                y2,
+                mon_w,
+                mon_h,
+                dpi_scale=1.0,
+                coords_are_logical=False,
+                origin_left=mon_left,
+                origin_top=mon_top,
+            )
+            phys_bbox = normalize_region_bbox(
+                x1,
+                y1,
+                x2,
+                y2,
+                img_w,
+                img_h,
+                dpi_scale=eff_dpi,
+                coords_are_logical=coords_are_logical,
+                origin_left=mon_left,
+                origin_top=mon_top,
+            )
+            img_bytes, mime_type = crop_screenshot_bytes(
+                screenshot,
+                phys_bbox,
+                max_bytes=max_bytes,
+            )
+            with contextlib.suppress(Exception):
+                screenshot.close()
+            screenshot = None
+
+            anchor = compute_region_chip_anchor(logical_bbox, bounds)
+            elapsed_ms = max(0, int(round((time.monotonic() - started) * 1000.0)))
+            return RegionCaptureResult(
+                image_bytes=img_bytes,
+                mime_type=mime_type,
+                bbox=phys_bbox,
+                logical_bbox=logical_bbox,
+                dpi_scale=eff_dpi,
+                chips=SCREEN_REGION_CHIPS,
+                anchor=anchor,
+                window_title=window_title.strip(),
+                process_name=process_name.strip(),
+                elapsed_ms=elapsed_ms,
+            )
+        except VisionPrivacyBlockedError as exc:
+            self._notify_privacy_blocked(exc.message)
+            raise
+        finally:
+            if screenshot is not None:
+                with contextlib.suppress(Exception):
+                    screenshot.close()
+            with self._lock:
+                self._active = False
+
+    async def dispatch_region_action(
+        self,
+        region: RegionCaptureResult | bytes,
+        *,
+        action_id: RegionActionMode,
+        prompt: str | None = None,
+        target_language: str | None = None,
+        window_title: str | None = None,
+        process_name: str | None = None,
+        hwnd: int = 0,
+        bbox: tuple[int, int, int, int] | None = None,
+        dpi_scale: float | None = None,
+        logical_coords: bool = False,
+        vision_engine: VisionGroundingEngine | None = None,
+        router: LLMRouter | None = None,
+        outbound_log: OutboundPayloadLog | None = None,
+        app_trust: Any | None = None,
+        profile: TaskProfile = TaskProfile.FAST,
+        model_override: str | None = None,
+        session_id: str = "default",
+    ) -> VisionRegionResult:
+        """Dispatch a Screen-Region chip action to `VisionGroundingEngine` or `LLMRouter`."""
+        chip = get_region_chip(action_id)
+        eff_bbox: tuple[int, int, int, int] | None
+        if isinstance(region, RegionCaptureResult):
+            img_bytes = region.image_bytes
+            eff_bbox = bbox if bbox is not None else region.bbox
+            eff_dpi = dpi_scale if dpi_scale is not None else region.dpi_scale
+            eff_title = window_title if window_title is not None else region.window_title
+            eff_proc = process_name if process_name is not None else region.process_name
+        else:
+            img_bytes = region
+            eff_bbox = bbox
+            eff_dpi = dpi_scale if dpi_scale is not None else 1.0
+            eff_title = window_title or ""
+            eff_proc = process_name or ""
+
+        eff_engine = vision_engine if vision_engine is not None else self._vision_engine
+        eff_router = router if router is not None else self._router
+        eff_log = outbound_log if outbound_log is not None else self._outbound_log
+        eff_trust = app_trust if app_trust is not None else self._app_trust
+
+        check_titles = [eff_title] if eff_title.strip() else []
+        check_procs = [eff_proc] if eff_proc.strip() else []
+        if check_titles or check_procs or eff_trust is not None:
+            try:
+                check_circle_privacy(
+                    window_titles=check_titles,
+                    privacy_guard=self._privacy_guard,
+                    app_trust=eff_trust,
+                    process_names=check_procs,
+                )
+            except VisionPrivacyBlockedError as exc:
+                self._notify_privacy_blocked(exc.message)
+                raise
+
+        if eff_engine is not None:
+            try:
+                return await eff_engine.analyze_region(
+                    img_bytes,
+                    action=chip.action_id,
+                    prompt=prompt,
+                    target_language=target_language,
+                    window_title=eff_title,
+                    process_name=eff_proc,
+                    hwnd=hwnd,
+                    bbox=eff_bbox,
+                    dpi_scale=eff_dpi,
+                    logical_coords=logical_coords,
+                    profile=profile,
+                    model_override=model_override,
+                    session_id=session_id,
+                    app_trust=eff_trust,
+                    outbound_log=eff_log,
+                )
+            except VisionPrivacyBlockedError as exc:
+                self._notify_privacy_blocked(exc.message)
+                raise
+
+        if eff_router is None:
+            raise VisionGroundingError(
+                "Screen-Region dispatch requires a VisionGroundingEngine or LLMRouter."
+            )
+
+        try:
+            return await execute_region_analysis(
+                img_bytes,
+                router=eff_router,
+                action=chip.action_id,
+                prompt=prompt,
+                target_language=target_language,
+                window_title=eff_title,
+                process_name=eff_proc,
+                hwnd=hwnd,
+                dpi_scale=eff_dpi,
+                profile=profile,
+                model_override=model_override,
+                privacy_guard=self._privacy_guard,
+                app_trust=eff_trust,
+                outbound_log=eff_log,
+            )
+        except VisionPrivacyBlockedError as exc:
+            self._notify_privacy_blocked(exc.message)
+            raise

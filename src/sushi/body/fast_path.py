@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 import math
 import re
@@ -16,6 +17,8 @@ from typing import Any
 import psutil
 
 from sushi.body.os_primitives import (
+    _KEY_VKS,
+    _MODIFIER_VKS,
     APP_ALLOWLIST,
     OSPrimitiveError,
     delete_workspace_item,
@@ -25,12 +28,15 @@ from sushi.body.os_primitives import (
     lock_workstation,
     run_shell_command,
     scroll_mouse_win32,
+    send_win32_hotkey,
     set_action_speed,
     set_master_volume,
     set_mute,
 )
 from sushi.body.safety import ExecutionRequest, SafetyGate, SafetyTier
 from sushi.body.spotify_fast import SpotifyFastController
+from sushi.body.undo_journal import UndoJournal, UndoResult
+from sushi.scheduler.nl_schedule import ParsedNLSchedule, parse_nl_schedule
 from sushi.ui.themes import (
     DEFAULT_UI_THEME,
     apply_ui_theme_patch,
@@ -198,10 +204,97 @@ _SCROLL_RE = re.compile(
     r"^scroll\s+(up|down|left|right)(?:\s+(\d{1,3}))?$",
     re.IGNORECASE,
 )
+_MORE_RE = re.compile(
+    r"^(?:(?:a\s+)?(?:little|bit)\s+more|more|scroll\s+(?:a\s+)?(?:little|bit\s+)?more|keep\s+going)$",
+    re.IGNORECASE,
+)
+_LABEL_RE = re.compile(
+    r"^(?:label|show\s+labels?|number(?:ed)?\s+(?:controls?|elements?|screen)|show\s+numbers?)$",
+    re.IGNORECASE,
+)
+_HIDE_LABELS_RE = re.compile(
+    r"^(?:hide|clear|dismiss|remove)\s+(?:labels?|numbers?|numbered\s+(?:controls?|elements?))$",
+    re.IGNORECASE,
+)
+_CLICK_NUMBER_RE = re.compile(
+    r"^(?:click|tap|select|hit|choose)\s+(?:number\s+|#|item\s+|element\s+)?(\d{1,3})$",
+    re.IGNORECASE,
+)
+_ALLOW_AMBER_RE = re.compile(
+    r"^(?:(?:yes\s+)?(?:allow|confirm|proceed|go\s+ahead|approve)(?:\s+(?:it|that|this|action|amber))?)$",
+    re.IGNORECASE,
+)
+_WATCH_ME_RE = re.compile(
+    r"^(?:watch\s+me(?:\s+(?:do\s+this(?:\s+once)?|how\s+to\s+(.+)|(.+)))?|"
+    r"teach\s+you\s+by\s+watching(?:\s+(.+))?)$",
+    re.IGNORECASE,
+)
+_STOP_WATCHING_RE = re.compile(
+    r"^(?:stop|done|finish|end)\s+watching(?:\s+(?:me|now))?$",
+    re.IGNORECASE,
+)
+_DESTRUCTIVE_LABEL_RE = re.compile(
+    r"\b(?:delete|remove|erase|trash|drop|destroy|format|wipe|uninstall|"
+    r"pay|purchase|buy|checkout|transfer|send\s+money|confirm\s+order|place\s+order|"
+    r"send|post|publish|submit\s+payment|sign\s+out|log\s+out)\b",
+    re.IGNORECASE,
+)
+_SCREENSHOT_RE = re.compile(
+    r"^(?:take\s+(?:a\s+)?)?screenshot(?:\s+now)?$|^capture\s+(?:the\s+)?screen$",
+    re.IGNORECASE,
+)
+_RECORD_RE = re.compile(
+    r"^record(?:\s+(?:for\s+)?(\d{1,3})\s*(?:s|secs?|seconds?)?)?$",
+    re.IGNORECASE,
+)
+_PRESS_RE = re.compile(r"^press\s+(.+)$", re.IGNORECASE)
 _STOP_RE = re.compile(
     r"^(?:stop(?:\s+now)?|abort|halt|cancel|ruko)$",
     re.IGNORECASE,
 )
+_UNDO_RE = re.compile(
+    r"^(?:(?:(?:can|could|would)\s+you(?:\s+please)?|please)\s+)?"
+    r"undo(?:\s+(?:that|it|this|(?:(?:the|my)\s+)?last(?:\s+action)?))?(?:\s+please)?$",
+    re.IGNORECASE,
+)
+_SENSITIVE_CAPTURE_RE = re.compile(
+    r"(?:1password|bitwarden|keepass|credential\s+manager|windows\s+security|"
+    r"registry\s+editor|regedit|\.env\b|passwords?|passphrase|incognito|inprivate|"
+    r"lastpass|dashlane|authenticator|ssh-keygen)",
+    re.IGNORECASE,
+)
+_FRIENDLY_APP_ALIASES: dict[str, str] = {
+    "notes": "notepad",
+    "note": "notepad",
+    "files": "explorer",
+    "my files": "explorer",
+    "folder": "explorer",
+    "folders": "explorer",
+    "vs code": "code",
+    "visual studio code": "code",
+    "music": "spotify",
+    "browser": "edge",
+    "edge browser": "edge",
+    "microsoft edge": "edge",
+    "chrome browser": "chrome",
+    "google chrome": "chrome",
+    "windows terminal": "terminal",
+    "task manager": "taskmgr",
+}
+_MULTI_WORD_KEY_ALIASES: tuple[tuple[str, str], ...] = (
+    ("page down", "pagedown"),
+    ("page up", "pageup"),
+    ("up arrow", "up"),
+    ("down arrow", "down"),
+    ("left arrow", "left"),
+    ("right arrow", "right"),
+    ("media next", "media_next"),
+    ("media prev", "media_prev"),
+    ("media previous", "media_previous"),
+    ("play pause", "media_play_pause"),
+)
+_MAX_RECORD_SECONDS = 30
+_FOLLOWUP_TTL_S = 120.0
 _MEDIA_CONTROL_SPECS: tuple[tuple[re.Pattern[str], str, str, str], ...] = (
     (_MEDIA_PAUSE_RE, "pause", "media_pause", "Pause media playback"),
     (_MEDIA_RESUME_RE, "resume", "media_resume", "Resume media playback"),
@@ -260,6 +353,16 @@ class OSHandlers:
     media_control_fn: Callable[[str], Awaitable[str] | str] | None = None
     scroll_fn: Callable[[str, int], str] = scroll_mouse_win32
     stop_fn: Callable[[], str] | None = None
+    label_fn: Callable[[], Awaitable[str] | str] | None = None
+    hide_label_fn: Callable[[], Awaitable[str] | str] | None = None
+    click_number_fn: Callable[[int], Awaitable[str] | str] | None = None
+    resolve_number_label_fn: Callable[[int], str] | None = None
+    allow_amber_fn: Callable[[], Awaitable[dict[str, Any]] | dict[str, Any]] | None = None
+    screenshot_fn: Callable[[], Awaitable[Any] | Any] | None = None
+    record_fn: Callable[[int], Awaitable[Any] | Any] | None = None
+    press_key_fn: Callable[[str], str] = send_win32_hotkey
+    active_window_title_fn: Callable[[], str] | None = None
+    undo_fn: Callable[[], Awaitable[Any] | Any] | None = None
     ui_theme_fn: (
         Callable[[str | None, str | None, bool | None], Awaitable[dict[str, Any]] | dict[str, Any]]
         | None
@@ -389,6 +492,55 @@ def _format_number(val: float) -> str:
     return str(int(val)) if val.is_integer() else f"{val:.6g}"
 
 
+def _normalize_press_combo(raw_keys: str) -> str | None:
+    """Normalize a key/combo phrase like 'ctrl c' or 'enter' into a SendInput hotkey string."""
+    text = raw_keys.strip().lower()
+    if not text:
+        return None
+    for phrase, replacement in _MULTI_WORD_KEY_ALIASES:
+        text = text.replace(phrase, replacement)
+    text = re.sub(r"\s*\+\s*", "+", text)
+    raw_tokens = [tok for part in text.split("+") for tok in part.split() if tok]
+    if not raw_tokens or len(raw_tokens) > 4:
+        return None
+    norm_tokens: list[str] = []
+    has_non_mod = False
+    for tok in raw_tokens:
+        if tok == "control":
+            tok = "ctrl"
+        elif tok == "return":
+            tok = "enter"
+        elif tok == "escape":
+            tok = "esc"
+        if tok in _KEY_VKS or (len(tok) == 1 and tok.isalnum()):
+            norm_tokens.append(tok)
+            if tok not in _MODIFIER_VKS:
+                has_non_mod = True
+        else:
+            return None
+    if not has_non_mod and len(norm_tokens) > 1:
+        return None
+    return "+".join(norm_tokens)
+
+
+def _default_capture_screenshot(workspace_dir: Path) -> dict[str, Any]:
+    """Capture a local desktop PNG screenshot into `workspace_dir/screenshots`."""
+    try:
+        from PIL import ImageGrab
+    except Exception as exc:
+        raise FastPathError(
+            f"Screenshot unavailable: {exc}", error_code="SCREENSHOT_ERROR"
+        ) from exc
+    shots_dir = workspace_dir / "screenshots"
+    shots_dir.mkdir(parents=True, exist_ok=True)
+    ts = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+    out_path = shots_dir / f"screenshot_{ts}.png"
+    img = ImageGrab.grab()
+    img.save(out_path, format="PNG")
+    rel = f"screenshots/{out_path.name}"
+    return {"path": rel, "message": f"Saved screenshot to {rel}."}
+
+
 class FastPathRouter:
     """Deterministic <50 ms pre-LLM regex router wired through `SafetyGate`."""
 
@@ -399,11 +551,27 @@ class FastPathRouter:
         handlers: OSHandlers | None = None,
         timers: TimerManager | None = None,
         spotify_controller: SpotifyFastController | None = None,
+        undo_journal: UndoJournal | None = None,
+        on_watch_start: Callable[[str], Awaitable[str] | str] | None = None,
+        on_watch_stop: Callable[[], Awaitable[str] | str] | None = None,
+        on_schedule_cron: Callable[[ParsedNLSchedule], Awaitable[Any] | Any] | None = None,
+        on_schedule_trigger: Callable[[ParsedNLSchedule], Awaitable[Any] | Any] | None = None,
     ) -> None:
         self._gate = safety_gate
         self._handlers = handlers or OSHandlers()
         self.timers = timers or TimerManager()
         self._default_spotify: SpotifyFastController | None = spotify_controller
+        self._undo_journal = undo_journal
+        self._on_watch_start = on_watch_start
+        self._on_watch_stop = on_watch_stop
+        self._on_schedule_cron = on_schedule_cron
+        self._on_schedule_trigger = on_schedule_trigger
+        self._session_context: dict[str, tuple[str, dict[str, Any], float]] = {}
+
+    @property
+    def undo_journal(self) -> UndoJournal | None:
+        """Attached `UndoJournal` instance, if configured."""
+        return self._undo_journal
 
     def _get_spotify_controller(self) -> SpotifyFastController:
         if self._default_spotify is None:
@@ -464,6 +632,45 @@ class FastPathRouter:
                 intent="",
                 tier=SafetyTier.GREEN,
                 reply="",
+                start_ns=start_ns,
+            )
+
+        # --- Phase 6B: Consent-gated watch-me skill recording ---
+        if _STOP_WATCHING_RE.fullmatch(normalized):
+            if self._on_watch_stop is not None:
+                res_stop = self._on_watch_stop()
+                reply_stop = str(await res_stop if inspect.isawaitable(res_stop) else res_stop)
+            else:
+                reply_stop = "Watch recording stopped. Open the bar to review any skill draft."
+            return self._result(
+                matched=True,
+                intent="watch_stop",
+                tier=SafetyTier.GREEN,
+                reply=reply_stop,
+                data={"action": "watch_stop"},
+                start_ns=start_ns,
+            )
+
+        watch_match = _WATCH_ME_RE.fullmatch(normalized)
+        if watch_match:
+            raw_goal = next((g for g in watch_match.groups() if g and g.strip()), "")
+            goal = raw_goal.strip() or "demonstrated workflow"
+            if self._on_watch_start is not None:
+                res_start = self._on_watch_start(goal)
+                reply_start = str(
+                    await res_start if inspect.isawaitable(res_start) else res_start
+                )
+            else:
+                reply_start = (
+                    f"Confirm to start watching '{goal}'. "
+                    "Password fields and blocked apps stay hidden."
+                )
+            return self._result(
+                matched=True,
+                intent="watch_start",
+                tier=SafetyTier.GREEN,
+                reply=reply_start,
+                data={"action": "watch_start", "goal": goal},
                 start_ns=start_ns,
             )
 
@@ -719,6 +926,224 @@ class FastPathRouter:
                 start_ns=start_ns,
             )
 
+        if _UNDO_RE.fullmatch(normalized):
+            undo_fn = self._handlers.undo_fn
+            journal = self._undo_journal
+
+            async def _exec_undo() -> dict[str, Any]:
+                if undo_fn is not None:
+                    raw = undo_fn()
+                    if inspect.isawaitable(raw):
+                        raw = await raw
+                    if isinstance(raw, UndoResult):
+                        return raw.to_dict()
+                    if isinstance(raw, dict):
+                        return dict(raw)
+                    return {"ok": True, "message": str(raw)}
+                if journal is not None:
+                    return (await journal.undo_last()).to_dict()
+                return {
+                    "ok": False,
+                    "error_code": "UNDO_UNAVAILABLE",
+                    "message": "No undo journal or handler configured.",
+                }
+
+            tier, undo_out = await self._run_gated(
+                tool_name="fast_path",
+                args={"intent": "undo"},
+                session_id=session_id,
+                summary="Undo last reversible action",
+                fn=_exec_undo,
+            )
+            undo_data = dict(undo_out) if isinstance(undo_out, dict) else {"ok": True}
+            undo_reply = str(undo_data.get("message") or "Undo completed.")
+            return self._result(
+                matched=True,
+                intent="undo",
+                tier=tier,
+                reply=undo_reply,
+                data=undo_data,
+                start_ns=start_ns,
+            )
+
+        if _LABEL_RE.fullmatch(normalized):
+            label_fn = self._handlers.label_fn or (lambda: "Showing numbered screen labels.")
+            tier, label_msg = await self._run_gated(
+                tool_name="show_labels",
+                args={},
+                session_id=session_id,
+                summary="Show numbered screen labels",
+                fn=label_fn,
+            )
+            return self._result(
+                matched=True,
+                intent="show_labels",
+                tier=tier,
+                reply=str(label_msg),
+                data={"action": "show_labels"},
+                start_ns=start_ns,
+            )
+
+        if _HIDE_LABELS_RE.fullmatch(normalized):
+            hide_fn = self._handlers.hide_label_fn or (lambda: "Numbered labels hidden.")
+            tier, hide_msg = await self._run_gated(
+                tool_name="hide_labels",
+                args={},
+                session_id=session_id,
+                summary="Hide numbered screen labels",
+                fn=hide_fn,
+            )
+            return self._result(
+                matched=True,
+                intent="hide_labels",
+                tier=tier,
+                reply=str(hide_msg),
+                data={"action": "hide_labels"},
+                start_ns=start_ns,
+            )
+
+        click_num_match = _CLICK_NUMBER_RE.fullmatch(normalized)
+        if click_num_match and self._handlers.click_number_fn is not None:
+            num = int(click_num_match.group(1))
+            if 1 <= num <= 250:
+                resolved_label = ""
+                if self._handlers.resolve_number_label_fn is not None:
+                    resolved_label = str(self._handlers.resolve_number_label_fn(num) or "").strip()
+                click_summary = (
+                    f"Click #{num} ({resolved_label})"
+                    if resolved_label
+                    else f"Click control #{num}"
+                )
+                is_red_target = bool(
+                    resolved_label and _DESTRUCTIVE_LABEL_RE.search(resolved_label)
+                )
+                click_fn = self._handlers.click_number_fn
+
+                def _exec_click_num(
+                    fn: Callable[[int], Awaitable[str] | str] = click_fn,
+                    target_num: int = num,
+                ) -> Awaitable[str] | str:
+                    return fn(target_num)
+
+                req = ExecutionRequest(
+                    tool_name="click_number",
+                    tier_level=1,
+                    args={"number": num, "label": resolved_label},
+                    session_id=session_id,
+                    source="fast_path",
+                    summary=click_summary,
+                )
+                exec_res = await self._gate.gate_and_execute(
+                    req,
+                    _exec_click_num,
+                    min_tier=SafetyTier.RED if is_red_target else None,
+                )
+                return self._result(
+                    matched=True,
+                    intent="click_number",
+                    tier=exec_res.safety_tier,
+                    reply=str(exec_res.output),
+                    data={"number": num, "label": resolved_label},
+                    start_ns=start_ns,
+                )
+
+        if _ALLOW_AMBER_RE.fullmatch(normalized) and self._handlers.allow_amber_fn is not None:
+            allow_out = self._handlers.allow_amber_fn()
+            allow_data = (
+                await allow_out if inspect.isawaitable(allow_out) else allow_out
+            )
+            payload_dict = (
+                dict(allow_data)
+                if isinstance(allow_data, dict)
+                else {"confirmed": bool(allow_data)}
+            )
+            reply_msg = str(
+                payload_dict.get("message")
+                or (
+                    "Confirmed Amber countdown action."
+                    if payload_dict.get("confirmed")
+                    else "No Amber countdown action is waiting."
+                )
+            )
+            return self._result(
+                matched=True,
+                intent="allow_amber",
+                tier=SafetyTier.GREEN,
+                reply=reply_msg,
+                data=payload_dict,
+                start_ns=start_ns,
+            )
+
+        if _SCREENSHOT_RE.fullmatch(normalized):
+            active_title = ""
+            if self._handlers.active_window_title_fn is not None:
+                active_title = str(self._handlers.active_window_title_fn() or "")
+            if active_title and _SENSITIVE_CAPTURE_RE.search(active_title):
+                raise FastPathError(
+                    f"Screen capture blocked while sensitive window '{active_title}' is active.",
+                    error_code="PRIVACY_BLOCKED",
+                )
+            shot_fn = self._handlers.screenshot_fn or (
+                lambda: _default_capture_screenshot(self._handlers.workspace_dir)
+            )
+            tier, shot_out = await self._run_gated(
+                tool_name="screenshot",
+                args={},
+                session_id=session_id,
+                summary="Capture screenshot",
+                fn=shot_fn,
+            )
+            if isinstance(shot_out, dict):
+                shot_data = dict(shot_out)
+                shot_reply = str(shot_out.get("message") or "Saved screenshot.")
+            else:
+                shot_reply = str(shot_out)
+                shot_data = {"message": shot_reply}
+            return self._result(
+                matched=True,
+                intent="screenshot",
+                tier=tier,
+                reply=shot_reply,
+                data=shot_data,
+                start_ns=start_ns,
+            )
+
+        rec_match = _RECORD_RE.fullmatch(normalized)
+        if rec_match:
+            seconds = int(rec_match.group(1) or "5")
+            if seconds < 1 or seconds > _MAX_RECORD_SECONDS:
+                raise FastPathError(
+                    f"Recording duration must be between 1 and {_MAX_RECORD_SECONDS} seconds.",
+                    error_code="INVALID_RECORD_DURATION",
+                )
+            rec_fn = self._handlers.record_fn
+            exec_rec: Callable[[], Any] = (
+                (lambda: rec_fn(seconds))
+                if rec_fn is not None
+                else (lambda: {"seconds": seconds, "message": f"Recorded {seconds}s snippet."})
+            )
+            tier, rec_out = await self._run_gated(
+                tool_name="record_snippet",
+                args={"seconds": seconds},
+                session_id=session_id,
+                summary=f"Record {seconds}s snippet",
+                fn=exec_rec,
+            )
+            if isinstance(rec_out, dict):
+                rec_data = {"seconds": seconds, **rec_out}
+                rec_reply = str(rec_out.get("message") or f"Recorded {seconds}s snippet.")
+            else:
+                rec_reply = str(rec_out)
+                rec_data = {"seconds": seconds}
+            return self._result(
+                matched=True,
+                intent="record_snippet",
+                tier=tier,
+                reply=rec_reply,
+                data=rec_data,
+                start_ns=start_ns,
+            )
+
         # --- Yellow Reversible Media & Local System Intents (Audit-Logged + Non-Blocking Toast) ---
         for pattern, action, intent_name, summary in _MEDIA_CONTROL_SPECS:
             if pattern.fullmatch(normalized):
@@ -794,6 +1219,11 @@ class FastPathRouter:
                 summary=f"Scroll {direction} ({amount})",
                 fn=exec_scroll,
             )
+            self._session_context[session_id] = (
+                "scroll",
+                {"direction": direction, "amount": amount},
+                time.monotonic(),
+            )
             return self._result(
                 matched=True,
                 intent="scroll",
@@ -802,6 +1232,96 @@ class FastPathRouter:
                 data={"direction": direction, "amount": amount},
                 start_ns=start_ns,
             )
+
+        if _MORE_RE.fullmatch(normalized):
+            ctx = self._session_context.get(session_id)
+            if ctx is not None and (time.monotonic() - ctx[2]) <= _FOLLOWUP_TTL_S:
+                ctx_intent, ctx_args, _ = ctx
+                if ctx_intent == "scroll":
+                    direction = str(ctx_args["direction"])
+                    prev_amount = int(ctx_args["amount"])
+                    is_little = "little" in normalized.lower() or "bit" in normalized.lower()
+                    next_amount = max(1, prev_amount // 2) if is_little else prev_amount
+                    scroll_fn = self._handlers.scroll_fn
+                    exec_more_scroll: Callable[[], Any] = (
+                        (lambda: asyncio.to_thread(scroll_fn, direction, next_amount))
+                        if scroll_fn is scroll_mouse_win32
+                        else (lambda: scroll_fn(direction, next_amount))
+                    )
+                    tier, scroll_msg = await self._run_gated(
+                        tool_name="scroll",
+                        args={"direction": direction, "amount": next_amount},
+                        session_id=session_id,
+                        summary=f"Scroll {direction} ({next_amount})",
+                        fn=exec_more_scroll,
+                    )
+                    self._session_context[session_id] = (
+                        "scroll",
+                        {"direction": direction, "amount": next_amount},
+                        time.monotonic(),
+                    )
+                    return self._result(
+                        matched=True,
+                        intent="scroll",
+                        tier=tier,
+                        reply=str(scroll_msg),
+                        data={"direction": direction, "amount": next_amount, "follow_up": True},
+                        start_ns=start_ns,
+                    )
+                if ctx_intent == "volume":
+                    delta = 5 if ctx_args.get("direction") == "up" else -5
+
+                    def _vol_step() -> int:
+                        curr = self._handlers.get_volume_fn()
+                        return self._handlers.set_volume_fn(max(0, min(100, curr + delta)))
+
+                    tool_n = "volume_up" if delta > 0 else "volume_down"
+                    tier, level = await self._run_gated(
+                        tool_name=tool_n,
+                        args={"delta": delta},
+                        session_id=session_id,
+                        summary=f"Adjust volume by {delta}%",
+                        fn=_vol_step,
+                    )
+                    self._session_context[session_id] = (
+                        "volume",
+                        {"direction": ctx_args.get("direction")},
+                        time.monotonic(),
+                    )
+                    return self._result(
+                        matched=True,
+                        intent=tool_n,
+                        tier=tier,
+                        reply=f"Master volume set to {level}%.",
+                        data={"level": level, "follow_up": True},
+                        start_ns=start_ns,
+                    )
+
+        press_match = _PRESS_RE.fullmatch(normalized)
+        if press_match:
+            combo = _normalize_press_combo(press_match.group(1))
+            if combo is not None:
+                press_fn = self._handlers.press_key_fn
+                exec_press: Callable[[], Any] = (
+                    (lambda: asyncio.to_thread(press_fn, combo))
+                    if press_fn is send_win32_hotkey
+                    else (lambda: press_fn(combo))
+                )
+                tier, press_msg = await self._run_gated(
+                    tool_name="press_key",
+                    args={"keys": combo},
+                    session_id=session_id,
+                    summary=f"Press key '{combo}'",
+                    fn=exec_press,
+                )
+                return self._result(
+                    matched=True,
+                    intent="press_key",
+                    tier=tier,
+                    reply=str(press_msg),
+                    data={"keys": combo},
+                    start_ns=start_ns,
+                )
 
         # --- Yellow Reversible Local System Intents (Audit-Logged + Non-Blocking Toast) ---
         if _MUTE_RE.fullmatch(normalized):
@@ -844,6 +1364,7 @@ class FastPathRouter:
                 summary="Increase volume by 10%",
                 fn=_vol_up,
             )
+            self._session_context[session_id] = ("volume", {"direction": "up"}, time.monotonic())
             return self._result(
                 matched=True,
                 intent="volume_up",
@@ -865,6 +1386,7 @@ class FastPathRouter:
                 summary="Decrease volume by 10%",
                 fn=_vol_down,
             )
+            self._session_context[session_id] = ("volume", {"direction": "down"}, time.monotonic())
             return self._result(
                 matched=True,
                 intent="volume_down",
@@ -911,7 +1433,8 @@ class FastPathRouter:
 
         open_match = _OPEN_APP_RE.fullmatch(normalized)
         if open_match:
-            app_name = open_match.group(1).strip().lower()
+            raw_app_name = open_match.group(1).strip().lower()
+            app_name = _FRIENDLY_APP_ALIASES.get(raw_app_name, raw_app_name)
             if app_name not in APP_ALLOWLIST:
                 return self._result(
                     matched=False,
@@ -974,6 +1497,90 @@ class FastPathRouter:
                 data={"title": focused_title},
                 start_ns=start_ns,
             )
+
+        # --- Phase 8 (#16): Natural-language scheduling (Red-gated for mutating actions) ---
+        if self._on_schedule_cron is not None or self._on_schedule_trigger is not None:
+            nl_spec = parse_nl_schedule(normalized, now=self._handlers.now_fn())
+            if nl_spec is not None:
+                if nl_spec.kind == "cron" and self._on_schedule_cron is not None:
+                    cron_cb = self._on_schedule_cron
+
+                    def _exec_cron_sched(
+                        cb: Callable[[ParsedNLSchedule], Awaitable[Any] | Any] = cron_cb,
+                        spec: ParsedNLSchedule = nl_spec,
+                    ) -> Awaitable[Any] | Any:
+                        return cb(spec)
+
+                    sched_req = ExecutionRequest(
+                        tool_name="schedule_cron",
+                        tier_level=1,
+                        args={
+                            "schedule": nl_spec.schedule_expr,
+                            "task": nl_spec.task_text,
+                            "one_shot": nl_spec.one_shot,
+                            "mutating": nl_spec.mutating,
+                        },
+                        session_id=session_id,
+                        source="fast_path",
+                        summary=nl_spec.summary,
+                    )
+                    exec_res = await self._gate.gate_and_execute(
+                        sched_req,
+                        _exec_cron_sched,
+                        min_tier=SafetyTier.RED if nl_spec.mutating else None,
+                    )
+                    return self._result(
+                        matched=True,
+                        intent="schedule_cron",
+                        tier=exec_res.safety_tier,
+                        reply=f"Scheduled: {nl_spec.summary}.",
+                        data={
+                            "job_id": nl_spec.suggested_id,
+                            "schedule_expr": nl_spec.schedule_expr,
+                            "next_run_iso": nl_spec.next_run_iso,
+                            "one_shot": nl_spec.one_shot,
+                            "mutating": nl_spec.mutating,
+                        },
+                        start_ns=start_ns,
+                    )
+                if nl_spec.kind == "trigger" and self._on_schedule_trigger is not None:
+                    trig_cb = self._on_schedule_trigger
+
+                    def _exec_trig_sched(
+                        cb: Callable[[ParsedNLSchedule], Awaitable[Any] | Any] = trig_cb,
+                        spec: ParsedNLSchedule = nl_spec,
+                    ) -> Awaitable[Any] | Any:
+                        return cb(spec)
+
+                    trig_req = ExecutionRequest(
+                        tool_name="schedule_trigger",
+                        tier_level=1,
+                        args={
+                            "event_type": nl_spec.trigger_event,
+                            "task": nl_spec.task_text,
+                            "mutating": nl_spec.mutating,
+                        },
+                        session_id=session_id,
+                        source="fast_path",
+                        summary=nl_spec.summary,
+                    )
+                    exec_res = await self._gate.gate_and_execute(
+                        trig_req,
+                        _exec_trig_sched,
+                        min_tier=SafetyTier.RED if nl_spec.mutating else None,
+                    )
+                    return self._result(
+                        matched=True,
+                        intent="schedule_trigger",
+                        tier=exec_res.safety_tier,
+                        reply=f"Trigger ready: {nl_spec.summary}.",
+                        data={
+                            "rule_id": nl_spec.suggested_id,
+                            "event_type": nl_spec.trigger_event,
+                            "mutating": nl_spec.mutating,
+                        },
+                        start_ns=start_ns,
+                    )
 
         # --- Red-Tier OS Intents (Pause on SafetyGate asyncio.Event until PWA Approve) ---
         delete_target: str | None = None

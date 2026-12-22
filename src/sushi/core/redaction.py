@@ -46,6 +46,8 @@ _CONFIG_SECRET_ATTRS: tuple[str, ...] = (
     "gemini_api_key_3",
     "anthropic_api_key",
     "openai_api_key",
+    "own_server_api_key",
+    "oauth_access_token",
     "groq_api_key",
     "openrouter_api_key",
     "nvidia_nim_api_key",

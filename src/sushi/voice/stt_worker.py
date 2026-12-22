@@ -14,6 +14,18 @@ from typing import Any
 from sushi.core.config import SUPPORTED_STT_MODELS
 
 
+def resolve_stt_language_arg(raw_lang: str | None) -> str | None:
+    """Map UI/voice language setting to faster-whisper `language` argument (`None` = auto)."""
+    cleaned = (raw_lang or "en").strip().lower()
+    if cleaned in {"", "en", "english"}:
+        return "en"
+    if cleaned in {"hi", "hindi"}:
+        return "hi"
+    if cleaned in {"hinglish", "auto", "hi-en"}:
+        return None
+    return cleaned
+
+
 def resolve_stt_model_name(raw_model: str | None = None) -> str:
     """Resolve and validate the configured `faster-whisper` INT8 model size."""
     chosen = (
@@ -100,7 +112,9 @@ def main(argv: Sequence[str] = ()) -> int:
                     )
                     active_model_name = requested_model
             wav_bytes = base64.b64decode(str(req["wav_b64"]))
-            language = str(req.get("language") or "en")
+            language = resolve_stt_language_arg(
+                str(req["language"]) if req.get("language") is not None else "en"
+            )
             is_partial = bool(req.get("is_partial", False))
             segments, _info = model.transcribe(
                 io.BytesIO(wav_bytes),

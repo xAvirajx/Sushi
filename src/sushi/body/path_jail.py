@@ -12,6 +12,8 @@ from pathlib import Path
 _IS_WIN = sys.platform == "win32"
 
 PROTECTED_PATH_PREFIXES: tuple[str, ...] = (".env", ".git", "skills", "config", "data", ".ssh")
+DEFAULT_PROTECTED_ABSOLUTE_PREFIXES: tuple[str, ...] = (r"D:\sushi-v1-archive",)
+_EXTRA_PROTECTED_PREFIXES: tuple[str, ...] = ()
 PROTECTED_PREFIX_SEGMENTS: frozenset[str] = frozenset(PROTECTED_PATH_PREFIXES)
 PROTECTED_ANY_SEGMENTS: frozenset[str] = frozenset({".git", ".ssh", "skills"})
 PROTECTED_FILENAMES_NORM: frozenset[str] = frozenset(
@@ -155,8 +157,60 @@ def _collapse_posix_segments(normalized: str) -> tuple[bool, list[str]]:
     return is_abs, resolved
 
 
-def targets_protected_prefix_or_file(raw_path: str) -> bool:
+def configure_protected_prefixes(prefixes: Sequence[str]) -> None:
+    """Register additional config-driven absolute path prefixes protected from mutation."""
+    global _EXTRA_PROTECTED_PREFIXES
+    _EXTRA_PROTECTED_PREFIXES = tuple(p.strip() for p in prefixes if p and p.strip())
+
+
+def get_protected_absolute_prefixes(
+    extra_prefixes: Sequence[str] | None = None,
+) -> tuple[str, ...]:
+    """Return active absolute protected prefixes (defaults + configured extras)."""
+    combined = [*DEFAULT_PROTECTED_ABSOLUTE_PREFIXES, *_EXTRA_PROTECTED_PREFIXES]
+    if extra_prefixes:
+        combined.extend(p.strip() for p in extra_prefixes if p and p.strip())
+    return tuple(dict.fromkeys(combined))
+
+
+def _normalize_abs_for_prefix_compare(raw_path: str) -> str:
+    cleaned = raw_path.strip().strip('"').strip("'").replace("/", os.sep)
+    if not cleaned:
+        return ""
+    norm = os.path.normpath(cleaned)
+    return os.path.normcase(norm).rstrip("\\/")
+
+
+def _matches_protected_absolute_prefix(
+    raw_path: str, protected_prefixes: Sequence[str] | None = None
+) -> bool:
+    candidate = _normalize_abs_for_prefix_compare(raw_path)
+    if not candidate:
+        return False
+    for raw_prefix in get_protected_absolute_prefixes(protected_prefixes):
+        prefix = _normalize_abs_for_prefix_compare(raw_prefix)
+        if not prefix:
+            continue
+        if candidate == prefix or candidate.startswith(prefix + os.sep):
+            return True
+        if "/" in candidate and candidate.startswith(prefix + "/"):
+            return True
+        # Handle Windows drive-letter paths identically on case-insensitive POSIX checks
+        cand_low = candidate.replace("\\", "/").lower()
+        pref_low = prefix.replace("\\", "/").lower()
+        if cand_low == pref_low or cand_low.startswith(pref_low + "/"):
+            return True
+    return False
+
+
+def targets_protected_prefix_or_file(
+    raw_path: str,
+    *,
+    protected_prefixes: Sequence[str] | None = None,
+) -> bool:
     """Check protected prefixes, filenames, and 8.3 aliases after normalizing `.`/`..`."""
+    if _matches_protected_absolute_prefix(raw_path, protected_prefixes):
+        return True
     normalized = raw_path.strip().replace("\\", "/")
     if not normalized:
         return False

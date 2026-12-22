@@ -1,0 +1,86 @@
+{
+  "id": "excel-sort",
+  "name": "Excel Sort Range or Column",
+  "app": "Microsoft Excel",
+  "description": "Use when sorting a selected table, range, or column in Microsoft Excel via the Data ribbon Sort dialog. Don't use for formula authoring, macro execution, or editing unprotected production ledgers without review.",
+  "risk_tier": "amber",
+  "negative_trigger": "Don't use for formula authoring, macro execution, or editing unprotected production ledgers without review.",
+  "version": 1,
+  "steps": [
+    {
+      "step_id": "open-data-tab",
+      "action": "select_tab",
+      "description": "Focus the Excel Data ribbon tab so sorting controls become visible.",
+      "uia_selector": {
+        "control_type": "TabItem",
+        "name": "Data",
+        "automation_id": "TabData"
+      },
+      "vision_hint": "Top ribbon tab labeled 'Data' next to Formulas and Review in Microsoft Excel",
+      "expected_state": "Data ribbon tab is selected and Sort & Filter group is visible",
+      "risk_tier": "green"
+    },
+    {
+      "step_id": "open-sort-dialog",
+      "action": "click",
+      "description": "Open the Sort dialog for the active worksheet range.",
+      "uia_selector": {
+        "control_type": "Button",
+        "name": "Sort",
+        "automation_id": "SortCustom"
+      },
+      "vision_hint": "Large 'Sort' button with up/down arrows in the Sort & Filter section of the Data ribbon",
+      "expected_state": "Excel Sort dialog window is open",
+      "risk_tier": "green"
+    },
+    {
+      "step_id": "select-sort-column",
+      "action": "select_item",
+      "description": "Choose the target column header and ascending or descending order in the Sort dialog.",
+      "uia_selector": {
+        "control_type": "ComboBox",
+        "name": "Column",
+        "automation_id": "SortByColumn"
+      },
+      "vision_hint": "'Sort by' dropdown inside the Excel Sort dialog showing worksheet column names",
+      "expected_state": "Requested column and sort order are selected",
+      "risk_tier": "green"
+    },
+    {
+      "step_id": "confirm-sort",
+      "action": "click",
+      "description": "Confirm sorting the active Excel range after verifying header detection.",
+      "uia_selector": {
+        "control_type": "Button",
+        "name": "OK",
+        "automation_id": "SortDialogOK"
+      },
+      "vision_hint": "'OK' button at the bottom-right of the Excel Sort dialog",
+      "expected_state": "Rows are reordered in the active range and dialog closes",
+      "risk_tier": "amber"
+    }
+  ],
+  "verify_checks": [
+    {
+      "check_id": "excel-data-tab-present",
+      "description": "Data ribbon tab selector resolves in dry-run check.",
+      "kind": "selector_present",
+      "target": "open-data-tab",
+      "expected": "TabData"
+    },
+    {
+      "check_id": "excel-sort-order-state",
+      "description": "Confirm expected worksheet state describes reordered rows.",
+      "kind": "state_expected",
+      "target": "confirm-sort",
+      "expected": "reordered"
+    },
+    {
+      "check_id": "excel-dry-run-safe",
+      "description": "Ensure dry-run verification performs no destructive worksheet edits.",
+      "kind": "dry_run_safe",
+      "target": "excel-sort",
+      "expected": "dry_run"
+    }
+  ]
+}

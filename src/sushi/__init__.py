@@ -78,62 +78,72 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     subparsers = parser.add_subparsers(dest="command")
 
-    start_parser = subparsers.add_parser(
-        "start",
-        help="Start the local FastAPI + Installable PWA server on 127.0.0.1:8090.",
-    )
-    start_parser.add_argument(
-        "--host",
-        default=None,
-        help=f"Bind address (default: {DEFAULT_HOST}; loopback-only unless --allow-lan).",
-    )
-    start_parser.add_argument(
-        "--port",
-        type=int,
-        default=None,
-        help=f"Bind port (default: {DEFAULT_PORT}).",
-    )
-    start_parser.add_argument(
-        "--env-file",
-        default=".env",
-        help="Path to .env configuration file (default: .env).",
-    )
-    start_parser.add_argument(
-        "--allow-lan",
-        action="store_true",
-        help="Explicitly allow binding to a non-loopback interface.",
-    )
-    tray_group = start_parser.add_mutually_exclusive_group()
-    tray_group.add_argument(
-        "--with-tray",
-        dest="tray_override",
-        action="store_true",
-        default=None,
-        help="Enable the native Windows system tray & floating status pill.",
-    )
-    tray_group.add_argument(
-        "--no-tray",
-        dest="tray_override",
-        action="store_false",
-        help="Disable the native Windows system tray & floating status pill.",
-    )
-    start_parser.add_argument(
-        "--open-app",
-        action="store_true",
-        help="Automatically open the standalone chromeless Workbench window on startup.",
-    )
-    start_parser.add_argument(
-        "--isolated",
-        action="store_true",
-        help="Force isolated Path B Deck profile + Win32 Job Object regardless of free RAM.",
-    )
-    start_parser.add_argument(
-        "--exclude-app",
-        dest="exclude_app",
-        action="append",
-        default=[],
-        help="Process name or window title pattern to mask in Rust screen captures (repeatable).",
-    )
+    for cmd_name, help_txt in (
+        ("start", "Start the local FastAPI + Installable PWA server on 127.0.0.1:8090."),
+        ("serve", "Alias for `start` used by the native Windows launcher."),
+    ):
+        start_parser = subparsers.add_parser(cmd_name, help=help_txt)
+        start_parser.add_argument(
+            "--host",
+            default=None,
+            help=f"Bind address (default: {DEFAULT_HOST}; loopback-only unless --allow-lan).",
+        )
+        start_parser.add_argument(
+            "--port",
+            type=int,
+            default=None,
+            help=f"Bind port (default: {DEFAULT_PORT}).",
+        )
+        start_parser.add_argument(
+            "--env-file",
+            default=".env",
+            help="Path to .env configuration file (default: .env).",
+        )
+        start_parser.add_argument(
+            "--allow-lan",
+            action="store_true",
+            help="Explicitly allow binding to a non-loopback interface.",
+        )
+        tray_group = start_parser.add_mutually_exclusive_group()
+        tray_group.add_argument(
+            "--with-tray",
+            dest="tray_override",
+            action="store_true",
+            default=None,
+            help="Enable the native Windows system tray & floating status pill.",
+        )
+        tray_group.add_argument(
+            "--no-tray",
+            dest="tray_override",
+            action="store_false",
+            help="Disable the native Windows system tray & floating status pill.",
+        )
+        browser_group = start_parser.add_mutually_exclusive_group()
+        browser_group.add_argument(
+            "--open-app",
+            action="store_true",
+            help="Automatically open the standalone chromeless Workbench window on startup.",
+        )
+        browser_group.add_argument(
+            "--no-browser",
+            action="store_true",
+            help="Run server and native tray/pill without opening a browser window.",
+        )
+        start_parser.add_argument(
+            "--isolated",
+            action="store_true",
+            help="Force isolated Path B Deck profile + Win32 Job Object regardless of free RAM.",
+        )
+        start_parser.add_argument(
+            "--exclude-app",
+            dest="exclude_app",
+            action="append",
+            default=[],
+            help=(
+                "Process name or window title pattern to mask in Rust screen captures "
+                "(repeatable)."
+            ),
+        )
 
     status_parser = subparsers.add_parser(
         "status",
@@ -427,7 +437,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)
 
-    if args.command == "start":
+    if args.command in ("start", "serve"):
         from sushi.core.config import merge_exclude_apps
 
         cfg = load_config(env_file=args.env_file)
@@ -446,7 +456,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 f"Refusing non-loopback bind host '{host}' without --allow-lan "
                 "(ADR-004 requires loopback 127.0.0.1 behind a TLS tunnel)."
             )
-        open_app = bool(getattr(args, "open_app", False))
+        open_app = bool(getattr(args, "open_app", False)) and not bool(
+            getattr(args, "no_browser", False)
+        )
         isolated = bool(getattr(args, "isolated", False))
         if open_app or isolated:
             return _run_server(

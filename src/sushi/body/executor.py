@@ -10,8 +10,9 @@ import logging
 import sys
 import threading
 from collections import deque
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from ctypes import wintypes
+from dataclasses import replace
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
@@ -36,8 +37,11 @@ from sushi.body.os_primitives import (
     send_win32_hotkey,
     send_win32_text,
 )
+from sushi.body.undo_journal import IRREVERSIBLE_ACTION_TYPES, UndoJournal
 from sushi.body.user_control import UserControlEvent, UserControlInterruptError
+from sushi.safety.app_trust import AppTrustManager, AppTrustPolicy
 from sushi.safety.gate import (
+    AppTrustBlockedError,
     GuiControlContext,
     SafetyError,
     SafetyGate,
@@ -251,6 +255,9 @@ class ActionExecutor:
         assistive_tolerance_px: float = DEFAULT_TAKEOVER_TOLERANCE_PX,
         double_esc_window_ms: int = DEFAULT_DOUBLE_ESC_WINDOW_MS,
         demo_provider: DemoScriptProvider | None = None,
+        undo_journal: UndoJournal | None = None,
+        app_trust: AppTrustManager | None = None,
+        virtual_pointer_enabled: bool = False,
     ) -> None:
         self._gate = safety_gate
         self._observer = observer
@@ -279,6 +286,15 @@ class ActionExecutor:
         self._double_esc_window_ms = max(50, int(double_esc_window_ms))
         self._demo_provider = demo_provider
         self._demo_sink = OfflineDemoSink()
+        self._undo_journal: UndoJournal | None = undo_journal
+        if app_trust is not None and hasattr(self._gate, "set_app_trust"):
+            self._gate.set_app_trust(app_trust)
+        self._app_trust: AppTrustManager | None = (
+            app_trust if app_trust is not None else getattr(self._gate, "app_trust", None)
+        )
+        self._virtual_pointer_enabled = bool(virtual_pointer_enabled)
+        if self._overlay is not None and hasattr(self._overlay, "set_virtual_pointer_enabled"):
+            self._overlay.set_virtual_pointer_enabled(self._virtual_pointer_enabled)
 
         self._queue = ActionQueue()
         self._guide_session = GuideSession()
@@ -308,6 +324,32 @@ class ActionExecutor:
         return self._guide_session
 
     @property
+    def virtual_pointer_enabled(self) -> bool:
+        """True when background UIA actions display the secondary virtual pointer overlay."""
+        return self._virtual_pointer_enabled
+
+    def set_virtual_pointer_enabled(self, enabled: bool) -> bool:
+        """Toggle the optional secondary virtual pointer overlay for background actions."""
+        flag = bool(enabled)
+        self._virtual_pointer_enabled = flag
+        if self._overlay is not None and hasattr(self._overlay, "set_virtual_pointer_enabled"):
+            self._overlay.set_virtual_pointer_enabled(flag)
+        return flag
+
+    def _show_virtual_pointer_for_target(self, target: ResolvedTarget, action_type: str) -> None:
+        if not self._virtual_pointer_enabled or self._overlay is None:
+            return
+        pt = target.click_point
+        if pt is None:
+            return
+        show_fn = getattr(self._overlay, "show_virtual_pointer", None)
+        if not callable(show_fn):
+            return
+        lbl = target.control_name or action_type
+        with contextlib.suppress(Exception):
+            show_fn(pt[0], pt[1], label=lbl[:24], normalized=False, ttl_ms=1200)
+
+    @property
     def cursor_profile(self) -> CursorProfile:
         """Return current cursor interpolation speed profile for `DRIVE` mode."""
         return self._cursor_profile
@@ -316,6 +358,28 @@ class ActionExecutor:
     def demo_sink(self) -> OfflineDemoSink:
         """Return offline scripted execution recorder."""
         return self._demo_sink
+
+    @property
+    def undo_journal(self) -> UndoJournal | None:
+        """Return attached `UndoJournal`, if configured."""
+        return self._undo_journal
+
+    @undo_journal.setter
+    def undo_journal(self, journal: UndoJournal | None) -> None:
+        self._undo_journal = journal
+
+    @property
+    def app_trust(self) -> AppTrustManager | None:
+        """Return attached `AppTrustManager`."""
+        if hasattr(self._gate, "app_trust"):
+            return self._gate.app_trust
+        return self._app_trust
+
+    @app_trust.setter
+    def app_trust(self, manager: AppTrustManager | None) -> None:
+        self._app_trust = manager
+        if hasattr(self._gate, "set_app_trust"):
+            self._gate.set_app_trust(manager)
 
     def set_cursor_profile(self, profile: CursorProfile | str) -> CursorProfile:
         """Update `DRIVE` cursor speed profile (`Deliberate`, `Balanced`, `Fast`)."""
@@ -764,12 +828,155 @@ class ActionExecutor:
             coordinates=target.click_point,
         )
 
+    def _evaluate_app_trust(
+        self,
+        *,
+        process_name: str = "",
+        window_title: str = "",
+        check_active: bool = True,
+    ) -> AppTrustPolicy:
+        if hasattr(self._gate, "evaluate_app_trust"):
+            return self._gate.evaluate_app_trust(
+                process_name=process_name,
+                window_title=window_title,
+                check_active=check_active,
+            )
+        if self._app_trust is None:
+            raise SafetyError(
+                "APP_TRUST_CHECK_FAILED",
+                "AppTrustManager is unavailable (fail-closed).",
+            )
+        return self._app_trust.evaluate(process_name=process_name, window_title=window_title)
+
+    def _enforce_app_trust_act_allowed(
+        self,
+        *,
+        action_name: str,
+        process_name: str = "",
+        window_title: str = "",
+        check_active: bool = True,
+    ) -> AppTrustPolicy:
+        policy = self._evaluate_app_trust(
+            process_name=process_name,
+            window_title=window_title,
+            check_active=check_active,
+        )
+        if not policy.act_allowed:
+            raise AppTrustBlockedError(
+                f"GUI action '{action_name}' blocked by app trust policy: {policy.reason}",
+                policy=policy,
+            )
+        return policy
+
+    def _record_undo_for_execution(
+        self,
+        action: DesktopAction,
+        target: ResolvedTarget,
+        obs: DesktopObservation | None,
+        res: ActionExecutionResult,
+    ) -> None:
+        if self._undo_journal is None or not res.ok or res.aborted:
+            return
+        act = action.action_type.strip().lower()
+        resolved_hwnd = (
+            action.hwnd
+            or (target.control.hwnd if target.control is not None else None)
+            or (obs.window.hwnd if obs is not None else None)
+        )
+        resolved_title = (
+            target.window_title
+            or action.window_title
+            or (obs.window.title if obs is not None else "")
+        )
+        enriched = replace(
+            action,
+            hwnd=resolved_hwnd,
+            window_title=resolved_title,
+            is_password=bool(action.is_password or target.is_password),
+        )
+        assessment = self._gate.classify_gui_action(self._build_gui_context(action, target))
+        is_irrev = bool(
+            target.is_password
+            or action.is_password
+            or assessment.is_irreversible
+            or act in IRREVERSIBLE_ACTION_TYPES
+        )
+        payload: dict[str, Any] = {}
+        if not is_irrev:
+            if act in {"type", "type_text", "set_value", "send_win32_text"}:
+                payload["char_count"] = len(action.value or "")
+            elif act in {"file_move", "file_rename", "move_file", "rename_file"}:
+                if (
+                    isinstance(res.output, Mapping)
+                    and "src" in res.output
+                    and "dst" in res.output
+                ):
+                    payload["src"] = res.output["src"]
+                    payload["dst"] = res.output["dst"]
+                elif action.label and action.value:
+                    payload["src"] = action.label
+                    payload["dst"] = action.value
+            elif act in {"browser_navigate", "goto_url", "browser_tab_close", "close_tab"}:
+                if isinstance(res.output, Mapping) and res.output.get("previous_url"):
+                    payload["previous_url"] = res.output["previous_url"]
+                elif action.label:
+                    payload["previous_url"] = action.label
+            elif act in {
+                "toggle",
+                "set_volume",
+                "volume_up",
+                "volume_down",
+                "mute",
+                "unmute",
+                "set_mute",
+                "set_ui_theme",
+                "set_execution_mode",
+                "setting_change",
+            }:
+                if isinstance(res.output, Mapping) and "previous_value" in res.output:
+                    payload["previous_value"] = res.output["previous_value"]
+                elif target.control is not None and target.control.value is not None:
+                    payload["previous_value"] = target.control.value
+                if action.target_id is not None:
+                    payload["target_id"] = action.target_id
+                if target.automation_id:
+                    payload["automation_id"] = target.automation_id
+            elif act == "scroll":
+                payload["direction"] = action.direction
+                payload["amount"] = action.amount
+            elif act in {"hotkey", "press_key"}:
+                payload["keys"] = action.keys
+
+        self._undo_journal.record_desktop_action(
+            enriched,
+            reversible=not is_irrev,
+            inverse_payload=payload,
+            summary=action.label or target.control_name,
+        )
+
     async def _execute_dry_run(
         self, action: DesktopAction, target: ResolvedTarget
     ) -> ActionExecutionResult:
         ctx = self._build_gui_context(action, target)
         assessment = self._gate.classify_gui_action(ctx)
+        trust_policy = self._evaluate_app_trust(
+            process_name=target.process_name,
+            window_title=target.window_title,
+            check_active=True,
+        )
         tier = SafetyTier.RED if assessment.is_irreversible else SafetyTier.YELLOW
+        confirmation_required = assessment.is_irreversible
+        would_execute = True
+        reason = assessment.reason
+        if not trust_policy.act_allowed:
+            tier = SafetyTier.RED
+            confirmation_required = True
+            would_execute = False
+            reason = trust_policy.reason
+        elif trust_policy.always_ask and not assessment.is_irreversible:
+            tier = SafetyTier.RED
+            confirmation_required = True
+            reason = f"App trust policy 'always_ask': {trust_policy.reason}"
         ev = DryRunActionEvent(
             action_type=action.action_type,
             target_id=action.target_id,
@@ -778,9 +985,9 @@ class ActionExecutor:
             resolution_source=target.source,
             safety_tier=tier,
             irreversible_category=assessment.category.value if assessment.category else None,
-            confirmation_required=assessment.is_irreversible,
-            would_execute=True,
-            reason=assessment.reason,
+            confirmation_required=confirmation_required,
+            would_execute=would_execute,
+            reason=reason,
         )
         if self._guide_hud is not None:
             caption = (
@@ -1029,6 +1236,7 @@ class ActionExecutor:
                 )
 
         def _invoke_uia() -> Any:
+            self._show_virtual_pointer_for_target(target, act)
             if act in {"invoke", "click"}:
                 return backend.uia_invoke(
                     runtime_id=rid or None,
@@ -1308,6 +1516,16 @@ class ActionExecutor:
                 event=self._gate.last_user_control_event,
             )
 
+        if eff_mode in {ExecutionMode.BACKGROUND, ExecutionMode.DRIVE, ExecutionMode.DEMO} and (
+            action.process_name or action.window_title
+        ):
+            self._enforce_app_trust_act_allowed(
+                action_name=action.action_type,
+                process_name=action.process_name,
+                window_title=action.window_title,
+                check_active=False,
+            )
+
         need_obs = observation is None and (
             eff_mode == ExecutionMode.DEMO
             or self._observe_fn is not None
@@ -1326,15 +1544,29 @@ class ActionExecutor:
         )
         target = await self._resolve_target(action, obs, mode=eff_mode)
 
+        if eff_mode in {ExecutionMode.BACKGROUND, ExecutionMode.DRIVE, ExecutionMode.DEMO}:
+            eff_proc = target.process_name or (obs.window.process_name if obs is not None else "")
+            eff_title = target.window_title or (obs.window.title if obs is not None else "")
+            self._enforce_app_trust_act_allowed(
+                action_name=action.action_type,
+                process_name=eff_proc,
+                window_title=eff_title,
+                check_active=True,
+            )
+
         if eff_mode == ExecutionMode.DRY_RUN:
             return await self._execute_dry_run(action, target)
         if eff_mode == ExecutionMode.GUIDE:
             fsize = (obs.source_width, obs.source_height) if obs is not None else (1920, 1080)
             return await self._execute_guide(action, target, frame_size=fsize)
         if eff_mode == ExecutionMode.BACKGROUND:
-            return await self._execute_background(action, target, is_demo=False)
+            res = await self._execute_background(action, target, is_demo=False)
+            self._record_undo_for_execution(action, target, obs, res)
+            return res
         if eff_mode == ExecutionMode.DRIVE:
-            return await self._execute_drive(action, target, is_demo=False)
+            res = await self._execute_drive(action, target, is_demo=False)
+            self._record_undo_for_execution(action, target, obs, res)
+            return res
         if eff_mode == ExecutionMode.DEMO:
             return await self._execute_background(action, target, is_demo=True)
         raise ValueError(f"Unsupported ExecutionMode '{eff_mode}'.")

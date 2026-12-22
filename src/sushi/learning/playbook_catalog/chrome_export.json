@@ -1,0 +1,86 @@
+{
+  "id": "chrome-export",
+  "name": "Chrome Bookmarks and Page Export",
+  "app": "Google Chrome",
+  "description": "Use when exporting bookmarks to HTML or saving the current page from Google Chrome menus. Don't use for exporting passwords, cookies, saved payment details, or Incognito sessions.",
+  "risk_tier": "amber",
+  "negative_trigger": "Don't use for exporting passwords, cookies, saved payment details, or Incognito sessions.",
+  "version": 1,
+  "steps": [
+    {
+      "step_id": "open-chrome-menu",
+      "action": "click",
+      "description": "Open the Chrome main three-dot menu in the top-right toolbar.",
+      "uia_selector": {
+        "control_type": "Button",
+        "name": "Chrome",
+        "automation_id": "BrowserAppMenu"
+      },
+      "vision_hint": "Vertical three-dot Chrome menu icon at the top-right corner of the address bar row",
+      "expected_state": "Chrome main menu dropdown is open",
+      "risk_tier": "green"
+    },
+    {
+      "step_id": "open-bookmark-manager",
+      "action": "click",
+      "description": "Navigate to Bookmarks and lists and open Bookmark Manager.",
+      "uia_selector": {
+        "control_type": "MenuItem",
+        "name": "Bookmark manager",
+        "automation_id": "BookmarkManagerMenuItem"
+      },
+      "vision_hint": "'Bookmark manager' item inside the Bookmarks submenu",
+      "expected_state": "chrome://bookmarks tab is open and visible",
+      "risk_tier": "green"
+    },
+    {
+      "step_id": "open-organize-menu",
+      "action": "click",
+      "description": "Open the Organize three-dot menu in Bookmark Manager.",
+      "uia_selector": {
+        "control_type": "Button",
+        "name": "Organize",
+        "automation_id": "BookmarkOrganizeButton"
+      },
+      "vision_hint": "Three-dot 'Organize' menu button at the top-right of the Bookmark Manager blue header bar",
+      "expected_state": "Organize menu showing Export bookmarks is open",
+      "risk_tier": "green"
+    },
+    {
+      "step_id": "trigger-export-bookmarks",
+      "action": "click",
+      "description": "Select Export bookmarks to open the local Save As file dialog.",
+      "uia_selector": {
+        "control_type": "MenuItem",
+        "name": "Export bookmarks",
+        "automation_id": "ExportBookmarksMenuItem"
+      },
+      "vision_hint": "'Export bookmarks' option inside the Bookmark Manager Organize menu",
+      "expected_state": "Save As dialog opens for an HTML bookmarks export file",
+      "risk_tier": "amber"
+    }
+  ],
+  "verify_checks": [
+    {
+      "check_id": "chrome-menu-selector-present",
+      "description": "Chrome app menu selector is well-formed and present.",
+      "kind": "selector_present",
+      "target": "open-chrome-menu",
+      "expected": "BrowserAppMenu"
+    },
+    {
+      "check_id": "chrome-export-dialog-state",
+      "description": "Export step targets the Save As dialog state for HTML output.",
+      "kind": "state_expected",
+      "target": "trigger-export-bookmarks",
+      "expected": "Save As"
+    },
+    {
+      "check_id": "chrome-dry-run-safe",
+      "description": "Dry-run performs no real file writes or browser navigation.",
+      "kind": "dry_run_safe",
+      "target": "chrome-export",
+      "expected": "dry_run"
+    }
+  ]
+}

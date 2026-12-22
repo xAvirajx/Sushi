@@ -17,6 +17,7 @@ from starlette.requests import HTTPConnection
 SESSION_COOKIE_NAME = "sushi_session"
 SESSION_TTL_SECONDS = 7 * 24 * 60 * 60  # 7 days
 TAILSCALE_SESSION_TTL_SECONDS = 4 * 60 * 60  # 4 hours (short-lived Tailscale Serve cookie)
+LOCAL_DEVICE_COOKIE_TTL_SECONDS = 4 * 60 * 60  # 4 hours (short-lived local loopback cookie)
 MAX_AUTH_FAILURES = 5
 LOCKOUT_SECONDS = 5 * 60  # 5 minutes
 MAX_RATE_LIMIT_RECORDS = 1024
@@ -24,6 +25,19 @@ _STRICT_LOOPBACK_PEERS = frozenset({"127.0.0.1", "::1"})
 _LOOPBACK_PROXIES = frozenset({"127.0.0.1", "::1", "localhost", "testclient"})
 _LOOPBACK_HOST_NAMES = frozenset(
     {"127.0.0.1", "localhost", "[::1]", "::1", "testserver", "testclient"}
+)
+_LOCAL_DEVICE_HOST_NAMES = frozenset({"127.0.0.1", "localhost", "[::1]", "::1"})
+_PROXY_HEADER_NAMES = frozenset(
+    {
+        "x-forwarded-for",
+        "cf-connecting-ip",
+        "forwarded",
+        "x-forwarded-host",
+        "x-forwarded-proto",
+        "tailscale-user-login",
+        "x-sushi-origin-timestamp",
+        "x-sushi-origin-signature",
+    }
 )
 _EXTENSION_SCHEMES = frozenset({"chrome-extension", "extension", "moz-extension"})
 
@@ -470,3 +484,33 @@ def is_allowed_http_origin(
         ):
             return False
     return True
+
+
+def is_strict_local_device_request(
+    conn: HTTPConnection,
+    *,
+    allowed_ports: Iterable[int] | None = None,
+    require_origin: bool = False,
+) -> bool:
+    """Return True only for direct local loopback traffic with zero proxy/extension headers."""
+    client_host = (conn.client.host if conn.client else "").strip().lower()
+    if client_host not in _STRICT_LOOPBACK_PEERS:
+        return False
+    for hdr_name in _PROXY_HEADER_NAMES:
+        if conn.headers.get(hdr_name, "").strip():
+            return False
+    if is_browser_extension_origin(conn):
+        return False
+    if not is_allowed_host_header(conn, allowed_ports=allowed_ports):
+        return False
+    host_hdr = conn.headers.get("host", "").strip().lower()
+    try:
+        parsed_host = urlparse(f"http://{host_hdr}")
+    except ValueError:
+        return False
+    hostname = (parsed_host.hostname or "").lower()
+    if hostname not in _LOCAL_DEVICE_HOST_NAMES:
+        return False
+    if require_origin:
+        return is_allowed_ws_origin(conn, allow_empty=False)
+    return is_allowed_http_origin(conn)

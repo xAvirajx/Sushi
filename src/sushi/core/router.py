@@ -18,12 +18,24 @@ from typing import TYPE_CHECKING, Any, Literal
 
 import httpx
 
-from sushi.core.config import OverflowProviderConfig, SushiConfig, validate_model_allowed
+from sushi.core.config import (
+    DEFAULT_LMSTUDIO_BASE_URL,
+    DEFAULT_OLLAMA_BASE_URL,
+    BannedModelError,
+    OverflowProviderConfig,
+    SushiConfig,
+    validate_model_allowed,
+)
 from sushi.core.privacy_guard import (
+    CloudFallbackBlockedError,
     PrivacyBlockedError,
     PrivacyRouterGuard,
     is_azure_foundry_configured,
+    is_cloud_provider,
     is_cloudflare_configured,
+    is_local_llm_configured,
+    is_loopback_http_url,
+    is_own_server_configured,
 )
 from sushi.core.redaction import redact_secrets
 
@@ -137,6 +149,12 @@ _PROVIDER_CAPABILITIES: dict[str, ProviderCapabilities] = {
     "cloudflare": ProviderCapabilities(supports_vision=False, supports_audio=False),
     "bedrock": ProviderCapabilities(supports_vision=False, supports_audio=False),
     "azure_foundry": ProviderCapabilities(supports_vision=False, supports_audio=False),
+    "openai": ProviderCapabilities(supports_vision=True, supports_audio=False),
+    "chatgpt_oauth": ProviderCapabilities(supports_vision=True, supports_audio=False),
+    "anthropic": ProviderCapabilities(supports_vision=True, supports_audio=False),
+    "ollama": ProviderCapabilities(supports_vision=False, supports_audio=False),
+    "lmstudio": ProviderCapabilities(supports_vision=False, supports_audio=False),
+    "own_server": ProviderCapabilities(supports_vision=False, supports_audio=False),
 }
 
 
@@ -231,6 +249,19 @@ class RouterResponse:
     provider: str
     model: str
     latency_ms: float
+
+
+@dataclass(frozen=True, slots=True)
+class ModelHealthResult:
+    """Diagnostic result returned by 'Test this model' health checks."""
+
+    ok: bool
+    provider: str
+    model: str
+    latency_ms: float
+    message: str
+    banned: bool = False
+    discovered_models: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -337,10 +368,54 @@ def _openai_endpoint(provider: str) -> str:
         "groq": "https://api.groq.com/openai/v1/chat/completions",
         "openrouter": "https://openrouter.ai/api/v1/chat/completions",
         "nvidia_nim": "https://integrate.api.nvidia.com/v1/chat/completions",
+        "openai": "https://api.openai.com/v1/chat/completions",
+        "chatgpt_oauth": "https://api.openai.com/v1/chat/completions",
     }
     if provider not in endpoints:
         raise RouterError(f"Unsupported OpenAI-compatible provider '{provider}'.")
     return endpoints[provider]
+
+
+def _extract_anthropic_text(payload: dict[str, Any]) -> str:
+    content = payload.get("content")
+    if not isinstance(content, list) or not content:
+        raise _CandidateAttemptError(status_code=None, reason="Empty Anthropic content")
+    texts = [
+        block["text"]
+        for block in content
+        if isinstance(block, dict)
+        and block.get("type") == "text"
+        and isinstance(block.get("text"), str)
+    ]
+    return "".join(texts)
+
+
+def _build_anthropic_body(
+    messages: Sequence[ChatMessage],
+    *,
+    model: str,
+    stream: bool,
+    temperature: float,
+    max_tokens: int | None,
+) -> dict[str, Any]:
+    system_parts: list[str] = []
+    chat_msgs: list[dict[str, Any]] = []
+    for msg in messages:
+        if msg.role == "system":
+            system_parts.append(msg.content)
+        else:
+            role = "assistant" if msg.role == "assistant" else "user"
+            chat_msgs.append({"role": role, "content": msg.content})
+    body: dict[str, Any] = {
+        "model": model,
+        "messages": chat_msgs or [{"role": "user", "content": ""}],
+        "max_tokens": max_tokens if max_tokens is not None else 1024,
+        "temperature": temperature,
+        "stream": stream,
+    }
+    if system_parts:
+        body["system"] = "\n\n".join(system_parts)
+    return body
 
 
 def _extract_gemini_text(payload: dict[str, Any]) -> str:
@@ -401,6 +476,13 @@ def _extract_sse_deltas(provider: str, data: dict[str, Any]) -> tuple[str, str]:
     if provider == "cloudflare":
         response_val = data.get("response")
         return (response_val if isinstance(response_val, str) else ""), ""
+    if provider == "anthropic":
+        ev_type = data.get("type")
+        if ev_type == "content_block_delta":
+            delta_obj = data.get("delta")
+            if isinstance(delta_obj, dict) and isinstance(delta_obj.get("text"), str):
+                return delta_obj["text"], ""
+        return "", ""
     choices = data.get("choices")
     if (
         not isinstance(choices, list)
@@ -776,6 +858,12 @@ class LLMRouter:
             "cloudflare": cfg.cloudflare_model,
             "bedrock": cfg.ergo_model,
             "azure_foundry": cfg.azure_foundry_model,
+            "openai": cfg.openai_compat_model,
+            "chatgpt_oauth": cfg.openai_compat_model,
+            "anthropic": cfg.anthropic_model,
+            "ollama": cfg.local_llm_model,
+            "lmstudio": cfg.local_llm_model,
+            "own_server": cfg.own_server_model,
         }
         if provider not in defaults:
             raise RouterError(f"Unsupported provider override '{provider}'.")
@@ -783,11 +871,21 @@ class LLMRouter:
 
     def _infer_provider(self, model: str) -> str:
         cfg = self._config
+        if cfg.local_llm_model and model == cfg.local_llm_model:
+            return cfg.local_llm_backend.strip().lower() or "ollama"
+        if cfg.own_server_model and model == cfg.own_server_model:
+            return "own_server"
         if model == cfg.azure_foundry_model and is_azure_foundry_configured(
             cfg.azure_foundry_endpoint,
             cfg.azure_foundry_api_key,
         ):
             return "azure_foundry"
+        if model == cfg.anthropic_model:
+            return "anthropic"
+        if model == cfg.openai_compat_model:
+            if cfg.ai_mode.strip().lower() == "oauth":
+                return "chatgpt_oauth"
+            return "openai"
         if model == cfg.nvidia_nim_model:
             return "nvidia_nim"
         if model in {cfg.groq_fast_model, cfg.groq_critic_model}:
@@ -802,6 +900,8 @@ class LLMRouter:
             return "bedrock"
 
         low = model.lower()
+        if "claude" in low:
+            return "anthropic"
         if "gemini" in low:
             return "gemini"
         if "openrouter" in low:
@@ -816,9 +916,23 @@ class LLMRouter:
             return "groq"
         if "gpt-4o" in low or "azure" in low:
             return "azure_foundry"
+        if "gpt-" in low or low.startswith("o3") or low.startswith("o4"):
+            return "openai"
         raise RouterError(
             f"Cannot infer provider for model '{model}'; pass provider_override explicitly."
         )
+
+    def _is_local_lock_active(self) -> bool:
+        cfg = self._config
+        return cfg.ai_mode.strip().lower() == "local" or bool(cfg.private_lock_local)
+
+    def _local_base_url(self, backend: str | None = None) -> str:
+        cfg = self._config
+        norm_b = (backend or cfg.local_llm_backend or "ollama").strip().lower()
+        raw = cfg.local_llm_base_url.strip().rstrip("/")
+        if raw:
+            return raw
+        return DEFAULT_LMSTUDIO_BASE_URL if norm_b == "lmstudio" else DEFAULT_OLLAMA_BASE_URL
 
     def _credentials_for(self, provider: str) -> tuple[str, str]:
         cfg = self._config
@@ -830,6 +944,22 @@ class LLMRouter:
             return cfg.openrouter_api_key, ""
         if provider == "nvidia_nim":
             return cfg.nvidia_nim_api_key, ""
+        if provider == "openai":
+            return cfg.openai_api_key, ""
+        if provider == "chatgpt_oauth":
+            return cfg.oauth_access_token, cfg.openai_compat_base_url.strip().rstrip("/")
+        if provider == "anthropic":
+            return cfg.anthropic_api_key, cfg.anthropic_base_url.strip().rstrip("/")
+        if provider in {"ollama", "lmstudio"}:
+            base = self._local_base_url(provider)
+            if is_loopback_http_url(base) and cfg.local_llm_model.strip():
+                return "local", base
+            return "", ""
+        if provider == "own_server":
+            base = cfg.own_server_base_url.strip().rstrip("/")
+            if is_own_server_configured(base, cfg.own_server_model):
+                return (cfg.own_server_api_key.strip() or "no-key"), base
+            return "", ""
         if provider == "cloudflare":
             if is_cloudflare_configured(cfg.cloudflare_account_id, cfg.cloudflare_api_token):
                 return cfg.cloudflare_api_token.strip(), cfg.cloudflare_account_id.strip()
@@ -858,8 +988,111 @@ class LLMRouter:
         requires_audio: bool = False,
         messages: Sequence[ChatMessage] = (),
         skip_cooldowns: bool = True,
+        allow_cloud_fallback: bool = False,
     ) -> list[_Candidate]:
         cfg = self._config
+        cloud_approved = bool(allow_cloud_fallback or cfg.allow_cloud_fallback_from_local)
+        local_lock = self._is_local_lock_active() and not cloud_approved
+        local_backend = cfg.local_llm_backend.strip().lower() or "ollama"
+        local_url = self._local_base_url(local_backend)
+        local_ok = is_local_llm_configured(local_url, cfg.local_llm_model)
+        own_url = cfg.own_server_base_url.strip().rstrip("/")
+        own_loopback_ok = is_own_server_configured(own_url, cfg.own_server_model) and (
+            is_loopback_http_url(own_url)
+        )
+
+        # Hard Privacy Lock: when local mode or private_lock_local is active, NEVER route
+        # or silently fall back to any cloud provider without explicit user approval.
+        if local_lock:
+            allowed_local_providers: list[str] = []
+            if local_ok:
+                allowed_local_providers.append(local_backend)
+            if own_loopback_ok:
+                allowed_local_providers.append("own_server")
+
+            if provider_override is not None:
+                prov_norm = provider_override.strip().lower()
+                own_ep = own_url if prov_norm == "own_server" else ""
+                if is_cloud_provider(prov_norm, base_url=own_ep):
+                    raise CloudFallbackBlockedError(
+                        provider=prov_norm,
+                        reason=(
+                            f"Local/private mode is locked: blocked dispatch to cloud provider "
+                            f"'{prov_norm}'. Approve cloud fallback or switch AI mode in Settings."
+                        ),
+                    )
+                if prov_norm not in allowed_local_providers:
+                    raise CloudFallbackBlockedError(
+                        provider=prov_norm,
+                        reason=(
+                            f"Local model '{prov_norm}' is not configured. Start Ollama/LM Studio "
+                            "and pick a model in Settings -> Your AI."
+                        ),
+                    )
+            if model_override is not None:
+                inferred = self._infer_provider(model_override)
+                own_ep = own_url if inferred == "own_server" else ""
+                if is_cloud_provider(inferred, base_url=own_ep):
+                    raise CloudFallbackBlockedError(
+                        provider=inferred,
+                        reason=(
+                            f"Local/private mode is locked: blocked model '{model_override}' on "
+                            f"cloud provider '{inferred}'. Approve cloud fallback to proceed."
+                        ),
+                    )
+            if not allowed_local_providers:
+                raise CloudFallbackBlockedError(
+                    reason=(
+                        "Local/private mode is locked and no local model is configured. "
+                        "Configure Ollama/LM Studio in Settings -> Your AI or explicitly allow "
+                        "cloud fallback."
+                    )
+                )
+            excluded_provs = {p.strip().lower() for p in (exclude_providers or ()) if p.strip()}
+            excluded_mods = {m.strip().lower() for m in (exclude_models or ()) if m.strip()}
+            locked_candidates: list[_Candidate] = []
+            for prov in allowed_local_providers:
+                if provider_override is not None and prov != provider_override.strip().lower():
+                    continue
+                model_val = (
+                    model_override
+                    if model_override is not None
+                    else self._default_model_for_provider(prov)
+                )
+                validate_model_allowed(model_val, provider=prov)
+                if prov in excluded_provs or model_val.lower() in excluded_mods:
+                    continue
+                key, extra = self._credentials_for(prov)
+                if key:
+                    if skip_cooldowns and self._is_in_cooldown(prov, model_val):
+                        continue
+                    locked_candidates.append(
+                        _Candidate(provider=prov, model=model_val, api_key=key, extra=extra)
+                    )
+            if not locked_candidates:
+                if skip_cooldowns:
+                    all_local = self._select_candidates_with_privacy(
+                        profile,
+                        model_override=model_override,
+                        provider_override=provider_override,
+                        exclude_providers=exclude_providers,
+                        exclude_models=exclude_models,
+                        requires_vision=requires_vision,
+                        requires_audio=requires_audio,
+                        messages=messages,
+                        skip_cooldowns=False,
+                        allow_cloud_fallback=False,
+                    )
+                    if all_local:
+                        return []
+                raise CloudFallbackBlockedError(
+                    reason=(
+                        "Local/private mode is locked and no eligible local model is available. "
+                        "No cloud fallback was attempted."
+                    )
+                )
+            return locked_candidates
+
         if cfg.privacy_guard_enabled and messages:
             scan = self._privacy_guard.scan_messages(messages)
             if scan.sensitive:
@@ -875,6 +1108,10 @@ class LLMRouter:
                     )
                 )
                 allowed_private_providers: list[str] = []
+                if local_ok:
+                    allowed_private_providers.append(local_backend)
+                if own_loopback_ok:
+                    allowed_private_providers.append("own_server")
                 if azure_ok:
                     allowed_private_providers.append("azure_foundry")
                 if cf_ok:
@@ -887,8 +1124,9 @@ class LLMRouter:
                         redacted_preview=scan.redacted_text,
                         message=(
                             f"PrivacyRouterGuard blocked dispatch (detected: {cats}): "
-                            "no configured private provider (Azure AI Foundry is not configured). "
-                            "Configure Azure AI Foundry or retry with redacted text."
+                            "no configured private provider (Azure AI Foundry or local model "
+                            "is not configured). Configure a local model or Azure AI Foundry, "
+                            "or retry with redacted text."
                         ),
                     )
 
@@ -953,6 +1191,7 @@ class LLMRouter:
                             requires_audio=requires_audio,
                             messages=messages,
                             skip_cooldowns=False,
+                            allow_cloud_fallback=allow_cloud_fallback,
                         )
                         if all_private:
                             return []
@@ -961,6 +1200,36 @@ class LLMRouter:
                         redacted_preview=scan.redacted_text,
                     )
                 return private_candidates
+
+        # Explicit Phase 4 'Your AI' mode selection when no override is supplied
+        mode = cfg.ai_mode.strip().lower()
+        if provider_override is None and model_override is None and mode != "free_router":
+            eff_provider = ""
+            eff_model = ""
+            if mode == "api_key":
+                eff_provider = cfg.ai_provider.strip().lower()
+                eff_model = cfg.ai_model.strip() or self._default_model_for_provider(eff_provider)
+            elif mode == "oauth":
+                eff_provider = "chatgpt_oauth"
+                eff_model = cfg.ai_model.strip() or cfg.openai_compat_model
+            elif mode == "own_server":
+                eff_provider = "own_server"
+                eff_model = cfg.own_server_model.strip()
+            elif mode == "local":
+                eff_provider = local_backend
+                eff_model = cfg.local_llm_model.strip()
+            if eff_provider and eff_model:
+                validate_model_allowed(eff_model, provider=eff_provider)
+                key, extra = self._credentials_for(eff_provider)
+                if key:
+                    if skip_cooldowns and self._is_in_cooldown(eff_provider, eff_model):
+                        return []
+                    return [
+                        _Candidate(
+                            provider=eff_provider, model=eff_model, api_key=key, extra=extra
+                        )
+                    ]
+                return []
 
         return self._build_candidates(
             profile,
@@ -985,6 +1254,7 @@ class LLMRouter:
         requires_vision: bool = False,
         requires_audio: bool = False,
         messages: Sequence[ChatMessage] = (),
+        allow_cloud_fallback: bool = False,
     ) -> tuple[list[_Candidate], list[ProviderFailure]]:
         all_candidates = self._select_candidates_with_privacy(
             profile,
@@ -996,6 +1266,7 @@ class LLMRouter:
             requires_audio=requires_audio,
             messages=messages,
             skip_cooldowns=False,
+            allow_cloud_fallback=allow_cloud_fallback,
         )
         active: list[_Candidate] = []
         skipped_failures: list[ProviderFailure] = []
@@ -1132,7 +1403,44 @@ class LLMRouter:
                 body["max_tokens"] = max_tokens
             return url, headers, body
 
-        url = _openai_endpoint(candidate.provider)
+        if candidate.provider == "anthropic":
+            base = (candidate.extra or "https://api.anthropic.com").rstrip("/")
+            url = base if base.endswith("/v1/messages") else f"{base}/v1/messages"
+            headers = {
+                "x-api-key": candidate.api_key,
+                "anthropic-version": "2023-06-01",
+                "content-type": "application/json",
+            }
+            body = _build_anthropic_body(
+                messages,
+                model=candidate.model,
+                stream=stream,
+                temperature=temperature,
+                max_tokens=max_tokens,
+            )
+            return url, headers, body
+
+        if candidate.provider in {"ollama", "lmstudio", "own_server"}:
+            base = candidate.extra.rstrip("/")
+            url = base if base.endswith("/chat/completions") else f"{base}/chat/completions"
+            headers = {"content-type": "application/json"}
+            if candidate.api_key and candidate.api_key not in {"local", "no-key"}:
+                headers["Authorization"] = f"Bearer {candidate.api_key}"
+            body = {
+                "model": candidate.model,
+                "messages": _build_openai_messages(messages),
+                "temperature": temperature,
+                "stream": stream,
+            }
+            if max_tokens is not None:
+                body["max_tokens"] = max_tokens
+            return url, headers, body
+
+        if candidate.provider == "chatgpt_oauth" and candidate.extra:
+            base = candidate.extra.rstrip("/")
+            url = base if base.endswith("/chat/completions") else f"{base}/chat/completions"
+        else:
+            url = _openai_endpoint(candidate.provider)
         headers = {
             "Authorization": f"Bearer {candidate.api_key}",
             "content-type": "application/json",
@@ -1210,6 +1518,8 @@ class LLMRouter:
 
         if candidate.provider == "gemini":
             text = _extract_gemini_text(payload)
+        elif candidate.provider == "anthropic":
+            text = _extract_anthropic_text(payload)
         elif candidate.provider == "cloudflare":
             result_obj = payload.get("result", {})
             text = str(result_obj.get("response", "")) if isinstance(result_obj, dict) else ""
@@ -1238,6 +1548,7 @@ class LLMRouter:
         exclude_models: Collection[str] | None = None,
         requires_vision: bool = False,
         requires_audio: bool = False,
+        allow_cloud_fallback: bool = False,
     ) -> RouterResponse:
         """Execute a non-streaming LLM request across the verified fallback chain."""
         self._enforce_no_honeytokens(messages)
@@ -1253,9 +1564,14 @@ class LLMRouter:
             requires_vision=needs_vision,
             requires_audio=needs_audio,
             messages=messages,
+            allow_cloud_fallback=allow_cloud_fallback,
         )
         timeout = _build_complete_timeout(profile)
-        gemini_rate_limited = any(
+        allow_overflow = not (
+            self._is_local_lock_active()
+            and not (allow_cloud_fallback or self._config.allow_cloud_fallback_from_local)
+        )
+        gemini_rate_limited = allow_overflow and any(
             f.provider == "gemini" and self._is_gemini_429_active(f.model) for f in failures
         )
         overflow_appended = False
@@ -1399,6 +1715,7 @@ class LLMRouter:
         provider_override: str | None = None,
         requires_vision: bool = False,
         requires_audio: bool = False,
+        allow_cloud_fallback: bool = False,
     ) -> AsyncIterator[StreamChunk]:
         """Stream LLM deltas, allowing failover only before the first emitted token."""
         self._enforce_no_honeytokens(messages)
@@ -1412,10 +1729,15 @@ class LLMRouter:
             requires_vision=needs_vision,
             requires_audio=needs_audio,
             messages=messages,
+            allow_cloud_fallback=allow_cloud_fallback,
         )
         timeout = _build_stream_timeout(profile)
         total_stream_timeout = _profile_stream_total_timeout(profile)
-        gemini_rate_limited = any(
+        allow_overflow = not (
+            self._is_local_lock_active()
+            and not (allow_cloud_fallback or self._config.allow_cloud_fallback_from_local)
+        )
+        gemini_rate_limited = allow_overflow and any(
             f.provider == "gemini" and self._is_gemini_429_active(f.model) for f in failures
         )
         overflow_appended = False
@@ -1612,3 +1934,157 @@ class LLMRouter:
                 )
             )
         raise RouterExhaustedError(profile, failures)
+
+    async def list_local_models(
+        self,
+        *,
+        backend: str = "ollama",
+        base_url: str = "",
+        timeout_s: float = 5.0,
+    ) -> list[str]:
+        """Probe a loopback Ollama or LM Studio server and return allowed model IDs."""
+        norm_b = backend.strip().lower()
+        if norm_b not in {"ollama", "lmstudio"}:
+            raise ValueError(f"Unsupported local backend '{backend}'. Expected ollama or lmstudio.")
+        eff_base = (
+            base_url.strip().rstrip("/")
+            if base_url.strip()
+            else (DEFAULT_LMSTUDIO_BASE_URL if norm_b == "lmstudio" else DEFAULT_OLLAMA_BASE_URL)
+        )
+        if not is_loopback_http_url(eff_base):
+            raise ValueError(
+                "Local model endpoint must be a loopback http(s) URL "
+                "(127.0.0.1, localhost, or ::1)."
+            )
+        models_url = eff_base if eff_base.endswith("/models") else f"{eff_base}/models"
+        resp = await self._client.get(models_url, timeout=timeout_s)
+        discovered: list[str] = []
+        if resp.status_code == 200:
+            payload = resp.json()
+            if isinstance(payload, dict) and isinstance(payload.get("data"), list):
+                for item in payload["data"]:
+                    if isinstance(item, dict) and isinstance(item.get("id"), str):
+                        discovered.append(item["id"].strip())
+        elif norm_b == "ollama":
+            root_base = eff_base[:-3] if eff_base.endswith("/v1") else eff_base
+            tags_resp = await self._client.get(f"{root_base}/api/tags", timeout=timeout_s)
+            if tags_resp.status_code == 200:
+                payload = tags_resp.json()
+                if isinstance(payload, dict) and isinstance(payload.get("models"), list):
+                    for item in payload["models"]:
+                        if isinstance(item, dict) and isinstance(item.get("name"), str):
+                            discovered.append(item["name"].strip())
+        allowed: list[str] = []
+        for mid in discovered:
+            if not mid or mid in allowed:
+                continue
+            try:
+                validate_model_allowed(mid, provider=norm_b)
+            except BannedModelError:
+                continue
+            allowed.append(mid)
+        return allowed
+
+    async def check_model_health(
+        self,
+        *,
+        provider: str,
+        model: str = "",
+        base_url: str = "",
+        api_key: str = "",
+        timeout_s: float = 8.0,
+    ) -> ModelHealthResult:
+        """Run a bounded reachability & banlist check for 'Test this model'."""
+        norm_p = provider.strip().lower() or "gemini"
+        eff_model = model.strip()
+        if not eff_model:
+            try:
+                eff_model = self._default_model_for_provider(norm_p)
+            except RouterError as exc:
+                return ModelHealthResult(
+                    ok=False,
+                    provider=norm_p,
+                    model="",
+                    latency_ms=0.0,
+                    message=redact_secrets(str(exc), config=self._config),
+                )
+        try:
+            validate_model_allowed(eff_model, provider=norm_p)
+        except BannedModelError as exc:
+            return ModelHealthResult(
+                ok=False,
+                provider=norm_p,
+                model=eff_model,
+                latency_ms=0.0,
+                message=str(exc),
+                banned=True,
+            )
+
+        if norm_p in {"ollama", "lmstudio"}:
+            eff_base = base_url.strip().rstrip("/") or self._local_base_url(norm_p)
+            if not is_loopback_http_url(eff_base):
+                return ModelHealthResult(
+                    ok=False,
+                    provider=norm_p,
+                    model=eff_model,
+                    latency_ms=0.0,
+                    message="Local model URL must use loopback (127.0.0.1, localhost, or ::1).",
+                )
+            eff_key = "local"
+            eff_extra = eff_base
+        elif norm_p == "own_server":
+            eff_base = base_url.strip().rstrip("/") or self._config.own_server_base_url.strip()
+            if not is_own_server_configured(eff_base, eff_model):
+                return ModelHealthResult(
+                    ok=False,
+                    provider=norm_p,
+                    model=eff_model,
+                    latency_ms=0.0,
+                    message="Own server URL must use https:// (or loopback http://) with a model.",
+                )
+            eff_key = api_key.strip() or self._config.own_server_api_key.strip() or "no-key"
+            eff_extra = eff_base
+        else:
+            stored_key, stored_extra = self._credentials_for(norm_p)
+            eff_key = api_key.strip() or stored_key
+            eff_extra = base_url.strip().rstrip("/") or stored_extra
+            if not eff_key:
+                return ModelHealthResult(
+                    ok=False,
+                    provider=norm_p,
+                    model=eff_model,
+                    latency_ms=0.0,
+                    message=f"No credential configured for '{norm_p}'.",
+                )
+
+        candidate = _Candidate(provider=norm_p, model=eff_model, api_key=eff_key, extra=eff_extra)
+        started = self._clock()
+        extra_secs = (api_key.strip(),) if api_key.strip() else ()
+        try:
+            await self._call_once(
+                candidate,
+                [ChatMessage(role="user", content="ping")],
+                timeout=timeout_s,
+                temperature=0.0,
+                max_tokens=8,
+            )
+            latency_ms = round(max(0.0, (self._clock() - started) * 1000.0), 1)
+            return ModelHealthResult(
+                ok=True,
+                provider=norm_p,
+                model=eff_model,
+                latency_ms=latency_ms,
+                message=f"Connected to {norm_p}:{eff_model} in {latency_ms:.0f} ms.",
+            )
+        except (_CandidateAttemptError, RouterError) as exc:
+            latency_ms = round(max(0.0, (self._clock() - started) * 1000.0), 1)
+            clean_msg = redact_secrets(
+                str(exc), extra_secrets=extra_secs, config=self._config
+            )
+            return ModelHealthResult(
+                ok=False,
+                provider=norm_p,
+                model=eff_model,
+                latency_ms=latency_ms,
+                message=clean_msg,
+            )

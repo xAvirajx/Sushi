@@ -34,10 +34,12 @@ from sushi.body.path_jail import (
     PROTECTED_PATH_PREFIXES as PROTECTED_PATH_PREFIXES,
 )
 from sushi.body.path_jail import (
+    get_protected_absolute_prefixes,
     is_protected_relative_path,
     targets_protected_prefix_or_file,
 )
 from sushi.core.memory import ApprovalRecord, MemoryStore
+from sushi.safety.app_trust import AppTrustManager, AppTrustPolicy
 
 logger = logging.getLogger(__name__)
 
@@ -74,6 +76,9 @@ _TIER0_GREEN = frozenset(
         "coach_clear",
         "set_action_speed",
         "set_ui_theme",
+        "show_labels",
+        "hide_labels",
+        "screenshot",
         "stop",
         "overnight_read",
         "overnight_research",
@@ -100,6 +105,8 @@ _TIER0_YELLOW = frozenset(
         "create_new_file",
         "create_workspace_item",
         "scroll",
+        "press_key",
+        "record_snippet",
         "mcp_write",
         "gmail_draft",
         "gmail_label",
@@ -133,7 +140,18 @@ _TIER0_RED = frozenset(
 _TIER1_GREEN = frozenset(
     {"list_tabs", "page_info", "browser_screenshot", "read_dom", "dom_text", "dom_snapshot"}
 )
-_TIER1_YELLOW = frozenset({"new_tab", "goto_url", "scroll", "click_at_xy", "type_text"})
+_TIER1_YELLOW = frozenset(
+    {
+        "new_tab",
+        "goto_url",
+        "scroll",
+        "click_at_xy",
+        "click_number",
+        "type_text",
+        "schedule_cron",
+        "schedule_trigger",
+    }
+)
 _TIER1_RED = frozenset(
     {"submit", "checkout", "pay", "send", "post", "delete", "file_upload", "file_download_exec"}
 )
@@ -200,9 +218,9 @@ _TOKEN_SEP_RE = re.compile(r"[_.\-/\\#\[\]=:'\"(),;!?]+")
 _DANGEROUS_COMMAND_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("sudo privilege escalation", re.compile(r"(?:^|[;&|]\s*)sudo\b", re.IGNORECASE)),
     (
-        "recursive forced delete (rm -rf)",
+        "forced delete (rm -f / rm -rf)",
         re.compile(
-            r"\brm\s+(?:-[a-z]*r[a-z]*f|-[a-z]*f[a-z]*r|--recursive\s+--force|-r\s+-f)\b",
+            r"\brm\s+(?:[^\n;|&]*\s+)?(?:-[a-z]*[rf][a-z]*|--recursive|--force)\b",
             re.IGNORECASE,
         ),
     ),
@@ -214,9 +232,16 @@ _DANGEROUS_COMMAND_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
         ),
     ),
     (
-        "recursive Windows delete (del/erase/rd /s)",
+        "destructive Windows delete (del/erase/rd/rmdir /f /q /s)",
         re.compile(
-            r"\b(?:del|erase|rd|rmdir)\s+(?:[^\n;|&]*\s+)?/s\b",
+            r"\b(?:del|erase|rd|rmdir)\s+(?:[^\n;|&]*\s+)?/[fqs]\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "PowerShell destructive Remove-Item (-Recurse/-Force)",
+        re.compile(
+            r"\bremove-item\b[^\n;|&]*(?:\s+-(?:recurse|force)\b|\s+-r\b|\s+-fo\b)",
             re.IGNORECASE,
         ),
     ),
@@ -310,6 +335,7 @@ class GuiRiskCategory(StrEnum):
     FINANCIAL_TRANSACTION = "FINANCIAL_TRANSACTION"
     ACCOUNT_CREDENTIALS = "ACCOUNT_CREDENTIALS"
     SYSTEM_SECURITY = "SYSTEM_SECURITY"
+    UNKNOWN_TARGET = "UNKNOWN_TARGET"
 
 
 class ConfirmationState(StrEnum):
@@ -357,6 +383,14 @@ class HoneytokenDetectedError(SafetyError):
 
     def __init__(self, message: str) -> None:
         super().__init__("HONEYTOKEN_DETECTED", message)
+
+
+class AppTrustBlockedError(SafetyError):
+    """Raised fail-closed when app trust policy hard-blocks execution (`never_act`)."""
+
+    def __init__(self, message: str, *, policy: AppTrustPolicy | None = None) -> None:
+        self.policy = policy
+        super().__init__("APP_TRUST_BLOCKED", message)
 
 
 @dataclass(frozen=True, slots=True)
@@ -446,11 +480,30 @@ class PendingConfirmation:
         }
 
 
+_DELETE_CMD_RE = re.compile(
+    r"\b(?:rm|del|erase|rd|rmdir|remove-item|ri)\b",
+    re.IGNORECASE,
+)
+
+
+def _command_targets_protected_prefix(command: str) -> str | None:
+    if not _DELETE_CMD_RE.search(command):
+        return None
+    low = command.lower().replace("/", "\\")
+    for prefix in get_protected_absolute_prefixes():
+        norm_pref = prefix.strip().rstrip("\\/").lower().replace("/", "\\")
+        if norm_pref and norm_pref in low:
+            return prefix
+    return None
+
+
 def is_dangerous_command(command: str) -> bool:
     """Return True when `command` matches any fail-closed dangerous command denylist pattern."""
     raw = str(command or "").strip()
     if not raw:
         return False
+    if _command_targets_protected_prefix(raw) is not None:
+        return True
     return any(pattern.search(raw) for _label, pattern in _DANGEROUS_COMMAND_PATTERNS)
 
 
@@ -459,6 +512,12 @@ def check_dangerous_command(command: str) -> None:
     raw = str(command or "").strip()
     if not raw:
         return
+    hit_prefix = _command_targets_protected_prefix(raw)
+    if hit_prefix is not None:
+        raise SafetyError(
+            "DANGEROUS_COMMAND_BLOCKED",
+            f"Command blocked: destructive operation targets protected prefix '{hit_prefix}'.",
+        )
     for label, pattern in _DANGEROUS_COMMAND_PATTERNS:
         if pattern.search(raw):
             raise SafetyError(
@@ -489,7 +548,11 @@ def _build_confirmation_prompt(
     )
 
 
-def classify_gui_irreversibility(context: GuiControlContext) -> GuiIrreversibilityAssessment:
+def classify_gui_irreversibility(
+    context: GuiControlContext,
+    *,
+    allow_unnamed_coordinate_clicks: bool = False,
+) -> GuiIrreversibilityAssessment:
     """Classify whether a BACKGROUND or DRIVE GUI action requires explicit confirmation."""
     target_app = _format_target_app(context.window_title, context.process_name)
     control_label = (
@@ -528,6 +591,22 @@ def classify_gui_irreversibility(context: GuiControlContext) -> GuiIrreversibili
                 reason=reason,
             ),
         )
+
+    # 0. UNKNOWN_TARGET: fail closed on unnamed coordinate clicks or unknown active app
+    if context.coordinates is not None and not allow_unnamed_coordinate_clicks:
+        has_label = bool(context.control_name.strip() or context.automation_id.strip())
+        has_app = bool(context.process_name.strip() or context.window_title.strip())
+        if not has_label or not has_app:
+            missing = []
+            if not has_label:
+                missing.append("control label/automation_id")
+            if not has_app:
+                missing.append("active app/window identity")
+            return _hit(
+                GuiRiskCategory.UNKNOWN_TARGET,
+                f"Coordinate action at {context.coordinates} lacks {' and '.join(missing)}; "
+                "explicit Red confirmation required.",
+            )
 
     # 1. ACCOUNT_CREDENTIALS (password fields, OTP/2FA, API keys/secrets, UAC prompts)
     if context.is_password:
@@ -680,6 +759,43 @@ def _normalize_hotkey(raw: str) -> str:
 
 def _matches_red_pattern(pattern: re.Pattern[str], text: str) -> bool:
     return bool(pattern.search(text) or pattern.search(_normalize_tokens(text)))
+
+
+def _extract_target_app_window(request: ExecutionRequest) -> tuple[str, str]:
+    """Extract target process name and window title from `ExecutionRequest.args`."""
+    args = request.args or {}
+    tool = request.tool_name.strip().lower()
+    gui_or_app_tool = request.tier_level in {1, 2, 3} or tool in {"launch_app", "focus_window"}
+    proc = (
+        args.get("process_name")
+        or args.get("app_name")
+        or args.get("executable")
+        or args.get("target_app")
+        or args.get("app_alias")
+        or (args.get("app") if gui_or_app_tool else "")
+        or ""
+    )
+    title = (
+        args.get("window_title")
+        or args.get("target_window")
+        or (args.get("title") if gui_or_app_tool else "")
+        or ""
+    )
+    return str(proc).strip(), str(title).strip()
+
+
+def _should_check_active_window(request: ExecutionRequest) -> bool:
+    """Return True when an action without explicit target window acts on the active window."""
+    if request.tier_level in {1, 2, 3}:
+        return True
+    return request.tool_name.strip().lower() in {
+        "focus_window",
+        "press_key",
+        "hotkey",
+        "scroll",
+        "write_clipboard",
+        "screenshot",
+    }
 
 
 _TIER_RANK: dict[SafetyTier, int] = {
@@ -860,6 +976,8 @@ class SafetyGate:
         red_modal: Any | None = None,
         now_fn: Callable[[], datetime] | None = None,
         honeytoken_scanner: HoneytokenScanner | None = None,
+        app_trust: AppTrustManager | None = None,
+        active_window_provider: Callable[[], Any] | None = None,
     ) -> None:
         self._memory = memory
         self._on_approval_request = on_approval_request
@@ -869,6 +987,10 @@ class SafetyGate:
         self._gui_confirmation_timeout_s = max(0.01, float(gui_confirmation_timeout_s))
         self._red_modal = red_modal
         self._honeytoken_scanner = honeytoken_scanner
+        self._app_trust: AppTrustManager | None = (
+            app_trust if app_trust is not None else AppTrustManager(memory)
+        )
+        self._active_window_provider = active_window_provider
         self._now_fn = (
             now_fn
             or getattr(memory, "_now", None)
@@ -885,7 +1007,43 @@ class SafetyGate:
         self._confirmation_history: OrderedDict[str, ConfirmationState] = OrderedDict()
         self._user_control_active: bool = False
         self._last_user_control_event: UserControlEvent | None = None
+        self._unnamed_coord_opt_outs: set[tuple[str, str]] = set()
         self._unsubscribe = self._memory.register_approval_listener(self._handle_approval_event)
+
+    def allow_unnamed_coordinate_clicks(
+        self, *, session_id: str, process_name: str
+    ) -> None:
+        """Explicitly opt a single (session_id, process_name) pair out of UNKNOWN_TARGET gating."""
+        sid = session_id.strip()
+        proc = process_name.strip().lower()
+        if sid and proc:
+            with self._descriptor_lock:
+                self._unnamed_coord_opt_outs.add((sid, proc))
+
+    def revoke_unnamed_coordinate_clicks(
+        self, *, session_id: str, process_name: str = ""
+    ) -> None:
+        """Remove a previously granted unnamed-coordinate opt-out."""
+        sid = session_id.strip()
+        proc = process_name.strip().lower()
+        with self._descriptor_lock:
+            if proc:
+                self._unnamed_coord_opt_outs.discard((sid, proc))
+            else:
+                self._unnamed_coord_opt_outs = {
+                    pair for pair in self._unnamed_coord_opt_outs if pair[0] != sid
+                }
+
+    def is_unnamed_coordinate_click_allowed(
+        self, *, session_id: str, process_name: str
+    ) -> bool:
+        """Return True only when an explicit scoped session+app opt-out is active."""
+        sid = session_id.strip()
+        proc = process_name.strip().lower()
+        if not sid or not proc:
+            return False
+        with self._descriptor_lock:
+            return (sid, proc) in self._unnamed_coord_opt_outs
 
     @property
     def consumed_nonces(self) -> frozenset[str]:
@@ -918,9 +1076,133 @@ class SafetyGate:
         """Enforce fail-closed denylist on shell/command strings."""
         check_dangerous_command(command)
 
+    @property
+    def app_trust(self) -> AppTrustManager | None:
+        """Return attached `AppTrustManager`."""
+        return self._app_trust
+
+    def set_app_trust(self, manager: AppTrustManager | None) -> None:
+        """Attach or replace the `AppTrustManager` consulted by `SafetyGate`."""
+        self._app_trust = manager
+
+    def set_active_window_provider(
+        self, provider: Callable[[], Any] | None
+    ) -> None:
+        """Attach or clear a callback returning active `(process_name, window_title)`."""
+        self._active_window_provider = provider
+
+    def _resolve_active_window_pair(self) -> tuple[str, str]:
+        if self._active_window_provider is None:
+            return "", ""
+        try:
+            raw = self._active_window_provider()
+        except Exception as exc:
+            raise SafetyError(
+                "APP_TRUST_CHECK_FAILED",
+                f"Active window lookup failed (fail-closed): {exc}",
+            ) from exc
+        if raw is None:
+            return "", ""
+        if isinstance(raw, (tuple, list)):
+            proc = str(raw[0] or "").strip() if len(raw) > 0 else ""
+            title = str(raw[1] or "").strip() if len(raw) > 1 else ""
+            return proc, title
+        if isinstance(raw, dict):
+            return (
+                str(raw.get("process_name") or "").strip(),
+                str(raw.get("window_title") or raw.get("title") or "").strip(),
+            )
+        return (
+            str(getattr(raw, "process_name", "") or "").strip(),
+            str(getattr(raw, "window_title", None) or getattr(raw, "title", "") or "").strip(),
+        )
+
+    def evaluate_app_trust(
+        self,
+        *,
+        process_name: str = "",
+        window_title: str = "",
+        check_active: bool = False,
+    ) -> AppTrustPolicy:
+        """Evaluate per-app trust policy fail-closed for provided or active window."""
+        if self._app_trust is None:
+            raise SafetyError(
+                "APP_TRUST_CHECK_FAILED",
+                "AppTrustManager is unavailable (fail-closed).",
+            )
+        proc = str(process_name or "").strip()
+        title = str(window_title or "").strip()
+        if not proc and not title and check_active:
+            proc, title = self._resolve_active_window_pair()
+        try:
+            return self._app_trust.evaluate(process_name=proc, window_title=title)
+        except Exception as exc:
+            raise SafetyError(
+                "APP_TRUST_CHECK_FAILED",
+                f"App trust policy evaluation failed (fail-closed): {exc}",
+            ) from exc
+
+    def _enforce_app_trust_for_request(
+        self, request: ExecutionRequest, *, audit_block: bool = True
+    ) -> AppTrustPolicy:
+        proc, title = _extract_target_app_window(request)
+        policy = self.evaluate_app_trust(
+            process_name=proc,
+            window_title=title,
+            check_active=_should_check_active_window(request),
+        )
+        if not policy.act_allowed:
+            if audit_block:
+                self._memory.log_audit(
+                    "app_trust_blocked",
+                    request.source,
+                    {
+                        "tool_name": request.tool_name,
+                        "tier_level": request.tier_level,
+                        **policy.to_dict(),
+                    },
+                )
+            raise AppTrustBlockedError(
+                f"Action '{request.tool_name}' blocked by app trust policy: {policy.reason}",
+                policy=policy,
+            )
+        return policy
+
+    @staticmethod
+    def _apply_always_ask_assessment(
+        context: GuiControlContext,
+        assessment: GuiIrreversibilityAssessment,
+        policy: AppTrustPolicy,
+    ) -> GuiIrreversibilityAssessment:
+        if not policy.always_ask or (
+            assessment.is_irreversible and assessment.category is not None
+        ):
+            return assessment
+        reason = f"App trust policy 'always_ask' requires Red confirmation: {policy.reason}"
+        return GuiIrreversibilityAssessment(
+            is_irreversible=True,
+            category=GuiRiskCategory.SYSTEM_SECURITY,
+            target_app=assessment.target_app,
+            control_label=assessment.control_label,
+            reason=reason,
+            prompt=_build_confirmation_prompt(
+                category=GuiRiskCategory.SYSTEM_SECURITY,
+                action_name=context.action_name,
+                control_label=assessment.control_label,
+                target_app=assessment.target_app,
+                reason=reason,
+            ),
+        )
+
     def classify_gui_action(self, context: GuiControlContext) -> GuiIrreversibilityAssessment:
         """Run the Stage 15 GUI Irreversibility Classifier on control/window metadata."""
-        return classify_gui_irreversibility(context)
+        opted_out = self.is_unnamed_coordinate_click_allowed(
+            session_id=context.session_id,
+            process_name=context.process_name,
+        )
+        return classify_gui_irreversibility(
+            context, allow_unnamed_coordinate_clicks=opted_out
+        )
 
     def confirm_gui_action(
         self,
@@ -1063,7 +1345,25 @@ class SafetyGate:
             },
             source=f"gui_input:{context.action_name}",
         )
-        eff_assess = assessment or self.classify_gui_action(context)
+        trust_policy = self.evaluate_app_trust(
+            process_name=context.process_name,
+            window_title=context.window_title,
+            check_active=True,
+        )
+        if not trust_policy.act_allowed:
+            self._memory.log_audit(
+                "app_trust_blocked",
+                f"gui_{mode}",
+                {"action": context.action_name, **trust_policy.to_dict()},
+            )
+            raise AppTrustBlockedError(
+                f"GUI action '{context.action_name}' blocked by app trust policy: "
+                f"{trust_policy.reason}",
+                policy=trust_policy,
+            )
+        eff_assess = assessment or self._apply_always_ask_assessment(
+            context, self.classify_gui_action(context), trust_policy
+        )
         if not eff_assess.is_irreversible:
             raise SafetyError(
                 "NOT_IRREVERSIBLE",
@@ -1136,8 +1436,26 @@ class SafetyGate:
             },
             source=f"gui_input:{context.action_name}",
         )
+        trust_policy = self.evaluate_app_trust(
+            process_name=context.process_name,
+            window_title=context.window_title,
+            check_active=True,
+        )
+        if not trust_policy.act_allowed:
+            self._memory.log_audit(
+                "app_trust_blocked",
+                f"gui_{mode}",
+                {"action": context.action_name, **trust_policy.to_dict()},
+            )
+            raise AppTrustBlockedError(
+                f"GUI action '{context.action_name}' blocked by app trust policy: "
+                f"{trust_policy.reason}",
+                policy=trust_policy,
+            )
 
-        assessment = self.classify_gui_action(context)
+        assessment = self._apply_always_ask_assessment(
+            context, self.classify_gui_action(context), trust_policy
+        )
         if not assessment.is_irreversible or assessment.category is None:
             output = await self._invoke_executor(executor)
             self.enforce_no_honeytokens(output, source=f"gui_output:{context.action_name}")
@@ -1513,9 +1831,24 @@ class SafetyGate:
 
     def classify(self, request: ExecutionRequest) -> SafetyTier:
         """Classify a Tier 0-3 execution request into GREEN, YELLOW, or RED."""
+        proc, title = _extract_target_app_window(request)
+        try:
+            trust_policy = self.evaluate_app_trust(
+                process_name=proc,
+                window_title=title,
+                check_active=_should_check_active_window(request),
+            )
+        except SafetyError:
+            return SafetyTier.RED
+        if not trust_policy.act_allowed or trust_policy.always_ask:
+            return SafetyTier.RED
+
         tool = request.tool_name.strip().lower()
         tier = request.tier_level
         args = request.args
+
+        if tool in {"schedule_cron", "schedule_trigger"} and bool(args.get("mutating")):
+            return SafetyTier.RED
 
         if tier == 0:
             if tool == "antigravity_plan":
@@ -1547,6 +1880,11 @@ class SafetyGate:
             if tool == "launch_app":
                 app = str(args.get("app") or args.get("app_alias") or "").strip().lower()
                 return SafetyTier.YELLOW if app in APP_ALLOWLIST else SafetyTier.RED
+            if tool == "press_key":
+                combo = str(args.get("keys") or args.get("key") or "").strip().lower()
+                if combo in _RED_HOTKEYS:
+                    return SafetyTier.RED
+                return SafetyTier.YELLOW
             if tool in _TIER0_GREEN:
                 all_strings = _all_arg_strings(args)
                 if any(_SENSITIVE_PATH_RE.search(s) for s in all_strings):
@@ -1575,6 +1913,21 @@ class SafetyGate:
             if tool in _TIER1_GREEN:
                 return SafetyTier.GREEN
             if tool in _TIER1_YELLOW:
+                if tool == "click_at_xy":
+                    has_named_target = bool(
+                        str(
+                            args.get("control_name")
+                            or args.get("automation_id")
+                            or args.get("label")
+                            or args.get("target")
+                            or ""
+                        ).strip()
+                    )
+                    if not has_named_target and not self.is_unnamed_coordinate_click_allowed(
+                        session_id=request.session_id,
+                        process_name=proc,
+                    ):
+                        return SafetyTier.RED
                 if tool == "goto_url":
                     raw_url = str(args.get("url") or "").strip()
                     if raw_url:
@@ -1741,6 +2094,7 @@ class SafetyGate:
         *,
         countdown_s: float = 0.0,
         abort_event: asyncio.Event | None = None,
+        confirm_event: asyncio.Event | None = None,
         ttl_seconds: float | None = None,
         min_tier: SafetyTier | None = None,
         consent_overlay: ConsentOverlayProtocol | None = None,
@@ -1763,12 +2117,14 @@ class SafetyGate:
             cmd_str = str(request.args.get("command") or request.args.get("cmd") or "")
             self.evaluate_dangerous_command(cmd_str)
 
+        trust_policy = self._enforce_app_trust_for_request(request)
+
         effective_ttl = (
             self._default_ttl_seconds if ttl_seconds is None else float(ttl_seconds)
         )
         reversible = is_reversible_action(request)
         safety_tier = self.classify(request)
-        if not reversible:
+        if not reversible or trust_policy.always_ask:
             safety_tier = SafetyTier.RED
         if min_tier is not None and _TIER_RANK[min_tier] > _TIER_RANK[safety_tier]:
             safety_tier = min_tier
@@ -1821,14 +2177,39 @@ class SafetyGate:
                     if consent_overlay is not None:
                         await asyncio.to_thread(consent_overlay.show, summary, countdown_s)
                     try:
-                        if effective_abort is not None:
-                            if effective_abort.is_set():
-                                self._raise_yellow_abort(summary, user_control_monitor)
+                        if effective_abort is not None and effective_abort.is_set():
+                            self._raise_yellow_abort(summary, user_control_monitor)
+                        if confirm_event is not None and confirm_event.is_set():
+                            # Voice/UI "Allow" accelerates Amber countdown only (never Red).
+                            pass
+                        elif effective_abort is not None and confirm_event is not None:
+                            abort_task = asyncio.create_task(effective_abort.wait())
+                            confirm_task = asyncio.create_task(confirm_event.wait())
+                            try:
+                                done, pending = await asyncio.wait(
+                                    {abort_task, confirm_task},
+                                    timeout=countdown_s,
+                                    return_when=asyncio.FIRST_COMPLETED,
+                                )
+                                for task in pending:
+                                    task.cancel()
+                                if pending:
+                                    await asyncio.gather(*pending, return_exceptions=True)
+                                if abort_task in done and effective_abort.is_set():
+                                    self._raise_yellow_abort(summary, user_control_monitor)
+                            finally:
+                                for task in (abort_task, confirm_task):
+                                    if not task.done():
+                                        task.cancel()
+                        elif effective_abort is not None:
                             try:
                                 await asyncio.wait_for(effective_abort.wait(), timeout=countdown_s)
                                 self._raise_yellow_abort(summary, user_control_monitor)
                             except TimeoutError:
                                 pass
+                        elif confirm_event is not None:
+                            with contextlib.suppress(TimeoutError):
+                                await asyncio.wait_for(confirm_event.wait(), timeout=countdown_s)
                         else:
                             await asyncio.sleep(countdown_s)
                     finally:
@@ -1876,6 +2257,7 @@ class SafetyGate:
                 "source": request.source,
                 "args": request.args,
                 "reversible": reversible,
+                "app_trust_level": trust_policy.trust_level.value,
             },
             ttl_seconds=effective_ttl,
         )
@@ -1996,6 +2378,7 @@ class SafetyGate:
 __all__ = [
     "DEFAULT_DESKTOP_APPROVAL_TTL_S",
     "DEFAULT_GUI_CONFIRMATION_TIMEOUT_S",
+    "AppTrustBlockedError",
     "ApprovalDeniedError",
     "ApprovalRequiredError",
     "ApprovalTimeoutError",

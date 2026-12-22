@@ -117,6 +117,54 @@ def is_azure_foundry_configured(endpoint: str, api_key: str) -> bool:
 def is_cloudflare_configured(account_id: str, api_token: str) -> bool:
     """Return True when Cloudflare Workers AI credentials are present and non-placeholder."""
     return not _is_placeholder_value(account_id) and not _is_placeholder_value(api_token)
+
+
+_LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
+_LOCAL_ONLY_PROVIDERS: frozenset[str] = frozenset({"ollama", "lmstudio", "local"})
+
+
+def is_loopback_http_url(url: str) -> bool:
+    """Return True only for http(s) URLs targeting a loopback host with no URL credentials."""
+    cleaned = url.strip()
+    if not cleaned:
+        return False
+    parsed = urlsplit(cleaned)
+    if parsed.scheme.lower() not in {"http", "https"} or not parsed.hostname:
+        return False
+    if parsed.username is not None or parsed.password is not None:
+        return False
+    return parsed.hostname.lower() in _LOOPBACK_HOSTS
+
+
+def is_local_llm_configured(base_url: str, model: str) -> bool:
+    """Return True when a loopback local OpenAI-compatible LLM endpoint and model are set."""
+    if _is_placeholder_value(model):
+        return False
+    return is_loopback_http_url(base_url)
+
+
+def is_own_server_configured(base_url: str, model: str) -> bool:
+    """Return True when a custom server uses HTTPS (or loopback HTTP) and specifies a model."""
+    ep = base_url.strip().rstrip("/")
+    if _is_placeholder_value(ep) or _is_placeholder_value(model):
+        return False
+    parsed = urlsplit(ep)
+    if not parsed.hostname or parsed.username is not None or parsed.password is not None:
+        return False
+    scheme = parsed.scheme.lower()
+    if scheme == "https":
+        return True
+    return scheme == "http" and parsed.hostname.lower() in _LOOPBACK_HOSTS
+
+
+def is_cloud_provider(provider: str, *, base_url: str = "") -> bool:
+    """Return True when dispatching to `provider` sends data off the local loopback device."""
+    norm = provider.strip().lower()
+    if norm in _LOCAL_ONLY_PROVIDERS:
+        return False
+    if norm == "own_server":
+        return not is_loopback_http_url(base_url)
+    return True
 _OPAQUE_TOKEN_RE = re.compile(r"\b[A-Za-z0-9_+/=-]{24,}\b")
 _PCT_TOKEN_RE = re.compile(r"[^\s'\"<>]*%[0-9A-Fa-f]{2}[^\s'\"<>]*")
 _B64_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9+/=_-])[A-Za-z0-9+/_-]{12,}={0,2}(?![A-Za-z0-9+/=_-])")
@@ -173,8 +221,26 @@ class PrivacyBlockedError(RuntimeError):
             message
             or (
                 f"PrivacyRouterGuard blocked free-tier dispatch (detected: {cats}). "
-                "Configure Azure AI Foundry or retry with redacted text."
+                "Configure Azure AI Foundry or a local model, or retry with redacted text."
             )
+        )
+
+
+class CloudFallbackBlockedError(PrivacyBlockedError):
+    """Raised fail-closed when local/private lock prevents silently falling back to cloud."""
+
+    def __init__(
+        self,
+        *,
+        reason: str,
+        provider: str = "",
+        categories: Sequence[str] = ("local_privacy_lock",),
+    ) -> None:
+        self.blocked_provider = provider
+        super().__init__(
+            categories=categories,
+            redacted_preview="",
+            message=reason,
         )
 
 

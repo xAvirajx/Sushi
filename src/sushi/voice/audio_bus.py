@@ -26,6 +26,7 @@ from sushi.voice.clap_vad import (
     _to_int16,
     iter_microphone_blocks,
 )
+from sushi.voice.speaker_profile import SpeakerCheckResult, SpeakerProfileVerifier
 from sushi.voice.wakeword import WakeDetection, WakeWordEngineProtocol
 
 logger = logging.getLogger(__name__)
@@ -222,6 +223,8 @@ class AudioBus:
         block_source: Callable[[], Iterable[np.ndarray]] | None = None,
         on_double_clap: Callable[[WakeEvent], None] | None = None,
         on_wake_word: Callable[[WakeDetection], None] | None = None,
+        speaker_verifier: SpeakerProfileVerifier | None = None,
+        on_speaker_rejected: Callable[[SpeakerCheckResult], None] | None = None,
         rms_gate: float = 0.003,
         vad_threshold: float = 0.5,
         clock: Callable[[], float] | None = None,
@@ -234,6 +237,10 @@ class AudioBus:
         self._block_source = block_source
         self._on_double_clap = on_double_clap
         self._on_wake_word = on_wake_word
+        self._speaker_verifier = speaker_verifier
+        self._on_speaker_rejected = on_speaker_rejected
+        self._speaker_window_max_bytes = int(SAMPLE_RATE * 2 * 1.2)
+        self._speaker_window = bytearray()
         self._rms_gate = float(rms_gate)
         self._vad_threshold = float(vad_threshold)
         self._clock = clock or time.monotonic
@@ -259,6 +266,20 @@ class AudioBus:
         self._capture_stream_active = False
         self._capture_pause_hooks: list[Callable[[], None]] = []
         self._own_active_stream: Any = None
+        self._silent_block_count = 0
+        self._silence_warned = False
+        self._silence_last_warn_at = -1e9
+        self._silence_warn_cooldown_s = 300.0
+
+    @property
+    def silent_block_count(self) -> int:
+        """Consecutive zero/near-zero capture blocks observed (Realtek/stereo-mix diagnostic)."""
+        return self._silent_block_count
+
+    @property
+    def is_capture_silent(self) -> bool:
+        """True when consecutive silent blocks indicate muted/loopback/empty capture."""
+        return self._silent_block_count >= 10
 
     @property
     def mode(self) -> AudioBusMode:
@@ -465,6 +486,32 @@ class AudioBus:
         if self._mode == AudioBusMode.MUTED:
             return
 
+        samples_f32 = _to_float32(arr_i16)
+        rms = float(np.sqrt(np.mean(samples_f32 * samples_f32))) if samples_f32.size else 0.0
+        peak = float(np.max(np.abs(samples_f32))) if samples_f32.size else 0.0
+        if rms < 1e-4 and peak < 5e-4:
+            self._silent_block_count += 1
+            now = self._clock()
+            if self._silent_block_count >= 10 and (
+                not self._silence_warned
+                or (now - self._silence_last_warn_at) >= self._silence_warn_cooldown_s
+            ):
+                self._silence_warned = True
+                self._silence_last_warn_at = now
+                logger.warning(
+                    "audio_bus.silent_capture_detected blocks=%d "
+                    "(check Windows mic mute or Realtek Stereo Mix selection)",
+                    self._silent_block_count,
+                )
+        else:
+            if self._silence_warned:
+                logger.info(
+                    "audio_bus.audio_resumed after_silent_blocks=%d",
+                    self._silent_block_count,
+                )
+            self._silent_block_count = 0
+            self._silence_warned = False
+
         clap_ev = self._detector.process_block(arr_i16)
         if clap_ev is not None and self._on_double_clap is not None:
             self._on_double_clap(clap_ev)
@@ -473,9 +520,6 @@ class AudioBus:
             return
         if not self._wake_engine.is_model_loaded:
             return
-
-        samples_f32 = _to_float32(arr_i16)
-        rms = float(np.sqrt(np.mean(samples_f32 * samples_f32))) if samples_f32.size else 0.0
 
         # Keep ~0% CPU during silence by gating Silero + WakeWord behind cheap RMS when idle
         if self._vad_hangover <= 0 and rms < self._rms_gate:
@@ -527,6 +571,27 @@ class AudioBus:
         )
         self._wake_thread.start()
 
+    def set_speaker_verifier(self, verifier: SpeakerProfileVerifier | None) -> None:
+        """Attach or replace the optional local speaker verifier."""
+        self._speaker_verifier = verifier
+
+    def verify_command_pcm(self, pcm_int16: bytes) -> SpeakerCheckResult:
+        """Verify spoken command PCM against the enrolled voiceprint (allows when disabled)."""
+        if self._speaker_verifier is None:
+            return SpeakerCheckResult(
+                verified=True,
+                score=1.0,
+                threshold=0.0,
+                enabled=False,
+                enrolled=False,
+                reason="not_configured",
+            )
+        result = self._speaker_verifier.verify(pcm_int16)
+        if not result.verified and self._on_speaker_rejected is not None:
+            with contextlib.suppress(Exception):
+                self._on_speaker_rejected(result)
+        return result
+
     def _wake_worker_loop(self) -> None:
         while not self._stop_event.is_set():
             try:
@@ -540,6 +605,11 @@ class AudioBus:
                     break
                 if self._mode != AudioBusMode.PASSIVE_WAKE:
                     continue
+                self._speaker_window.extend(chunk)
+                if len(self._speaker_window) > self._speaker_window_max_bytes:
+                    del self._speaker_window[
+                        : len(self._speaker_window) - self._speaker_window_max_bytes
+                    ]
                 engine = self._wake_engine
                 if engine is None or not engine.is_model_loaded:
                     continue
@@ -553,6 +623,21 @@ class AudioBus:
                     and self._on_wake_word is not None
                     and self._mode == AudioBusMode.PASSIVE_WAKE
                 ):
+                    if (
+                        self._speaker_verifier is not None
+                        and self._speaker_verifier.is_enforced
+                    ):
+                        check = self._speaker_verifier.verify(bytes(self._speaker_window))
+                        if not check.verified:
+                            logger.info(
+                                "audio_bus.wake_speaker_rejected score=%.3f threshold=%.3f",
+                                check.score,
+                                check.threshold,
+                            )
+                            if self._on_speaker_rejected is not None:
+                                with contextlib.suppress(Exception):
+                                    self._on_speaker_rejected(check)
+                            continue
                     with contextlib.suppress(Exception):
                         self._on_wake_word(det)
             finally:

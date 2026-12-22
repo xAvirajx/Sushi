@@ -671,6 +671,51 @@ class SileroVadGate:
         return pcm_to_wav_bytes(np.concatenate(captured), sample_rate=self._sample_rate)
 
 
+def _is_loopback_or_stereo_mix(device_name: str) -> bool:
+    """Return True for Realtek Stereo Mix / loopback pseudo-inputs that capture silence."""
+    low = (device_name or "").strip().lower()
+    if not low:
+        return False
+    return any(
+        token in low
+        for token in ("stereo mix", "what u hear", "loopback", "wave out", "pc speaker", "mix wave")
+    )
+
+
+def is_silent_audio_pcm(
+    pcm: np.ndarray,
+    *,
+    rms_floor: float = 1e-4,
+    peak_floor: float = 5e-4,
+) -> bool:
+    """Return True when mono/stereo PCM contains only silence or near-zero sensor noise."""
+    samples = _to_float32(pcm)
+    if samples.size == 0:
+        return True
+    peak = float(np.max(np.abs(samples)))
+    if peak >= peak_floor:
+        return False
+    rms = float(np.sqrt(np.mean(samples * samples)))
+    return rms < rms_floor
+
+
+def stereo_to_mono_best_channel(frames: np.ndarray) -> np.ndarray:
+    """Collapse stereo input to mono, picking the active side if one Realtek channel is dead."""
+    arr = np.asarray(frames, dtype=np.int16)
+    if arr.ndim < 2 or arr.shape[1] <= 1:
+        return arr.reshape(-1)
+    ch0 = arr[:, 0].astype(np.float32)
+    ch1 = arr[:, 1].astype(np.float32)
+    rms0 = float(np.sqrt(np.mean(ch0 * ch0))) if ch0.size else 0.0
+    rms1 = float(np.sqrt(np.mean(ch1 * ch1))) if ch1.size else 0.0
+    # If one stereo channel is effectively dead (<10% of the other), avoid halving amplitude.
+    if rms0 > 1.0 and rms1 < rms0 * 0.1:
+        return arr[:, 0].copy()
+    if rms1 > 1.0 and rms0 < rms1 * 0.1:
+        return arr[:, 1].copy()
+    return np.round(arr.astype(np.float32).mean(axis=1)).astype(np.int16)
+
+
 def _resample_mono_int16(
     samples: np.ndarray,
     *,
@@ -679,6 +724,8 @@ def _resample_mono_int16(
     out_len: int,
 ) -> np.ndarray:
     raw_arr = np.asarray(samples, dtype=np.int16)
+    if raw_arr.ndim >= 2 and raw_arr.shape[1] > 1:
+        raw_arr = stereo_to_mono_best_channel(raw_arr)
     audio_mod = _load_native_audio_dsp()
     if audio_mod is not None and out_len <= 1_000_000:
         if not raw_arr.flags["C_CONTIGUOUS"]:
@@ -686,10 +733,7 @@ def _resample_mono_int16(
         raw_bytes = audio_mod.resample_mono_i16(raw_arr, int(src_rate), int(dst_rate), int(out_len))
         return np.frombuffer(raw_bytes, dtype=np.int16).copy()
     if raw_arr.ndim >= 2:
-        if raw_arr.shape[1] > 1:
-            raw_arr = np.round(raw_arr.astype(np.float32).mean(axis=1)).astype(np.int16)
-        else:
-            raw_arr = raw_arr[:, 0]
+        raw_arr = raw_arr[:, 0]
     arr = raw_arr.reshape(-1)
     if src_rate == dst_rate and arr.size == out_len:
         return arr.copy()
@@ -789,7 +833,7 @@ def select_input_stream_params_ex(
 
     if device is None:
         wasapi = _pick_wasapi_default_input()
-        if wasapi is not None:
+        if wasapi is not None and not _is_loopback_or_stereo_mix(wasapi[1]):
             w_idx, w_name, w_sr = wasapi
             probed = _probe_device_settings(w_idx, w_sr, target_rate)
             if probed is not None:
@@ -798,10 +842,15 @@ def select_input_stream_params_ex(
     try:
         info = sd.query_devices(device, kind="input")
         if isinstance(info, dict):
-            dev_name = str(info.get("name") or "default")
+            cand_name = str(info.get("name") or "default")
+            if device is None and _is_loopback_or_stereo_mix(cand_name):
+                raise RuntimeError(f"Skipping loopback/stereo-mix input '{cand_name}'.")
+            dev_name = cand_name
             default_sr = float(info.get("default_samplerate") or target_rate)
             if resolved_device is None and "index" in info:
                 resolved_device = int(info["index"])
+        elif device is None:
+            raise RuntimeError("Default input device query did not return a device dict.")
     except Exception as exc:
         if device is not None:
             raise AudioDeviceUnavailableError(
@@ -809,12 +858,21 @@ def select_input_stream_params_ex(
             ) from exc
         try:
             all_devs = sd.query_devices()
+            fallback_loopback: tuple[int, str, float] | None = None
             for idx, dev in enumerate(all_devs):
                 if isinstance(dev, dict) and int(dev.get("max_input_channels") or 0) > 0:
+                    cand_name = str(dev.get("name") or f"device-{idx}")
+                    cand_sr = float(dev.get("default_samplerate") or target_rate)
+                    if _is_loopback_or_stereo_mix(cand_name):
+                        if fallback_loopback is None:
+                            fallback_loopback = (idx, cand_name, cand_sr)
+                        continue
                     resolved_device = idx
-                    dev_name = str(dev.get("name") or f"device-{idx}")
-                    default_sr = float(dev.get("default_samplerate") or target_rate)
+                    dev_name = cand_name
+                    default_sr = cand_sr
                     break
+            if resolved_device is None and fallback_loopback is not None:
+                resolved_device, dev_name, default_sr = fallback_loopback
         except Exception as list_exc:
             logger.debug("clap_vad.query_devices_note err=%s", list_exc)
 
