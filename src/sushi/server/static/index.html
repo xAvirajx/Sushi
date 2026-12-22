@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="theme-color" content="#0A1A1E">
   <meta name="color-scheme" content="dark light">
-  <title>Sushi · Skydive Liquid Glass Companion</title>
+  <title>Sushi</title>
   <link rel="manifest" href="/manifest.json">
   <link rel="icon" href="/static/icon.svg?v=6" type="image/svg+xml">
   <link rel="apple-touch-icon" sizes="192x192" href="/static/icon-192.png">
@@ -14,24 +14,24 @@
 <body>
   <div class="ambient-backdrop" aria-hidden="true"></div>
 
-  <!-- Sign-in screen -->
-  <main id="login-view" class="login-shell">
+  <!-- Remote access sign-in screen (shown only for remote/tunnel auth) -->
+  <main id="login-view" class="login-shell hidden">
     <section class="login-card glass-surface" aria-labelledby="login-title">
       <div class="brand-lockup">
         <img src="/static/icon.svg?v=6" alt="" class="brand-emblem" width="28" height="28">
         <span class="living-orb is-ready" aria-hidden="true"></span>
         <span class="brand-wordmark">Sushi</span>
       </div>
-      <h1 id="login-title">Welcome back</h1>
-      <p class="subtitle">Connect to your local Windows workspace companion.</p>
+      <h1 id="login-title">Sign in remotely</h1>
+      <p class="subtitle">Connect remotely to Sushi on your Windows PC.</p>
       <form id="login-form" class="login-form">
-        <label for="secret-input">Workspace secret</label>
+        <label for="secret-input">Access code</label>
         <input
           id="secret-input"
           name="secret"
           type="password"
           autocomplete="current-password"
-          placeholder="Paste your SUSHI_APP_SECRET"
+          placeholder="Enter your access code"
           required
         >
         <button id="login-btn" type="submit" class="btn-primary">Connect</button>
@@ -40,177 +40,308 @@
     </section>
   </main>
 
-  <!-- Authenticated Skydive Liquid Glass Workspace -->
-  <div id="app-view" class="app-shell hidden">
-    <header class="top-header glass-capsule" role="banner">
-      <!-- Cluster 1: Compact 28px Emblem + Brand + Subtle Live Status -->
-      <div class="header-cluster header-brand-cluster">
+  <!-- First-run local onboarding wizard (resumable, no secret prompt) -->
+  <main id="setup-view" class="login-shell hidden" aria-labelledby="setup-title">
+    <section class="setup-card glass-surface">
+      <div class="setup-header">
         <div class="brand-lockup">
           <img src="/static/icon.svg?v=6" alt="" class="brand-emblem" width="28" height="28">
+          <span class="living-orb is-ready" aria-hidden="true"></span>
           <span class="brand-wordmark">Sushi</span>
         </div>
-        <span id="ws-status" class="status-pill connecting" title="Connecting" aria-label="Connecting">Connecting</span>
-        <span id="active-stage-pill" class="stage-chip is-idle" aria-live="polite">
-          <span class="stage-orb" aria-hidden="true"></span>
-          <span id="active-stage-text">Ready</span>
-        </span>
+        <span id="setup-progress-label" class="glass-badge">Step 1 of 7</span>
       </div>
 
-      <!-- Cluster 2: Centered Segmented Execution Pill -->
-      <div class="header-cluster header-mode-cluster">
-        <div id="exec-mode-switch" class="segmented-glass" role="group" aria-label="Execution mode">
-          <button id="exec-mode-bg-btn" type="button" class="seg-btn is-active" data-exec-mode="background" aria-pressed="true" title="Run quietly in background without stealing mouse or focus">Background</button>
-          <button id="exec-mode-guide-btn" type="button" class="seg-btn" data-exec-mode="guide" aria-pressed="false" title="Show on-screen arrows and step callouts">Guide</button>
-          <button id="exec-mode-drive-btn" type="button" class="seg-btn" data-exec-mode="drive" aria-pressed="false" title="Visible cursor takeover">Drive</button>
-          <button id="exec-mode-dryrun-btn" type="button" class="seg-btn" data-exec-mode="dry_run" aria-pressed="false" title="Preview next target before acting">Dry-Run</button>
+      <div id="setup-step-welcome" class="setup-step">
+        <h1 id="setup-title">Meet Sushi</h1>
+        <p class="subtitle">Your quiet desktop companion is ready on this PC. Let’s check your mic and preferences in under a minute.</p>
+        <div class="setup-actions">
+          <button id="setup-start-btn" type="button" class="btn-primary">Get started</button>
+          <button id="setup-skip-btn" type="button" class="glass-pill-btn subtle-btn">Skip for now</button>
         </div>
       </div>
 
-      <!-- Cluster 3: Color Swatch Popover, Private, Settings Drawer & Contextual Stop -->
-      <div class="header-cluster header-action-cluster">
-        <div id="theme-popover-wrap" class="theme-popover-wrap">
-          <button
-            id="theme-swatch-btn"
-            type="button"
-            class="glass-pill-btn swatch-trigger-btn"
-            aria-expanded="false"
-            aria-controls="theme-popover"
-            title="Switch Liquid Glass color theme"
-          >
-            <span class="swatch-preview-dot" aria-hidden="true"></span>
-            <span id="theme-swatch-label">Teal</span>
-          </button>
-          <div id="theme-popover" class="theme-popover glass-surface hidden" role="dialog" aria-label="Liquid Glass themes">
-            <div class="popover-section-title">Liquid Glass tint</div>
-            <div class="swatch-grid" role="group" aria-label="Color accents">
-              <button id="accent-teal-btn" type="button" class="swatch-chip is-selected" data-accent-choice="teal" aria-pressed="true" title="Deep Oceanic Teal">
-                <span class="swatch-dot tone-teal" aria-hidden="true"></span>
-                <span>Teal</span>
-              </button>
-              <button id="accent-rust-btn" type="button" class="swatch-chip" data-accent-choice="rust" aria-pressed="false" title="Burnished Copper Rust">
-                <span class="swatch-dot tone-rust" aria-hidden="true"></span>
-                <span>Rust</span>
-              </button>
-              <button id="accent-obsidian-btn" type="button" class="swatch-chip" data-accent-choice="obsidian" aria-pressed="false" title="Smoked Obsidian Glass">
-                <span class="swatch-dot tone-obsidian" aria-hidden="true"></span>
-                <span>Obsidian</span>
-              </button>
-              <button id="accent-cobalt-btn" type="button" class="swatch-chip" data-accent-choice="cobalt" aria-pressed="false" title="Electric Sapphire Glass">
-                <span class="swatch-dot tone-cobalt" aria-hidden="true"></span>
-                <span>Cobalt</span>
-              </button>
-              <button id="accent-sage-btn" type="button" class="swatch-chip" data-accent-choice="sage" aria-pressed="false" title="Botanical Mist Glass">
-                <span class="swatch-dot tone-sage" aria-hidden="true"></span>
-                <span>Sage</span>
-              </button>
-            </div>
-            <div class="popover-divider" aria-hidden="true"></div>
-            <div class="popover-row">
-              <span>Surface frost</span>
-              <button id="theme-toggle-btn" type="button" class="glass-pill-btn subtle-btn" aria-pressed="false" title="Switch between Dark Glass and Light Frost">Dark</button>
-            </div>
-            <div class="popover-row">
-              <span>Glass blur</span>
-              <button id="popover-rt-btn" type="button" class="glass-pill-btn subtle-btn" aria-pressed="false" title="Toggle Reduce Transparency">Full Glass</button>
-            </div>
+      <div id="setup-step-mic" class="setup-step hidden">
+        <h2>Test your microphone</h2>
+        <p class="subtitle">Say a short phrase to make sure Sushi can hear you clearly.</p>
+        <div class="setup-actions">
+          <button id="setup-mic-test-btn" type="button" class="btn-primary">Run 2-second mic test</button>
+          <button id="setup-mic-next-btn" type="button" class="glass-pill-btn">Continue</button>
+        </div>
+        <p id="setup-mic-status" class="readout-line" role="status"></p>
+      </div>
+
+      <div id="setup-step-dryrun" class="setup-step hidden">
+        <h2>See it work safely</h2>
+        <p class="subtitle">Run a quick preview command without changing anything on your screen.</p>
+        <div class="setup-actions">
+          <button id="setup-dryrun-status-btn" type="button" class="btn-primary">Check computer status</button>
+          <button id="setup-dryrun-scroll-btn" type="button" class="glass-pill-btn">Test scrolling down</button>
+        </div>
+        <p id="setup-dryrun-result" class="readout-line hidden" role="status"></p>
+        <div class="setup-nav-row">
+          <button id="setup-dryrun-next-btn" type="button" class="glass-pill-btn">Continue</button>
+        </div>
+      </div>
+
+      <div id="setup-step-ai" class="setup-step hidden">
+        <h2>Pick your AI</h2>
+        <p class="subtitle">Use the built-in free AI by default, or save your own AI key in your Windows secure vault.</p>
+        <div class="setup-actions">
+          <button id="setup-ai-free-btn" type="button" class="btn-primary">Use free built-in AI (Default)</button>
+        </div>
+        <form id="setup-ai-key-form" class="stacked-form">
+          <label for="setup-ai-provider-select">Or paste an AI key</label>
+          <select id="setup-ai-provider-select" class="glass-select">
+            <option value="gemini">Google Gemini</option>
+            <option value="groq">Groq</option>
+            <option value="openrouter">OpenRouter</option>
+            <option value="openai">OpenAI</option>
+            <option value="anthropic">Anthropic</option>
+            <option value="nvidia_nim">NVIDIA NIM</option>
+          </select>
+          <input id="setup-ai-key-input" type="password" autocomplete="off" placeholder="Paste AI key (saved in your Windows secure vault)">
+          <div class="setup-actions">
+            <button id="setup-ai-save-btn" type="submit" class="glass-pill-btn">Save key securely</button>
+            <button id="setup-ai-next-btn" type="button" class="glass-pill-btn subtle-btn">Continue</button>
           </div>
-        </div>
-
-        <button id="private-mode-btn" type="button" class="glass-icon-btn shield-btn" aria-pressed="false" aria-label="Private mode" title="Lock capture & action scope to one approved window">
-          <svg class="icon-svg" viewBox="0 0 24 24" aria-hidden="true">
-            <path d="M12 3l7 3v5c0 4.9-3 9.2-7 10.6C8 20.2 5 15.9 5 11V6l7-3z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>
-          </svg>
-          <span id="private-mode-label" class="visually-hidden">Private</span>
-        </button>
-
-        <button id="workspace-drawer-btn" type="button" class="glass-icon-btn drawer-trigger-btn" aria-expanded="false" aria-controls="workspace-drawer" aria-label="Settings and workspace drawer" title="Settings, telemetry & Orchestra drawer (Alt+Space)">
-          <svg class="icon-svg" viewBox="0 0 24 24" aria-hidden="true">
-            <path d="M4 7h16M4 12h16M4 17h16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
-            <circle cx="9" cy="7" r="2" fill="currentColor"/>
-            <circle cx="15" cy="12" r="2" fill="currentColor"/>
-            <circle cx="10" cy="17" r="2" fill="currentColor"/>
-          </svg>
-          <span id="drawer-unread-dot" class="unread-dot hidden" aria-hidden="true"></span>
-        </button>
-
-        <button id="emergency-stop-btn" type="button" class="glass-pill-btn stop-pill-btn hidden" title="Stop active automation, voice, and turns immediately (Esc twice)">Stop</button>
+        </form>
+        <p id="setup-ai-status" class="readout-line hidden" role="status"></p>
       </div>
-    </header>
 
+      <div id="setup-step-shortcut" class="setup-step hidden">
+        <h2>Hold-to-talk shortcut</h2>
+        <p class="subtitle">Choose the keyboard shortcut you’ll hold when speaking to Sushi.</p>
+        <label for="setup-shortcut-select">Shortcut</label>
+        <select id="setup-shortcut-select" class="glass-select">
+          <option value="ctrl+space" selected>Ctrl + Space (Recommended)</option>
+          <option value="ctrl+win+space">Ctrl + Win + Space</option>
+          <option value="alt+space">Alt + Space</option>
+        </select>
+        <div class="setup-nav-row">
+          <button id="setup-shortcut-next-btn" type="button" class="btn-primary">Save &amp; continue</button>
+        </div>
+      </div>
+
+      <div id="setup-step-practice" class="setup-step hidden">
+        <h2>Try 3 quick practice tasks</h2>
+        <p class="subtitle">Pick any starter command below to preview how Sushi responds, then open your workspace.</p>
+        <div id="setup-practice-list" class="setup-practice-list">
+          <button type="button" class="glass-pill-btn setup-practice-chip" data-practice-cmd="What is my battery and system status?">Check battery &amp; system status</button>
+          <button type="button" class="glass-pill-btn setup-practice-chip" data-practice-cmd="Set a timer for 2 minutes called Tea">Set a 2-minute timer</button>
+          <button type="button" class="glass-pill-btn setup-practice-chip" data-practice-cmd="Switch theme to rust">Try warm amber glass</button>
+        </div>
+        <div class="setup-nav-row">
+          <button id="setup-practice-next-btn" type="button" class="btn-primary">Continue</button>
+        </div>
+      </div>
+
+      <div id="setup-step-ready" class="setup-step hidden">
+        <h2>You’re all set</h2>
+        <p class="subtitle">Sushi is running locally on this PC. Speak or type whenever you’re ready.</p>
+        <div class="setup-actions">
+          <button id="setup-finish-btn" type="button" class="btn-primary">Open Sushi</button>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Quiet Bar-First Liquid Glass Workspace -->
+  <div id="app-view" class="app-shell is-compact hidden" data-bar-state="compact">
     <!-- Contextual alerts (hidden unless triggered) -->
     <div id="mobile-switch-banner" class="banner glass-surface hidden" role="status">
       <div id="mobile-nav" class="mobile-nav" role="tablist" aria-label="Views">
         <button type="button" class="seg-btn mobile-nav-btn is-active" data-mobile-view="stream" role="tab" aria-selected="true">Conversation</button>
         <button type="button" class="seg-btn mobile-nav-btn" data-mobile-view="inspector" role="tab" aria-selected="false">Controls</button>
       </div>
-      <a class="glass-pill-btn subtle-btn" href="/m">Compact Mobile UI</a>
+      <a class="glass-pill-btn subtle-btn" href="/m">Compact Mobile View</a>
       <button id="dismiss-mobile-banner-btn" type="button" class="icon-close-btn" aria-label="Dismiss banner">×</button>
     </div>
 
     <div id="sleep-banner" class="banner sleep-banner glass-surface hidden" role="status">Laptop Sleeping (Queued)</div>
     <div id="offline-banner" class="banner glass-surface hidden" role="status"></div>
     <div id="user-control-banner" class="banner user-control-banner glass-surface hidden" role="alert">
-      <span class="banner-copy">Paused — you took control of the mouse or keyboard.</span>
+      <span class="banner-copy">Paused because you moved your mouse or typed.</span>
       <button id="resume-control-btn" type="button" class="btn-primary btn-compact">Resume Sushi</button>
     </div>
     <div id="priority-alerts-strip" class="priority-alerts-strip hidden" aria-live="polite"></div>
 
-    <!-- Calm Centered Conversation Stage -->
+    <!-- Calm Bar-First Stage (expands only for replies, approvals, escalations, or Controls) -->
     <main class="desk-shell" role="main">
-      <!-- Lean-Back Voice HUD Overlay Grid (hidden in normal Desk view) -->
-      <div id="hud-tile-grid" class="hud-tile-grid glass-surface hidden" role="region" aria-label="Lean-Back Voice Tiles"></div>
-
       <section class="stream-column" aria-label="Conversation">
-        <!-- Live Skydive / Voice Captions (hidden at rest for 0 Hz calm UI) -->
-        <section id="live-lyrics-panel" class="live-lyrics-panel glass-surface hidden" aria-live="polite">
-          <div class="lyrics-header">
-            <span id="live-lyrics-mode-label" class="lyrics-mode-label">Live Voice</span>
-            <div id="live-waveform-bars" class="live-waveform-bars" aria-hidden="true">
-              <span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span>
+        <div id="bar-expand-region" class="bar-expand-region hidden">
+          <!-- Large-tile Voice View (hidden in normal bar view) -->
+          <div id="hud-tile-grid" class="hud-tile-grid glass-surface hidden" role="region" aria-label="Quick Action Tiles"></div>
+
+          <!-- Live Voice Captions (hidden at rest) -->
+          <section id="live-lyrics-panel" class="live-lyrics-panel glass-surface hidden" aria-live="polite">
+            <div class="lyrics-header">
+              <span id="live-lyrics-mode-label" class="lyrics-mode-label">Live Voice</span>
+              <div id="live-waveform-bars" class="live-waveform-bars" aria-hidden="true">
+                <span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span>
+              </div>
             </div>
-          </div>
-          <div id="live-lyrics-lines" class="live-lyrics-lines"></div>
-          <div id="skydive-controls-bar" class="skydive-controls-bar hidden">
-            <button id="skydive-input-mode-btn" type="button" class="glass-pill-btn subtle-btn" aria-pressed="false">Voice + Text</button>
-            <button id="skydive-silent-overlay-btn" type="button" class="glass-pill-btn subtle-btn" aria-pressed="false">Silent Glass Card</button>
-          </div>
-          <div id="skydive-overlay-card" class="skydive-overlay-card hidden" role="region" aria-live="polite">
-            <div id="skydive-overlay-text" class="skydive-overlay-text"></div>
-          </div>
-        </section>
+            <div id="live-lyrics-lines" class="live-lyrics-lines"></div>
+            <div id="skydive-controls-bar" class="skydive-controls-bar hidden">
+              <button id="skydive-input-mode-btn" type="button" class="glass-pill-btn subtle-btn" aria-pressed="false">Voice + Text</button>
+              <button id="skydive-silent-overlay-btn" type="button" class="glass-pill-btn subtle-btn" aria-pressed="false">Silent card</button>
+            </div>
+            <div id="skydive-overlay-card" class="skydive-overlay-card hidden" role="region" aria-live="polite">
+              <div id="skydive-overlay-text" class="skydive-overlay-text"></div>
+            </div>
+          </section>
 
-        <!-- Airy Greeting when Conversation is Empty -->
-        <section id="welcome-hero" class="welcome-hero glass-surface" aria-label="Getting started">
-          <div class="welcome-orb" aria-hidden="true"></div>
-          <h2>What would you like to do together?</h2>
-          <p>Speak naturally, type a quick command, or try saying “switch theme to rust”.</p>
-        </section>
+          <!-- Gentle Greeting when Expanded with Empty Conversation -->
+          <section id="welcome-hero" class="welcome-hero glass-surface" aria-label="Getting started">
+            <div class="welcome-orb" aria-hidden="true"></div>
+            <h2>How can Sushi help?</h2>
+            <p id="welcome-hero-hint">Speak naturally, type a quick command, or try saying “switch theme to rust”.</p>
+          </section>
 
-        <!-- Centered Conversation Feed -->
-        <div id="chat-feed" class="chat-feed" aria-live="polite"></div>
+          <!-- Conversation Feed -->
+          <div id="chat-feed" class="chat-feed" aria-live="polite"></div>
 
-        <!-- Inline SafetyGate v2 Approval & Escalation Cards -->
-        <div id="approvals-tray" class="approvals-tray" aria-live="assertive"></div>
+          <!-- Inline Approval & Verification Cards -->
+          <div id="approvals-tray" class="approvals-tray" aria-live="assertive"></div>
+        </div>
 
-        <!-- Unified Floating Skydive Command Capsule -->
-        <div class="composer-dock">
+        <!-- Default Quiet Compact Bar -->
+        <div id="compact-bar-shell" class="compact-bar-shell composer-dock">
           <div id="stream-conductor-bar" class="stream-conductor-bar glass-pill hidden" aria-live="polite">
             <span id="stream-conductor-state" class="stream-conductor-state">Working</span>
             <span id="stream-lock-badge" class="stream-lock-badge hidden"></span>
           </div>
 
+          <!-- Mode & Private Switchers inside Expanded Bar -->
+          <div id="expanded-bar-controls" class="expanded-bar-controls glass-capsule hidden" role="toolbar" aria-label="Bar mode controls">
+            <div class="expanded-bar-group">
+              <button id="private-mode-btn" type="button" class="glass-pill-btn shield-btn" aria-pressed="false" aria-label="Private mode" title="Only watch the window you pick">
+                <svg class="icon-svg" viewBox="0 0 24 24" aria-hidden="true">
+                  <path d="M12 3l7 3v5c0 4.9-3 9.2-7 10.6C8 20.2 5 15.9 5 11V6l7-3z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>
+                </svg>
+                <span id="private-mode-label">Private</span>
+              </button>
+              <div id="exec-mode-switch" class="segmented-glass" role="group" aria-label="How Sushi acts">
+                <button id="exec-mode-bg-btn" type="button" class="seg-btn is-active" data-exec-mode="background" aria-pressed="true" title="Work quietly without moving your mouse">Quiet</button>
+                <button id="exec-mode-guide-btn" type="button" class="seg-btn" data-exec-mode="guide" aria-pressed="false" title="Show on-screen arrows and hints">Guide</button>
+                <button id="exec-mode-drive-btn" type="button" class="seg-btn" data-exec-mode="drive" aria-pressed="false" title="Let Sushi move your mouse and type">Take over</button>
+                <button id="exec-mode-dryrun-btn" type="button" class="seg-btn" data-exec-mode="dry_run" aria-pressed="false" title="Preview what Sushi plans before clicking">Preview</button>
+              </div>
+            </div>
+            <div class="expanded-bar-group">
+              <button id="bar-undo-btn" type="button" class="glass-pill-btn subtle-btn" title="Undo last action (Ctrl+Shift+Z)" aria-label="Undo last action">Undo</button>
+              <button id="bar-focus-btn" type="button" class="glass-pill-btn subtle-btn" aria-pressed="false" title="Pause popups and spoken alerts while busy">
+                <span id="bar-focus-label">Focus Guard</span>
+                <span id="bar-focus-badge" class="badge hidden">0</span>
+              </button>
+              <button id="bar-region-btn" type="button" class="glass-pill-btn subtle-btn" aria-expanded="false" aria-controls="region-action-panel" title="Screen-Region Actions (Ctrl+Alt+C)">Region</button>
+              <button id="dock-live-btn" type="button" class="capsule-icon-btn live-orb-btn" aria-pressed="false" title="Start or stop continuous Live Voice">
+                <span class="live-dot-mini" aria-hidden="true"></span>
+                <span>Live</span>
+              </button>
+              <button id="circle-search-btn" type="button" class="capsule-icon-btn" title="Ask about part of your screen (Ctrl+Alt+C)" aria-label="Select screen area">
+                <svg class="icon-svg" viewBox="0 0 24 24" aria-hidden="true">
+                  <circle cx="11" cy="11" r="7" fill="none" stroke="currentColor" stroke-width="1.8"/>
+                  <path d="M16.5 16.5L21 21" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+                </svg>
+              </button>
+              <button id="bar-collapse-btn" type="button" class="glass-pill-btn subtle-btn" title="Collapse back to compact bar">Collapse</button>
+            </div>
+          </div>
+
+          <div id="bar-undo-status" class="readout-line bar-undo-status hidden" role="status" aria-live="polite"></div>
+
+          <!-- Phase 6B: Smart Clipboard Chips (auto-dismissing, shared glass surface) -->
+          <div id="clipboard-chips-bar" class="clipboard-chips-bar glass-capsule hidden" role="group" aria-label="Clipboard suggestions"></div>
+
+          <!-- Phase 6B: Correction Learn Prompt ("Remember this for next time?") -->
+          <section id="correction-learn-card" class="phase6b-bar-card glass-surface hidden" role="region" aria-label="Remember this correction">
+            <div class="row-between">
+              <strong id="correction-learn-title">Remember this for next time?</strong>
+              <button id="correction-dismiss-btn" type="button" class="icon-close-btn" aria-label="Dismiss learning suggestion">×</button>
+            </div>
+            <p id="correction-learn-summary" class="readout-line"></p>
+            <input id="correction-learn-note" type="text" placeholder="Optional note for next time...">
+            <div class="phase6b-actions">
+              <button id="correction-save-memory-btn" type="button" class="glass-pill-btn subtle-btn">Save to memory</button>
+              <button id="correction-save-skill-btn" type="button" class="glass-pill-btn subtle-btn">Save as skill</button>
+            </div>
+          </section>
+
+          <!-- Phase 6B: Consent-Gated Watch-Me Recorder Bar -->
+          <section id="watch-recorder-bar" class="phase6b-bar-card glass-surface hidden" role="region" aria-label="Watch me recorder">
+            <div class="row-between">
+              <span id="watch-recorder-label" class="pref-label">Ready to watch</span>
+              <span id="watch-recorder-steps" class="glass-badge">0 steps</span>
+            </div>
+            <p id="watch-recorder-hint" class="readout-line">Password fields and blocked apps stay hidden.</p>
+            <div class="phase6b-actions">
+              <button id="watch-start-confirm-btn" type="button" class="glass-pill-btn subtle-btn hidden">Start watching</button>
+              <button id="watch-stop-save-btn" type="button" class="glass-pill-btn subtle-btn hidden">Stop and review</button>
+              <button id="watch-cancel-btn" type="button" class="glass-pill-btn subtle-btn">Cancel</button>
+            </div>
+          </section>
+
+          <!-- Phase 8 (#14): Editable Multi-Step Plan Card -->
+          <section id="plan-editor-card" class="plan-editor-card glass-surface hidden" role="region" aria-label="Review and edit task plan">
+            <div class="row-between">
+              <div class="plan-editor-heading">
+                <span id="plan-editor-kind" class="glass-badge">Plan</span>
+                <strong id="plan-editor-title" class="plan-editor-title">Review steps before starting</strong>
+              </div>
+              <span id="plan-editor-count" class="glass-badge">0 steps</span>
+            </div>
+            <ol id="plan-steps-list" class="plan-steps-list" aria-label="Planned steps"></ol>
+            <p id="plan-editor-status" class="readout-line hidden" role="status"></p>
+            <div class="plan-editor-actions">
+              <button id="plan-confirm-btn" type="button" class="btn-primary">Start plan</button>
+              <button id="plan-cancel-btn" type="button" class="glass-pill-btn subtle-btn">Cancel</button>
+            </div>
+          </section>
+
+          <section id="region-action-panel" class="region-action-panel glass-surface hidden" role="dialog" aria-label="Screen-Region Actions">
+            <div class="row-between">
+              <span class="pref-label">Screen-Region Actions</span>
+              <button id="region-panel-close-btn" type="button" class="icon-close-btn" aria-label="Close region actions">×</button>
+            </div>
+            <div class="region-coords-row">
+              <input id="region-x1" type="number" value="0" aria-label="Region X1">
+              <input id="region-y1" type="number" value="0" aria-label="Region Y1">
+              <input id="region-x2" type="number" value="640" aria-label="Region X2">
+              <input id="region-y2" type="number" value="360" aria-label="Region Y2">
+              <button id="region-capture-btn" type="button" class="glass-pill-btn subtle-btn">Capture Region</button>
+            </div>
+            <div id="region-chips-bar" class="region-chips-bar" role="group" aria-label="Screen-Region chip actions">
+              <button type="button" class="glass-pill-btn region-chip-btn" data-region-action="explain">Explain</button>
+              <button type="button" class="glass-pill-btn region-chip-btn" data-region-action="summarize">Summarize</button>
+              <button type="button" class="glass-pill-btn region-chip-btn" data-region-action="translate">Translate</button>
+              <button type="button" class="glass-pill-btn region-chip-btn" data-region-action="click_act">Click / Act</button>
+              <button type="button" class="glass-pill-btn region-chip-btn" data-region-action="ask">Ask</button>
+            </div>
+            <div class="region-inputs-row">
+              <input id="region-prompt-input" type="text" placeholder="Question or target element to act on…">
+              <input id="region-lang-input" type="text" placeholder="Language (default English)">
+            </div>
+            <p id="region-status-line" class="readout-line" role="status"></p>
+            <div id="region-result-box" class="region-result-box hidden" aria-live="polite"></div>
+          </section>
+
           <form id="composer-form" class="composer-capsule glass-surface">
             <div class="composer-row">
               <div class="composer-leading-tools">
-                <button id="mic-btn" type="button" class="capsule-icon-btn" title="Hold or click to dictate" aria-label="Voice dictation">
+                <div class="brand-lockup bar-brand" title="Sushi">
+                  <img src="/static/icon.svg?v=6" alt="" class="brand-emblem" width="24" height="24">
+                  <span id="ws-status" class="status-pill connecting" title="Connecting" aria-label="Connecting">Connecting</span>
+                </div>
+                <span id="active-stage-pill" class="stage-chip is-idle" aria-live="polite">
+                  <span class="stage-orb" aria-hidden="true"></span>
+                  <span id="active-stage-text">Ready</span>
+                </span>
+                <button id="mic-btn" type="button" class="capsule-icon-btn" title="Hold or click to speak" aria-label="Voice input">
                   <svg class="icon-svg" viewBox="0 0 24 24" aria-hidden="true">
                     <rect x="9" y="3" width="6" height="11" rx="3" fill="none" stroke="currentColor" stroke-width="1.8"/>
                     <path d="M5 11a7 7 0 0014 0M12 18v3M9 21h6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
                   </svg>
-                </button>
-                <button id="dock-live-btn" type="button" class="capsule-icon-btn live-orb-btn" aria-pressed="false" title="Start or stop continuous Live Voice">
-                  <span class="live-dot-mini" aria-hidden="true"></span>
-                  <span>Live</span>
                 </button>
               </div>
 
@@ -218,90 +349,308 @@
               <textarea
                 id="message-input"
                 rows="1"
-                placeholder="Message Sushi..."
+                placeholder="Ask Sushi or type a command..."
               ></textarea>
 
               <div class="composer-trailing-tools">
-                <button id="circle-search-btn" type="button" class="capsule-icon-btn" title="Skydive / Circle something on screen (Ctrl+Alt+C)" aria-label="Skydive screen search">
-                  <svg class="icon-svg" viewBox="0 0 24 24" aria-hidden="true">
-                    <circle cx="11" cy="11" r="7" fill="none" stroke="currentColor" stroke-width="1.8"/>
-                    <path d="M16.5 16.5L21 21" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
-                  </svg>
-                </button>
-                <button id="turn-stop-btn" type="button" class="capsule-stop-btn hidden" title="Cancel active turn">Stop</button>
+                <button id="turn-stop-btn" type="button" class="capsule-stop-btn hidden" title="Stop current action">Stop</button>
+                <button id="emergency-stop-btn" type="button" class="glass-pill-btn stop-pill-btn hidden" title="Stop everything now (Esc twice)">Stop</button>
                 <button id="send-btn" type="submit" class="capsule-send-btn" aria-label="Send message">
                   <svg class="icon-svg" viewBox="0 0 24 24" aria-hidden="true">
                     <path d="M5 12h14M13 6l6 6-6 6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
                   </svg>
                 </button>
+                <button id="bar-expand-btn" type="button" class="glass-icon-btn bar-expand-btn" aria-expanded="false" aria-controls="expanded-bar-controls" aria-label="Show mode and private controls" title="Mode &amp; Private controls">
+                  <svg class="icon-svg" viewBox="0 0 24 24" aria-hidden="true">
+                    <path d="M6 15l6-6 6 6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+                  </svg>
+                </button>
+                <button id="workspace-drawer-btn" type="button" class="glass-pill-btn drawer-trigger-btn" aria-expanded="false" aria-controls="workspace-drawer" aria-label="More settings and tools" title="Settings &amp; more tools (Alt+Space)">
+                  <span>More</span>
+                  <span id="drawer-unread-dot" class="unread-dot hidden" aria-hidden="true"></span>
+                </button>
               </div>
             </div>
           </form>
+
+          <!-- Phase 7: Calm Background Task Inbox (shared glass surface, hidden when quiet) -->
+          <section id="task-inbox-card-stack" class="task-inbox-card-stack glass-surface hidden" role="region" aria-label="Background tasks">
+            <div class="task-inbox-header">
+              <div class="task-inbox-summary-wrap">
+                <span class="task-inbox-dot" aria-hidden="true"></span>
+                <span id="task-inbox-summary" class="task-inbox-summary">All quiet</span>
+              </div>
+              <div class="task-inbox-header-actions">
+                <button id="task-inbox-refresh-btn" type="button" class="glass-pill-btn subtle-btn" aria-label="Refresh background tasks">Refresh</button>
+                <button id="task-inbox-toggle-btn" type="button" class="glass-pill-btn subtle-btn" aria-expanded="false" aria-controls="task-inbox-list">Details</button>
+              </div>
+            </div>
+            <div id="task-inbox-list" class="task-inbox-list hidden" role="list"></div>
+          </section>
         </div>
       </section>
     </main>
 
-    <!-- Slide-Over Liquid Glass Control Drawer (Hidden until opened) -->
+    <!-- Slide-Over Settings & Tools Drawer (Hidden behind More until opened) -->
     <div id="workspace-drawer-scrim" class="drawer-scrim hidden" aria-hidden="true"></div>
-    <aside id="workspace-drawer" class="workspace-drawer glass-surface is-closed" tabindex="-1" aria-hidden="true" aria-label="Workspace controls and telemetry">
+    <aside id="workspace-drawer" class="workspace-drawer glass-surface is-closed" tabindex="-1" aria-hidden="true" aria-label="Settings and tools">
       <div class="drawer-header">
         <div>
-          <h3>Controls &amp; Workspace</h3>
-          <p class="drawer-subtitle">Voice, reasoning, telemetry, and Orchestra</p>
+          <h3>Settings &amp; Tools</h3>
+          <p class="drawer-subtitle">Cursor speed, Liquid Glass theme, voice, and workspace tools</p>
         </div>
         <div class="drawer-header-actions">
-          <button id="palette-open-btn" type="button" class="glass-pill-btn subtle-btn" title="Command palette (Ctrl+K)">
+          <button id="palette-open-btn" type="button" class="glass-pill-btn subtle-btn" title="Quick command search (Ctrl+K)">
             <kbd class="kbd-hint">Ctrl+K</kbd>
           </button>
           <button id="logout-btn" type="button" class="glass-pill-btn subtle-btn">Sign out</button>
-          <button id="workspace-drawer-close-btn" type="button" class="icon-close-btn" aria-label="Close drawer">×</button>
+          <button id="workspace-drawer-close-btn" type="button" class="icon-close-btn" aria-label="Close settings">×</button>
         </div>
       </div>
 
-      <!-- Turn Depth, Voice Modes & Appearance Strip (moved out of main view) -->
+      <!-- Settings: Cursor Speed, Liquid Glass Theme, Voice & Startup -->
       <div class="drawer-prefs-card glass-subcard">
         <div class="pref-row">
-          <label for="profile-select">Reasoning profile</label>
-          <select id="profile-select" class="profile-select" title="Task depth">
+          <label for="profile-select">Reply depth</label>
+          <select id="profile-select" class="profile-select" title="How deeply Sushi thinks before answering">
             <option value="fast">Fast</option>
             <option value="balanced" selected>Balanced</option>
             <option value="reasoning">Deep</option>
           </select>
         </div>
-        <div id="composer-lock-rail" class="composer-options-row">
-          <div id="voice-mode-switch" class="segmented-glass compact-voice-switch" role="group" aria-label="Voice mode">
-            <button id="mode-one-shot-btn" type="button" class="seg-btn mini-seg-btn" aria-pressed="false" title="Speak one request">One-Shot</button>
-            <button id="mode-live-jarvis-btn" type="button" class="seg-btn mini-seg-btn" aria-pressed="false" title="Continuous real-time voice">Live Jarvis</button>
-            <button id="skydive-toggle-btn" type="button" class="seg-btn mini-seg-btn" aria-pressed="false" title="Real-time screen & voice pairing (Ctrl+Alt+V)">Skydive</button>
-          </div>
-          <button id="p-lock-verify" type="button" class="p-lock-chip" aria-pressed="false" title="Require UI state verification after acting">Verify</button>
-          <button id="p-lock-critical" type="button" class="p-lock-chip" aria-pressed="false" title="Pin high-reliability critical verification">Critical</button>
-          <button id="p-lock-dryrun" type="button" class="p-lock-chip" aria-pressed="false" title="Preview actions without clicking">Preview first</button>
-          <button id="rhino-clear-btn" type="button" class="p-lock-chip subtle-link" title="Clear conversation view">Clear chat</button>
-        </div>
         <div class="pref-row">
-          <span>Workspace register</span>
-          <div class="btn-group">
-            <button id="hud-toggle-btn" type="button" class="glass-pill-btn subtle-btn" aria-pressed="false" title="Lean-back numbered HUD mode (Ctrl+Shift+H)">Desk / HUD</button>
-            <button id="voice-nums-btn" type="button" class="glass-pill-btn subtle-btn" aria-pressed="false" title="Show numbered action hints">NUMS</button>
-          </div>
-        </div>
-        <div class="pref-row">
-          <label for="action-speed-select">Mouse &amp; action speed</label>
+          <label for="action-speed-select">Cursor speed</label>
           <select id="action-speed-select" class="glass-select">
-            <option value="deliberate">Deliberate</option>
+            <option value="deliberate">Slow</option>
             <option value="normal" selected>Balanced</option>
             <option value="instant">Fast</option>
           </select>
         </div>
         <div class="pref-row">
           <div>
+            <span class="pref-label">Liquid Glass theme</span>
+            <span class="pref-hint">Tint, light/dark glass, and blur</span>
+          </div>
+          <div id="theme-popover-wrap" class="theme-popover-wrap">
+            <button
+              id="theme-swatch-btn"
+              type="button"
+              class="glass-pill-btn swatch-trigger-btn"
+              aria-expanded="false"
+              aria-controls="theme-popover"
+              title="Choose Liquid Glass tint and frost"
+            >
+              <span class="swatch-preview-dot" aria-hidden="true"></span>
+              <span id="theme-swatch-label">Teal</span>
+            </button>
+            <div id="theme-popover" class="theme-popover glass-surface hidden" role="dialog" aria-label="Liquid Glass themes">
+              <div class="popover-section-title">Liquid Glass tint</div>
+              <div class="swatch-grid" role="group" aria-label="Color accents">
+                <button id="accent-teal-btn" type="button" class="swatch-chip is-selected" data-accent-choice="teal" aria-pressed="true" title="Deep Oceanic Teal">
+                  <span class="swatch-dot tone-teal" aria-hidden="true"></span>
+                  <span>Teal</span>
+                </button>
+                <button id="accent-rust-btn" type="button" class="swatch-chip" data-accent-choice="rust" aria-pressed="false" title="Burnished Copper Rust">
+                  <span class="swatch-dot tone-rust" aria-hidden="true"></span>
+                  <span>Rust</span>
+                </button>
+                <button id="accent-obsidian-btn" type="button" class="swatch-chip" data-accent-choice="obsidian" aria-pressed="false" title="Smoked Obsidian Glass">
+                  <span class="swatch-dot tone-obsidian" aria-hidden="true"></span>
+                  <span>Obsidian</span>
+                </button>
+                <button id="accent-cobalt-btn" type="button" class="swatch-chip" data-accent-choice="cobalt" aria-pressed="false" title="Electric Sapphire Glass">
+                  <span class="swatch-dot tone-cobalt" aria-hidden="true"></span>
+                  <span>Cobalt</span>
+                </button>
+                <button id="accent-sage-btn" type="button" class="swatch-chip" data-accent-choice="sage" aria-pressed="false" title="Botanical Mist Glass">
+                  <span class="swatch-dot tone-sage" aria-hidden="true"></span>
+                  <span>Sage</span>
+                </button>
+              </div>
+              <div class="popover-divider" aria-hidden="true"></div>
+              <div class="popover-row">
+                <span>Surface frost</span>
+                <button id="theme-toggle-btn" type="button" class="glass-pill-btn subtle-btn" aria-pressed="false" title="Switch between Dark Glass and Light Frost">Dark</button>
+              </div>
+              <div class="popover-row">
+                <span>Glass blur</span>
+                <button id="popover-rt-btn" type="button" class="glass-pill-btn subtle-btn" aria-pressed="false" title="Toggle Reduce Transparency">Full Glass</button>
+              </div>
+            </div>
+          </div>
+        </div>
+        <div class="pref-row">
+          <div>
             <span class="pref-label">Reduce transparency</span>
-            <span class="pref-hint">Higher opacity for low-power mode</span>
+            <span class="pref-hint">Solid surface for battery saving</span>
           </div>
           <button id="reduce-transparency-toggle" type="button" class="glass-pill-btn subtle-btn" aria-pressed="false">Full Glass</button>
         </div>
+        <div id="composer-lock-rail" class="composer-options-row">
+          <div id="voice-mode-switch" class="segmented-glass compact-voice-switch" role="group" aria-label="Voice mode">
+            <button id="mode-one-shot-btn" type="button" class="seg-btn mini-seg-btn" aria-pressed="false" title="Speak one request">One-Shot</button>
+            <button id="mode-live-jarvis-btn" type="button" class="seg-btn mini-seg-btn" aria-pressed="false" title="Continuous conversation">Live Voice</button>
+            <button id="skydive-toggle-btn" type="button" class="seg-btn mini-seg-btn" aria-pressed="false" title="Screen and voice together (Ctrl+Alt+V)">Screen &amp; Voice</button>
+          </div>
+          <button id="p-lock-verify" type="button" class="p-lock-chip" aria-pressed="false" title="Check screen state after acting">Check result</button>
+          <button id="p-lock-critical" type="button" class="p-lock-chip" aria-pressed="false" title="Extra careful confirmation">Extra careful</button>
+          <button id="p-lock-dryrun" type="button" class="p-lock-chip" aria-pressed="false" title="Preview actions without clicking">Preview first</button>
+          <button id="rhino-clear-btn" type="button" class="p-lock-chip subtle-link" title="Clear conversation">Clear chat</button>
+        </div>
+        <div class="pref-row">
+          <span>Layout &amp; labels</span>
+          <div class="btn-group">
+            <button id="hud-toggle-btn" type="button" class="glass-pill-btn subtle-btn" aria-pressed="false" title="Switch between compact view and large tiles (Ctrl+Shift+H)">Compact / Tiles</button>
+            <button id="voice-nums-btn" type="button" class="glass-pill-btn subtle-btn" aria-pressed="false" title="Show numbered action labels">Numbers</button>
+          </div>
+        </div>
+        <div class="pref-row">
+          <label for="settings-shortcut-select">Hold-to-talk shortcut</label>
+          <select id="settings-shortcut-select" class="glass-select">
+            <option value="ctrl+space" selected>Ctrl + Space</option>
+            <option value="ctrl+win+space">Ctrl + Win + Space</option>
+            <option value="alt+space">Alt + Space</option>
+            <option value="ctrl+shift+space">Ctrl + Shift + Space</option>
+          </select>
+        </div>
+        <div class="pref-row">
+          <label for="settings-ui-language-select">Display language</label>
+          <select id="settings-ui-language-select" class="glass-select">
+            <option value="en" selected>English</option>
+            <option value="hi">हिन्दी (Hindi)</option>
+            <option value="hinglish">Hinglish</option>
+          </select>
+        </div>
+        <div class="pref-row">
+          <label for="settings-voice-language-select">Voice &amp; dictation language</label>
+          <select id="settings-voice-language-select" class="glass-select">
+            <option value="en" selected>English</option>
+            <option value="hi">हिन्दी (Hindi)</option>
+            <option value="hinglish">Hinglish (Auto)</option>
+          </select>
+        </div>
+        <div class="pref-row">
+          <label for="start-at-login-toggle">Start Sushi at login</label>
+          <input id="start-at-login-toggle" type="checkbox">
+        </div>
+        <div class="pref-row">
+          <div>
+            <span class="pref-label">App updates</span>
+            <span id="update-status-readout" class="pref-hint">Installs when you quit</span>
+          </div>
+          <button id="check-updates-btn" type="button" class="glass-pill-btn subtle-btn">Check updates</button>
+        </div>
       </div>
+
+      <!-- Settings: Your AI (Phase 4) -->
+      <section id="your-ai-settings" class="drawer-prefs-card glass-subcard your-ai-settings" aria-label="Your AI">
+        <div class="row-between">
+          <div>
+            <h4>Your AI</h4>
+            <p class="pref-hint">Pick, test, and lock where Sushi sends prompts</p>
+          </div>
+          <span id="ai-active-badge" class="glass-badge">Free Router · Default</span>
+        </div>
+
+        <div id="ai-mode-group" class="ai-mode-grid" role="group" aria-label="AI backend mode">
+          <button id="ai-mode-free-btn" type="button" class="glass-pill-btn subtle-btn ai-mode-btn is-selected" data-ai-mode="free_router" aria-pressed="true">Free Sushi Router</button>
+          <button id="ai-mode-apikey-btn" type="button" class="glass-pill-btn subtle-btn ai-mode-btn" data-ai-mode="api_key" aria-pressed="false">API Key</button>
+          <button id="ai-mode-oauth-btn" type="button" class="glass-pill-btn subtle-btn ai-mode-btn" data-ai-mode="oauth" aria-pressed="false">ChatGPT Sign-In</button>
+          <button id="ai-mode-local-btn" type="button" class="glass-pill-btn subtle-btn ai-mode-btn" data-ai-mode="local" aria-pressed="false">Local Model</button>
+          <button id="ai-mode-own-btn" type="button" class="glass-pill-btn subtle-btn ai-mode-btn" data-ai-mode="own_server" aria-pressed="false">Own Server</button>
+        </div>
+
+        <form id="ai-apikey-panel" class="stacked-form ai-mode-panel hidden">
+          <div class="pref-row">
+            <label for="ai-provider-select">Provider</label>
+            <select id="ai-provider-select" class="glass-select">
+              <option value="gemini">Google Gemini</option>
+              <option value="openai">OpenAI</option>
+              <option value="anthropic">Anthropic</option>
+              <option value="groq">Groq</option>
+              <option value="openrouter">OpenRouter</option>
+              <option value="nvidia_nim">NVIDIA NIM</option>
+            </select>
+          </div>
+          <input id="ai-model-input" type="text" autocomplete="off" placeholder="Model name (blank for provider default)">
+          <input id="ai-apikey-input" type="password" autocomplete="off" placeholder="API key (stored in Windows Credential Manager)">
+        </form>
+
+        <form id="ai-oauth-panel" class="stacked-form ai-mode-panel hidden">
+          <p id="ai-oauth-status" class="pref-hint">Not connected. Sign-in tokens stay in Windows Credential Manager only.</p>
+          <input id="ai-oauth-token-input" type="password" autocomplete="off" placeholder="Paste ChatGPT / OAuth session token">
+          <div class="btn-group">
+            <button id="ai-oauth-disconnect-btn" type="button" class="glass-pill-btn subtle-btn">Disconnect</button>
+          </div>
+        </form>
+
+        <div id="ai-local-panel" class="stacked-form ai-mode-panel hidden">
+          <div class="pref-row">
+            <label for="ai-local-backend-select">Local engine</label>
+            <select id="ai-local-backend-select" class="glass-select">
+              <option value="ollama">Ollama (127.0.0.1:11434)</option>
+              <option value="lmstudio">LM Studio (127.0.0.1:1234)</option>
+            </select>
+          </div>
+          <input id="ai-local-url-input" type="text" autocomplete="off" placeholder="Loopback base URL (blank for default)">
+          <div class="btn-group">
+            <button id="ai-local-detect-btn" type="button" class="glass-pill-btn subtle-btn">Detect Models</button>
+          </div>
+          <select id="ai-local-model-select" class="glass-select hidden" aria-label="Detected local models"></select>
+          <input id="ai-local-model-input" type="text" autocomplete="off" placeholder="Local model ID (e.g. llama3.2:latest)">
+        </div>
+
+        <form id="ai-own-panel" class="stacked-form ai-mode-panel hidden">
+          <input id="ai-own-url-input" type="text" autocomplete="off" placeholder="Server URL (TLS or loopback)">
+          <input id="ai-own-model-input" type="text" autocomplete="off" placeholder="Model name">
+          <input id="ai-own-key-input" type="password" autocomplete="off" placeholder="Optional API key (stored in OS vault)">
+        </form>
+
+        <div class="pref-row">
+          <label for="ai-private-lock-toggle">Lock local/private mode (never fall back to cloud silently)</label>
+          <input id="ai-private-lock-toggle" type="checkbox">
+        </div>
+
+        <div class="btn-group">
+          <button id="ai-save-btn" type="button" class="btn-primary">Save AI Settings</button>
+          <button id="ai-test-model-btn" type="button" class="glass-pill-btn subtle-btn">Test this model</button>
+        </div>
+        <p id="ai-health-status" class="ai-health-status hidden" role="status"></p>
+        <p id="ai-settings-error" class="error-text hidden" role="alert"></p>
+      </section>
+
+      <!-- Settings: Per-App Privacy & Trust Rules -->
+      <section id="app-trust-settings" class="drawer-prefs-card glass-subcard app-trust-settings" aria-label="App Privacy and Trust Rules">
+        <div class="row-between">
+          <div>
+            <h4>App Privacy &amp; Trust</h4>
+            <p class="pref-hint">Control screen capture and action rules per app</p>
+          </div>
+          <button id="trust-rules-refresh-btn" type="button" class="glass-pill-btn subtle-btn">Refresh</button>
+        </div>
+        <div id="trust-immutable-list" class="badge-grid" aria-label="Locked password managers">
+          <span class="glass-badge trust-locked-badge">KeePass.exe · Locked</span>
+          <span class="glass-badge trust-locked-badge">Bitwarden.exe · Locked</span>
+          <span class="glass-badge trust-locked-badge">1Password.exe · Locked</span>
+          <span class="glass-badge trust-locked-badge">KeePassXC.exe · Locked</span>
+        </div>
+        <form id="trust-rule-form" class="stacked-form">
+          <input id="trust-process-input" type="text" placeholder="App executable (e.g. notepad.exe)">
+          <input id="trust-title-input" type="text" placeholder="Window title match (optional)">
+          <div class="pref-row">
+            <label for="trust-level-select">Trust level</label>
+            <select id="trust-level-select" class="glass-select">
+              <option value="never_capture">Never Capture</option>
+              <option value="never_act">Never Act</option>
+              <option value="always_ask">Always Ask</option>
+              <option value="normal" selected>Normal</option>
+            </select>
+          </div>
+          <button id="trust-rule-save-btn" type="submit" class="btn-primary">Save Trust Rule</button>
+        </form>
+        <p id="trust-rule-error" class="error-text hidden" role="alert"></p>
+        <div id="trust-rules-list" class="stacked-list"></div>
+      </section>
 
       <!-- Drawer Tabs -->
       <div id="inspector-tabs" class="inspector-tabs" role="tablist" aria-label="Workspace sections">
@@ -479,6 +828,70 @@
 
           <div id="memory-search-results" class="stacked-list"></div>
           <div id="memory-tier3-list" class="stacked-list"></div>
+
+          <!-- Phase 7: Day Journal & Recall -->
+          <section id="day-journal-panel" class="phase7-panel glass-subcard" aria-label="Day journal">
+            <div class="row-between">
+              <div>
+                <h4>Day journal</h4>
+                <p class="pref-hint">Save short, scrubbed daily summaries (off by default)</p>
+              </div>
+              <label class="check-pill" for="journal-optin-toggle">
+                <input id="journal-optin-toggle" type="checkbox">
+                <span>Save summaries</span>
+              </label>
+            </div>
+            <div class="inline-search">
+              <input id="journal-recall-input" type="search" placeholder="Recall something from today or yesterday…">
+              <button id="journal-recall-btn" type="button" class="glass-pill-btn">Recall</button>
+            </div>
+            <div class="inline-search">
+              <input id="journal-milestone-input" type="text" placeholder="Add a quick milestone note…">
+              <button id="journal-milestone-btn" type="button" class="glass-pill-btn subtle-btn">Add note</button>
+            </div>
+            <div class="phase7-actions-row">
+              <button id="journal-sync-btn" type="button" class="glass-pill-btn subtle-btn">Sync outbound log</button>
+              <button id="journal-clear-btn" type="button" class="glass-pill-btn subtle-btn">Clear journal</button>
+              <span id="journal-status-line" class="readout-line" role="status"></span>
+            </div>
+            <div id="journal-results-list" class="stacked-list"></div>
+          </section>
+
+          <!-- Phase 7: Local File Ask & Search -->
+          <section id="file-search-panel" class="phase7-panel glass-subcard" aria-label="Local file search">
+            <div class="row-between">
+              <div>
+                <h4>Local file search</h4>
+                <p class="pref-hint">Only folders you approve are indexed. Secrets stay redacted.</p>
+              </div>
+              <button id="file-index-btn" type="button" class="glass-pill-btn subtle-btn">Index now</button>
+            </div>
+            <div class="stacked-form">
+              <input id="file-root-path-input" type="text" placeholder="Folder path (e.g. D:\Documents\Notes)">
+              <input id="file-root-label-input" type="text" placeholder="Short label (optional)">
+              <label class="check-pill" for="file-root-consent-checkbox">
+                <input id="file-root-consent-checkbox" type="checkbox">
+                <span>Allow Sushi to index this folder for search</span>
+              </label>
+              <div class="phase7-actions-row">
+                <button id="file-root-add-btn" type="button" class="glass-pill-btn">Allow folder</button>
+                <span id="file-status-line" class="readout-line" role="status"></span>
+              </div>
+            </div>
+            <div id="file-roots-list" class="stacked-list"></div>
+            <div class="inline-search">
+              <input id="file-ask-input" type="search" placeholder="Search or ask about your allowed files…">
+              <button id="file-search-btn" type="button" class="glass-pill-btn subtle-btn">Search</button>
+              <button id="file-ask-btn" type="button" class="glass-pill-btn">Ask</button>
+            </div>
+            <div id="file-ask-results" class="stacked-list"></div>
+            <form id="file-draft-handoff-form" class="stacked-form phase7-handoff-form">
+              <span class="pref-label">Draft email with matched files (never auto-sends)</span>
+              <input id="file-draft-to-input" type="email" placeholder="Recipient email">
+              <input id="file-draft-subject-input" type="text" placeholder="Draft subject">
+              <button id="file-draft-btn" type="submit" class="glass-pill-btn subtle-btn">Save email draft</button>
+            </form>
+          </section>
         </section>
 
         <!-- Pane 5: Ops (Roster / Inbox / Cron) -->
@@ -536,6 +949,24 @@
             <div id="cron-jobs-table" class="stacked-list"></div>
             <div id="cron-reply-buffer-list" class="stacked-list"></div>
           </div>
+
+          <!-- Phase 7: Playbook Library & Repair Suggestions -->
+          <section id="playbooks-panel" class="phase7-panel glass-subcard" aria-label="Playbooks">
+            <div class="row-between">
+              <div>
+                <h4>Playbooks</h4>
+                <p class="pref-hint">Ready-made desktop workflows with safe dry-run checks</p>
+              </div>
+              <button id="playbooks-refresh-btn" type="button" class="glass-pill-btn subtle-btn">Refresh</button>
+            </div>
+            <p id="playbooks-status-line" class="readout-line" role="status"></p>
+            <div id="playbooks-list" class="stacked-list"></div>
+            <div class="phase7-subhead">
+              <span class="pref-label">Repair suggestions</span>
+              <span class="pref-hint">Needs your explicit approval before applying</span>
+            </div>
+            <div id="playbook-proposals-list" class="stacked-list"></div>
+          </section>
         </section>
 
         <!-- Pane 6: System, Telemetry & Outbound Log -->
@@ -593,12 +1024,18 @@
             <span id="flag-ws-bin" class="glass-badge">Binary</span>
           </div>
 
-          <!-- Stage 17 Outbound Privacy Log -->
+          <!-- Stage 17 Outbound Privacy Log + Phase 6B Plain Digest -->
           <div id="outbound-log-panel" class="sub-box">
             <div class="row-between">
               <h4>Outbound Payload Log <span id="outbound-log-count-badge" class="badge">0</span></h4>
               <button id="outbound-log-refresh-btn" type="button" class="glass-pill-btn subtle-btn">Refresh</button>
             </div>
+            <section id="outbound-digest-card" class="outbound-digest-card glass-subcard" aria-label="Plain privacy digest">
+              <p id="outbound-digest-headline" class="outbound-digest-headline">Nothing left your PC today.</p>
+              <div id="outbound-digest-meta" class="readout-line"></div>
+              <div id="outbound-digest-apps" class="stacked-list"></div>
+              <div id="outbound-digest-thumbs" class="outbound-digest-thumbs"></div>
+            </section>
             <div id="outbound-log-list" class="stacked-list"></div>
           </div>
 

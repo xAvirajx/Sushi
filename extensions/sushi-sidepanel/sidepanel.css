@@ -789,6 +789,23 @@ textarea {
   background: var(--bg-deck);
 }
 
+.sp-main.is-compact {
+  justify-content: flex-end;
+}
+
+.sp-main.is-compact .sp-feed {
+  display: none;
+}
+
+.sp-controls-drawer {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 6px 8px;
+  border-bottom: var(--stroke-t1) solid var(--border-subtle);
+  background: var(--bg-deck);
+}
+
 .sp-composer textarea {
   resize: none;
   min-height: 44px;

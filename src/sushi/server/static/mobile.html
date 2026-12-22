@@ -1,76 +1,42 @@
 <!DOCTYPE html>
 <html lang="en" data-theme="dark" data-accent="teal" data-reduce-transparency="false">
 <head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="theme-color" content="#0A1A1E">
-<meta name="color-scheme" content="dark light">
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name="theme-color" content="#0A1A1E"><meta name="color-scheme" content="dark light">
 <title>Sushi Mobile</title>
-<link rel="manifest" href="/static/mobile-manifest.json">
-<link rel="icon" href="/static/icon-192.png" sizes="192x192" type="image/png">
-<link rel="apple-touch-icon" href="/static/icon-192.png">
-<link rel="stylesheet" href="/static/mobile.css?v=6">
+<link rel="manifest" href="/static/mobile-manifest.json"><link rel="icon" href="/static/icon-192.png" sizes="192x192" type="image/png"><link rel="apple-touch-icon" href="/static/icon-192.png"><link rel="stylesheet" href="/static/mobile.css?v=7">
 </head>
 <body>
-<div class="m-ambient" aria-hidden="true"></div>
-<main id="m-login-view" class="m-login hidden">
-<form id="m-login-form" class="m-card m-glass">
-<div class="m-brand"><img src="/static/icon.svg?v=6" alt="" class="m-emblem" width="24" height="24"><span class="m-orb" aria-hidden="true"></span><span>Sushi Mobile</span></div>
-<h1>Sign in</h1>
-<p class="m-sub">Connect to your local companion.</p>
-<label for="m-secret-input" class="m-sr">App secret</label>
-<input id="m-secret-input" type="password" autocomplete="current-password" placeholder="Enter app secret" required>
-<button id="m-login-btn" type="submit" class="m-btn m-btn-primary">Connect</button>
-<p id="m-login-error" class="m-err hidden" role="alert"></p>
-</form>
-</main>
-<div id="m-app-view" class="m-shell hidden">
-<header class="m-header m-glass" role="banner">
-<div class="m-header-row">
-<div class="m-brand"><img src="/static/icon.svg?v=6" alt="" class="m-emblem" width="24" height="24"><span class="m-orb" aria-hidden="true"></span><span>Sushi</span></div>
-<div class="m-status-pills">
-<span id="m-conn-badge" class="m-pill"><span class="m-dot"></span><span id="m-conn-text">Offline</span></span>
-<span id="m-stage-pill" class="m-pill">Ready</span>
-<span id="m-voice-badge" class="m-pill">Ready</span>
+<div class="ma" aria-hidden="true"></div>
+<main id="m-login-view" class="ml hidden"><form id="m-login-form" class="mc mg"><div class="mb"><img src="/static/icon.svg?v=6" alt="" class="me" width="24" height="24"><span class="mo" aria-hidden="true"></span><span>Sushi Mobile</span></div><h1>Sign in</h1><p class="ms">Connect to Sushi on your PC.</p><label for="m-secret-input" class="sr">Access code</label><input id="m-secret-input" type="password" autocomplete="current-password" placeholder="Access code" required><button id="m-login-btn" type="submit" class="m-btn bp">Connect</button><p id="m-login-error" class="mx hidden" role="alert"></p></form></main>
+<div id="m-app-view" class="m-shell is-compact hidden">
+<header class="mh mg" role="banner">
+<div class="mr"><div class="mb"><img src="/static/icon.svg?v=6" alt="" class="me" width="24" height="24"><span class="mo" aria-hidden="true"></span><span>Sushi</span></div><div class="ha"><span id="m-conn-badge" class="mp"><span class="md"></span><span id="m-conn-text">Offline</span></span><button id="m-takeover-btn" type="button" class="m-btn bg" aria-pressed="false">Take over</button><button id="m-stop-btn" type="button" class="m-btn m-btn-stop">Stop</button><button id="m-more-btn" type="button" class="m-btn bg" aria-expanded="false" aria-controls="m-more-panel">More</button></div></div>
+<div class="sp"><span id="m-stage-pill" class="mp">Ready</span><span id="m-voice-badge" class="mp">Voice</span><span id="m-mode-pill" class="mp">Quiet</span></div>
+<div id="m-more-panel" class="mpn hidden">
+<div class="mr"><div id="m-accent-row" class="sw" role="group" aria-label="Theme">
+<button type="button" class="sb sel" data-m-accent="teal" aria-pressed="true" aria-label="Teal"><span class="sd t0"></span></button>
+<button type="button" class="sb" data-m-accent="rust" aria-pressed="false" aria-label="Rust"><span class="sd t1"></span></button>
+<button type="button" class="sb" data-m-accent="obsidian" aria-pressed="false" aria-label="Obsidian"><span class="sd t2"></span></button>
+<button type="button" class="sb" data-m-accent="cobalt" aria-pressed="false" aria-label="Cobalt"><span class="sd t3"></span></button>
+<button type="button" class="sb" data-m-accent="sage" aria-pressed="false" aria-label="Sage"><span class="sd t4"></span></button>
+</div><button id="m-theme-btn" type="button" class="m-btn bg" aria-pressed="false">Dark</button></div>
+<div class="ap"><button id="m-priv-btn" type="button" class="m-btn bg hf" aria-pressed="false">Private</button></div>
+<div id="m-exec-modes" class="sg" role="group" aria-label="Mode">
+<button type="button" class="sgb act" data-exec-mode="background" aria-pressed="true">Quiet</button>
+<button type="button" class="sgb" data-exec-mode="guide" aria-pressed="false">Guide</button>
+<button type="button" class="sgb" data-exec-mode="dry_run" aria-pressed="false">Preview</button>
+<button type="button" class="sgb" data-exec-mode="drive" aria-pressed="false">Take over</button>
 </div>
+<div id="m-chips" class="ch" aria-label="Quick prompts">
+<button type="button" class="cb" data-chip="Switch theme to rust">Amber</button>
+<button type="button" class="cb" data-chip="Switch theme to teal">Teal</button>
+<button type="button" class="cb" data-chip="What am I working on?">Status</button>
+<button type="button" class="cb" data-chip="Resume">Resume</button>
+</div></div></header>
+<section id="m-steps-card" class="st mg hidden" aria-label="Live steps"><div class="mr"><span class="stt">Live steps</span><span id="m-plan-pill" class="mp hidden">Plan on PC</span></div><ol id="m-steps-list" class="stl"></ol></section>
+<section id="m-hazard-tray" class="hz hidden" aria-live="assertive"></section>
+<main id="m-stream" class="sm hidden" aria-live="polite"></main>
+<form id="m-dock" class="dk mg"><button id="m-mic-btn" type="button" class="m-btn bi" aria-label="Voice steer" aria-pressed="false">Mic</button><button id="m-live-btn" type="button" class="m-btn bi" aria-label="Live voice" aria-pressed="false">Live</button><label for="m-input" class="sr">Message</label><input id="m-input" type="text" placeholder="Steer or ask Sushi…"><button id="m-send-btn" type="submit" class="m-btn bp">Send</button></form>
 </div>
-<div class="m-header-row m-controls-row">
-<div id="m-accent-row" class="m-swatches" role="group" aria-label="Theme">
-<button type="button" class="m-swatch-btn is-selected" data-m-accent="teal" aria-pressed="true" aria-label="Teal"><span class="m-sdot t-teal"></span></button>
-<button type="button" class="m-swatch-btn" data-m-accent="rust" aria-pressed="false" aria-label="Rust"><span class="m-sdot t-rust"></span></button>
-<button type="button" class="m-swatch-btn" data-m-accent="obsidian" aria-pressed="false" aria-label="Obsidian"><span class="m-sdot t-obsidian"></span></button>
-<button type="button" class="m-swatch-btn" data-m-accent="cobalt" aria-pressed="false" aria-label="Cobalt"><span class="m-sdot t-cobalt"></span></button>
-<button type="button" class="m-swatch-btn" data-m-accent="sage" aria-pressed="false" aria-label="Sage"><span class="m-sdot t-sage"></span></button>
-</div>
-<button id="m-theme-btn" type="button" class="m-btn m-btn-ghost" aria-pressed="false">Dark</button>
-</div>
-<div class="m-action-pair">
-<button id="m-priv-btn" type="button" class="m-btn m-btn-ghost m-half" aria-pressed="false">Private</button>
-<button id="m-stop-btn" type="button" class="m-btn m-btn-stop m-half">Stop</button>
-</div>
-<div id="m-exec-modes" class="m-seg" role="group" aria-label="Execution mode">
-<button type="button" class="m-seg-btn is-active" data-exec-mode="background" aria-pressed="true">Background</button>
-<button type="button" class="m-seg-btn" data-exec-mode="guide" aria-pressed="false">Guide</button>
-<button type="button" class="m-seg-btn" data-exec-mode="dry_run" aria-pressed="false">Dry-Run</button>
-<button type="button" class="m-seg-btn" data-exec-mode="drive" aria-pressed="false">Drive</button>
-</div>
-</header>
-<section id="m-hazard-tray" class="m-hazards hidden" aria-live="assertive"></section>
-<main id="m-stream" class="m-stream" aria-live="polite"></main>
-<div id="m-chips" class="m-chips" aria-label="Quick prompts">
-<button type="button" class="m-chip" data-chip="Switch theme to rust">Rust Glass</button>
-<button type="button" class="m-chip" data-chip="Switch theme to teal">Teal Glass</button>
-<button type="button" class="m-chip" data-chip="What am I working on?">Status</button>
-<button type="button" class="m-chip" data-chip="Resume">Resume</button>
-</div>
-<form id="m-dock" class="m-dock m-glass">
-<button id="m-mic-btn" type="button" class="m-btn m-btn-icon" aria-label="Voice note" aria-pressed="false">Mic</button>
-<button id="m-live-btn" type="button" class="m-btn m-btn-icon" aria-label="Live voice" aria-pressed="false">Live</button>
-<label for="m-input" class="m-sr">Message</label>
-<input id="m-input" type="text" placeholder="Message Sushi…">
-<button id="m-send-btn" type="submit" class="m-btn m-btn-primary">Send</button>
-</form>
-</div>
-<script src="/static/mobile.js?v=6"></script>
-</body>
-</html>
+<script src="/static/mobile.js?v=7"></script>
+</body></html>

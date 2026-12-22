@@ -93,6 +93,70 @@ let sessionTotalCostInr = 0;
 let lastTurnLatencyMs = 0;
 let workspaceDrawerOpen = false;
 let liveLyricsProvisionalEl = null;
+let manualBarExpanded = false;
+let barDismissedToCompact = false;
+
+function hasActiveBarContent() {
+  const hasMessages = Boolean(chatFeed && chatFeed.children && chatFeed.children.length > 0);
+  const hasApprovals = Boolean(approvalsTray && approvalsTray.children && approvalsTray.children.length > 0);
+  const lyricsPanel = document.getElementById("live-lyrics-panel");
+  const hasLyrics = Boolean(lyricsPanel && lyricsPanel.classList && !lyricsPanel.classList.contains("hidden"));
+  const hudGrid = document.getElementById("hud-tile-grid");
+  const hasHud = Boolean(hudGrid && hudGrid.classList && !hudGrid.classList.contains("hidden"));
+  return hasMessages || hasApprovals || hasLyrics || hasHud;
+}
+
+function toggleClass(el, cls, force) {
+  if (!el || !el.classList) {
+    return;
+  }
+  if (typeof el.classList.toggle === "function") {
+    el.classList.toggle(cls, force);
+  } else if (force) {
+    el.classList.add(cls);
+  } else {
+    el.classList.remove(cls);
+  }
+}
+
+function syncBarExpandState(opts = {}) {
+  const useTransition = Boolean(opts && opts.useTransition);
+  const shouldExpand = Boolean(manualBarExpanded || (!barDismissedToCompact && hasActiveBarContent()));
+  const applyDom = () => {
+    if (appView) {
+      toggleClass(appView, "is-compact", !shouldExpand);
+      if (appView.dataset) {
+        appView.dataset.barState = shouldExpand ? "expanded" : "compact";
+      }
+    }
+    const expandRegion = document.getElementById("bar-expand-region");
+    if (expandRegion) {
+      toggleClass(expandRegion, "hidden", !shouldExpand);
+    }
+    const expandedControls = document.getElementById("expanded-bar-controls");
+    if (expandedControls) {
+      toggleClass(expandedControls, "hidden", !shouldExpand);
+    }
+    const expandBtn = document.getElementById("bar-expand-btn");
+    if (expandBtn && typeof expandBtn.setAttribute === "function") {
+      expandBtn.setAttribute("aria-expanded", shouldExpand ? "true" : "false");
+    }
+  };
+  if (
+    useTransition &&
+    typeof document !== "undefined" &&
+    typeof document.startViewTransition === "function" &&
+    !prefersReducedMotion()
+  ) {
+    try {
+      document.startViewTransition(applyDom);
+      return;
+    } catch {
+      // Fallback to direct DOM update
+    }
+  }
+  applyDom();
+}
 
 function prefersReducedMotion() {
   return (
@@ -177,16 +241,16 @@ function syncTurnActivityUi(stage, turnId = "") {
     stagePill.classList.remove("is-thinking", "is-acting", "is-done", "is-error");
     if (stageUpper === "ROUTING" || stageUpper === "THINKING") {
       stagePill.classList.add("is-thinking");
-      stageText.textContent = stageUpper === "ROUTING" ? "Routing" : "Thinking";
+      stageText.textContent = stageUpper === "ROUTING" ? "Starting" : "Thinking";
     } else if (stageUpper === "ACTING" || stageUpper === "VERIFYING") {
       stagePill.classList.add("is-acting");
-      stageText.textContent = stageUpper === "ACTING" ? "Acting" : "Verifying";
+      stageText.textContent = stageUpper === "ACTING" ? "Working" : "Checking";
     } else if (stageUpper === "DONE") {
       stagePill.classList.add("is-done");
       stageText.textContent = "Ready";
     } else if (stageUpper === "ERROR") {
       stagePill.classList.add("is-error");
-      stageText.textContent = "Error";
+      stageText.textContent = "Stopped";
     } else {
       stageText.textContent = "Ready";
     }
@@ -220,6 +284,24 @@ const UI_ACCENT_META_COLORS = {
   cobalt: "#0B1426",
   sage: "#0C1A14",
 };
+
+const ACCENT_SUGGESTIONS = {
+  teal: "rust",
+  rust: "cobalt",
+  obsidian: "sage",
+  cobalt: "rust",
+  sage: "cobalt",
+};
+
+function pickAlternativeAccent(activeAccent) {
+  const key = String(activeAccent || "teal").toLowerCase();
+  const preferred = ACCENT_SUGGESTIONS[key];
+  if (preferred && preferred !== key && UI_ACCENT_LABELS[preferred]) {
+    return preferred;
+  }
+  const fallback = Object.keys(UI_ACCENT_LABELS).find((name) => name !== key);
+  return fallback || "cobalt";
+}
 
 let currentUiTheme = {
   accent: "teal",
@@ -293,6 +375,11 @@ function applyUiTheme(patch = {}, opts = {}) {
   const swatchLabel = document.getElementById("theme-swatch-label");
   if (swatchLabel) {
     swatchLabel.textContent = UI_ACCENT_LABELS[nextAccent];
+  }
+  const welcomeHint = document.getElementById("welcome-hero-hint");
+  if (welcomeHint) {
+    const suggested = pickAlternativeAccent(nextAccent);
+    welcomeHint.textContent = `Speak naturally, type a quick command, or try saying “switch theme to ${suggested}”.`;
   }
   if (typeof document.querySelectorAll === "function") {
     document.querySelectorAll("[data-accent-choice]").forEach((btn) => {
@@ -374,6 +461,44 @@ async function hydrateActionSpeed() {
   }
 }
 
+async function hydrateStartupSettings() {
+  const scSel = document.getElementById("settings-shortcut-select");
+  const loginChk = document.getElementById("start-at-login-toggle");
+  const updReadout = document.getElementById("update-status-readout");
+  if (typeof fetch !== "function") {
+    return;
+  }
+  try {
+    const res = await fetch("/api/settings/startup", { credentials: "same-origin" });
+    if (res.ok) {
+      const data = await res.json();
+      if (scSel && data.hold_to_talk_shortcut) {
+        scSel.value = String(data.hold_to_talk_shortcut);
+      }
+      if (loginChk) {
+        loginChk.checked = Boolean(data.start_at_login);
+      }
+    }
+  } catch {
+    // Ignore when unauthenticated
+  }
+  if (updReadout) {
+    try {
+      const uRes = await fetch("/api/updates/status", { credentials: "same-origin" });
+      if (uRes.ok) {
+        const uData = await uRes.json();
+        if (uData.staged && uData.version) {
+          updReadout.textContent = `v${uData.version} ready — installs on quit`;
+        } else if (uData.current_version) {
+          updReadout.textContent = `v${uData.current_version} · Quit-only updates`;
+        }
+      }
+    } catch {
+      // Ignore transient error
+    }
+  }
+}
+
 function updateLiveLyrics(role, text, isFinal) {
   const panel = document.getElementById("live-lyrics-panel");
   const linesEl = document.getElementById("live-lyrics-lines");
@@ -386,6 +511,8 @@ function updateLiveLyrics(role, text, isFinal) {
     return;
   }
   panel.classList.remove("hidden");
+  barDismissedToCompact = false;
+  syncBarExpandState();
   panel.classList.toggle("is-speaking", role === "assistant");
   if (modeLbl) {
     modeLbl.textContent = role === "assistant" ? "Sushi Speaking" : "Live Jarvis · Listening";
@@ -522,6 +649,7 @@ function showLogin(errorText = "") {
   stopMissionClock(true);
   resetPLockFlags();
   closePeekOverlay();
+  stopTaskInboxPolling();
   cleanupLiveVoiceResources();
   if (approvalsTray) {
     approvalsTray.textContent = "";
@@ -537,6 +665,9 @@ function showLogin(errorText = "") {
     chatFeed.textContent = "";
   }
   appView.classList.add("hidden");
+  if (setupView) {
+    setupView.classList.add("hidden");
+  }
   loginView.classList.remove("hidden");
   if (errorText) {
     loginError.textContent = errorText;
@@ -546,15 +677,85 @@ function showLogin(errorText = "") {
   }
 }
 
+const setupView = document.getElementById("setup-view");
+const SETUP_STEP_ORDER = ["welcome", "mic_test", "dry_run", "pick_ai", "shortcut", "practice", "ready"];
+let pendingPracticeCommand = "";
+
+function renderSetupStep(stepName) {
+  const idx = Math.max(0, SETUP_STEP_ORDER.indexOf(stepName));
+  const resolved = SETUP_STEP_ORDER[idx];
+  const progressLabel = document.getElementById("setup-progress-label");
+  if (progressLabel) {
+    progressLabel.textContent = `Step ${idx + 1} of ${SETUP_STEP_ORDER.length}`;
+  }
+  const stepIds = {
+    welcome: "setup-step-welcome",
+    mic_test: "setup-step-mic",
+    dry_run: "setup-step-dryrun",
+    pick_ai: "setup-step-ai",
+    shortcut: "setup-step-shortcut",
+    practice: "setup-step-practice",
+    ready: "setup-step-ready",
+  };
+  for (const [key, domId] of Object.entries(stepIds)) {
+    const node = document.getElementById(domId);
+    if (node) {
+      node.classList.toggle("hidden", key !== resolved);
+    }
+  }
+}
+
+async function persistSetupState(patch) {
+  try {
+    await fetch("/api/setup/state", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(patch),
+    });
+  } catch {
+    // Ignore transient errors while saving setup progress
+  }
+}
+
+function showSetup(initialState = {}) {
+  loginView.classList.add("hidden");
+  appView.classList.add("hidden");
+  if (!setupView) {
+    showApp();
+    return;
+  }
+  setupView.classList.remove("hidden");
+  const shortcutSel = document.getElementById("setup-shortcut-select");
+  if (shortcutSel && initialState.hold_to_talk_shortcut) {
+    shortcutSel.value = initialState.hold_to_talk_shortcut;
+  }
+  renderSetupStep(initialState.setup_step || "welcome");
+}
+
 function showApp() {
   loginView.classList.add("hidden");
+  if (setupView) {
+    setupView.classList.add("hidden");
+  }
   appView.classList.remove("hidden");
+  syncBarExpandState();
   hydrateUiTheme();
   hydrateActionSpeed();
+  hydrateStartupSettings();
   hydratePendingApprovals();
   hydratePendingEscalations();
   hydratePresenceStatus();
+  hydrateFocusGuard();
+  hydrateTrustRules();
+  hydrateYourAiSettings();
+  hydratePendingPlans();
+  hydrateLanguageSettings();
+  startTaskInboxPolling();
   checkRelayHealth().finally(() => connectWebSocket());
+  if (pendingPracticeCommand && messageInput) {
+    messageInput.value = pendingPracticeCommand;
+    pendingPracticeCommand = "";
+  }
 }
 
 function setWsBadge(state, label) {
@@ -1187,6 +1388,8 @@ function appendMessage(role, text, meta = role === "user" ? "You" : "Sushi", que
     }
   });
   chatFeed.appendChild(wrapper);
+  barDismissedToCompact = false;
+  syncBarExpandState();
   animateSpring(wrapper, [
     { opacity: 0, transform: "translateY(10px) scale(0.985)" },
     { opacity: 1, transform: "translateY(0) scale(1)" },
@@ -1501,6 +1704,7 @@ function removeApprovalCard(requestId) {
   if (card) {
     card.remove();
   }
+  syncBarExpandState();
 }
 
 function markApprovalExpired(requestId) {
@@ -1569,6 +1773,7 @@ function removeEscalationCard(ticketId) {
   if (card) {
     card.remove();
   }
+  syncBarExpandState();
 }
 
 function markEscalationExpired(ticketId) {
@@ -1772,6 +1977,8 @@ function renderEscalationCard(ev) {
   actions.append(retryBtn, takeOverBtn, abortBtn);
   card.append(header, summary, criteriaDetails, assumptionsDetails, hintLabel, hintInput, actions);
   approvalsTray.appendChild(card);
+  barDismissedToCompact = false;
+  syncBarExpandState();
 
   const expiresMs = ev.expires_at ? Date.parse(ev.expires_at) : NaN;
   updateEscalationCountdown(card, ev.ticket_id, expiresMs);
@@ -1856,6 +2063,8 @@ function renderApprovalCard(ev) {
   actions.append(approveBtn, denyBtn);
   card.append(header, summary, detailsEl, actions);
   approvalsTray.appendChild(card);
+  barDismissedToCompact = false;
+  syncBarExpandState();
 
   const expiresMs = ev.expires_at ? Date.parse(ev.expires_at) : NaN;
   updateApprovalCountdown(card, ev.request_id, expiresMs);
@@ -2896,7 +3105,7 @@ function applyPresenceStatus(status) {
     privBtn.classList.toggle("is-active", privOn);
     privBtn.setAttribute("aria-pressed", privOn ? "true" : "false");
     const appTitle = status.private_app_title ? String(status.private_app_title).slice(0, 18) : "";
-    const privText = privOn ? (appTitle ? `Private: ${appTitle}` : "Private ON") : "Private";
+    const privText = privOn ? (appTitle ? `Private: ${appTitle}` : "Private on") : "Private";
     const privLbl = document.getElementById("private-mode-label");
     if (privLbl) {
       privLbl.textContent = privText;
@@ -4224,10 +4433,44 @@ function connectWebSocket() {
       renderUrgentCallStatusCard(data);
     } else if (data.type === "morning_brief") {
       renderMorningBriefCard(data);
+    } else if (data.type === "voice_numbers") {
+      if (cockpitControlsApi && typeof cockpitControlsApi.toggleVoiceNumbers === "function") {
+        cockpitControlsApi.toggleVoiceNumbers(Boolean(data.enabled));
+      }
+    } else if (data.type === "voice_number_click") {
+      if (cockpitControlsApi && typeof cockpitControlsApi.activateVoiceNumber === "function") {
+        cockpitControlsApi.activateVoiceNumber(Number(data.number));
+      }
+    } else if (data.type === "language_updated") {
+      if (data.ui_language) {
+        applyUiLanguage(String(data.ui_language));
+      }
+      const uiSel = document.getElementById("settings-ui-language-select");
+      if (uiSel && data.ui_language) uiSel.value = String(data.ui_language);
+      const voiceSel = document.getElementById("settings-voice-language-select");
+      if (voiceSel && data.voice_language) voiceSel.value = String(data.voice_language);
     } else if (data.type === "proactive_disk_warning") {
       renderProactiveDiskWarning(data);
     } else if (data.type === "proactive_debug_offer") {
       renderProactiveDebugOffer(data);
+    } else if (data.type === "proactive_clipboard_chips") {
+      renderClipboardChips(data);
+    } else if (data.type === "correction_learn_prompt") {
+      renderCorrectionLearnCard(data);
+    } else if (data.type === "watch_recorder_state") {
+      renderWatchRecorderBar(data);
+    } else if (data.type === "plan_created" || data.type === "plan_updated") {
+      if (data.plan) renderEditablePlanCard(data.plan);
+    } else if (data.type === "plan_confirmed" || data.type === "plan_cancelled") {
+      if (data.plan && activeEditablePlan && activeEditablePlan.plan_id === data.plan.plan_id) {
+        hideEditablePlanCard();
+      }
+    } else if (data.type === "speaker_rejected") {
+      const spStatus = document.getElementById("bar-undo-status");
+      if (spStatus) {
+        spStatus.textContent = "Ignored voice command — speaker did not match enrolled voiceprint.";
+        spStatus.classList.remove("hidden");
+      }
     } else if (data.type === "orchestra_stage_changed") {
       syncOrchestraStageTracker(
         data.stage,
@@ -4662,6 +4905,9 @@ function initCockpitShellControls() {
       activateInspectorTab(tabName);
     }
     workspaceDrawerOpen = true;
+    if (appView) {
+      appView.classList.add("drawer-open");
+    }
     if (workspaceDrawer) {
       workspaceDrawer.classList.remove("is-closed");
       workspaceDrawer.classList.add("is-open");
@@ -4670,7 +4916,29 @@ function initCockpitShellControls() {
     if (workspaceDrawerScrim) {
       workspaceDrawerScrim.classList.remove("hidden");
     }
-    if (workspaceDrawerBtn) {
+    const barExpandBtn = document.getElementById("bar-expand-btn");
+  if (barExpandBtn) {
+    barExpandBtn.addEventListener("click", () => {
+      const currentlyCompact = appView ? appView.classList.contains("is-compact") : !manualBarExpanded;
+      if (currentlyCompact) {
+        manualBarExpanded = true;
+        barDismissedToCompact = false;
+      } else {
+        manualBarExpanded = false;
+        barDismissedToCompact = true;
+      }
+      syncBarExpandState({ useTransition: true });
+    });
+  }
+  const barCollapseBtn = document.getElementById("bar-collapse-btn");
+  if (barCollapseBtn) {
+    barCollapseBtn.addEventListener("click", () => {
+      manualBarExpanded = false;
+      barDismissedToCompact = true;
+      syncBarExpandState({ useTransition: true });
+    });
+  }
+  if (workspaceDrawerBtn) {
       workspaceDrawerBtn.setAttribute("aria-expanded", "true");
     }
     if (activeInspectorTab === "brief") {
@@ -4678,10 +4946,15 @@ function initCockpitShellControls() {
     } else if (activeInspectorTab === "orchestra") {
       clearOrchestraUnread();
     }
+    hydrateTrustRules();
+    hydrateYourAiSettings();
   }
 
   function closeWorkspaceDrawer() {
     workspaceDrawerOpen = false;
+    if (appView) {
+      appView.classList.remove("drawer-open");
+    }
     if (workspaceDrawer) {
       workspaceDrawer.classList.remove("is-open");
       workspaceDrawer.classList.add("is-closed");
@@ -4690,7 +4963,29 @@ function initCockpitShellControls() {
     if (workspaceDrawerScrim) {
       workspaceDrawerScrim.classList.add("hidden");
     }
-    if (workspaceDrawerBtn) {
+    const barExpandBtn = document.getElementById("bar-expand-btn");
+  if (barExpandBtn) {
+    barExpandBtn.addEventListener("click", () => {
+      const currentlyCompact = appView ? appView.classList.contains("is-compact") : !manualBarExpanded;
+      if (currentlyCompact) {
+        manualBarExpanded = true;
+        barDismissedToCompact = false;
+      } else {
+        manualBarExpanded = false;
+        barDismissedToCompact = true;
+      }
+      syncBarExpandState({ useTransition: true });
+    });
+  }
+  const barCollapseBtn = document.getElementById("bar-collapse-btn");
+  if (barCollapseBtn) {
+    barCollapseBtn.addEventListener("click", () => {
+      manualBarExpanded = false;
+      barDismissedToCompact = true;
+      syncBarExpandState({ useTransition: true });
+    });
+  }
+  if (workspaceDrawerBtn) {
       workspaceDrawerBtn.setAttribute("aria-expanded", "false");
     }
   }
@@ -4786,9 +5081,11 @@ function initCockpitShellControls() {
       if (next === "hud") {
         renderHudTiles();
         hudGrid.classList.remove("hidden");
+        barDismissedToCompact = false;
       } else {
         hudGrid.classList.add("hidden");
       }
+      syncBarExpandState();
     }
     if (voiceOverlayActive) {
       renderVoiceNumbers();
@@ -4815,8 +5112,11 @@ function initCockpitShellControls() {
     } else if (tabName === "memory") {
       hydrateMemoryOverview();
       searchMemoryFts("");
+      hydrateDayJournal();
+      hydrateFileRoots();
     } else if (tabName === "ops") {
       activateOpsSubtab(activeOpsSubtab);
+      hydratePlaybooks();
     } else if (tabName === "system") {
       hydrateSystemAudit();
     }
@@ -5323,6 +5623,30 @@ function initCockpitShellControls() {
       run: () => toggleVoiceNumbers(),
     },
     {
+      id: "cmd-undo-action",
+      group: "SYSTEM",
+      label: "Undo Last Action",
+      alias: "undo",
+      shortcut: "Ctrl+Shift+Z",
+      run: () => triggerUndoAction(),
+    },
+    {
+      id: "cmd-toggle-focus-guard",
+      group: "SYSTEM",
+      label: "Toggle Focus Guard",
+      alias: "focus",
+      shortcut: "",
+      run: () => toggleFocusGuard(),
+    },
+    {
+      id: "cmd-screen-region-actions",
+      group: "SYSTEM",
+      label: "Open Screen-Region Actions",
+      alias: "region",
+      shortcut: "Ctrl+Alt+C",
+      run: () => openRegionActionPanel(),
+    },
+    {
       id: "cmd-lock-session",
       group: "SYSTEM",
       label: "Lock Sushi Session",
@@ -5495,6 +5819,59 @@ function initCockpitShellControls() {
       }).catch(() => {});
     });
   }
+  const settingsShortcutSel = document.getElementById("settings-shortcut-select");
+  if (settingsShortcutSel) {
+    settingsShortcutSel.addEventListener("change", () => {
+      fetch("/api/settings/startup", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ hold_to_talk_shortcut: String(settingsShortcutSel.value || "ctrl+space") }),
+      }).catch(() => {});
+    });
+  }
+  const startLoginToggle = document.getElementById("start-at-login-toggle");
+  if (startLoginToggle) {
+    startLoginToggle.addEventListener("change", () => {
+      fetch("/api/settings/startup", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ start_at_login: Boolean(startLoginToggle.checked) }),
+      }).catch(() => {});
+    });
+  }
+  const checkUpdatesBtn = document.getElementById("check-updates-btn");
+  if (checkUpdatesBtn) {
+    checkUpdatesBtn.addEventListener("click", async () => {
+      const readout = document.getElementById("update-status-readout");
+      if (readout) {
+        readout.textContent = "Checking for updates…";
+      }
+      try {
+        const res = await fetch("/api/updates/check", {
+          method: "POST",
+          credentials: "same-origin",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({}),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (readout) {
+          if (data.staged && data.version) {
+            readout.textContent = `v${data.version} ready — installs when you quit`;
+          } else if (data.status === "no_feed_configured") {
+            readout.textContent = `v${data.current_version || "1.0.0"} · Up to date`;
+          } else {
+            readout.textContent = res.ok ? `v${data.version || "1.0.0"} · Up to date` : "Update check failed";
+          }
+        }
+      } catch {
+        if (readout) {
+          readout.textContent = "Update check failed";
+        }
+      }
+    });
+  }
 
   if (themeToggleBtn) {
     themeToggleBtn.addEventListener("click", toggleTheme);
@@ -5503,10 +5880,35 @@ function initCockpitShellControls() {
     hudToggleBtn.addEventListener("click", toggleRegister);
   }
   if (voiceNumsBtn) {
-    voiceNumsBtn.addEventListener("click", () => toggleVoiceNumbers());
+    voiceNumsBtn.addEventListener("click", () => {
+      toggleVoiceNumbers();
+      postPresenceAction(voiceOverlayActive ? "show_voice_numbers" : "hide_voice_numbers");
+    });
   }
   if (paletteOpenBtn) {
     paletteOpenBtn.addEventListener("click", openPalette);
+  }
+  const barExpandBtn = document.getElementById("bar-expand-btn");
+  if (barExpandBtn) {
+    barExpandBtn.addEventListener("click", () => {
+      const currentlyCompact = appView ? appView.classList.contains("is-compact") : !manualBarExpanded;
+      if (currentlyCompact) {
+        manualBarExpanded = true;
+        barDismissedToCompact = false;
+      } else {
+        manualBarExpanded = false;
+        barDismissedToCompact = true;
+      }
+      syncBarExpandState({ useTransition: true });
+    });
+  }
+  const barCollapseBtn = document.getElementById("bar-collapse-btn");
+  if (barCollapseBtn) {
+    barCollapseBtn.addEventListener("click", () => {
+      manualBarExpanded = false;
+      barDismissedToCompact = true;
+      syncBarExpandState({ useTransition: true });
+    });
   }
   if (workspaceDrawerBtn) {
     workspaceDrawerBtn.addEventListener("click", toggleWorkspaceDrawer);
@@ -5632,7 +6034,15 @@ function initCockpitShellControls() {
         messageInput.value = "";
         messageInput.rows = 1;
       }
+      if (chatFeed) {
+        chatFeed.textContent = "";
+      }
+      archivedBlocks.length = 0;
+      streamingBubbles.clear();
+      manualBarExpanded = false;
+      barDismissedToCompact = false;
       resetPLockFlags();
+      syncBarExpandState({ useTransition: true });
       if (messageInput && typeof messageInput.focus === "function") {
         messageInput.focus();
       }
@@ -5764,12 +6174,21 @@ function initCockpitShellControls() {
       } else if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === "h") {
         e.preventDefault();
         toggleRegister();
+      } else if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === "z") {
+        e.preventDefault();
+        triggerUndoAction();
+      } else if (e.ctrlKey && e.altKey && e.key.toLowerCase() === "c") {
+        e.preventDefault();
+        openRegionActionPanel();
       } else if (e.key === "Escape" && peekOverlayOpen) {
         e.preventDefault();
         closePeekOverlay();
       } else if (e.key === " " && peekOverlayOpen) {
         e.preventDefault();
         closePeekOverlay();
+      } else if (e.key === "Escape" && regionPanelOpen) {
+        e.preventDefault();
+        closeRegionActionPanel();
       } else if (e.key === "Escape" && commandPalette && !commandPalette.classList.contains("hidden")) {
         e.preventDefault();
         closePalette();
@@ -5835,6 +6254,8 @@ function initCockpitShellControls() {
   cockpitControlsApi = {
     setMobileView,
     activateInspectorTab,
+    toggleVoiceNumbers,
+    activateVoiceNumber,
     refreshVoiceNumbers: () => {
       if (voiceOverlayActive) renderVoiceNumbers();
     },
@@ -5847,6 +6268,846 @@ initLiveVoiceDeck();
 initMemoryControlCenter();
 initOpsControlCenter();
 initSystemAuditControlCenter();
+initPhase6aControls();
+
+let activeRegionId = "";
+let regionPanelOpen = false;
+
+function setUndoStatus(text, isError = false) {
+  const statusEl = document.getElementById("bar-undo-status");
+  if (!statusEl) {
+    return;
+  }
+  statusEl.textContent = String(text || "");
+  toggleClass(statusEl, "hidden", !text);
+  toggleClass(statusEl, "is-error", Boolean(isError));
+}
+
+async function triggerUndoAction(actionId = "") {
+  setUndoStatus("Undoing…", false);
+  try {
+    const payload = actionId ? { action_id: actionId } : {};
+    const res = await fetch("/api/undo", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || data.ok === false) {
+      const msg = data.message || data.detail || `Undo failed (${res.status})`;
+      setUndoStatus(msg, true);
+      return data;
+    }
+    const okMsg = data.message || "Last action undone.";
+    setUndoStatus(okMsg, false);
+    return data;
+  } catch {
+    setUndoStatus("Network error running undo.", true);
+    return null;
+  }
+}
+
+function formatFocusReasonLabel(reason) {
+  const norm = String(reason || "").trim().toLowerCase();
+  if (!norm) return "";
+  if (norm === "active_call") return "In Call";
+  if (norm === "presentation") return "Presenting";
+  if (norm === "fullscreen") return "Fullscreen";
+  if (norm === "quiet_time") return "Quiet Hours";
+  if (norm === "manual") return "Manual";
+  return norm.replace(/_/g, " ");
+}
+
+function applyFocusGuardState(data) {
+  if (!data || typeof data !== "object" || typeof data.is_quiet === "undefined") {
+    return;
+  }
+  const btn = document.getElementById("bar-focus-btn");
+  const labelEl = document.getElementById("bar-focus-label");
+  const badgeEl = document.getElementById("bar-focus-badge");
+  const isQuiet = Boolean(data.is_quiet);
+  const reasonLabel = formatFocusReasonLabel(data.reason);
+  const queued = Number(data.queued_count || 0);
+  if (btn) {
+    btn.setAttribute("aria-pressed", isQuiet ? "true" : "false");
+    toggleClass(btn, "is-quiet-active", isQuiet);
+  }
+  if (labelEl) {
+    labelEl.textContent = isQuiet
+      ? (reasonLabel ? `Quiet (${reasonLabel})` : "Quiet On")
+      : "Focus Guard";
+  }
+  if (badgeEl) {
+    badgeEl.textContent = String(queued);
+    toggleClass(badgeEl, "hidden", queued <= 0);
+  }
+}
+
+async function hydrateFocusGuard() {
+  try {
+    const res = await fetch("/api/focus-guard", { credentials: "same-origin" });
+    if (!res.ok) return;
+    const data = await res.json().catch(() => ({}));
+    applyFocusGuardState(data);
+  } catch {
+    // Non-fatal when offline
+  }
+}
+
+async function toggleFocusGuard() {
+  try {
+    const res = await fetch("/api/focus-guard", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ action: "toggle" }),
+    });
+    if (!res.ok) return null;
+    const data = await res.json().catch(() => ({}));
+    applyFocusGuardState(data);
+    return data;
+  } catch {
+    return null;
+  }
+}
+
+function isRegionPanelOpen() {
+  return regionPanelOpen;
+}
+
+function renderRegionChips(chips) {
+  const bar = document.getElementById("region-chips-bar");
+  if (!bar || !Array.isArray(chips) || chips.length === 0) {
+    return;
+  }
+  bar.textContent = "";
+  for (const chip of chips) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "glass-pill-btn region-chip-btn";
+    if (chip.requires_safety_gate) {
+      btn.classList.add("is-safety-gated");
+    }
+    const actionId = String(chip.action_id || "");
+    btn.setAttribute("data-region-action", actionId);
+    btn.textContent = String(chip.label || actionId || "");
+    btn.addEventListener("click", () => {
+      dispatchRegionChipAction(actionId);
+    });
+    bar.appendChild(btn);
+  }
+}
+
+async function hydrateRegionChips() {
+  try {
+    const res = await fetch("/api/region/chips", { credentials: "same-origin" });
+    if (!res.ok) return;
+    const data = await res.json().catch(() => ({}));
+    if (Array.isArray(data.chips) && data.chips.length > 0) {
+      renderRegionChips(data.chips);
+    }
+  } catch {
+    // Keep built-in fallback chips
+  }
+}
+
+function openRegionActionPanel() {
+  const panel = document.getElementById("region-action-panel");
+  const triggerBtn = document.getElementById("bar-region-btn");
+  regionPanelOpen = true;
+  if (panel) {
+    panel.classList.remove("hidden");
+  }
+  if (triggerBtn) {
+    triggerBtn.setAttribute("aria-expanded", "true");
+  }
+  hydrateRegionChips();
+}
+
+function closeRegionActionPanel() {
+  const panel = document.getElementById("region-action-panel");
+  const triggerBtn = document.getElementById("bar-region-btn");
+  regionPanelOpen = false;
+  if (panel) {
+    panel.classList.add("hidden");
+  }
+  if (triggerBtn) {
+    triggerBtn.setAttribute("aria-expanded", "false");
+  }
+}
+
+function readRegionBoxCoords() {
+  const readNum = (id, fallback) => {
+    const el = document.getElementById(id);
+    const val = el ? Number(el.value) : NaN;
+    return Number.isFinite(val) ? val : fallback;
+  };
+  return {
+    x1: readNum("region-x1", 0),
+    y1: readNum("region-y1", 0),
+    x2: readNum("region-x2", 640),
+    y2: readNum("region-y2", 360),
+    dpi_scale:
+      typeof window !== "undefined" && Number.isFinite(window.devicePixelRatio) && window.devicePixelRatio > 0
+        ? window.devicePixelRatio
+        : 1.0,
+    coords_are_logical: true,
+  };
+}
+
+function setRegionStatus(text, isError = false) {
+  const el = document.getElementById("region-status-line");
+  if (!el) return;
+  el.textContent = String(text || "");
+  toggleClass(el, "error-text", Boolean(isError));
+}
+
+async function captureScreenRegion() {
+  setRegionStatus("Capturing selected region…", false);
+  const coords = readRegionBoxCoords();
+  try {
+    const res = await fetch("/api/region/capture", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(coords),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      activeRegionId = "";
+      setRegionStatus(data.detail || data.message || `Capture blocked (${res.status})`, true);
+      return null;
+    }
+    activeRegionId = String(data.region_id || "");
+    const bbox = data.descriptor && Array.isArray(data.descriptor.bbox)
+      ? data.descriptor.bbox.join(", ")
+      : "";
+    setRegionStatus(bbox ? `Captured region (${bbox})` : "Region captured.", false);
+    return data;
+  } catch {
+    setRegionStatus("Network error capturing region.", true);
+    return null;
+  }
+}
+
+async function dispatchRegionChipAction(actionId) {
+  const normAction = String(actionId || "").trim().toLowerCase();
+  if (!normAction) return null;
+  const promptEl = document.getElementById("region-prompt-input");
+  const langEl = document.getElementById("region-lang-input");
+  const resultEl = document.getElementById("region-result-box");
+  const promptVal = promptEl ? String(promptEl.value || "").trim() : "";
+  const langVal = langEl ? String(langEl.value || "").trim() : "";
+  if (normAction === "ask" && !promptVal) {
+    setRegionStatus("Enter a question before running Ask.", true);
+    if (promptEl && typeof promptEl.focus === "function") {
+      promptEl.focus();
+    }
+    return null;
+  }
+  if (!activeRegionId) {
+    const captured = await captureScreenRegion();
+    if (!captured || !activeRegionId) {
+      return null;
+    }
+  }
+  setRegionStatus(`Running ${normAction}…`, false);
+  try {
+    const res = await fetch("/api/region/action", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        region_id: activeRegionId,
+        action_id: normAction,
+        prompt: promptVal || null,
+        target_language: langVal || null,
+      }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || data.ok === false) {
+      const errMsg = data.detail || data.message || `Region action failed (${res.status})`;
+      setRegionStatus(errMsg, true);
+      return data;
+    }
+    setRegionStatus(data.message || `Completed ${normAction}.`, false);
+    if (resultEl) {
+      resultEl.textContent = String(data.text || data.message || "");
+      toggleClass(resultEl, "hidden", !resultEl.textContent);
+    }
+    return data;
+  } catch {
+    setRegionStatus("Network error dispatching region action.", true);
+    return null;
+  }
+}
+
+const TRUST_LEVEL_LABELS = {
+  never_capture: "Never Capture",
+  never_act: "Never Act",
+  always_ask: "Always Ask",
+  normal: "Normal",
+};
+
+function setTrustRuleError(msg) {
+  const errEl = document.getElementById("trust-rule-error");
+  if (!errEl) return;
+  errEl.textContent = String(msg || "");
+  toggleClass(errEl, "hidden", !msg);
+}
+
+function renderTrustRules(data) {
+  if (!data || typeof data !== "object") return;
+  const immList = document.getElementById("trust-immutable-list");
+  if (immList && Array.isArray(data.immutable_apps) && data.immutable_apps.length > 0) {
+    immList.textContent = "";
+    for (const appName of data.immutable_apps) {
+      const badge = document.createElement("span");
+      badge.className = "glass-badge trust-locked-badge";
+      badge.textContent = `${String(appName)} · Locked`;
+      immList.appendChild(badge);
+    }
+  }
+  const listEl = document.getElementById("trust-rules-list");
+  if (!listEl || !Array.isArray(data.rules)) return;
+  listEl.textContent = "";
+  for (const rule of data.rules) {
+    const row = document.createElement("div");
+    row.className = "trust-rule-row";
+    const meta = document.createElement("div");
+    meta.className = "trust-rule-meta";
+    const titleEl = document.createElement("span");
+    titleEl.className = "trust-rule-title";
+    const procLabel = String(rule.process_name || "").trim();
+    const patLabel = String(rule.title_pattern || "").trim();
+    titleEl.textContent = [procLabel, patLabel].filter(Boolean).join(" · ") || String(rule.rule_id || "Rule");
+    const lvlEl = document.createElement("span");
+    lvlEl.className = "trust-rule-level";
+    const rawLevel = String(rule.trust_level || "normal").toLowerCase();
+    lvlEl.textContent = TRUST_LEVEL_LABELS[rawLevel] || rawLevel;
+    meta.appendChild(titleEl);
+    meta.appendChild(lvlEl);
+    row.appendChild(meta);
+
+    if (rule.locked) {
+      const lockBadge = document.createElement("span");
+      lockBadge.className = "glass-badge trust-locked-badge";
+      lockBadge.textContent = "Locked";
+      row.appendChild(lockBadge);
+    } else {
+      const delBtn = document.createElement("button");
+      delBtn.type = "button";
+      delBtn.className = "glass-pill-btn subtle-btn";
+      const ruleId = String(rule.rule_id || "");
+      delBtn.setAttribute("data-delete-rule-id", ruleId);
+      delBtn.textContent = "Delete";
+      delBtn.addEventListener("click", () => {
+        deleteTrustRule(ruleId);
+      });
+      row.appendChild(delBtn);
+    }
+    listEl.appendChild(row);
+  }
+}
+
+async function hydrateTrustRules() {
+  try {
+    const res = await fetch("/api/trust-rules", { credentials: "same-origin" });
+    if (!res.ok) return;
+    const data = await res.json().catch(() => ({}));
+    renderTrustRules(data);
+  } catch {
+    // Non-fatal when offline
+  }
+}
+
+async function saveTrustRule() {
+  setTrustRuleError("");
+  const procEl = document.getElementById("trust-process-input");
+  const titleEl = document.getElementById("trust-title-input");
+  const levelEl = document.getElementById("trust-level-select");
+  const processName = procEl ? String(procEl.value || "").trim() : "";
+  const titlePattern = titleEl ? String(titleEl.value || "").trim() : "";
+  const trustLevel = levelEl ? String(levelEl.value || "normal").trim() : "normal";
+  if (!processName && !titlePattern) {
+    setTrustRuleError("Enter an app executable or window title pattern.");
+    return null;
+  }
+  try {
+    const res = await fetch("/api/trust-rules", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        process_name: processName,
+        title_pattern: titlePattern,
+        trust_level: trustLevel,
+      }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      setTrustRuleError(data.detail || data.message || `Could not save trust rule (${res.status})`);
+      return null;
+    }
+    if (procEl) procEl.value = "";
+    if (titleEl) titleEl.value = "";
+    await hydrateTrustRules();
+    return data;
+  } catch {
+    setTrustRuleError("Network error saving trust rule.");
+    return null;
+  }
+}
+
+async function deleteTrustRule(ruleId) {
+  const cleanId = String(ruleId || "").trim();
+  if (!cleanId) return;
+  setTrustRuleError("");
+  try {
+    const res = await fetch(`/api/trust-rules/${encodeURIComponent(cleanId)}`, {
+      method: "DELETE",
+      credentials: "same-origin",
+    });
+    if (!res.ok) {
+      const data = await res.json().catch(() => ({}));
+      setTrustRuleError(data.detail || `Could not delete trust rule (${res.status})`);
+      return;
+    }
+    await hydrateTrustRules();
+  } catch {
+    setTrustRuleError("Network error deleting trust rule.");
+  }
+}
+
+function initPhase6aControls() {
+  const undoBtn = document.getElementById("bar-undo-btn");
+  if (undoBtn) {
+    undoBtn.addEventListener("click", () => {
+      triggerUndoAction();
+    });
+  }
+  const focusBtn = document.getElementById("bar-focus-btn");
+  if (focusBtn) {
+    focusBtn.addEventListener("click", () => {
+      toggleFocusGuard();
+    });
+  }
+  const regionBtn = document.getElementById("bar-region-btn");
+  if (regionBtn) {
+    regionBtn.addEventListener("click", () => {
+      if (isRegionPanelOpen()) {
+        closeRegionActionPanel();
+      } else {
+        openRegionActionPanel();
+      }
+    });
+  }
+  const regionCloseBtn = document.getElementById("region-panel-close-btn");
+  if (regionCloseBtn) {
+    regionCloseBtn.addEventListener("click", closeRegionActionPanel);
+  }
+  const regionCapBtn = document.getElementById("region-capture-btn");
+  if (regionCapBtn) {
+    regionCapBtn.addEventListener("click", () => {
+      captureScreenRegion();
+    });
+  }
+  const chipsBar = document.getElementById("region-chips-bar");
+  if (chipsBar && typeof chipsBar.querySelectorAll === "function") {
+    for (const chipBtn of chipsBar.querySelectorAll("[data-region-action]")) {
+      const actionId = chipBtn.getAttribute("data-region-action");
+      if (actionId) {
+        chipBtn.addEventListener("click", () => {
+          dispatchRegionChipAction(actionId);
+        });
+      }
+    }
+  }
+  const trustRefreshBtn = document.getElementById("trust-rules-refresh-btn");
+  if (trustRefreshBtn) {
+    trustRefreshBtn.addEventListener("click", () => {
+      hydrateTrustRules();
+    });
+  }
+  const trustForm = document.getElementById("trust-rule-form");
+  if (trustForm) {
+    trustForm.addEventListener("submit", (e) => {
+      if (e && typeof e.preventDefault === "function") {
+        e.preventDefault();
+      }
+      saveTrustRule();
+    });
+  }
+  const aiModeGroup = document.getElementById("ai-mode-group");
+  if (aiModeGroup && typeof aiModeGroup.querySelectorAll === "function") {
+    for (const modeBtn of aiModeGroup.querySelectorAll("[data-ai-mode]")) {
+      const mVal = modeBtn.getAttribute("data-ai-mode");
+      if (mVal) {
+        modeBtn.addEventListener("click", () => {
+          selectYourAiMode(mVal);
+        });
+      }
+    }
+  }
+  const aiSaveBtn = document.getElementById("ai-save-btn");
+  if (aiSaveBtn) {
+    aiSaveBtn.addEventListener("click", () => {
+      saveYourAiSettings();
+    });
+  }
+  const aiTestBtn = document.getElementById("ai-test-model-btn");
+  if (aiTestBtn) {
+    aiTestBtn.addEventListener("click", () => {
+      testYourAiModel();
+    });
+  }
+  const aiDetectBtn = document.getElementById("ai-local-detect-btn");
+  if (aiDetectBtn) {
+    aiDetectBtn.addEventListener("click", () => {
+      detectLocalModels();
+    });
+  }
+  const aiLocalSelect = document.getElementById("ai-local-model-select");
+  if (aiLocalSelect) {
+    aiLocalSelect.addEventListener("change", () => {
+      const localInput = document.getElementById("ai-local-model-input");
+      if (localInput && aiLocalSelect.value) {
+        localInput.value = aiLocalSelect.value;
+      }
+    });
+  }
+  const aiOauthDisconnectBtn = document.getElementById("ai-oauth-disconnect-btn");
+  if (aiOauthDisconnectBtn) {
+    aiOauthDisconnectBtn.addEventListener("click", () => {
+      disconnectYourAiOauth();
+    });
+  }
+  for (const formId of ["ai-apikey-panel", "ai-oauth-panel", "ai-own-panel"]) {
+    const formEl = document.getElementById(formId);
+    if (formEl && formEl.tagName === "FORM") {
+      formEl.addEventListener("submit", (ev) => {
+        ev.preventDefault();
+        saveYourAiSettings();
+      });
+    }
+  }
+}
+
+let activeYourAiMode = "free_router";
+
+const AI_MODE_BADGES = {
+  free_router: "Free Router · Default",
+  api_key: "API Key",
+  oauth: "ChatGPT Sign-In",
+  local: "Local Only · Locked",
+  own_server: "Own Server",
+};
+
+function setYourAiError(msg) {
+  const errEl = document.getElementById("ai-settings-error");
+  if (!errEl) {
+    return;
+  }
+  const clean = String(msg || "").trim();
+  errEl.textContent = clean;
+  toggleClass(errEl, "hidden", !clean);
+}
+
+function setYourAiHealth(msg, ok) {
+  const el = document.getElementById("ai-health-status");
+  if (!el) {
+    return;
+  }
+  const clean = String(msg || "").trim();
+  el.textContent = clean;
+  toggleClass(el, "hidden", !clean);
+  toggleClass(el, "is-ok", Boolean(clean && ok === true));
+  toggleClass(el, "is-error", Boolean(clean && ok === false));
+}
+
+function selectYourAiMode(mode) {
+  const validModes = ["free_router", "api_key", "oauth", "local", "own_server"];
+  const norm = validModes.includes(mode) ? mode : "free_router";
+  activeYourAiMode = norm;
+  const group = document.getElementById("ai-mode-group");
+  if (group && typeof group.querySelectorAll === "function") {
+    for (const btn of group.querySelectorAll("[data-ai-mode]")) {
+      const selected = btn.getAttribute("data-ai-mode") === norm;
+      toggleClass(btn, "is-selected", selected);
+      btn.setAttribute("aria-pressed", selected ? "true" : "false");
+    }
+  }
+  const panelMap = {
+    api_key: "ai-apikey-panel",
+    oauth: "ai-oauth-panel",
+    local: "ai-local-panel",
+    own_server: "ai-own-panel",
+  };
+  for (const [m, panelId] of Object.entries(panelMap)) {
+    const panel = document.getElementById(panelId);
+    if (panel) {
+      toggleClass(panel, "hidden", m !== norm);
+    }
+  }
+  const badge = document.getElementById("ai-active-badge");
+  if (badge) {
+    const lockChk = document.getElementById("ai-private-lock-toggle");
+    const baseLabel = AI_MODE_BADGES[norm] || "Free Router · Default";
+    badge.textContent = lockChk && lockChk.checked && norm !== "local"
+      ? `${baseLabel} · Local Lock`
+      : baseLabel;
+  }
+}
+
+function applyYourAiSnapshot(data) {
+  if (!data || typeof data !== "object") {
+    return;
+  }
+  const lockChk = document.getElementById("ai-private-lock-toggle");
+  if (lockChk) {
+    lockChk.checked = Boolean(data.private_lock_local);
+  }
+  const provSel = document.getElementById("ai-provider-select");
+  if (provSel && data.ai_provider && data.ai_provider !== "free_router") {
+    provSel.value = String(data.ai_provider);
+  }
+  const modelInput = document.getElementById("ai-model-input");
+  if (modelInput && typeof data.ai_model === "string") {
+    modelInput.value = data.ai_model;
+  }
+  const localBackend = document.getElementById("ai-local-backend-select");
+  if (localBackend && data.local_llm_backend) {
+    localBackend.value = String(data.local_llm_backend);
+  }
+  const localUrl = document.getElementById("ai-local-url-input");
+  if (localUrl && typeof data.local_llm_base_url === "string") {
+    localUrl.value = data.local_llm_base_url;
+  }
+  const localModel = document.getElementById("ai-local-model-input");
+  if (localModel && typeof data.local_llm_model === "string") {
+    localModel.value = data.local_llm_model;
+  }
+  const ownUrl = document.getElementById("ai-own-url-input");
+  if (ownUrl && typeof data.own_server_base_url === "string") {
+    ownUrl.value = data.own_server_base_url;
+  }
+  const ownModel = document.getElementById("ai-own-model-input");
+  if (ownModel && typeof data.own_server_model === "string") {
+    ownModel.value = data.own_server_model;
+  }
+  const oauthStatus = document.getElementById("ai-oauth-status");
+  if (oauthStatus) {
+    oauthStatus.textContent = data.has_oauth_token
+      ? "Connected. Token stored in Windows Credential Manager."
+      : "Not connected. Sign-in tokens stay in Windows Credential Manager only.";
+  }
+  selectYourAiMode(String(data.ai_mode || "free_router"));
+}
+
+async function hydrateYourAiSettings() {
+  if (typeof fetch !== "function" || !document.getElementById("your-ai-settings")) {
+    return null;
+  }
+  try {
+    const res = await fetch("/api/settings/ai", { credentials: "same-origin" });
+    if (!res.ok) {
+      return null;
+    }
+    const data = await res.json();
+    applyYourAiSnapshot(data);
+    return data;
+  } catch {
+    return null;
+  }
+}
+
+async function saveYourAiSettings() {
+  setYourAiError("");
+  if (typeof fetch !== "function") {
+    return null;
+  }
+  const payload = {
+    ai_mode: activeYourAiMode,
+    private_lock_local: Boolean(document.getElementById("ai-private-lock-toggle")?.checked),
+  };
+  if (activeYourAiMode === "api_key") {
+    payload.ai_provider = document.getElementById("ai-provider-select")?.value || "gemini";
+    payload.ai_model = (document.getElementById("ai-model-input")?.value || "").trim();
+    const rawKey = (document.getElementById("ai-apikey-input")?.value || "").trim();
+    if (rawKey) {
+      payload.api_key = rawKey;
+    }
+  } else if (activeYourAiMode === "oauth") {
+    const rawTok = (document.getElementById("ai-oauth-token-input")?.value || "").trim();
+    if (rawTok) {
+      payload.oauth_token = rawTok;
+    }
+  } else if (activeYourAiMode === "local") {
+    payload.local_llm_backend = document.getElementById("ai-local-backend-select")?.value || "ollama";
+    const lUrl = (document.getElementById("ai-local-url-input")?.value || "").trim();
+    if (lUrl) {
+      payload.local_llm_base_url = lUrl;
+    }
+    payload.local_llm_model = (document.getElementById("ai-local-model-input")?.value || "").trim();
+  } else if (activeYourAiMode === "own_server") {
+    const oUrl = (document.getElementById("ai-own-url-input")?.value || "").trim();
+    if (oUrl) {
+      payload.own_server_base_url = oUrl;
+    }
+    payload.own_server_model = (document.getElementById("ai-own-model-input")?.value || "").trim();
+    const oKey = (document.getElementById("ai-own-key-input")?.value || "").trim();
+    if (oKey) {
+      payload.own_server_api_key = oKey;
+    }
+  }
+  try {
+    const res = await fetch("/api/settings/ai", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      setYourAiError(data.detail || `Could not save AI settings (${res.status})`);
+      return null;
+    }
+    for (const secId of ["ai-apikey-input", "ai-oauth-token-input", "ai-own-key-input"]) {
+      const inp = document.getElementById(secId);
+      if (inp) {
+        inp.value = "";
+      }
+    }
+    applyYourAiSnapshot(data);
+    setYourAiHealth("Saved AI settings securely.", true);
+    return data;
+  } catch {
+    setYourAiError("Network error saving AI settings.");
+    return null;
+  }
+}
+
+async function detectLocalModels() {
+  setYourAiError("");
+  const backend = document.getElementById("ai-local-backend-select")?.value || "ollama";
+  const baseUrl = (document.getElementById("ai-local-url-input")?.value || "").trim();
+  const qs = new URLSearchParams({ backend });
+  if (baseUrl) {
+    qs.set("base_url", baseUrl);
+  }
+  try {
+    const res = await fetch(`/api/settings/ai/local-models?${qs.toString()}`, {
+      credentials: "same-origin",
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data.ok) {
+      setYourAiError(data.detail || data.error || "Could not detect local models.");
+      return null;
+    }
+    const sel = document.getElementById("ai-local-model-select");
+    const models = Array.isArray(data.models) ? data.models : [];
+    if (sel) {
+      sel.textContent = "";
+      for (const modelId of models) {
+        const opt = document.createElement("option");
+        opt.value = String(modelId);
+        opt.textContent = String(modelId);
+        sel.appendChild(opt);
+      }
+      toggleClass(sel, "hidden", models.length === 0);
+    }
+    const inputEl = document.getElementById("ai-local-model-input");
+    if (inputEl && !inputEl.value && models.length > 0) {
+      inputEl.value = String(models[0]);
+    }
+    setYourAiHealth(`Found ${models.length} allowed local model(s).`, true);
+    return data;
+  } catch {
+    setYourAiError("Network error probing local model server.");
+    return null;
+  }
+}
+
+async function testYourAiModel() {
+  setYourAiError("");
+  setYourAiHealth("Testing model...", null);
+  const body = {};
+  if (activeYourAiMode === "api_key") {
+    body.provider = document.getElementById("ai-provider-select")?.value || "gemini";
+    body.model = (document.getElementById("ai-model-input")?.value || "").trim();
+    const rawKey = (document.getElementById("ai-apikey-input")?.value || "").trim();
+    if (rawKey) {
+      body.api_key = rawKey;
+    }
+  } else if (activeYourAiMode === "oauth") {
+    body.provider = "chatgpt_oauth";
+    const rawTok = (document.getElementById("ai-oauth-token-input")?.value || "").trim();
+    if (rawTok) {
+      body.api_key = rawTok;
+    }
+  } else if (activeYourAiMode === "local") {
+    body.provider = document.getElementById("ai-local-backend-select")?.value || "ollama";
+    body.model = (document.getElementById("ai-local-model-input")?.value || "").trim();
+    const lUrl = (document.getElementById("ai-local-url-input")?.value || "").trim();
+    if (lUrl) {
+      body.base_url = lUrl;
+    }
+  } else if (activeYourAiMode === "own_server") {
+    body.provider = "own_server";
+    body.model = (document.getElementById("ai-own-model-input")?.value || "").trim();
+    const oUrl = (document.getElementById("ai-own-url-input")?.value || "").trim();
+    if (oUrl) {
+      body.base_url = oUrl;
+    }
+    const oKey = (document.getElementById("ai-own-key-input")?.value || "").trim();
+    if (oKey) {
+      body.api_key = oKey;
+    }
+  } else {
+    body.provider = "gemini";
+  }
+  try {
+    const res = await fetch("/api/settings/ai/health", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      setYourAiHealth(data.detail || `Health check failed (${res.status})`, false);
+      return null;
+    }
+    const msg = data.message || (data.ok ? "Model reachable." : "Model check failed.");
+    setYourAiHealth(msg, Boolean(data.ok));
+    return data;
+  } catch {
+    setYourAiHealth("Network error testing model.", false);
+    return null;
+  }
+}
+
+async function disconnectYourAiOauth() {
+  setYourAiError("");
+  try {
+    const res = await fetch("/api/settings/ai/oauth/disconnect", {
+      method: "POST",
+      credentials: "same-origin",
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      setYourAiError(data.detail || "Could not disconnect sign-in.");
+      return null;
+    }
+    applyYourAiSnapshot(data);
+    setYourAiHealth("Disconnected sign-in token from Windows Credential Manager.", true);
+    return data;
+  } catch {
+    setYourAiError("Network error disconnecting sign-in.");
+    return null;
+  }
+}
 
 function makeProgressBar(pct, isOverflow) {
   const bar = document.createElement("progress");
@@ -6287,7 +7548,282 @@ function renderSystemAudit(data) {
   }
 }
 
+function renderOutboundDigest(digest) {
+  const headlineEl = document.getElementById("outbound-digest-headline");
+  const metaEl = document.getElementById("outbound-digest-meta");
+  const appsEl = document.getElementById("outbound-digest-apps");
+  const thumbsEl = document.getElementById("outbound-digest-thumbs");
+  if (!digest) return;
+  if (headlineEl) {
+    headlineEl.textContent = String(digest.headline || "Nothing left your PC today.");
+  }
+  if (metaEl) {
+    const shots = Number(digest.screenshot_count || 0);
+    const maskedPwd = Number(digest.redacted_password_count || 0);
+    const thirdParty = Number(digest.third_party_count || 0);
+    metaEl.textContent = `Calls: ${Number(digest.total_calls || 0)} | Screenshots: ${shots} | Third-party: ${thirdParty} | Passwords hidden: ${maskedPwd}`;
+  }
+  if (appsEl) {
+    appsEl.textContent = "";
+    const apps = Array.isArray(digest.app_breakdown) ? digest.app_breakdown : [];
+    for (const item of apps) {
+      const procName = String(item.process_name || "");
+      if (!procName) continue;
+      const row = document.createElement("div");
+      row.className = "outbound-digest-app-row";
+      const label = document.createElement("span");
+      label.textContent = `${procName} (${Number(item.count || 0)} calls, ${Number(item.screenshots || 0)} screenshots)`;
+      row.appendChild(label);
+      if (item.blockable) {
+        const blockBtn = document.createElement("button");
+        blockBtn.type = "button";
+        blockBtn.className = "glass-pill-btn subtle-btn";
+        blockBtn.textContent = "Block this app";
+        blockBtn.addEventListener("click", async () => {
+          blockBtn.disabled = true;
+          const ok = await blockAppFromDigest(procName);
+          if (ok) {
+            blockBtn.textContent = "Blocked";
+          } else {
+            blockBtn.disabled = false;
+          }
+        });
+        row.appendChild(blockBtn);
+      }
+      appsEl.appendChild(row);
+    }
+  }
+  if (thumbsEl) {
+    thumbsEl.textContent = "";
+    const thumbs = Array.isArray(digest.thumbnails) ? digest.thumbnails : [];
+    for (const t of thumbs) {
+      const url = String(t.thumbnail_data_url || "");
+      if (!url.startsWith("data:image/")) continue;
+      const img = document.createElement("img");
+      img.className = "outbound-thumb";
+      img.alt = t.source_app ? `Screenshot from ${String(t.source_app)}` : "Masked outbound screenshot";
+      img.src = url;
+      thumbsEl.appendChild(img);
+    }
+  }
+}
+
+async function blockAppFromDigest(processName) {
+  try {
+    const res = await fetch("/api/outbound-log/block-app", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ process_name: processName }),
+    });
+    if (!res.ok) return false;
+    await hydrateTrustRules();
+    await hydrateOutboundLog();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+let clipboardChipTimer = null;
+let activeCorrectionPromptId = "";
+let pendingWatchGoal = "";
+
+function renderClipboardChips(ev) {
+  const bar = document.getElementById("clipboard-chips-bar");
+  if (!bar) return;
+  const chips = Array.isArray(ev && ev.chips) ? ev.chips : [];
+  if (chips.length === 0) {
+    bar.classList.add("hidden");
+    return;
+  }
+  if (clipboardChipTimer) {
+    clearTimeout(clipboardChipTimer);
+    clipboardChipTimer = null;
+  }
+  bar.textContent = "";
+  for (const chip of chips) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "clipboard-chip-btn";
+    btn.textContent = String(chip.label || chip.id || "");
+    btn.addEventListener("click", () => {
+      if (messageInput && chip.prompt) {
+        messageInput.value = String(chip.prompt);
+        messageInput.focus();
+      }
+      bar.classList.add("hidden");
+    });
+    bar.appendChild(btn);
+  }
+  const closeBtn = document.createElement("button");
+  closeBtn.type = "button";
+  closeBtn.className = "icon-close-btn";
+  closeBtn.setAttribute("aria-label", "Dismiss clipboard suggestions");
+  closeBtn.textContent = "×";
+  closeBtn.addEventListener("click", () => bar.classList.add("hidden"));
+  bar.appendChild(closeBtn);
+  bar.classList.remove("hidden");
+
+  const dismissMs = Math.max(2000, Number((ev && ev.auto_dismiss_ms) || 12000));
+  clipboardChipTimer = setTimeout(() => {
+    bar.classList.add("hidden");
+    clipboardChipTimer = null;
+  }, dismissMs);
+}
+
+function renderCorrectionLearnCard(ev) {
+  const card = document.getElementById("correction-learn-card");
+  const titleEl = document.getElementById("correction-learn-title");
+  const summaryEl = document.getElementById("correction-learn-summary");
+  const noteInput = document.getElementById("correction-learn-note");
+  if (!card) return;
+  activeCorrectionPromptId = String((ev && ev.prompt_id) || "");
+  if (titleEl) {
+    titleEl.textContent = String((ev && ev.question) || "Remember this for next time?");
+  }
+  if (summaryEl) {
+    summaryEl.textContent = String((ev && ev.summary) || "");
+  }
+  if (noteInput) {
+    noteInput.value = String((ev && ev.manual_note) || "");
+  }
+  card.classList.remove("hidden");
+}
+
+async function decideCorrectionPrompt(decision) {
+  const card = document.getElementById("correction-learn-card");
+  const noteInput = document.getElementById("correction-learn-note");
+  if (!activeCorrectionPromptId) {
+    if (card) card.classList.add("hidden");
+    return;
+  }
+  const payload = {
+    prompt_id: activeCorrectionPromptId,
+    decision,
+    note: noteInput ? noteInput.value.trim() : "",
+  };
+  try {
+    const res = await fetch("/api/learning/corrections/decide", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    if (res.ok && card) {
+      card.classList.add("hidden");
+      activeCorrectionPromptId = "";
+      hydratePendingApprovals();
+    }
+  } catch {
+    // Non-fatal offline
+  }
+}
+
+function renderWatchRecorderBar(ev) {
+  const bar = document.getElementById("watch-recorder-bar");
+  const labelEl = document.getElementById("watch-recorder-label");
+  const stepsEl = document.getElementById("watch-recorder-steps");
+  const startBtn = document.getElementById("watch-start-confirm-btn");
+  const stopBtn = document.getElementById("watch-stop-save-btn");
+  if (!bar) return;
+  if (ev && ev.consent_required) {
+    pendingWatchGoal = String(ev.goal || "demonstrated workflow");
+    if (labelEl) labelEl.textContent = `Watch "${pendingWatchGoal}" once?`;
+    if (stepsEl) stepsEl.textContent = "0 steps";
+    if (startBtn) startBtn.classList.remove("hidden");
+    if (stopBtn) stopBtn.classList.add("hidden");
+    bar.classList.remove("hidden");
+    return;
+  }
+  if (ev && ev.recording) {
+    if (labelEl) labelEl.textContent = `Watching: ${String(ev.goal || "workflow")}`;
+    if (stepsEl) stepsEl.textContent = `${Number(ev.step_count || 0)} steps`;
+    if (startBtn) startBtn.classList.add("hidden");
+    if (stopBtn) stopBtn.classList.remove("hidden");
+    bar.classList.remove("hidden");
+    return;
+  }
+  bar.classList.add("hidden");
+  pendingWatchGoal = "";
+}
+
+function initPhase6BLearningControls() {
+  const dismissBtn = document.getElementById("correction-dismiss-btn");
+  if (dismissBtn) {
+    dismissBtn.addEventListener("click", () => decideCorrectionPrompt("dismiss"));
+  }
+  const saveMemBtn = document.getElementById("correction-save-memory-btn");
+  if (saveMemBtn) {
+    saveMemBtn.addEventListener("click", () => decideCorrectionPrompt("remember_memory"));
+  }
+  const saveSkillBtn = document.getElementById("correction-save-skill-btn");
+  if (saveSkillBtn) {
+    saveSkillBtn.addEventListener("click", () => decideCorrectionPrompt("remember_skill"));
+  }
+  const watchStartBtn = document.getElementById("watch-start-confirm-btn");
+  if (watchStartBtn) {
+    watchStartBtn.addEventListener("click", async () => {
+      try {
+        const res = await fetch("/api/learning/watch/start", {
+          method: "POST",
+          credentials: "same-origin",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ goal: pendingWatchGoal || "demonstrated workflow", consent: true }),
+        });
+        if (res.ok) {
+          const st = await res.json();
+          renderWatchRecorderBar(st);
+        }
+      } catch {
+        // Non-fatal offline
+      }
+    });
+  }
+  const watchStopBtn = document.getElementById("watch-stop-save-btn");
+  if (watchStopBtn) {
+    watchStopBtn.addEventListener("click", async () => {
+      try {
+        const res = await fetch("/api/learning/watch/stop", {
+          method: "POST",
+          credentials: "same-origin",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ save: true }),
+        });
+        if (res.ok) {
+          const data = await res.json();
+          renderWatchRecorderBar(data);
+          hydratePendingApprovals();
+        }
+      } catch {
+        // Non-fatal offline
+      }
+    });
+  }
+  const watchCancelBtn = document.getElementById("watch-cancel-btn");
+  if (watchCancelBtn) {
+    watchCancelBtn.addEventListener("click", async () => {
+      try {
+        await fetch("/api/learning/watch/stop", {
+          method: "POST",
+          credentials: "same-origin",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ save: false }),
+        });
+      } catch {
+        // Non-fatal offline
+      }
+      renderWatchRecorderBar({ recording: false });
+    });
+  }
+}
+
+initPhase6BLearningControls();
+
 function renderOutboundLog(data) {
+  if (data && data.digest) {
+    renderOutboundDigest(data.digest);
+  }
   const listEl = document.getElementById("outbound-log-list");
   const countEl = document.getElementById("outbound-log-count-badge");
   const entries = Array.isArray(data && data.entries) ? data.entries : [];
@@ -6858,14 +8394,1298 @@ function initOpsControlCenter() {
   }
 })();
 
+(function initSetupWizard() {
+  if (!setupView) return;
+  const goTo = async (stepName, extraPatch = {}) => {
+    renderSetupStep(stepName);
+    await persistSetupState({ setup_step: stepName, ...extraPatch });
+  };
+  const finishSetup = async () => {
+    await persistSetupState({ setup_complete: true, setup_step: "ready" });
+    showApp();
+  };
+
+  const startBtn = document.getElementById("setup-start-btn");
+  if (startBtn) {
+    startBtn.addEventListener("click", () => goTo("mic_test"));
+  }
+  const skipBtn = document.getElementById("setup-skip-btn");
+  if (skipBtn) {
+    skipBtn.addEventListener("click", () => finishSetup());
+  }
+  const micTestBtn = document.getElementById("setup-mic-test-btn");
+  const micStatus = document.getElementById("setup-mic-status");
+  if (micTestBtn) {
+    micTestBtn.addEventListener("click", async () => {
+      if (micStatus) {
+        micStatus.textContent = "Listening for 2 seconds...";
+      }
+      try {
+        const res = await fetch("/api/voice/mic-test", { method: "POST" });
+        const data = await res.json().catch(() => ({}));
+        if (micStatus) {
+          micStatus.textContent = res.ok
+            ? data.detail || "Mic check complete."
+            : data.detail || "Mic test unavailable on this device.";
+        }
+      } catch {
+        if (micStatus) {
+          micStatus.textContent = "Could not reach mic test endpoint.";
+        }
+      }
+    });
+  }
+  const micNextBtn = document.getElementById("setup-mic-next-btn");
+  if (micNextBtn) {
+    micNextBtn.addEventListener("click", () => goTo("dry_run"));
+  }
+
+  const dryRunResult = document.getElementById("setup-dryrun-result");
+  const runSetupDryRun = async (command) => {
+    if (dryRunResult) {
+      dryRunResult.classList.remove("hidden");
+      dryRunResult.textContent = "Running preview...";
+    }
+    try {
+      const res = await fetch("/api/setup/dry-run", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ command }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (dryRunResult) {
+        dryRunResult.textContent = res.ok
+          ? `${data.reply || "Done"} (${data.latency_ms ?? 0} ms)`
+          : data.detail || "Preview failed.";
+      }
+    } catch {
+      if (dryRunResult) {
+        dryRunResult.textContent = "Preview failed.";
+      }
+    }
+  };
+  const dryStatusBtn = document.getElementById("setup-dryrun-status-btn");
+  if (dryStatusBtn) {
+    dryStatusBtn.addEventListener("click", () => runSetupDryRun("system status"));
+  }
+  const dryScrollBtn = document.getElementById("setup-dryrun-scroll-btn");
+  if (dryScrollBtn) {
+    dryScrollBtn.addEventListener("click", () => runSetupDryRun("scroll down"));
+  }
+  const dryNextBtn = document.getElementById("setup-dryrun-next-btn");
+  if (dryNextBtn) {
+    dryNextBtn.addEventListener("click", () => goTo("pick_ai"));
+  }
+
+  const aiStatus = document.getElementById("setup-ai-status");
+  const aiFreeBtn = document.getElementById("setup-ai-free-btn");
+  if (aiFreeBtn) {
+    aiFreeBtn.addEventListener("click", async () => {
+      if (aiStatus) {
+        aiStatus.classList.remove("hidden");
+        aiStatus.textContent = "Selected free Sushi router.";
+      }
+      await goTo("shortcut", {
+        ai_provider_ref: {
+          mode: "free_router",
+          provider: "free_router",
+          keyring_account: "default",
+        },
+      });
+    });
+  }
+  const aiForm = document.getElementById("setup-ai-key-form");
+  const aiProviderSel = document.getElementById("setup-ai-provider-select");
+  const aiKeyInput = document.getElementById("setup-ai-key-input");
+  if (aiForm) {
+    aiForm.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const provider = aiProviderSel ? aiProviderSel.value : "gemini";
+      const apiKey = aiKeyInput ? aiKeyInput.value.trim() : "";
+      if (!apiKey) {
+        if (aiStatus) {
+          aiStatus.classList.remove("hidden");
+          aiStatus.textContent = "Paste an API key first, or use the free router.";
+        }
+        return;
+      }
+      try {
+        const res = await fetch("/api/setup/provider-key", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ provider, api_key: apiKey, account: "default" }),
+        });
+        if (aiKeyInput) {
+          aiKeyInput.value = "";
+        }
+        if (aiStatus) {
+          aiStatus.classList.remove("hidden");
+          aiStatus.textContent = res.ok
+            ? `Saved ${provider} key to Windows Credential Manager.`
+            : "Could not save key.";
+        }
+      } catch {
+        if (aiStatus) {
+          aiStatus.classList.remove("hidden");
+          aiStatus.textContent = "Could not save key.";
+        }
+      }
+    });
+  }
+  const aiNextBtn = document.getElementById("setup-ai-next-btn");
+  if (aiNextBtn) {
+    aiNextBtn.addEventListener("click", () => goTo("shortcut"));
+  }
+
+  const shortcutNextBtn = document.getElementById("setup-shortcut-next-btn");
+  const shortcutSel = document.getElementById("setup-shortcut-select");
+  if (shortcutNextBtn) {
+    shortcutNextBtn.addEventListener("click", () =>
+      goTo("practice", {
+        hold_to_talk_shortcut: shortcutSel ? shortcutSel.value : "ctrl+space",
+      })
+    );
+  }
+
+  const practiceList = document.getElementById("setup-practice-list");
+  if (practiceList) {
+    practiceList.addEventListener("click", async (e) => {
+      const btn = e.target && typeof e.target.closest === "function"
+        ? e.target.closest("[data-practice-cmd]")
+        : null;
+      if (!btn) return;
+      pendingPracticeCommand = btn.getAttribute("data-practice-cmd") || "";
+      await finishSetup();
+    });
+  }
+  const practiceNextBtn = document.getElementById("setup-practice-next-btn");
+  if (practiceNextBtn) {
+    practiceNextBtn.addEventListener("click", () => goTo("ready"));
+  }
+  const finishBtn = document.getElementById("setup-finish-btn");
+  if (finishBtn) {
+    finishBtn.addEventListener("click", () => finishSetup());
+  }
+})();
+
+const I18N_MESSAGES = {
+  en: {
+    htmlLang: "en",
+    placeholder: "Ask Sushi anything…",
+    numbersBtn: "Numbers",
+    micAria: "Speak command",
+    voiceOn: "Voice on",
+    voiceMuted: "Voice muted",
+  },
+  hi: {
+    htmlLang: "hi",
+    placeholder: "सुशी से कुछ भी पूछें…",
+    numbersBtn: "नंबर",
+    micAria: "आवाज़ से बोलें",
+    voiceOn: "आवाज़ चालू",
+    voiceMuted: "आवाज़ बंद",
+  },
+  hinglish: {
+    htmlLang: "en-IN",
+    placeholder: "Sushi se kuch bhi poocho…",
+    numbersBtn: "Numbers",
+    micAria: "Bolo (mic)",
+    voiceOn: "Voice chalu",
+    voiceMuted: "Voice mute",
+  },
+};
+
+function applyUiLanguage(lang) {
+  const key = Object.prototype.hasOwnProperty.call(I18N_MESSAGES, lang) ? lang : "en";
+  const dict = I18N_MESSAGES[key];
+  if (document.documentElement) {
+    document.documentElement.setAttribute("lang", dict.htmlLang);
+  }
+  const msgInput = document.getElementById("message-input");
+  if (msgInput) {
+    msgInput.setAttribute("placeholder", dict.placeholder);
+  }
+  const numsBtn = document.getElementById("voice-nums-btn");
+  if (numsBtn) {
+    numsBtn.textContent = dict.numbersBtn;
+  }
+  const micBtnEl = document.getElementById("mic-btn");
+  if (micBtnEl) {
+    micBtnEl.setAttribute("aria-label", dict.micAria);
+  }
+}
+
+function initLanguageSettings() {
+  const uiSel = document.getElementById("settings-ui-language-select");
+  const voiceSel = document.getElementById("settings-voice-language-select");
+  if (!uiSel && !voiceSel) return;
+
+  async function saveLanguage() {
+    const body = {};
+    if (uiSel) body.ui_language = uiSel.value;
+    if (voiceSel) body.voice_language = voiceSel.value;
+    if (body.ui_language) applyUiLanguage(body.ui_language);
+    try {
+      await fetch("/api/settings/language", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+    } catch {
+      // Offline / unauthenticated — keep local UI choice
+    }
+  }
+
+  if (uiSel) uiSel.addEventListener("change", saveLanguage);
+  if (voiceSel) voiceSel.addEventListener("change", saveLanguage);
+}
+
+function hydrateLanguageSettings() {
+  const uiSel = document.getElementById("settings-ui-language-select");
+  const voiceSel = document.getElementById("settings-voice-language-select");
+  if (!uiSel && !voiceSel) return;
+
+  fetch("/api/settings/language", { credentials: "same-origin" })
+    .then((r) => (r.ok ? r.json() : null))
+    .then((data) => {
+      if (!data) return;
+      if (uiSel && data.ui_language) {
+        uiSel.value = String(data.ui_language);
+        applyUiLanguage(String(data.ui_language));
+      }
+      if (voiceSel && data.voice_language) {
+        voiceSel.value = String(data.voice_language);
+      }
+    })
+    .catch(() => {});
+}
+
+initLanguageSettings();
+
+// ── Phase 7: Background Task Inbox, Day Journal, Playbooks & Local File Search ──
+const TASK_INBOX_POLL_MS = 15000;
+let taskInboxPollTimer = null;
+let taskInboxAuthenticated = false;
+let taskInboxExpanded = false;
+let lastMatchedFilePaths = [];
+
+function createPhase7Badge(text, variant = "") {
+  const badge = document.createElement("span");
+  badge.className = "glass-badge";
+  if (variant === "warn") badge.classList.add("phase7-badge-warn");
+  if (variant === "danger") badge.classList.add("phase7-badge-danger");
+  badge.textContent = String(text || "");
+  return badge;
+}
+
+function setPhase7Status(id, message) {
+  const el = document.getElementById(id);
+  if (el) {
+    el.textContent = String(message || "");
+  }
+}
+
+function renderTaskInbox(data) {
+  const stack = document.getElementById("task-inbox-card-stack");
+  const summaryEl = document.getElementById("task-inbox-summary");
+  const toggleBtn = document.getElementById("task-inbox-toggle-btn");
+  const listEl = document.getElementById("task-inbox-list");
+  if (!stack) return;
+
+  const cards = Array.isArray(data && data.cards) ? data.cards : [];
+  const activeCount = Number(data && data.active_count ? data.active_count : 0);
+  const summaryText = String((data && data.summary_text) || "All quiet");
+
+  if (summaryEl) {
+    summaryEl.textContent = summaryText;
+  }
+
+  if (listEl) {
+    listEl.textContent = "";
+    if (cards.length === 0) {
+      const empty = document.createElement("p");
+      empty.className = "phase7-row-meta";
+      empty.textContent = "No background tasks running right now.";
+      listEl.appendChild(empty);
+    } else {
+      for (const card of cards) {
+        const row = document.createElement("article");
+        row.className = "task-inbox-card";
+        row.setAttribute("role", "listitem");
+
+        const top = document.createElement("div");
+        top.className = "task-inbox-card-top";
+        const title = document.createElement("span");
+        title.className = "task-inbox-card-title";
+        title.textContent = String(card.title || "Background task");
+        const chips = document.createElement("div");
+        chips.className = "task-inbox-chips";
+        const sourceBadge = createPhase7Badge(card.source || "task");
+        const statusText = String(card.status || "queued");
+        const statusVariant = statusText === "failed"
+          ? "danger"
+          : (statusText === "waiting" || statusText === "locked") ? "warn" : "";
+        const statusBadge = createPhase7Badge(statusText, statusVariant);
+        chips.append(sourceBadge, statusBadge);
+        top.append(title, chips);
+        row.appendChild(top);
+
+        if (card.detail) {
+          const detail = document.createElement("p");
+          detail.className = "task-inbox-card-detail";
+          detail.textContent = String(card.detail);
+          row.appendChild(detail);
+        }
+
+        if (typeof card.progress === "number" && Number.isFinite(card.progress)) {
+          const clamped = Math.max(0, Math.min(1, card.progress));
+          const pct = Math.round(clamped * 100);
+          const prog = document.createElement("progress");
+          prog.className = "task-inbox-progress";
+          prog.setAttribute("max", "100");
+          prog.setAttribute("value", String(pct));
+          row.appendChild(prog);
+        }
+
+        listEl.appendChild(row);
+      }
+    }
+    listEl.classList.toggle("hidden", !taskInboxExpanded);
+  }
+
+  if (toggleBtn) {
+    toggleBtn.setAttribute("aria-expanded", taskInboxExpanded ? "true" : "false");
+    toggleBtn.textContent = taskInboxExpanded ? "Hide" : "Details";
+  }
+
+  stack.classList.toggle("hidden", activeCount === 0 && !taskInboxExpanded);
+}
+
+async function hydrateTaskInbox() {
+  if (!taskInboxAuthenticated || document.hidden) return;
+  try {
+    const res = await fetch("/api/task-inbox?limit=8", { credentials: "same-origin" });
+    if (!res.ok) return;
+    const data = await res.json();
+    renderTaskInbox(data);
+  } catch {
+    // Keep last calm state when temporarily offline
+  }
+}
+
+function stopTaskInboxPolling() {
+  taskInboxAuthenticated = false;
+  taskInboxExpanded = false;
+  if (taskInboxPollTimer !== null) {
+    clearInterval(taskInboxPollTimer);
+    taskInboxPollTimer = null;
+  }
+  const stack = document.getElementById("task-inbox-card-stack");
+  const listEl = document.getElementById("task-inbox-list");
+  if (stack) stack.classList.add("hidden");
+  if (listEl) listEl.classList.add("hidden");
+}
+
+function startTaskInboxPolling() {
+  stopTaskInboxPolling();
+  taskInboxAuthenticated = true;
+  hydrateTaskInbox();
+  taskInboxPollTimer = setInterval(() => {
+    if (!document.hidden && taskInboxAuthenticated) {
+      hydrateTaskInbox();
+    }
+  }, TASK_INBOX_POLL_MS);
+}
+
+function renderJournalEntries(entries, headerText = "") {
+  const listEl = document.getElementById("journal-results-list");
+  if (!listEl) return;
+  listEl.textContent = "";
+  if (headerText) {
+    const hdr = document.createElement("p");
+    hdr.className = "phase7-row-meta";
+    hdr.textContent = headerText;
+    listEl.appendChild(hdr);
+  }
+  const rows = Array.isArray(entries) ? entries : [];
+  if (rows.length === 0) {
+    const empty = document.createElement("p");
+    empty.className = "phase7-row-meta";
+    empty.textContent = "No journal entries found yet.";
+    listEl.appendChild(empty);
+    return;
+  }
+  for (const entry of rows) {
+    const card = document.createElement("article");
+    card.className = "phase7-row";
+    const head = document.createElement("div");
+    head.className = "phase7-row-head";
+    const title = document.createElement("span");
+    title.className = "phase7-row-title";
+    title.textContent = String(entry.title || "Note");
+    const actions = document.createElement("div");
+    actions.className = "task-inbox-chips";
+    actions.appendChild(createPhase7Badge(entry.kind || "note"));
+    if (entry.id !== undefined && entry.id !== null) {
+      const delBtn = document.createElement("button");
+      delBtn.type = "button";
+      delBtn.className = "glass-pill-btn subtle-btn";
+      delBtn.textContent = "Delete";
+      delBtn.setAttribute("data-journal-delete-id", String(entry.id));
+      delBtn.addEventListener("click", async () => {
+        try {
+          const res = await fetch(`/api/journal/entries/${encodeURIComponent(entry.id)}`, {
+            method: "DELETE",
+            credentials: "same-origin",
+          });
+          if (res.ok) {
+            card.remove();
+            setPhase7Status("journal-status-line", "Entry removed.");
+          }
+        } catch {
+          setPhase7Status("journal-status-line", "Could not delete entry.");
+        }
+      });
+      actions.appendChild(delBtn);
+    }
+    head.append(title, actions);
+    card.appendChild(head);
+    if (entry.summary) {
+      const body = document.createElement("p");
+      body.className = "phase7-row-body";
+      body.textContent = String(entry.summary);
+      card.appendChild(body);
+    }
+    const meta = document.createElement("span");
+    meta.className = "phase7-row-meta";
+    meta.textContent = [entry.app_name, entry.ts].filter(Boolean).join(" · ");
+    card.appendChild(meta);
+    listEl.appendChild(card);
+  }
+}
+
+async function hydrateDayJournal() {
+  try {
+    const [statusRes, entriesRes] = await Promise.all([
+      fetch("/api/journal/status", { credentials: "same-origin" }),
+      fetch("/api/journal/entries?limit=15", { credentials: "same-origin" }),
+    ]);
+    const toggleEl = document.getElementById("journal-optin-toggle");
+    if (statusRes.ok && toggleEl) {
+      const st = await statusRes.json();
+      toggleEl.checked = Boolean(st && st.enabled);
+    }
+    if (entriesRes.ok) {
+      const data = await entriesRes.json();
+      renderJournalEntries(data && data.entries);
+    }
+  } catch {
+    // Non-fatal offline
+  }
+}
+
+function renderPlaybooks(data) {
+  const pbList = document.getElementById("playbooks-list");
+  const propList = document.getElementById("playbook-proposals-list");
+  const playbooks = Array.isArray(data && data.playbooks) ? data.playbooks : [];
+  const proposals = Array.isArray(data && data.proposals) ? data.proposals : [];
+
+  if (pbList) {
+    pbList.textContent = "";
+    if (playbooks.length === 0) {
+      const empty = document.createElement("p");
+      empty.className = "phase7-row-meta";
+      empty.textContent = "No playbooks available.";
+      pbList.appendChild(empty);
+    } else {
+      for (const pb of playbooks) {
+        const pbId = String(pb.id || "");
+        const row = document.createElement("article");
+        row.className = "phase7-row";
+        const head = document.createElement("div");
+        head.className = "phase7-row-head";
+        const title = document.createElement("span");
+        title.className = "phase7-row-title";
+        title.textContent = String(pb.name || pbId);
+        const badges = document.createElement("div");
+        badges.className = "task-inbox-chips";
+        const risk = String(pb.risk_tier || "amber");
+        badges.appendChild(createPhase7Badge(pb.app || "Windows"));
+        badges.appendChild(createPhase7Badge(risk, risk === "red" ? "danger" : risk === "amber" ? "warn" : ""));
+        if (pb.enabled) {
+          badges.appendChild(createPhase7Badge("enabled"));
+        }
+        head.append(title, badges);
+        row.appendChild(head);
+
+        if (pb.description) {
+          const desc = document.createElement("p");
+          desc.className = "phase7-row-body";
+          desc.textContent = String(pb.description);
+          row.appendChild(desc);
+        }
+
+        const actions = document.createElement("div");
+        actions.className = "phase7-actions-row";
+        const runPlaybookAction = async (actionName, okLabel) => {
+          try {
+            const res = await fetch(
+              `/api/playbooks/${encodeURIComponent(pbId)}/${actionName}`,
+              { method: "POST", credentials: "same-origin" }
+            );
+            const payload = await res.json().catch(() => ({}));
+            if (!res.ok) {
+              setPhase7Status("playbooks-status-line", payload.detail || `Could not run ${actionName}.`);
+              return;
+            }
+            const detailMsg = (payload.self_test && payload.self_test.message)
+              ? payload.self_test.message
+              : (payload.message || "");
+            if (actionName === "enable" && payload.enabled === false) {
+              setPhase7Status(
+                "playbooks-status-line",
+                detailMsg || `Could not enable ${pb.name || pbId}. Dry-run check did not pass.`
+              );
+              hydratePlaybooks();
+              return;
+            }
+            if (actionName === "self-test" && payload.ok === false) {
+              setPhase7Status(
+                "playbooks-status-line",
+                detailMsg || `Self-test needs attention for ${pb.name || pbId}.`
+              );
+              hydratePlaybooks();
+              return;
+            }
+            setPhase7Status("playbooks-status-line", detailMsg || okLabel);
+            hydratePlaybooks();
+          } catch {
+            setPhase7Status("playbooks-status-line", `Could not run ${actionName}.`);
+          }
+        };
+
+        const enableBtn = document.createElement("button");
+        enableBtn.type = "button";
+        enableBtn.className = "glass-pill-btn subtle-btn";
+        enableBtn.textContent = "Enable";
+        enableBtn.setAttribute("data-playbook-action", "enable");
+        enableBtn.setAttribute("data-playbook-id", pbId);
+        enableBtn.addEventListener("click", () => runPlaybookAction("enable", `Enabled ${pb.name || pbId}.`));
+
+        const testBtn = document.createElement("button");
+        testBtn.type = "button";
+        testBtn.className = "glass-pill-btn subtle-btn";
+        testBtn.textContent = "Self-test";
+        testBtn.setAttribute("data-playbook-action", "self-test");
+        testBtn.setAttribute("data-playbook-id", pbId);
+        testBtn.addEventListener("click", () => runPlaybookAction("self-test", `Self-test complete for ${pb.name || pbId}.`));
+
+        const disableBtn = document.createElement("button");
+        disableBtn.type = "button";
+        disableBtn.className = "glass-pill-btn subtle-btn";
+        disableBtn.textContent = "Disable";
+        disableBtn.setAttribute("data-playbook-action", "disable");
+        disableBtn.setAttribute("data-playbook-id", pbId);
+        disableBtn.addEventListener("click", () => runPlaybookAction("disable", `Disabled ${pb.name || pbId}.`));
+
+        actions.append(enableBtn, testBtn, disableBtn);
+        row.appendChild(actions);
+        pbList.appendChild(row);
+      }
+    }
+  }
+
+  if (propList) {
+    propList.textContent = "";
+    const pending = proposals.filter((p) => !p.status || p.status === "pending_red_approval");
+    if (pending.length === 0) {
+      const empty = document.createElement("p");
+      empty.className = "phase7-row-meta";
+      empty.textContent = "No repair suggestions waiting.";
+      propList.appendChild(empty);
+    } else {
+      for (const prop of pending) {
+        const propId = String(prop.proposal_id || "");
+        const card = document.createElement("article");
+        card.className = "phase7-row";
+        const head = document.createElement("div");
+        head.className = "phase7-row-head";
+        const title = document.createElement("span");
+        title.className = "phase7-row-title";
+        title.textContent = `${String(prop.playbook_id || "Playbook")} · ${String(prop.step_id || "step")}`;
+        head.append(title, createPhase7Badge("needs approval", "danger"));
+        card.appendChild(head);
+
+        const body = document.createElement("p");
+        body.className = "phase7-row-body";
+        body.textContent = String(prop.reason || "Updated control suggested.");
+        card.appendChild(body);
+
+        const actions = document.createElement("div");
+        actions.className = "phase7-actions-row";
+        const decide = async (approved) => {
+          try {
+            const res = await fetch(
+              `/api/playbooks/proposals/${encodeURIComponent(propId)}/decide`,
+              {
+                method: "POST",
+                credentials: "same-origin",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ approved }),
+              }
+            );
+            const payload = await res.json().catch(() => ({}));
+            if (!res.ok) {
+              setPhase7Status("playbooks-status-line", payload.detail || "Could not save decision.");
+              return;
+            }
+            setPhase7Status("playbooks-status-line", approved ? "Repair approved and applied." : "Repair rejected.");
+            hydratePlaybooks();
+          } catch {
+            setPhase7Status("playbooks-status-line", "Could not reach Sushi server.");
+          }
+        };
+
+        const approveBtn = document.createElement("button");
+        approveBtn.type = "button";
+        approveBtn.className = "glass-pill-btn";
+        approveBtn.textContent = "Approve repair";
+        approveBtn.setAttribute("data-proposal-decision", "approve");
+        approveBtn.setAttribute("data-proposal-id", propId);
+        approveBtn.addEventListener("click", () => decide(true));
+
+        const rejectBtn = document.createElement("button");
+        rejectBtn.type = "button";
+        rejectBtn.className = "glass-pill-btn subtle-btn";
+        rejectBtn.textContent = "Reject";
+        rejectBtn.setAttribute("data-proposal-decision", "reject");
+        rejectBtn.setAttribute("data-proposal-id", propId);
+        rejectBtn.addEventListener("click", () => decide(false));
+
+        actions.append(approveBtn, rejectBtn);
+        card.appendChild(actions);
+        propList.appendChild(card);
+      }
+    }
+  }
+}
+
+async function hydratePlaybooks() {
+  try {
+    const res = await fetch("/api/playbooks", { credentials: "same-origin" });
+    if (!res.ok) return;
+    const data = await res.json();
+    renderPlaybooks(data);
+  } catch {
+    // Non-fatal offline
+  }
+}
+
+function renderFileRoots(roots) {
+  const listEl = document.getElementById("file-roots-list");
+  if (!listEl) return;
+  listEl.textContent = "";
+  const rows = Array.isArray(roots) ? roots : [];
+  if (rows.length === 0) {
+    const empty = document.createElement("p");
+    empty.className = "phase7-row-meta";
+    empty.textContent = "No folders allowed yet.";
+    listEl.appendChild(empty);
+    return;
+  }
+  for (const root of rows) {
+    const rootId = String(root.root_id || root.id || "");
+    const card = document.createElement("article");
+    card.className = "phase7-row";
+    const head = document.createElement("div");
+    head.className = "phase7-row-head";
+    const label = document.createElement("span");
+    label.className = "phase7-row-title";
+    label.textContent = String(root.label || root.root_path || "Folder");
+    const rmBtn = document.createElement("button");
+    rmBtn.type = "button";
+    rmBtn.className = "glass-pill-btn subtle-btn";
+    rmBtn.textContent = "Remove";
+    rmBtn.setAttribute("data-file-root-remove-id", rootId);
+    rmBtn.addEventListener("click", async () => {
+      try {
+        const res = await fetch(`/api/files/roots/${encodeURIComponent(rootId)}`, {
+          method: "DELETE",
+          credentials: "same-origin",
+        });
+        if (res.ok) {
+          setPhase7Status("file-status-line", "Folder removed from search.");
+          hydrateFileRoots();
+        }
+      } catch {
+        setPhase7Status("file-status-line", "Could not remove folder.");
+      }
+    });
+    head.append(label, rmBtn);
+    const meta = document.createElement("span");
+    meta.className = "phase7-row-meta";
+    meta.textContent = String(root.root_path || "");
+    card.append(head, meta);
+    listEl.appendChild(card);
+  }
+}
+
+async function hydrateFileRoots() {
+  try {
+    const res = await fetch("/api/files/roots", { credentials: "same-origin" });
+    if (!res.ok) return;
+    const data = await res.json();
+    renderFileRoots(data && data.roots);
+  } catch {
+    // Non-fatal offline
+  }
+}
+
+function renderFileResults(items, answerText = "") {
+  const resultsEl = document.getElementById("file-ask-results");
+  if (!resultsEl) return;
+  resultsEl.textContent = "";
+  const rows = Array.isArray(items) ? items : [];
+  lastMatchedFilePaths = rows.map((r) => String(r.path || "")).filter(Boolean);
+
+  if (answerText) {
+    const ans = document.createElement("div");
+    ans.className = "phase7-answer-card";
+    ans.textContent = String(answerText);
+    resultsEl.appendChild(ans);
+  }
+
+  if (rows.length === 0 && !answerText) {
+    const empty = document.createElement("p");
+    empty.className = "phase7-row-meta";
+    empty.textContent = "No matching files found.";
+    resultsEl.appendChild(empty);
+    return;
+  }
+
+  for (const hit of rows) {
+    const card = document.createElement("article");
+    card.className = "phase7-row";
+    const title = document.createElement("span");
+    title.className = "phase7-row-title";
+    title.textContent = String(hit.filename || hit.path || "File");
+    const body = document.createElement("p");
+    body.className = "phase7-row-body";
+    body.textContent = String(hit.snippet || "");
+    const meta = document.createElement("span");
+    meta.className = "phase7-row-meta";
+    meta.textContent = [hit.root_label, hit.path].filter(Boolean).join(" · ");
+    card.append(title, body, meta);
+    resultsEl.appendChild(card);
+  }
+}
+
+function initPhase7UiControls() {
+  // Background Task Inbox controls
+  const inboxToggleBtn = document.getElementById("task-inbox-toggle-btn");
+  if (inboxToggleBtn) {
+    inboxToggleBtn.addEventListener("click", () => {
+      taskInboxExpanded = !taskInboxExpanded;
+      const listEl = document.getElementById("task-inbox-list");
+      const stack = document.getElementById("task-inbox-card-stack");
+      if (listEl) listEl.classList.toggle("hidden", !taskInboxExpanded);
+      inboxToggleBtn.setAttribute("aria-expanded", taskInboxExpanded ? "true" : "false");
+      inboxToggleBtn.textContent = taskInboxExpanded ? "Hide" : "Details";
+      if (stack && taskInboxExpanded) stack.classList.remove("hidden");
+    });
+  }
+  const inboxRefreshBtn = document.getElementById("task-inbox-refresh-btn");
+  if (inboxRefreshBtn) {
+    inboxRefreshBtn.addEventListener("click", () => hydrateTaskInbox());
+  }
+  if (typeof document.addEventListener === "function") {
+    document.addEventListener("visibilitychange", () => {
+      if (!document.hidden && taskInboxAuthenticated) {
+        hydrateTaskInbox();
+      }
+    });
+  }
+  if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+    window.addEventListener("beforeunload", stopTaskInboxPolling);
+  }
+
+  // Day Journal controls
+  const journalToggle = document.getElementById("journal-optin-toggle");
+  if (journalToggle) {
+    journalToggle.addEventListener("change", async () => {
+      try {
+        const res = await fetch("/api/journal/toggle", {
+          method: "POST",
+          credentials: "same-origin",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ enabled: Boolean(journalToggle.checked) }),
+        });
+        if (res.ok) {
+          const st = await res.json();
+          setPhase7Status(
+            "journal-status-line",
+            st.enabled ? "Daily summaries turned on." : "Daily summaries turned off."
+          );
+        }
+      } catch {
+        setPhase7Status("journal-status-line", "Could not update journal setting.");
+      }
+    });
+  }
+  const journalRecallBtn = document.getElementById("journal-recall-btn");
+  const journalRecallInput = document.getElementById("journal-recall-input");
+  if (journalRecallBtn) {
+    journalRecallBtn.addEventListener("click", async () => {
+      const q = journalRecallInput ? String(journalRecallInput.value || "").trim() : "";
+      try {
+        const res = await fetch(
+          `/api/journal/recall?q=${encodeURIComponent(q)}&limit=10`,
+          { credentials: "same-origin" }
+        );
+        if (res.ok) {
+          const data = await res.json();
+          const winLabel = data && data.window && data.window.label ? `Showing ${data.window.label}` : "";
+          renderJournalEntries(data && data.entries, winLabel);
+        }
+      } catch {
+        setPhase7Status("journal-status-line", "Could not search journal.");
+      }
+    });
+  }
+  const journalMilestoneBtn = document.getElementById("journal-milestone-btn");
+  const journalMilestoneInput = document.getElementById("journal-milestone-input");
+  if (journalMilestoneBtn) {
+    journalMilestoneBtn.addEventListener("click", async () => {
+      const title = journalMilestoneInput ? String(journalMilestoneInput.value || "").trim() : "";
+      if (!title) return;
+      try {
+        const res = await fetch("/api/journal/milestone", {
+          method: "POST",
+          credentials: "same-origin",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ title, summary: "", app_name: "" }),
+        });
+        if (res.ok) {
+          if (journalMilestoneInput) journalMilestoneInput.value = "";
+          setPhase7Status("journal-status-line", "Milestone saved.");
+          hydrateDayJournal();
+        }
+      } catch {
+        setPhase7Status("journal-status-line", "Could not save milestone.");
+      }
+    });
+  }
+  const journalSyncBtn = document.getElementById("journal-sync-btn");
+  if (journalSyncBtn) {
+    journalSyncBtn.addEventListener("click", async () => {
+      try {
+        const res = await fetch("/api/journal/sync-outbound", {
+          method: "POST",
+          credentials: "same-origin",
+        });
+        if (res.ok) {
+          const data = await res.json();
+          setPhase7Status("journal-status-line", `Synced ${Number(data.synced || 0)} entries.`);
+          hydrateDayJournal();
+        }
+      } catch {
+        setPhase7Status("journal-status-line", "Could not sync outbound log.");
+      }
+    });
+  }
+  const journalClearBtn = document.getElementById("journal-clear-btn");
+  if (journalClearBtn) {
+    journalClearBtn.addEventListener("click", async () => {
+      try {
+        const res = await fetch("/api/journal/entries", {
+          method: "DELETE",
+          credentials: "same-origin",
+        });
+        if (res.ok) {
+          renderJournalEntries([]);
+          setPhase7Status("journal-status-line", "Journal cleared.");
+        }
+      } catch {
+        setPhase7Status("journal-status-line", "Could not clear journal.");
+      }
+    });
+  }
+
+  // Playbook Library controls
+  const playbooksRefreshBtn = document.getElementById("playbooks-refresh-btn");
+  if (playbooksRefreshBtn) {
+    playbooksRefreshBtn.addEventListener("click", () => hydratePlaybooks());
+  }
+
+  // Local File Ask & Search controls
+  const fileAddBtn = document.getElementById("file-root-add-btn");
+  const filePathInput = document.getElementById("file-root-path-input");
+  const fileLabelInput = document.getElementById("file-root-label-input");
+  const fileConsentBox = document.getElementById("file-root-consent-checkbox");
+  if (fileAddBtn) {
+    fileAddBtn.addEventListener("click", async () => {
+      const folderPath = filePathInput ? String(filePathInput.value || "").trim() : "";
+      const label = fileLabelInput ? String(fileLabelInput.value || "").trim() : "";
+      const consented = Boolean(fileConsentBox && fileConsentBox.checked);
+      if (!consented) {
+        setPhase7Status("file-status-line", "Check the permission box before adding a folder.");
+        return;
+      }
+      if (!folderPath) {
+        setPhase7Status("file-status-line", "Enter a folder path first.");
+        return;
+      }
+      try {
+        const res = await fetch("/api/files/roots", {
+          method: "POST",
+          credentials: "same-origin",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            path: folderPath,
+            label: label || null,
+            consent_granted: true,
+          }),
+        });
+        const payload = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          setPhase7Status("file-status-line", payload.detail || "Could not add folder.");
+          return;
+        }
+        if (filePathInput) filePathInput.value = "";
+        if (fileLabelInput) fileLabelInput.value = "";
+        if (fileConsentBox) fileConsentBox.checked = false;
+        setPhase7Status("file-status-line", "Folder allowed for search.");
+        hydrateFileRoots();
+      } catch {
+        setPhase7Status("file-status-line", "Could not add folder.");
+      }
+    });
+  }
+
+  const fileIndexBtn = document.getElementById("file-index-btn");
+  if (fileIndexBtn) {
+    fileIndexBtn.addEventListener("click", async () => {
+      setPhase7Status("file-status-line", "Indexing allowed folders...");
+      try {
+        const res = await fetch("/api/files/index", {
+          method: "POST",
+          credentials: "same-origin",
+        });
+        if (res.ok) {
+          const stats = await res.json();
+          const indexedCount = Number(stats.files_indexed || 0);
+          const skippedCount = Number(stats.files_skipped_unchanged || 0);
+          setPhase7Status(
+            "file-status-line",
+            `Indexed ${indexedCount} files (${skippedCount} unchanged).`
+          );
+        }
+      } catch {
+        setPhase7Status("file-status-line", "Could not index folders.");
+      }
+    });
+  }
+
+  const fileAskInput = document.getElementById("file-ask-input");
+  const fileSearchBtn = document.getElementById("file-search-btn");
+  if (fileSearchBtn) {
+    fileSearchBtn.addEventListener("click", async () => {
+      const q = fileAskInput ? String(fileAskInput.value || "").trim() : "";
+      if (!q) return;
+      try {
+        const res = await fetch(
+          `/api/files/search?q=${encodeURIComponent(q)}&limit=10`,
+          { credentials: "same-origin" }
+        );
+        if (res.ok) {
+          const data = await res.json();
+          renderFileResults(data && data.hits);
+        }
+      } catch {
+        setPhase7Status("file-status-line", "Could not search files.");
+      }
+    });
+  }
+
+  const fileAskBtn = document.getElementById("file-ask-btn");
+  if (fileAskBtn) {
+    fileAskBtn.addEventListener("click", async () => {
+      const question = fileAskInput ? String(fileAskInput.value || "").trim() : "";
+      if (!question) return;
+      try {
+        const res = await fetch("/api/files/ask", {
+          method: "POST",
+          credentials: "same-origin",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ question, limit: 5 }),
+        });
+        if (res.ok) {
+          const data = await res.json();
+          renderFileResults(data && data.citations, data && data.answer);
+        }
+      } catch {
+        setPhase7Status("file-status-line", "Could not answer from local files.");
+      }
+    });
+  }
+
+  const fileDraftForm = document.getElementById("file-draft-handoff-form");
+  const fileDraftTo = document.getElementById("file-draft-to-input");
+  const fileDraftSubject = document.getElementById("file-draft-subject-input");
+  if (fileDraftForm) {
+    fileDraftForm.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const to = fileDraftTo ? String(fileDraftTo.value || "").trim() : "";
+      const subject = fileDraftSubject ? String(fileDraftSubject.value || "").trim() : "";
+      if (!to || !subject) {
+        setPhase7Status("file-status-line", "Enter recipient and subject first.");
+        return;
+      }
+      if (lastMatchedFilePaths.length === 0) {
+        setPhase7Status("file-status-line", "Search or ask for a file first.");
+        return;
+      }
+      try {
+        const res = await fetch("/api/files/draft-handoff", {
+          method: "POST",
+          credentials: "same-origin",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            file_paths: lastMatchedFilePaths,
+            to,
+            subject,
+            body: `Sharing matched files: ${lastMatchedFilePaths.join(", ")}`,
+          }),
+        });
+        const payload = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          setPhase7Status("file-status-line", payload.detail || "Could not save email draft.");
+          return;
+        }
+        setPhase7Status("file-status-line", "Email draft saved (not sent).");
+      } catch {
+        setPhase7Status("file-status-line", "Could not save email draft.");
+      }
+    });
+  }
+}
+
+initPhase7UiControls();
+
+// ── Phase 8 (#14): Editable Multi-Step Plan Card ──────────────────────────
+let activeEditablePlan = null;
+
+function setPlanStatusLine(message) {
+  const line = document.getElementById("plan-editor-status");
+  if (!line) return;
+  if (!message) {
+    line.textContent = "";
+    line.classList.add("hidden");
+    return;
+  }
+  line.textContent = message;
+  line.classList.remove("hidden");
+}
+
+function hideEditablePlanCard() {
+  activeEditablePlan = null;
+  const card = document.getElementById("plan-editor-card");
+  if (card) card.classList.add("hidden");
+  setPlanStatusLine("");
+  if (typeof syncBarExpandState === "function") syncBarExpandState();
+}
+
+async function submitPlanStepsOrder(planId, orderedIds) {
+  try {
+    const res = await fetch(`/api/plans/${encodeURIComponent(planId)}/steps`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ordered_step_ids: orderedIds }),
+    });
+    const payload = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      setPlanStatusLine(payload.detail || "Could not update plan steps.");
+      return;
+    }
+    renderEditablePlanCard(payload);
+  } catch {
+    setPlanStatusLine("Could not reach server to update plan.");
+  }
+}
+
+function renderEditablePlanCard(plan) {
+  const card = document.getElementById("plan-editor-card");
+  const kindEl = document.getElementById("plan-editor-kind");
+  const titleEl = document.getElementById("plan-editor-title");
+  const countEl = document.getElementById("plan-editor-count");
+  const listEl = document.getElementById("plan-steps-list");
+  const confirmBtn = document.getElementById("plan-confirm-btn");
+  if (!card || !listEl || !plan || plan.status !== "draft") {
+    hideEditablePlanCard();
+    return;
+  }
+  activeEditablePlan = plan;
+  const steps = Array.isArray(plan.steps) ? plan.steps : [];
+  if (kindEl) kindEl.textContent = plan.kind === "orchestra" ? "Orchestra" : "Take over";
+  if (titleEl) titleEl.textContent = String(plan.title || "Review steps");
+  if (countEl) countEl.textContent = `${steps.length} ${steps.length === 1 ? "step" : "steps"}`;
+  if (confirmBtn) confirmBtn.disabled = steps.length === 0;
+  setPlanStatusLine(
+    steps.length === 0 ? "All steps removed. Cancel or add steps before starting." : ""
+  );
+
+  listEl.replaceChildren();
+  steps.forEach((step, idx) => {
+    const li = document.createElement("li");
+    li.className = "plan-step-row";
+    li.dataset.stepId = String(step.step_id || "");
+
+    const main = document.createElement("div");
+    main.className = "plan-step-main";
+
+    const num = document.createElement("span");
+    num.className = "plan-step-index";
+    num.textContent = String(idx + 1);
+
+    const risk = document.createElement("span");
+    const tier = String(step.tier || "yellow").toLowerCase();
+    risk.className = `plan-step-risk is-${tier === "red" || tier === "green" ? tier : "yellow"}`;
+    risk.setAttribute("aria-label", `${tier} risk`);
+
+    const label = document.createElement("span");
+    label.className = "plan-step-title";
+    label.textContent = String(step.title || "Step");
+
+    main.append(num, risk, label);
+
+    const ctrls = document.createElement("div");
+    ctrls.className = "plan-step-controls";
+
+    const upBtn = document.createElement("button");
+    upBtn.type = "button";
+    upBtn.className = "plan-step-btn";
+    upBtn.textContent = "↑";
+    upBtn.setAttribute("aria-label", `Move step ${idx + 1} up`);
+    upBtn.disabled = idx === 0;
+    upBtn.addEventListener("click", () => {
+      const ids = steps.map((s) => s.step_id);
+      if (idx <= 0) return;
+      const tmp = ids[idx - 1];
+      ids[idx - 1] = ids[idx];
+      ids[idx] = tmp;
+      submitPlanStepsOrder(plan.plan_id, ids);
+    });
+
+    const downBtn = document.createElement("button");
+    downBtn.type = "button";
+    downBtn.className = "plan-step-btn";
+    downBtn.textContent = "↓";
+    downBtn.setAttribute("aria-label", `Move step ${idx + 1} down`);
+    downBtn.disabled = idx === steps.length - 1;
+    downBtn.addEventListener("click", () => {
+      const ids = steps.map((s) => s.step_id);
+      if (idx >= ids.length - 1) return;
+      const tmp = ids[idx + 1];
+      ids[idx + 1] = ids[idx];
+      ids[idx] = tmp;
+      submitPlanStepsOrder(plan.plan_id, ids);
+    });
+
+    const delBtn = document.createElement("button");
+    delBtn.type = "button";
+    delBtn.className = "plan-step-btn is-remove";
+    delBtn.textContent = "×";
+    delBtn.setAttribute("aria-label", `Remove step ${idx + 1}`);
+    delBtn.addEventListener("click", () => {
+      const ids = steps.filter((_, i) => i !== idx).map((s) => s.step_id);
+      submitPlanStepsOrder(plan.plan_id, ids);
+    });
+
+    ctrls.append(upBtn, downBtn, delBtn);
+    li.append(main, ctrls);
+    listEl.appendChild(li);
+  });
+
+  card.classList.remove("hidden");
+  if (typeof syncBarExpandState === "function") syncBarExpandState();
+}
+
+async function hydratePendingPlans() {
+  try {
+    const res = await fetch("/api/plans/pending");
+    if (!res.ok) return;
+    const data = await res.json().catch(() => ({}));
+    const plans = Array.isArray(data.plans) ? data.plans : [];
+    if (plans.length > 0) renderEditablePlanCard(plans[plans.length - 1]);
+  } catch {
+    // Non-fatal offline boot
+  }
+}
+
+(function initPlanEditorControls() {
+  const confirmBtn = document.getElementById("plan-confirm-btn");
+  const cancelBtn = document.getElementById("plan-cancel-btn");
+  if (confirmBtn) {
+    confirmBtn.addEventListener("click", async () => {
+      if (!activeEditablePlan) return;
+      confirmBtn.disabled = true;
+      try {
+        const res = await fetch(
+          `/api/plans/${encodeURIComponent(activeEditablePlan.plan_id)}/confirm`,
+          { method: "POST" }
+        );
+        const payload = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          setPlanStatusLine(payload.detail || "Could not start plan.");
+          confirmBtn.disabled = false;
+          return;
+        }
+        hideEditablePlanCard();
+      } catch {
+        setPlanStatusLine("Could not reach server to start plan.");
+        confirmBtn.disabled = false;
+      }
+    });
+  }
+  if (cancelBtn) {
+    cancelBtn.addEventListener("click", async () => {
+      if (!activeEditablePlan) {
+        hideEditablePlanCard();
+        return;
+      }
+      try {
+        await fetch(
+          `/api/plans/${encodeURIComponent(activeEditablePlan.plan_id)}/cancel`,
+          { method: "POST" }
+        );
+      } catch {
+        // Still dismiss locally
+      }
+      hideEditablePlanCard();
+    });
+  }
+})();
+
 (async function boot() {
   try {
     const res = await fetch("/api/auth/me");
-    if (res.ok) {
-      showApp();
-    } else {
+    if (!res.ok) {
       showLogin();
+      return;
     }
+    const authData = await res.json().catch(() => ({}));
+    if (authData && authData.authenticated === false) {
+      showLogin();
+      return;
+    }
+    const forceSetup = typeof window !== "undefined" && window.location && new URLSearchParams(window.location.search).get("setup") === "1";
+    if (((authData && authData.setup_complete === false) || forceSetup) && setupView) {
+      const setupRes = await fetch("/api/setup/state");
+      const setupState = setupRes.ok ? await setupRes.json().catch(() => ({})) : {};
+      showSetup(setupState);
+      return;
+    }
+    showApp();
   } catch {
     showLogin();
   }

@@ -41,7 +41,22 @@
   const amberActions = document.getElementById("amber-actions");
   const amberScrollBtn = document.getElementById("amber-scroll-btn");
   const bargeInBtn = document.getElementById("barge-in-btn");
+  const spMoreBtn = document.getElementById("sp-more-btn");
+  const spControlsDrawer = document.getElementById("sp-controls-drawer");
   const tierButtons = Array.from(document.querySelectorAll(".sp-tier-pill"));
+  let controlsOpen = false;
+
+  function syncPanelCompact() {
+    if (!panelMain || !panelMain.classList) {
+      return;
+    }
+    const hasFeed = Boolean(chatFeed && chatFeed.children && chatFeed.children.length > 0);
+    const hasApprovals = Boolean(approvalsTray && approvalsTray.children && approvalsTray.children.length > 0);
+    const hasAmber = Boolean(amberTray && amberTray.children && amberTray.children.length > 0);
+    const hasVoice = Boolean(voiceStrip && voiceStrip.classList && !voiceStrip.classList.contains("hidden"));
+    const expanded = controlsOpen || hasFeed || hasApprovals || hasAmber || hasVoice;
+    panelMain.classList.toggle("is-compact", !expanded);
+  }
 
   function applyTheme(theme) {
     currentTheme = theme === "light" ? "light" : "dark";
@@ -167,6 +182,7 @@
       assistantBubbles.set(idKey, body);
     }
     enforceBlockCap();
+    syncPanelCompact();
     chatFeed.scrollTop = chatFeed.scrollHeight;
     return body;
   }
@@ -194,6 +210,7 @@
     if (card) {
       card.remove();
     }
+    syncPanelCompact();
   }
 
   function extractDigestPrefix(ev) {
@@ -307,6 +324,7 @@
     card.appendChild(body);
     card.appendChild(bottomHazard);
     approvalsTray.appendChild(card);
+    syncPanelCompact();
   }
 
   function renderEscalationCard(ev) {
@@ -366,6 +384,7 @@
     card.appendChild(hintInput);
     card.appendChild(actions);
     approvalsTray.appendChild(card);
+    syncPanelCompact();
   }
 
   function renderPrivacyCard(ev) {
@@ -393,6 +412,7 @@
     card.appendChild(meta);
     card.appendChild(actions);
     approvalsTray.appendChild(card);
+    syncPanelCompact();
   }
 
   function abortActiveAmber(reasonText) {
@@ -454,6 +474,7 @@
     card.appendChild(progress);
     card.appendChild(actions);
     amberTray.appendChild(card);
+    syncPanelCompact();
 
     const timerId = setInterval(() => {
       remaining -= 1;
@@ -759,6 +780,18 @@
       }
     });
   });
+
+  if (spMoreBtn && spControlsDrawer) {
+    spMoreBtn.addEventListener("click", (clickEv) => {
+      if (clickEv && clickEv.isTrusted === false) {
+        return;
+      }
+      controlsOpen = !controlsOpen;
+      spControlsDrawer.classList.toggle("hidden", !controlsOpen);
+      spMoreBtn.setAttribute("aria-expanded", controlsOpen ? "true" : "false");
+      syncPanelCompact();
+    });
+  }
 
   liveBtn.addEventListener("click", (clickEv) => {
     if (!clickEv.isTrusted || !ws || ws.readyState !== WebSocket.OPEN) {
