@@ -19,6 +19,7 @@ def _run_server(
     host: str,
     port: int,
     open_app: bool = False,
+    open_byok: bool = False,
     isolated: bool = False,
 ) -> int:
     """Launch the FastAPI/Uvicorn PWA backend."""
@@ -46,7 +47,8 @@ def _run_server(
 
     if open_app and launcher is not None:
         connect_host = "127.0.0.1" if host in ("0.0.0.0", "::", "") else host
-        target_url = f"http://{connect_host}:{port}/"
+        suffix = "?byok=1" if open_byok else ""
+        target_url = f"http://{connect_host}:{port}/{suffix}"
 
         def _open_when_ready() -> None:
             deadline = time.monotonic() + 15.0
@@ -118,6 +120,12 @@ def _build_parser() -> argparse.ArgumentParser:
             action="store_false",
             help="Disable the native Windows system tray & floating status pill.",
         )
+        tray_group.add_argument(
+            "--headless",
+            dest="tray_override",
+            action="store_false",
+            help="Run headlessly without spawning the floating pill, tray icon, or native modals.",
+        )
         browser_group = start_parser.add_mutually_exclusive_group()
         browser_group.add_argument(
             "--open-app",
@@ -128,6 +136,11 @@ def _build_parser() -> argparse.ArgumentParser:
             "--no-browser",
             action="store_true",
             help="Run server and native tray/pill without opening a browser window.",
+        )
+        start_parser.add_argument(
+            "--open-byok",
+            action="store_true",
+            help="Open the workbench directly to the BYOK API key setup modal on startup.",
         )
         start_parser.add_argument(
             "--isolated",
@@ -456,16 +469,18 @@ def main(argv: Sequence[str] | None = None) -> int:
                 f"Refusing non-loopback bind host '{host}' without --allow-lan "
                 "(ADR-004 requires loopback 127.0.0.1 behind a TLS tunnel)."
             )
-        open_app = bool(getattr(args, "open_app", False)) and not bool(
+        open_byok = bool(getattr(args, "open_byok", False))
+        open_app = (bool(getattr(args, "open_app", False)) or open_byok) and not bool(
             getattr(args, "no_browser", False)
         )
         isolated = bool(getattr(args, "isolated", False))
-        if open_app or isolated:
+        if open_app or open_byok or isolated:
             return _run_server(
                 cfg,
                 host=host,
                 port=port,
                 open_app=open_app,
+                open_byok=open_byok,
                 isolated=isolated,
             )
         return _run_server(cfg, host=host, port=port)

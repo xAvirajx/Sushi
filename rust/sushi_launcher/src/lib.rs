@@ -318,6 +318,43 @@ fn build_python_args(port: u16, isolated: bool, extra_args: &[String]) -> Vec<St
     args
 }
 
+/// Switch a resolved launch spec from quiet tray boot to first-run BYOK setup launch.
+pub fn enable_first_run_byok(spec: &mut BrainLaunchSpec) {
+    if let Some(slot) = spec.args.iter_mut().find(|a| a.as_str() == "--no-browser") {
+        *slot = "--open-app".to_string();
+    } else if !spec.args.iter().any(|a| a == "--open-app") {
+        spec.args.push("--open-app".to_string());
+    }
+    if !spec.args.iter().any(|a| a == "--open-byok") {
+        spec.args.push("--open-byok".to_string());
+    }
+}
+
+/// Copy bundled voice/VAD models from `<app_dir>/models` into `<data_dir>/models` when missing.
+pub fn seed_bundled_runtime_assets(app_dir: &Path, data_dir: &Path) {
+    let bundled_models = app_dir.join("models");
+    if !bundled_models.is_dir() {
+        return;
+    }
+    let dest_models = data_dir.join("models");
+    if fs::create_dir_all(&dest_models).is_err() {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(&bundled_models) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let src_path = entry.path();
+        if !src_path.is_file() {
+            continue;
+        }
+        let target = dest_models.join(entry.file_name());
+        if !target.exists() {
+            let _ = fs::copy(&src_path, &target);
+        }
+    }
+}
+
 pub fn resolve_brain_launch_spec(
     exe_path: Option<&Path>,
     repo_root: Option<&Path>,
@@ -717,6 +754,21 @@ impl LauncherChild {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+
+        // Production defaults when not explicitly overridden in the user environment
+        for (key, val) in [
+            ("SUSHI_TARGET_RAM_MB", "1024"),
+            ("SUSHI_MAX_RAM_MB", "1536"),
+            ("SUSHI_TRAY_ENABLED", "true"),
+        ] {
+            if std::env::var_os(key).is_none() {
+                cmd.env(key, val);
+            }
+        }
+        let bundled_cfg = spec.working_dir.join("config");
+        if std::env::var_os("SUSHI_CONFIG_DIR").is_none() && bundled_cfg.is_dir() {
+            cmd.env("SUSHI_CONFIG_DIR", &bundled_cfg);
+        }
 
         #[cfg(windows)]
         {

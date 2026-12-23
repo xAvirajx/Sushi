@@ -2,6 +2,10 @@
 .env
 .env.*
 !.env.example
+*.pem
+*.key
+*.pfx
+*.p12
 
 # Python & uv
 __pycache__/
@@ -34,7 +38,14 @@ chroma_db/
 *.db-wal
 *.sqlite
 *.sqlite3
+# Local runtime state & sensitive user data (explicitly excluded)
+.honeytoken.env
 data/
+data/sushi.db
+data/USER.md
+data/.honeytoken.env
+data/honeytokens.json
+data/logs/
 logs/
 runs/
 *.log

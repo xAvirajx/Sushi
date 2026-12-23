@@ -6,8 +6,9 @@ use std::time::Duration;
 
 use sushi_launcher::{
     DEFAULT_PORT, LauncherChild, SINGLE_INSTANCE_MUTEX_NAME, SingleInstanceGuard, StartupFailure,
-    apply_staged_update_on_quit, check_health_once, is_port_occupied_by_other,
-    present_failure_dialog, resolve_brain_launch_spec, show_already_running_dialog,
+    apply_staged_update_on_quit, check_health_once, enable_first_run_byok,
+    is_port_occupied_by_other, present_failure_dialog, resolve_brain_launch_spec,
+    seed_bundled_runtime_assets, show_already_running_dialog,
 };
 
 fn default_data_dir(exe_path: Option<&std::path::Path>, repo_root: Option<&std::path::Path>) -> PathBuf {
@@ -90,7 +91,7 @@ fn main() -> ExitCode {
     }
 
     let override_bin = std::env::var_os("SUSHI_BRAIN_BIN").map(PathBuf::from);
-    let spec = match resolve_brain_launch_spec(
+    let mut spec = match resolve_brain_launch_spec(
         exe_path.as_deref(),
         repo_root.as_deref(),
         port,
@@ -103,8 +104,20 @@ fn main() -> ExitCode {
         }
     };
 
+    let first_run_flag = args.iter().any(|a| a == "--first-run");
+    let first_run_marker = data_dir.join(".first_run_done");
+    let is_first_run =
+        first_run_flag || (spec.isolated_python && !first_run_marker.is_file());
+    if is_first_run {
+        enable_first_run_byok(&mut spec);
+    }
+
     if args.iter().any(|a| a == "--dry-run") {
         return ExitCode::SUCCESS;
+    }
+
+    if spec.isolated_python {
+        seed_bundled_runtime_assets(&spec.working_dir, &data_dir);
     }
 
     let mut child = match LauncherChild::spawn(&spec, &log_path, &data_dir) {
@@ -119,6 +132,11 @@ fn main() -> ExitCode {
         child.shutdown_cleanly(port, Duration::from_secs(3));
         present_failure_dialog(&fail, &log_path);
         return ExitCode::FAILURE;
+    }
+
+    if is_first_run {
+        let _ = std::fs::create_dir_all(&data_dir);
+        let _ = std::fs::write(&first_run_marker, b"1\n");
     }
 
     let _exit_code = child.wait_until_exit();
