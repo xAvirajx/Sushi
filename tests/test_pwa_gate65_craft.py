@@ -508,10 +508,10 @@ vm.runInNewContext('"use strict";\n' + code, sandbox);
     .querySelectorAll(".palette-item")
     .map((b) => b.textContent);
   for (const requiredCmd of [
-    "Switch Mode: Background",
-    "Switch Mode: Guide",
-    "Switch Mode: Dry-Run",
-    "Switch Mode: Drive",
+    "Switch Mode: Quiet",
+    "Switch Mode: Guide Me",
+    "Switch Mode: Preview Only",
+    "Switch Mode: Active Control",
     "Toggle Private Mode",
     "Emergency STOP",
     "Open Outbound Payload Log",

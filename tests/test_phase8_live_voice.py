@@ -975,9 +975,27 @@ async def test_live_voice_genai_adapter_feed_text_goaway_cancellation_and_durati
         assert cap_title == "Test Window"
 
 
-def test_server_live_voice_ws_control_and_presence_actions(tmp_path: Path) -> None:
+def test_server_live_voice_ws_control_and_presence_actions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Exercise /ws/live-voice control, text privacy block, and /api/presence/action paths."""
+    from sushi.body import os_primitives
     from sushi.server.app import create_app
+
+    class _FakeAudioEndpoint:
+        def __init__(self) -> None:
+            self.level = 0.5
+
+        def GetMasterVolumeLevelScalar(self) -> float:
+            return self.level
+
+        def SetMasterVolumeLevelScalar(self, val: float, _ctx: object) -> None:
+            self.level = float(val)
+
+    fake_endpoint = _FakeAudioEndpoint()
+    monkeypatch.setattr(
+        os_primitives, "_default_pycaw_endpoint", lambda: (fake_endpoint, lambda: None)
+    )
 
     mem = _make_memory(tmp_path)
     cfg = SushiConfig(

@@ -147,9 +147,9 @@ def _copy_stdlib_ignore(directory: str, names: list[str]) -> set[str]:
     for name in names:
         lowered = name.lower()
         cand = dir_path / name
-        if lowered in PYTHON_STDLIB_EXCLUDES:
-            ignored.add(name)
-        elif _is_forbidden_path(name, is_dir=cand.is_dir(), in_python=True):
+        if lowered in PYTHON_STDLIB_EXCLUDES or _is_forbidden_path(
+            name, is_dir=cand.is_dir(), in_python=True
+        ):
             ignored.add(name)
     return ignored
 
@@ -398,8 +398,13 @@ def _build_portable_zip(
             rel = item.relative_to(stage_dir)
             in_python = bool(rel.parts) and rel.parts[0].lower() == "python"
             blocked_dirs = PYTHON_FORBIDDEN_DIR_NAMES if in_python else FORBIDDEN_DIR_NAMES
-            if any(_is_forbidden_path(part, is_dir=False, in_python=in_python) for part in rel.parts):
-                raise RuntimeError(f"Refusing to add forbidden file to portable archive: {rel}")
+            if any(
+                _is_forbidden_path(part, is_dir=False, in_python=in_python)
+                for part in rel.parts
+            ):
+                raise RuntimeError(
+                    f"Refusing to add forbidden file to portable archive: {rel}"
+                )
             if any(part.lower() in blocked_dirs for part in rel.parts[:-1]):
                 raise RuntimeError(
                     f"Refusing to add forbidden directory entry to archive: {rel}"

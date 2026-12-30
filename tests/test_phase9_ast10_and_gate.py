@@ -261,13 +261,13 @@ def test_audit_agentshield_ast10_detects_all_controls_and_passes_live_repo(
 
 
 def test_verify_phase9_offline_gate_and_v1_readme_parity() -> None:
-    """verify_phase9.py --skip-suite passes and README.md reflects v1.0.0 GA docs."""
+    """verify_phase9.py --skip-suite passes and README.md reflects v2.0.0 docs."""
     v9 = _load_script("verify_phase9", "verify_phase9.py")
     assert v9.main(["--skip-suite"]) == 0
 
     readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
     for required in (
-        "v1.0.0",
+        "v2.0.0",
         "sushi start",
         "sushi status",
         "sushi watchdog",

@@ -1037,6 +1037,16 @@ async def test_voice_wake_worker_graceful_no_mic_reprobe_and_config_wiring(
         def read(self, n: int) -> tuple[np.ndarray, bool]:
             return np.zeros((n, 1), dtype=np.int16), False
 
+    monkeypatch.setattr(
+        clap_mod.sd,
+        "query_devices",
+        lambda device=None, kind=None: {
+            "name": "Fake Reprobe Mic",
+            "index": 1,
+            "max_input_channels": 1,
+            "default_samplerate": 16000.0,
+        },
+    )
     monkeypatch.setattr(clap_mod.sd, "InputStream", _ReprobingStream)
     monkeypatch.setattr(clap_mod.sd, "check_input_settings", lambda **_kw: None)
 

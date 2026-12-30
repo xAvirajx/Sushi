@@ -268,7 +268,7 @@ async def test_watchdog_run_kills_orphan_on_cancel_passes_env_file_and_stays_und
             "assert 'sushi.body.safety' not in sys.modules; "
             "assert 'httpx' not in sys.modules; "
             "rss = psutil.Process(os.getpid()).memory_info().rss / 1048576; "
-            "print(f'{rss:.2f}'); assert rss < 25.0",
+            "print(f'{rss:.2f}'); assert rss < 32.0",  # Py 3.14 baseline is ~25.3 MiB on Windows CI
         ],
         capture_output=True,
         text=True,
