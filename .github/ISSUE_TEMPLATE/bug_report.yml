@@ -1,0 +1,78 @@
+name: Bug report
+description: Report a crash, regression, or unexpected behavior in Project Sushi.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug! **Please strip any API keys, tokens, `.env` values, personal chats, or phone numbers before submitting.**
+
+  - type: input
+    id: version
+    attributes:
+      label: Sushi version / commit
+      description: Release tag (e.g. `v2.0.0`), portable zip name, or git commit SHA.
+      placeholder: v2.0.0
+    validations:
+      required: true
+
+  - type: dropdown
+    id: install_method
+    attributes:
+      label: Installation method
+      description: How are you running Sushi?
+      options:
+        - SushiSetup.exe
+        - Portable zip
+        - Source via uv
+        - Cloudflare Workers / WhatsApp relay
+    validations:
+      required: true
+
+  - type: input
+    id: windows_build
+    attributes:
+      label: Windows 11 build
+      description: Run `winver` and paste the version/OS build (if applicable).
+      placeholder: Windows 11 24H2 (OS Build 26100.xxxx)
+    validations:
+      required: true
+
+  - type: input
+    id: llm_provider
+    attributes:
+      label: BYOK LLM provider / model (optional)
+      description: Provider and model name only — never paste API keys.
+      placeholder: e.g. Gemini (gemini-3.8-flash), Groq, Ollama (local)
+    validations:
+      required: false
+
+  - type: textarea
+    id: what_happened
+    attributes:
+      label: What happened?
+      description: Describe the actual behavior and what you expected to happen instead.
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro_steps
+    attributes:
+      label: Steps to reproduce
+      description: List the minimal steps to reproduce the issue.
+      placeholder: |
+        1. Launch Sushi with ...
+        2. Run command or click ...
+        3. Observe ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs / screenshots
+      description: Paste relevant logs or attach sanitized screenshots. Remember to remove API keys, tokens, emails, and phone numbers.
+      render: text
+    validations:
+      required: false

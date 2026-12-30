@@ -30,33 +30,16 @@
       <sub>Pure Win32 + Rust always-on-top capsule with live status, Mic, Open &amp; Stop.</sub>
     </td>
     <td align="center" width="50%">
-      <strong>Active Control Cursor</strong><br /><br />
-      <em><code>docs/assets/active-control-cursor.png</code> — sanitized screenshot placeholder</em><br /><br />
-      <sub>Live glowing pointer, target highlight box, ripple animation, and instant mouse/Esc takeover.</sub>
-    </td>
-  </tr>
-  <tr>
-    <td align="center" width="50%">
-      <strong>Plain-English Confirmation Card</strong><br /><br />
-      <em><code>docs/assets/confirmation-card.png</code> — sanitized screenshot placeholder</em><br /><br />
-      <sub>Clear <em>"Send WhatsApp message?"</em> / <em>"Delete file?"</em> card with expandable technical details.</sub>
-    </td>
-    <td align="center" width="50%">
-      <strong>BYOK Setup Modal</strong><br /><br />
-      <em><code>docs/assets/byok-setup-modal.png</code> — sanitized screenshot placeholder</em><br /><br />
-      <sub>Paste a free Google AI Studio key on first launch — saved straight to Windows Credential Manager.</sub>
-    </td>
-  </tr>
-  <tr>
-    <td align="center" width="50%">
-      <strong>Desktop Workbench (<code>/</code>)</strong><br /><br />
-      <img src="docs/assets/desktop-workbench.png" alt="Sushi Desktop Workbench" width="420" /><br />
-      <sub>Zero-build Liquid Glass PWA with <code>STRICT_LOCAL_CSP</code> and low-power toggle.</sub>
-    </td>
-    <td align="center" width="50%">
       <strong>Mobile Phone Access (<code>/m</code>)</strong><br /><br />
       <img src="docs/assets/mobile-companion.png" alt="Sushi Mobile Companion" width="210" /><br />
       <sub>Control your PC and approve actions from your phone over private Tailscale HTTPS.</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" colspan="2">
+      <strong>Desktop Workbench (<code>/</code>)</strong><br /><br />
+      <img src="docs/assets/desktop-workbench.png" alt="Sushi Desktop Workbench" width="480" /><br />
+      <sub>Zero-build Liquid Glass PWA with <code>STRICT_LOCAL_CSP</code> and low-power toggle.</sub>
     </td>
   </tr>
 </table>

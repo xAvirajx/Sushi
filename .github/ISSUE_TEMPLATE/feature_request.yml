@@ -1,0 +1,44 @@
+name: Feature request
+description: Propose a new capability or improvement for Project Sushi.
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem / use case
+      description: What workflow or pain point are you trying to solve?
+    validations:
+      required: true
+
+  - type: textarea
+    id: solution
+    attributes:
+      label: Proposed solution
+      description: Describe the behavior, UI, or API you have in mind.
+    validations:
+      required: true
+
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component area
+      description: Which part of Sushi does this primarily affect?
+      options:
+        - Python Backend / MCP
+        - Rust Native UI Automation (sushi_native / sushi_launcher)
+        - Voice (faster-whisper / piper-tts)
+        - Desktop Orb / Workbench UI
+        - Mobile / Tailscale / Cloudflare Relay
+        - Packaging / Installer / Docs
+    validations:
+      required: true
+
+  - type: textarea
+    id: privacy
+    attributes:
+      label: Privacy & local-first notes
+      description: Does this require any new external network call, cloud service, credential, or Win32 permission? How does it stay local-first and safe by default?
+      placeholder: e.g. Works fully offline with no extra telemetry or API keys; keeps shell=False and SafetyGate approval intact.
+    validations:
+      required: false
