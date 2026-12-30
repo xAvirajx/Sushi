@@ -5,6 +5,7 @@ from __future__ import annotations
 import ctypes
 import sys
 import threading
+import time
 from ctypes import wintypes
 from typing import Any
 
@@ -329,6 +330,9 @@ def test_uia_actions_live_win32_background_patterns_without_cursor_move() -> Non
 
         inv_res = ua.uia_invoke(runtime_id=btn.runtime_id, hwnd=hwnd, timeout_ms=1000)
         assert inv_res.ok is True
+        deadline = time.monotonic() + 2.0
+        while state["invoked"] < 1 and time.monotonic() < deadline:
+            time.sleep(0.01)
         assert state["invoked"] == 1
 
         unsup = ua.uia_toggle(runtime_id=btn.runtime_id, hwnd=hwnd, timeout_ms=1000)

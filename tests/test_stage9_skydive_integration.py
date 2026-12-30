@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import time
 from pathlib import Path
 from typing import Any
 
@@ -151,7 +152,11 @@ def test_server_skydive_lifecycle_ws_control_and_direct_text_steering(
                 ws.receive_json()
 
             assert any(m.get("text") == "No, click the second one" for m in sent_realtime)
+            deadline = time.monotonic() + 2.0
             st_end = client.get("/api/presence/status", headers=hdrs).json()
+            while st_end["skydive_active"] and time.monotonic() < deadline:
+                time.sleep(0.02)
+                st_end = client.get("/api/presence/status", headers=hdrs).json()
             assert st_end["skydive_active"] is False
     finally:
         mem.close()
