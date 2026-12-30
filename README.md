@@ -108,14 +108,17 @@ uv sync --extra gestures   # optional webcam gestures (opencv-python-headless)
 uv sync --extra agy-sdk    # optional Antigravity Python SDK
 ```
 
-Useful CLI commands:
+Useful CLI commands (v2.0.0):
 
 ```powershell
 uv run sushi doctor     # 10-check Windows preflight diagnostics
 uv run sushi status     # Validate config & RAM ceilings (1024 MiB soft / 1536 MiB hard)
 uv run sushi mic-test   # Calibrate microphone & double-clap wake
 uv run sushi watchdog   # Supervise Sushi with outer memory watchdog
+uv run sushi batch      # Run a headless JSON/YAML task batch with approval gating
 ```
+
+Set `SUSHI_MODE=free` (default) or `local` in `.env` (see `.env.example`). Security and benchmark checks: `scripts/audit_agentshield.py` and `scripts/eval_3way_race.py`.
 
 ---
 

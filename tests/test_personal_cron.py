@@ -307,8 +307,17 @@ async def test_builtin_telos_drift_audit_stub_executes_against_soul_and_user_md(
     now_box = [datetime(2026, 12, 1, 9, 0, tzinfo=IST).astimezone(UTC)]
     mem = _make_memory(tmp_path, now_box=now_box)
     try:
+        (tmp_path / "data" / "USER.md").write_text(
+            "# USER\nGoals: Ship Sushi cleanly and keep deep work blocks.", encoding="utf-8"
+        )
         mem.log_audit("yellow_action", "agent", {"tool_name": "gmail_draft"})
-        cfg = load_config(env_file=tmp_path / "missing.env", environ={})
+        cfg = load_config(
+            env_file=tmp_path / "missing.env",
+            environ={
+                "SUSHI_DATA_DIR": str(tmp_path / "data"),
+                "SUSHI_CONFIG_DIR": str(tmp_path / "config"),
+            },
+        )
         engine = PersonalCronEngine(config=cfg, memory=mem, now_fn=lambda: now_box[0])
         engine.ensure_builtin_jobs()
 

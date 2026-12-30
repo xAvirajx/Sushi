@@ -89,6 +89,10 @@ def test_silero_vad_cut_at_pauses_captures_whisper_and_adaptive_endpointing() ->
     assert gate_long._session._idx >= 42 + 11 + 10 + 18
 
 
+@pytest.mark.skipif(
+    not (Path(__file__).resolve().parent.parent / "data" / "models" / "silero_vad.onnx").is_file(),
+    reason="Local gitignored data/models/silero_vad.onnx not present",
+)
 def test_startup_silero_status_and_mic_test_endpoint(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
