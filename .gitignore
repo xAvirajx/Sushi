@@ -83,3 +83,16 @@ desktop.ini
 opensky-ref/
 freefall/
 .playwright-mcp/
+
+# rust-anything generated recordings, metadata & audit logs
+rust/sushi_native/cases.jsonl
+rust/sushi_native/test-inputs.jsonl
+rust/sushi_native/recorded-from.json
+rust/audit.jsonl
+
+# Regenerable graph JSON (GRAPH_REPORT.md stays tracked)
+docs/codebase-map/graph.json
+
+# Local backups / Freebuff metadata
+.agents/skills_unloaded_backup/
+.freebuff/
