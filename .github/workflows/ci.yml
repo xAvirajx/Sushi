@@ -28,8 +28,14 @@ jobs:
         with:
           enable-cache: true
 
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
       - name: Install Python dependencies
         run: uv sync --frozen --extra dev
+
+      - name: Build sushi_native extension
+        run: uv run maturin develop --uv --release --manifest-path rust/sushi_native/Cargo.toml
 
       - name: Lint with ruff
         run: uv run ruff check .
