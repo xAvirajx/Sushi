@@ -398,7 +398,10 @@ def _build_portable_zip(
             rel = item.relative_to(stage_dir)
             in_python = bool(rel.parts) and rel.parts[0].lower() == "python"
             blocked_dirs = PYTHON_FORBIDDEN_DIR_NAMES if in_python else FORBIDDEN_DIR_NAMES
-            if any(_is_forbidden_path(part, is_dir=False, in_python=in_python) for part in rel.parts):
+            if any(
+                _is_forbidden_path(part, is_dir=False, in_python=in_python)
+                for part in rel.parts
+            ):
                 raise RuntimeError(
                     f"Refusing to add forbidden file to portable archive: {rel}"
                 )
