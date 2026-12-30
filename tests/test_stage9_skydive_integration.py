@@ -148,8 +148,14 @@ def test_server_skydive_lifecycle_ws_control_and_direct_text_steering(
                 ws.send_json({"type": "auth", "secret": "skydive-secret-123"})
                 ws.send_json({"type": "skydive_text", "text": "No, click the second one"})
                 ws.send_json({"type": "skydive_control", "action": "stop"})
-                # Drain a couple frames to ensure processing settles
-                ws.receive_json()
+                # Keep /ws open until the server broadcasts skydive_active=False
+                for _ in range(10):
+                    frame = ws.receive_json()
+                    if (
+                        frame.get("type") == "skydive_state"
+                        and frame.get("skydive_active") is False
+                    ):
+                        break
 
             assert any(m.get("text") == "No, click the second one" for m in sent_realtime)
             deadline = time.monotonic() + 2.0
