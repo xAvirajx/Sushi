@@ -16,7 +16,13 @@ import time
 from collections.abc import Callable
 from ctypes import wintypes
 from dataclasses import dataclass
-from typing import Any, Literal, Protocol
+from typing import TYPE_CHECKING, Any, Literal, Protocol
+
+from sushi.presence.pill import _PAINTSTRUCT
+from sushi.ui.themes import DEFAULT_UI_THEME, get_theme_palette
+
+if TYPE_CHECKING:
+    from sushi.safety.humanize import HumanActionSummary
 
 logger = logging.getLogger(__name__)
 
@@ -57,7 +63,12 @@ WS_TABSTOP = 0x00010000
 ES_AUTOHSCROLL = 0x0080
 BS_PUSHBUTTON = 0x00000000
 BS_DEFPUSHBUTTON = 0x00000001
+BS_OWNERDRAW = 0x0000000B
+WM_DRAWITEM = 0x002B
 SW_SHOW = 5
+SWP_NOMOVE = 0x0002
+SWP_NOZORDER = 0x0004
+SWP_NOACTIVATE = 0x0010
 
 WDA_MONITOR = 0x00000001
 WDA_EXCLUDEFROMCAPTURE = 0x00000011
@@ -79,24 +90,46 @@ PS_SOLID = 0
 TRANSPARENT = 1
 DT_LEFT = 0x0000
 DT_CENTER = 0x0001
+DT_RIGHT = 0x0002
 DT_VCENTER = 0x0004
 DT_WORDBREAK = 0x0010
 DT_SINGLELINE = 0x0020
+DT_END_ELLIPSIS = 0x00008000
 
-_ID_EDIT_VERIFY = 2001
 _ID_BTN_APPROVE = 2002
 _ID_BTN_DENY = 2003
+_ID_BTN_DETAILS = 2004
 _HOLD_REQUIRED_MS = 800.0
+_ACCIDENTAL_CLICK_GUARD_MS = 300.0
 
-# Espresso Cockpit / NASA-STD-3001 GDI COLORREFs (0x00BBGGRR)
-_CR_ESPRESSO_BG = 0x000F1215    # #15120F Deep Espresso
-_CR_DECK_BG = 0x00171B1F        # #1F1B17 Roasted Umber
-_CR_PANEL_BG = 0x001F252A       # #2A251F Warm Charcoal
-_CR_BORDER_TAUPE = 0x00727E88   # #887E72 Warm Taupe
-_CR_AMBER_OCHRE = 0x0043B1EA    # #EAB143 Amber Ochre
-_CR_WARM_BONE = 0x00DDE9F0      # #F0E9DD Warm Bone
-_CR_VERMILION = 0x008CA3FF      # #FFA38C Signal Vermilion
-_CR_SAGE_OXIDE = 0x008EC97A     # #7AC98E Sage Oxide
+_MODAL_W = 520
+_MODAL_H_COMPACT = 268
+_MODAL_H_EXPANDED = 428
+
+
+def _hex_to_colorref(hex_color: str, fallback: int = 0x00BFD42D) -> int:
+    raw = str(hex_color or "").strip().lstrip("#")
+    if len(raw) != 6:
+        return fallback
+    try:
+        r = int(raw[0:2], 16)
+        g = int(raw[2:4], 16)
+        b = int(raw[4:6], 16)
+    except ValueError:
+        return fallback
+    return (b << 16) | (g << 8) | r
+
+
+# Modern dark rounded card GDI COLORREFs (0x00BBGGRR)
+_CR_CARD_BG = 0x001E1712        # #12171E sleek dark slate
+_CR_CARD_SURFACE = 0x0029201A   # #1A2029 subtle inset body card
+_CR_DETAILS_BG = 0x0018120E     # #0E1218 recessed technical details
+_CR_BORDER_SUBTLE = 0x00463A31  # #313A46 soft rim
+_CR_TEXT_PRIMARY = 0x00FBF8F4   # #F4F8FB crisp white
+_CR_TEXT_MUTED = 0x00B8A89A     # #9AA8B8 calm slate muted
+_CR_BTN_CANCEL_BG = 0x00332922  # #222933 subtle secondary button
+_CR_BTN_DANGER = 0x006659EF     # #EF5966 delete action accent
+_CR_ACCENT_DARK_TEXT = 0x0014100B
 
 
 def _canonical_json_value(value: Any) -> Any:
@@ -216,17 +249,6 @@ class MSLLHOOKSTRUCT(ctypes.Structure):
     ]
 
 
-class _PAINTSTRUCT(ctypes.Structure):
-    _fields_ = [
-        ("hdc", wintypes.HDC),
-        ("fErase", wintypes.BOOL),
-        ("rcPaint", wintypes.RECT),
-        ("fRestore", wintypes.BOOL),
-        ("fIncUpdate", wintypes.BOOL),
-        ("rgbReserved", wintypes.BYTE * 32),
-    ]
-
-
 _WNDPROC_TYPE = ctypes.WINFUNCTYPE(
     ctypes.c_ssize_t, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM
 )
@@ -252,8 +274,22 @@ class _WNDCLASSEXW(ctypes.Structure):
     ]
 
 
+class _DRAWITEMSTRUCT(ctypes.Structure):
+    _fields_ = [
+        ("CtlType", wintypes.UINT),
+        ("CtlID", wintypes.UINT),
+        ("itemID", wintypes.UINT),
+        ("itemAction", wintypes.UINT),
+        ("itemState", wintypes.UINT),
+        ("hwndItem", wintypes.HWND),
+        ("hDC", wintypes.HDC),
+        ("rcItem", wintypes.RECT),
+        ("itemData", ctypes.c_size_t),
+    ]
+
+
 class QuarantineDecisionController:
-    """Deterministic Dual-Friction I-HITL state machine for Tier-3 Quarantine."""
+    """Deterministic I-HITL state machine enforcing TTL, digest binding & anti-injection."""
 
     def __init__(
         self,
@@ -262,19 +298,49 @@ class QuarantineDecisionController:
         expected_digest: str,
         ttl_s: float,
         hold_required_ms: float = _HOLD_REQUIRED_MS,
+        accidental_click_guard_ms: float = _ACCIDENTAL_CLICK_GUARD_MS,
         clock: Callable[[], float] | None = None,
     ) -> None:
         self._descriptor = descriptor
         self._expected_digest = str(expected_digest).strip().lower()
         self._prefix4 = format_digest_prefix(self._expected_digest)
         self._clock = clock or time.monotonic
+        self._opened_at = self._clock()
+        self._accidental_click_guard_ms = max(0.0, float(accidental_click_guard_ms))
         self._hold_required_ms = max(100.0, float(hold_required_ms))
-        self._deadline = self._clock() + max(0.01, float(ttl_s))
+        self._deadline = self._opened_at + max(0.01, float(ttl_s))
         self._status: Literal["pending", "approve", "deny", "expired"] = "pending"
         self._approval_mode: str = ""
         self._hold_started_at: float | None = None
         self.injected_events_rejected: int = 0
         self.failed_verifications: int = 0
+
+    def is_click_guard_active(self) -> bool:
+        """Return True during the brief post-open window guarding against accidental clicks."""
+        elapsed_ms = max(0.0, (self._clock() - self._opened_at) * 1000.0)
+        return elapsed_ms < self._accidental_click_guard_ms
+
+    def approve_single_click(self, *, flags: int = 0) -> str:
+        """Approve via single click or Enter after the 300ms accidental-click guard."""
+        if is_injected_keyboard_event(flags) or is_injected_mouse_event(flags):
+            self.record_injected_rejection("single_click")
+            return self._status
+        if self.check_ttl():
+            return self._status
+        if self._status != "pending":
+            return self._status
+        if self.is_click_guard_active():
+            return self._status
+        if not self._verify_descriptor_integrity():
+            logger.error(
+                "red_modal.descriptor_tampered_reject request_id=%s",
+                self._descriptor.request_id,
+            )
+            self._status = "deny"
+            return self._status
+        self._status = "approve"
+        self._approval_mode = "single_click"
+        return self._status
 
     @property
     def status(self) -> Literal["pending", "approve", "deny", "expired"]:
@@ -422,7 +488,7 @@ class QuarantineDecisionController:
 class RedModalResult:
     """Outcome of a hardware-confirmed native Windows SafetyTier.RED approval prompt."""
 
-    decision: Literal["approve", "deny", "timeout"]
+    decision: Literal["approve", "deny", "timeout", "unavailable"]
     request_id: str
     source: str = "native_modal"
     digest: str = ""
@@ -458,7 +524,7 @@ class _HeadlessRedModalBackend:
 
 
 class _Win32RedModalBackend:
-    """Out-of-band Win32 Quarantine HWND with WDA exclusion, GDI hazard UI & LL hooks."""
+    """Modern dark rounded Win32 confirmation card with WDA exclusion & LL anti-injection."""
 
     _CLASS_NAME = "SushiQuarantineWindow"
 
@@ -473,9 +539,22 @@ class _Win32RedModalBackend:
         self._active_tids: dict[str, int] = {}
         self._active_hwnds: dict[str, int] = {}
         self._active_controllers: dict[str, QuarantineDecisionController] = {}
+        self._details_expanded = False
+        self._accent_hex = DEFAULT_UI_THEME.palette.accent_hex
         self._wndproc_ref: Any = None
         self._kbd_hook_ref: Any = None
         self._mouse_hook_ref: Any = None
+
+    def set_theme(
+        self,
+        accent: str = "teal",
+        appearance: str = "dark",
+        reduce_transparency: bool = False,
+    ) -> None:
+        """Keep the native confirmation card accent matched to Sushi's active theme."""
+        del reduce_transparency
+        with contextlib.suppress(ValueError):
+            self._accent_hex = get_theme_palette(accent, appearance).accent_hex
 
     def _bind_types(self) -> None:
         u32 = self._u32
@@ -659,6 +738,32 @@ class _Win32RedModalBackend:
             if hasattr(g32, "SetBkMode"):
                 g32.SetBkMode.argtypes = [wintypes.HDC, ctypes.c_int]
                 g32.SetBkMode.restype = ctypes.c_int
+            if hasattr(g32, "RoundRect"):
+                g32.RoundRect.argtypes = [
+                    wintypes.HDC, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                    ctypes.c_int, ctypes.c_int,
+                ]
+                g32.RoundRect.restype = wintypes.BOOL
+            if hasattr(g32, "Ellipse"):
+                g32.Ellipse.argtypes = [
+                    wintypes.HDC, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int
+                ]
+                g32.Ellipse.restype = wintypes.BOOL
+            if hasattr(g32, "CreateRoundRectRgn"):
+                g32.CreateRoundRectRgn.argtypes = [
+                    ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                    ctypes.c_int, ctypes.c_int,
+                ]
+                g32.CreateRoundRectRgn.restype = wintypes.HRGN
+        if hasattr(u32, "SetWindowRgn"):
+            u32.SetWindowRgn.argtypes = [wintypes.HWND, wintypes.HRGN, wintypes.BOOL]
+            u32.SetWindowRgn.restype = ctypes.c_int
+        if hasattr(u32, "SetWindowPos"):
+            u32.SetWindowPos.argtypes = [
+                wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int,
+                ctypes.c_int, ctypes.c_int, wintypes.UINT,
+            ]
+            u32.SetWindowPos.restype = wintypes.BOOL
 
     def _supports_quarantine_hwnd(self) -> bool:
         req_u32 = (
@@ -683,6 +788,134 @@ class _Win32RedModalBackend:
         logger.warning("red_modal.wda_monitor_fallback_failed hwnd=%s", hwnd)
         return 0
 
+    def _human_for_descriptor(
+        self, descriptor: CanonicalApprovalDescriptor
+    ) -> HumanActionSummary:
+        from sushi.safety.humanize import humanize_action
+
+        raw_summary = str(descriptor.details.get("summary") or "")
+        return humanize_action(
+            descriptor.action,
+            descriptor.resolved_args,
+            fallback_summary=raw_summary,
+        )
+
+    def _draw_round_box(
+        self,
+        hdc: Any,
+        x1: int,
+        y1: int,
+        x2: int,
+        y2: int,
+        radius: int,
+        fill_cr: int,
+        border_cr: int | None,
+        created_objs: list[Any],
+        *,
+        pen_w: int = 1,
+    ) -> None:
+        u32, g32 = self._u32, self._g32
+        assert g32 is not None
+        br = g32.CreateSolidBrush(fill_cr)
+        created_objs.append(br)
+        round_rect_fn = getattr(g32, "RoundRect", None)
+        if callable(round_rect_fn):
+            pen = g32.CreatePen(PS_SOLID, pen_w, border_cr if border_cr is not None else fill_cr)
+            created_objs.append(pen)
+            old_br = g32.SelectObject(hdc, br)
+            old_pen = g32.SelectObject(hdc, pen)
+            try:
+                round_rect_fn(hdc, x1, y1, x2, y2, radius * 2, radius * 2)
+            finally:
+                if old_br:
+                    g32.SelectObject(hdc, old_br)
+                if old_pen:
+                    g32.SelectObject(hdc, old_pen)
+        else:
+            rc = wintypes.RECT(x1, y1, x2, y2)
+            u32.FillRect(hdc, ctypes.byref(rc), br)
+
+    def _apply_rounded_region(self, hwnd: int, w: int, h: int, radius: int = 18) -> None:
+        g32, u32 = self._g32, self._u32
+        if g32 is None:
+            return
+        create_rgn = getattr(g32, "CreateRoundRectRgn", None)
+        set_rgn = getattr(u32, "SetWindowRgn", None)
+        if callable(create_rgn) and callable(set_rgn):
+            hrgn = create_rgn(0, 0, w + 1, h + 1, radius * 2, radius * 2)
+            if hrgn and not bool(set_rgn(hwnd, hrgn, True)):
+                g32.DeleteObject(hrgn)
+
+    def _draw_owner_button(
+        self,
+        dis: _DRAWITEMSTRUCT,
+        human: HumanActionSummary,
+        action_name: str,
+        accent_cr: int,
+    ) -> None:
+        u32, g32 = self._u32, self._g32
+        if g32 is None or not dis.hDC:
+            return
+        hdc = dis.hDC
+        rc = dis.rcItem
+        x1, y1, x2, y2 = int(rc.left), int(rc.top), int(rc.right), int(rc.bottom)
+        created_objs: list[Any] = []
+        old_font: Any = None
+        try:
+            # Clear button cell background to card background so rounded corners stay crisp
+            bg_br = g32.CreateSolidBrush(_CR_CARD_BG)
+            created_objs.append(bg_br)
+            u32.FillRect(hdc, ctypes.byref(rc), bg_br)
+
+            ctrl_id = int(dis.CtlID)
+            is_pressed = bool(dis.itemState & 0x0001)
+            if ctrl_id == _ID_BTN_APPROVE:
+                fill_cr = _CR_BTN_DANGER if action_name == "delete_file" else accent_cr
+                border_cr = fill_cr
+                txt_cr = _CR_TEXT_PRIMARY if action_name == "delete_file" else _CR_ACCENT_DARK_TEXT
+                label = human.primary_label
+                weight = 600
+                radius = 10
+                font_h = -15
+            elif ctrl_id == _ID_BTN_DENY:
+                fill_cr = _CR_CARD_SURFACE if is_pressed else _CR_BTN_CANCEL_BG
+                border_cr = _CR_BORDER_SUBTLE
+                txt_cr = _CR_TEXT_PRIMARY
+                label = f"{human.cancel_label} (Esc)"
+                weight = 500
+                radius = 10
+                font_h = -14
+            else:
+                fill_cr = _CR_CARD_BG
+                border_cr = None
+                txt_cr = _CR_TEXT_MUTED
+                label = "Technical details ▴" if self._details_expanded else "Technical details ▾"
+                weight = 400
+                radius = 6
+                font_h = -13
+
+            self._draw_round_box(
+                hdc, x1 + 1, y1 + 1, x2 - 1, y2 - 1, radius, fill_cr, border_cr, created_objs
+            )
+            font_btn = g32.CreateFontW(
+                font_h, 0, 0, 0, weight, 0, 0, 0, 1, 0, 0, 5, 0, "Segoe UI"
+            )
+            created_objs.append(font_btn)
+            old_font = g32.SelectObject(hdc, font_btn)
+            g32.SetBkMode(hdc, TRANSPARENT)
+            g32.SetTextColor(hdc, txt_cr)
+            draw_rc = wintypes.RECT(x1, y1, x2, y2)
+            flags = DT_VCENTER | DT_SINGLELINE | (
+                DT_LEFT if ctrl_id == _ID_BTN_DETAILS else DT_CENTER
+            )
+            u32.DrawTextW(hdc, label, -1, ctypes.byref(draw_rc), flags)
+        finally:
+            if old_font:
+                g32.SelectObject(hdc, old_font)
+            for obj in created_objs:
+                if obj:
+                    g32.DeleteObject(obj)
+
     def _paint_quarantine_ui(
         self,
         hwnd: int,
@@ -701,90 +934,140 @@ class _Win32RedModalBackend:
         try:
             rc = wintypes.RECT()
             u32.GetClientRect(hwnd, ctypes.byref(rc))
-            w = max(560, int(rc.right - rc.left))
-            h = max(420, int(rc.bottom - rc.top))
+            w = max(_MODAL_W, int(rc.right - rc.left))
+            h = max(_MODAL_H_COMPACT, int(rc.bottom - rc.top))
+            accent_cr = _hex_to_colorref(getattr(self, "_accent_hex", "#2DD4BF"))
+            human = self._human_for_descriptor(descriptor)
+            expanded = bool(getattr(self, "_details_expanded", False))
 
-            br_bg = g32.CreateSolidBrush(_CR_ESPRESSO_BG)
-            br_header = g32.CreateSolidBrush(_CR_AMBER_OCHRE)
-            br_panel = g32.CreateSolidBrush(_CR_PANEL_BG)
-            br_track = g32.CreateSolidBrush(_CR_DECK_BG)
-            br_fill = g32.CreateSolidBrush(_CR_SAGE_OXIDE)
-            pen_hazard = g32.CreatePen(PS_SOLID, 6, _CR_AMBER_OCHRE)
-            pen_border = g32.CreatePen(PS_SOLID, 3, _CR_AMBER_OCHRE)
-            font_body = g32.CreateFontW(
-                16, 0, 0, 0, 600, 0, 0, 0, 1, 0, 0, 0, 0, "Consolas"
-            )
-            created_objs.extend(
-                [br_bg, br_header, br_panel, br_track, br_fill, pen_hazard, pen_border, font_body]
+            # Sleek dark rounded card base with soft 1px border (no hazard stripes)
+            self._draw_round_box(
+                hdc, 0, 0, w, h, 18, _CR_CARD_BG, _CR_BORDER_SUBTLE, created_objs, pen_w=1
             )
 
-            full_rc = wintypes.RECT(0, 0, w, h)
-            u32.FillRect(hdc, ctypes.byref(full_rc), br_bg)
+            # Small glowing Sushi icon orb in header
+            ellipse_fn = getattr(g32, "Ellipse", None)
+            if callable(ellipse_fn):
+                br_orb = g32.CreateSolidBrush(accent_cr)
+                pen_orb = g32.CreatePen(PS_SOLID, 1, accent_cr)
+                created_objs.extend([br_orb, pen_orb])
+                old_br = g32.SelectObject(hdc, br_orb)
+                old_p = g32.SelectObject(hdc, pen_orb)
+                try:
+                    ellipse_fn(hdc, 24, 27, 46, 49)
+                finally:
+                    if old_br:
+                        g32.SelectObject(hdc, old_br)
+                    if old_p:
+                        g32.SelectObject(hdc, old_p)
 
-            # Top & bottom NASA-STD-3001 diagonal hazard stripes
-            old_pen = g32.SelectObject(hdc, pen_hazard)
-            for sx in range(-24, w + 24, 18):
-                g32.MoveToEx(hdc, sx, 22, None)
-                g32.LineTo(hdc, sx + 22, 0)
-                g32.MoveToEx(hdc, sx, h, None)
-                g32.LineTo(hdc, sx + 22, h - 22)
+            font_title = g32.CreateFontW(-20, 0, 0, 0, 600, 0, 0, 0, 1, 0, 0, 5, 0, "Segoe UI")
+            font_body = g32.CreateFontW(-15, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, "Segoe UI")
+            font_label = g32.CreateFontW(-14, 0, 0, 0, 600, 0, 0, 0, 1, 0, 0, 5, 0, "Segoe UI")
+            font_muted = g32.CreateFontW(-13, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, "Segoe UI")
+            created_objs.extend([font_title, font_body, font_label, font_muted])
 
-            # Reverse-video header strip
-            hdr_rc = wintypes.RECT(12, 26, w - 12, 56)
-            u32.FillRect(hdc, ctypes.byref(hdr_rc), br_header)
             g32.SetBkMode(hdc, TRANSPARENT)
-            old_font = g32.SelectObject(hdc, font_body)
-            g32.SetTextColor(hdc, _CR_ESPRESSO_BG)
+            old_font = g32.SelectObject(hdc, font_title)
+            g32.SetTextColor(hdc, _CR_TEXT_PRIMARY)
+            title_rc = wintypes.RECT(58, 20, w - 148, 56)
             u32.DrawTextW(
                 hdc,
-                "TIER-3 QUARANTINE — IRREVERSIBLE ACTION",
+                human.title,
                 -1,
-                ctypes.byref(hdr_rc),
-                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+                ctypes.byref(title_rc),
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
             )
 
-            # Verbatim canonical descriptor panel
-            desc_rc = wintypes.RECT(14, 66, w - 14, 240)
-            u32.FillRect(hdc, ctypes.byref(desc_rc), br_panel)
-            g32.SetTextColor(hdc, _CR_WARM_BONE)
-            args_json = json.dumps(descriptor.resolved_args, sort_keys=True, ensure_ascii=False)
-            details_json = json.dumps(descriptor.details, sort_keys=True, ensure_ascii=False)
-            verbatim_text = (
-                f"ACTION: {descriptor.action}   |   REQ: {descriptor.request_id}\n"
-                f"SESSION: {descriptor.session_id}   |   NONCE: {descriptor.nonce}\n"
-                f"ARGS: {args_json}\n"
-                f"DETAILS: {details_json}\n"
-                f"EXPIRES AT: {descriptor.expires_at}"
+            # Subtle remaining time readout on right side of header
+            from sushi.safety.humanize import format_remaining_ttl
+
+            g32.SelectObject(hdc, font_muted)
+            g32.SetTextColor(hdc, _CR_TEXT_MUTED)
+            ttl_txt = f"Expires in {format_remaining_ttl(controller.remaining_seconds())}"
+            ttl_rc = wintypes.RECT(w - 144, 22, w - 24, 54)
+            u32.DrawTextW(
+                hdc,
+                ttl_txt,
+                -1,
+                ctypes.byref(ttl_rc),
+                DT_RIGHT | DT_VCENTER | DT_SINGLELINE,
             )
-            pad_rc = wintypes.RECT(22, 74, w - 22, 232)
-            u32.DrawTextW(hdc, verbatim_text, -1, ctypes.byref(pad_rc), DT_LEFT | DT_WORDBREAK)
 
-            # Full SHA-256 + 4-char highlighted prefix
-            dig_rc = wintypes.RECT(14, 248, w - 14, 286)
-            u32.FillRect(hdc, ctypes.byref(dig_rc), br_track)
-            g32.SetTextColor(hdc, _CR_AMBER_OCHRE)
-            dig_txt = f"PREFIX: [{controller.prefix4}]   SHA-256: {controller.expected_digest}"
-            dig_pad = wintypes.RECT(22, 254, w - 22, 282)
-            u32.DrawTextW(hdc, dig_txt, -1, ctypes.byref(dig_pad), DT_LEFT | DT_WORDBREAK)
-
-            # Dual friction instructions + live TTL countdown
-            g32.SetTextColor(hdc, _CR_VERMILION)
-            ttl_rem = controller.remaining_seconds()
-            instr_txt = (
-                f"HOLD Ctrl+Alt+Enter (800 ms) OR TYPE '{descriptor.action.upper()} "
-                f"{controller.prefix4}'  |  EXPIRES IN {ttl_rem:.1f}s (FAIL-CLOSED)"
+            # Crisp rounded body panel showing 2-3 plain-English summary rows
+            self._draw_round_box(
+                hdc, 24, 70, w - 24, 194, 12, _CR_CARD_SURFACE, _CR_BORDER_SUBTLE, created_objs
             )
-            instr_rc = wintypes.RECT(16, 292, w - 16, 326)
-            u32.DrawTextW(hdc, instr_txt, -1, ctypes.byref(instr_rc), DT_LEFT | DT_WORDBREAK)
+            if human.fields:
+                y_cur = 86
+                for field in human.fields[:3]:
+                    g32.SelectObject(hdc, font_label)
+                    g32.SetTextColor(hdc, _CR_TEXT_MUTED)
+                    lbl_rc = wintypes.RECT(40, y_cur, 126, y_cur + 30)
+                    u32.DrawTextW(
+                        hdc,
+                        f"{field.label}:",
+                        -1,
+                        ctypes.byref(lbl_rc),
+                        DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS,
+                    )
+                    g32.SelectObject(hdc, font_body)
+                    g32.SetTextColor(hdc, _CR_TEXT_PRIMARY)
+                    val_bottom = min(184, y_cur + (56 if field.label == "Message" else 30))
+                    val_rc = wintypes.RECT(130, y_cur, w - 40, val_bottom)
+                    u32.DrawTextW(
+                        hdc,
+                        field.value,
+                        -1,
+                        ctypes.byref(val_rc),
+                        DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS,
+                    )
+                    y_cur += 58 if field.label == "Message" else 34
+                    if y_cur >= 182:
+                        break
+            else:
+                g32.SelectObject(hdc, font_body)
+                g32.SetTextColor(hdc, _CR_TEXT_PRIMARY)
+                sum_rc = wintypes.RECT(40, 88, w - 40, 178)
+                u32.DrawTextW(
+                    hdc, human.summary, -1, ctypes.byref(sum_rc), DT_LEFT | DT_WORDBREAK
+                )
 
-            # 800 ms hold progress bar
-            bar_bg = wintypes.RECT(16, 330, w - 16, 344)
-            u32.FillRect(hdc, ctypes.byref(bar_bg), br_track)
-            prog = controller.hold_progress()
-            if prog > 0.0:
-                fill_w = max(4, int((w - 32) * prog))
-                bar_fg = wintypes.RECT(16, 330, 16 + fill_w, 344)
-                u32.FillRect(hdc, ctypes.byref(bar_fg), br_fill)
+            # Optional collapsible technical details drawer (collapsed by default)
+            if expanded and h > _MODAL_H_COMPACT + 40:
+                self._draw_round_box(
+                    hdc,
+                    24,
+                    270,
+                    w - 24,
+                    h - 20,
+                    12,
+                    _CR_DETAILS_BG,
+                    _CR_BORDER_SUBTLE,
+                    created_objs,
+                )
+                font_mono = g32.CreateFontW(
+                    -12, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, "Consolas"
+                )
+                created_objs.append(font_mono)
+                g32.SelectObject(hdc, font_mono)
+                g32.SetTextColor(hdc, _CR_TEXT_MUTED)
+                args_json = json.dumps(
+                    descriptor.resolved_args, sort_keys=True, ensure_ascii=False
+                )
+                dig = controller.expected_digest
+                dig_wrapped = f"{dig[:32]}\n{dig[32:]}" if len(dig) > 32 else dig
+                tech_text = (
+                    f"Action: {descriptor.action}\n"
+                    f"Request ID: {descriptor.request_id}\n"
+                    f"Session: {descriptor.session_id}  |  Nonce: {descriptor.nonce}\n"
+                    f"SHA-256 [{controller.prefix4}]:\n{dig_wrapped}\n"
+                    f"Args: {args_json}"
+                )
+                tech_rc = wintypes.RECT(38, 282, w - 38, h - 30)
+                u32.DrawTextW(
+                    hdc, tech_text, -1, ctypes.byref(tech_rc), DT_LEFT | DT_WORDBREAK
+                )
         finally:
             if old_font:
                 g32.SelectObject(hdc, old_font)
@@ -841,7 +1124,10 @@ class _Win32RedModalBackend:
         tid = int(k32.GetCurrentThreadId()) if hasattr(k32, "GetCurrentThreadId") else 0
         cls_name = f"{self._CLASS_NAME}_{tid}_{threading.get_ident()}"
         hwnd_box: list[int] = [0]
-        edit_hwnd_box: list[int] = [0]
+        self._details_expanded = False
+        human = self._human_for_descriptor(active_desc)
+        accent_cr = _hex_to_colorref(self._accent_hex)
+        win_w = _MODAL_W
 
         def _is_target(target_hwnd: int) -> bool:
             q_hwnd = hwnd_box[0]
@@ -855,14 +1141,34 @@ class _Win32RedModalBackend:
             anc_fn = getattr(u32, "GetAncestor", None)
             return bool(callable(anc_fn) and int(anc_fn(target_hwnd, GA_ROOT) or 0) == q_hwnd)
 
+        def _resize_for_details(hwnd: int) -> None:
+            target_h = _MODAL_H_EXPANDED if self._details_expanded else _MODAL_H_COMPACT
+            set_pos = getattr(u32, "SetWindowPos", None)
+            if callable(set_pos):
+                set_pos(
+                    hwnd,
+                    None,
+                    0,
+                    0,
+                    win_w,
+                    target_h,
+                    SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+                )
+            self._apply_rounded_region(hwnd, win_w, target_h, 18)
+            u32.InvalidateRect(hwnd, None, True)
+
         def _wndproc(hwnd: int, msg: int, wparam: int, lparam: int) -> int:
             if (
-                msg == 0x0020  # WM_SETCURSOR
-                and (lparam & 0xFFFF) == 1  # HTCLIENT
+                msg == WM_SETCURSOR
+                and (lparam & 0xFFFF) == _HTCLIENT
                 and arrow_cursor
                 and callable(getattr(u32, "SetCursor", None))
             ):
                 u32.SetCursor(arrow_cursor)
+                return 1
+            if msg == WM_DRAWITEM and lparam:
+                dis = ctypes.cast(lparam, ctypes.POINTER(_DRAWITEMSTRUCT)).contents
+                self._draw_owner_button(dis, human, active_desc.action, accent_cr)
                 return 1
             if msg == WM_PAINT:
                 self._paint_quarantine_ui(hwnd, active_desc, controller)
@@ -873,41 +1179,28 @@ class _Win32RedModalBackend:
                     controller.deny()
                     u32.DestroyWindow(hwnd)
                     return 0
-                if ctrl_id == _ID_BTN_APPROVE:
-                    txt = self._read_edit_text(edit_hwnd_box[0])
-                    if controller.submit_verb_prefix(txt) == "approve":
-                        u32.DestroyWindow(hwnd)
-                    else:
-                        u32.InvalidateRect(hwnd, None, True)
+                if ctrl_id == _ID_BTN_DETAILS:
+                    self._details_expanded = not self._details_expanded
+                    _resize_for_details(hwnd)
                     return 0
-            if msg in (WM_KEYDOWN, WM_SYSKEYDOWN) and int(wparam) == VK_ESCAPE:
-                controller.deny()
-                u32.DestroyWindow(hwnd)
-                return 0
+                if ctrl_id == _ID_BTN_APPROVE:
+                    if controller.approve_single_click(flags=0) == "approve":
+                        u32.DestroyWindow(hwnd)
+                    return 0
+            if msg in (WM_KEYDOWN, WM_SYSKEYDOWN):
+                vk = int(wparam)
+                if vk == VK_ESCAPE:
+                    controller.deny()
+                    u32.DestroyWindow(hwnd)
+                    return 0
+                if vk == VK_RETURN and controller.approve_single_click(flags=0) == "approve":
+                    u32.DestroyWindow(hwnd)
+                    return 0
             if msg == WM_TIMER:
-                get_key = getattr(u32, "GetAsyncKeyState", None)
-                if callable(get_key):
-                    ctrl_down = bool(int(get_key(VK_CONTROL)) & 0x8000)
-                    alt_down = bool(int(get_key(VK_MENU)) & 0x8000)
-                    enter_down = bool(int(get_key(VK_RETURN)) & 0x8000)
-                    esc_down = bool(int(get_key(VK_ESCAPE)) & 0x8000)
-                    status = controller.on_physical_key_state(
-                        ctrl_down=ctrl_down,
-                        alt_down=alt_down,
-                        enter_down=enter_down,
-                        esc_down=esc_down,
-                    )
-                else:
-                    status = controller.poll_hold()
-                if status in ("approve", "deny", "expired"):
+                if controller.check_ttl():
                     u32.DestroyWindow(hwnd)
                 else:
                     u32.InvalidateRect(hwnd, None, False)
-                return 0
-            if msg == WM_KILLFOCUS:
-                controller.on_physical_key_state(
-                    ctrl_down=False, alt_down=False, enter_down=False
-                )
                 return 0
             if msg == WM_CLOSE:
                 controller.deny()
@@ -937,77 +1230,84 @@ class _Win32RedModalBackend:
         try:
             screen_w = int(u32.GetSystemMetrics(0) or 1920)
             screen_h = int(u32.GetSystemMetrics(1) or 1080)
-            win_w, win_h = 580, 430
+            win_h = _MODAL_H_COMPACT
             x = max(20, (screen_w - win_w) // 2)
             y = max(20, (screen_h - win_h) // 2)
-            hwnd = int(
-                u32.CreateWindowExW(
-                    WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
-                    cls_name,
-                    "Sushi Tier-3 Quarantine",
-                    WS_POPUP | WS_VISIBLE | WS_BORDER,
-                    x,
-                    y,
-                    win_w,
-                    win_h,
-                    None,
-                    None,
-                    hinst,
-                    None,
+            try:
+                hwnd = int(
+                    u32.CreateWindowExW(
+                        WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+                        cls_name,
+                        human.title,
+                        WS_POPUP | WS_VISIBLE,
+                        x,
+                        y,
+                        win_w,
+                        win_h,
+                        None,
+                        None,
+                        hinst,
+                        None,
+                    )
+                    or 0
                 )
-                or 0
-            )
+            except OSError as exc:
+                logger.warning(
+                    "red_modal.create_window_failed request_id=%s err=%s", request_id, exc
+                )
+                return "unavailable"
             if not hwnd:
-                return "deny"
+                logger.warning(
+                    "red_modal.create_window_returned_null request_id=%s; keeping PWA card active",
+                    request_id,
+                )
+                return "unavailable"
             hwnd_box[0] = hwnd
             with self._lock:
                 self._active_hwnds[request_id] = hwnd
                 self._active_controllers[request_id] = controller
             self._apply_wda(hwnd)
+            self._apply_rounded_region(hwnd, win_w, win_h, 18)
 
-            edit_hwnd = int(
-                u32.CreateWindowExW(
-                    0,
-                    "EDIT",
-                    "",
-                    WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL,
-                    16,
-                    354,
-                    290,
-                    28,
-                    hwnd,
-                    wintypes.HMENU(_ID_EDIT_VERIFY),
-                    hinst,
-                    None,
-                )
-                or 0
-            )
-            edit_hwnd_box[0] = edit_hwnd
             u32.CreateWindowExW(
                 0,
                 "BUTTON",
-                "VERIFY & APPROVE",
-                WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
-                314,
-                354,
-                142,
-                28,
+                "Technical details",
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON | BS_OWNERDRAW,
+                24,
+                214,
+                164,
+                34,
                 hwnd,
-                wintypes.HMENU(_ID_BTN_APPROVE),
+                wintypes.HMENU(_ID_BTN_DETAILS),
                 hinst,
                 None,
             )
             u32.CreateWindowExW(
                 0,
                 "BUTTON",
-                "DENY (ESC)",
-                WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
-                464,
-                354,
-                100,
-                28,
+                "Cancel (Esc)",
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON | BS_OWNERDRAW,
+                260,
+                212,
+                122,
+                38,
                 hwnd,
                 wintypes.HMENU(_ID_BTN_DENY),
+                hinst,
+                None,
+            )
+            u32.CreateWindowExW(
+                0,
+                "BUTTON",
+                human.primary_label,
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON | BS_OWNERDRAW,
+                392,
+                212,
+                104,
+                38,
+                hwnd,
+                wintypes.HMENU(_ID_BTN_APPROVE),
                 hinst,
                 None,
             )
@@ -1042,20 +1342,17 @@ class _Win32RedModalBackend:
             u32.ShowWindow(hwnd, SW_SHOW)
             u32.SetForegroundWindow(hwnd)
             if hasattr(u32, "SetTimer"):
-                u32.SetTimer(hwnd, 1, 50, None)
+                u32.SetTimer(hwnd, 1, 250, None)
 
             msg = wintypes.MSG()
             while controller.status == "pending":
                 res = int(u32.GetMessageW(ctypes.byref(msg), None, 0, 0))
                 if res <= 0:
                     break
-                if msg.message in (WM_KEYDOWN, WM_SYSKEYDOWN) and msg.hwnd == edit_hwnd:
+                if msg.message in (WM_KEYDOWN, WM_SYSKEYDOWN) and _is_target(int(msg.hWnd or 0)):
                     if int(msg.wParam) == VK_RETURN:
-                        txt = self._read_edit_text(edit_hwnd)
-                        if controller.submit_verb_prefix(txt) == "approve":
+                        if controller.approve_single_click(flags=0) == "approve":
                             u32.DestroyWindow(hwnd)
-                        else:
-                            u32.InvalidateRect(hwnd, None, True)
                         continue
                     if int(msg.wParam) == VK_ESCAPE:
                         controller.deny()
@@ -1098,13 +1395,14 @@ class _Win32RedModalBackend:
         summary: str,
         timeout_s: float,
     ) -> str:
-        title = "Sushi SafetyGate — RED Approval Required"
+        from sushi.safety.humanize import format_remaining_ttl, humanize_action
+
+        human = humanize_action(action, fallback_summary=summary)
+        title = human.title
+        field_lines = "\n".join(f"{f.label}: {f.value}" for f in human.fields)
         body = (
-            f"Action: {action}\n"
-            f"Summary: {summary}\n"
-            f"Request ID: {request_id}\n"
-            f"Expires in {int(timeout_s)}s (fail-closed).\n\n"
-            "Click YES to APPROVE, or NO to DENY."
+            f"{field_lines or human.summary}\n\n"
+            f"Expires in {format_remaining_ttl(timeout_s)}."
         )
         flags = (
             MB_YESNO
@@ -1176,6 +1474,17 @@ class NativeRedModal:
             "descriptor" in inspect.signature(self._backend.show_red_modal).parameters
         )
 
+    def set_theme(
+        self,
+        accent: str = "teal",
+        appearance: str = "dark",
+        reduce_transparency: bool = False,
+    ) -> None:
+        """Sync native confirmation card accent with the active Sushi theme."""
+        setter = getattr(self._backend, "set_theme", None)
+        if callable(setter):
+            setter(accent=accent, appearance=appearance, reduce_transparency=reduce_transparency)
+
     def _cancel_backend_modal(self, request_id: str) -> None:
         cancel_fn = getattr(self._backend, "cancel_modal", None)
         if callable(cancel_fn):
@@ -1220,9 +1529,11 @@ class NativeRedModal:
 
         norm = str(raw).strip().lower()
         if norm == "approve":
-            decision: Literal["approve", "deny", "timeout"] = "approve"
+            decision: Literal["approve", "deny", "timeout", "unavailable"] = "approve"
         elif norm in ("timeout", "expired"):
             decision = "timeout"
+        elif norm == "unavailable":
+            decision = "unavailable"
         else:
             decision = "deny"
         digest_val = descriptor.digest if (decision == "approve" and descriptor is not None) else ""

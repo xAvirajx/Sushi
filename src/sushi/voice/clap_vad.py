@@ -571,6 +571,11 @@ class SileroVadGate:
         """Active Silero segmentation mode (`cut_at_pauses` or `standard`)."""
         return self._vad_mode
 
+    @property
+    def threshold(self) -> float:
+        """Active speech probability threshold (e.g. `0.30` in `cut_at_pauses` mode)."""
+        return self._threshold
+
     def reset(self) -> None:
         """Reset recurrent VAD state and 64-sample context window."""
         self._state = np.zeros((2, 1, 128), dtype=np.float32)

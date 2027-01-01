@@ -13,6 +13,7 @@ from sushi.connectors.google_oauth import (
     KeyringTokenStore,
     TokenStoreProtocol,
 )
+from sushi.connectors.render_api import RenderApiClient, RenderApiError
 
 __all__ = [
     "CalendarConnector",
@@ -25,6 +26,8 @@ __all__ = [
     "GoogleOAuthClient",
     "GoogleOAuthError",
     "KeyringTokenStore",
+    "RenderApiClient",
+    "RenderApiError",
     "TokenStoreProtocol",
     "register_canva_connector",
 ]

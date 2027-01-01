@@ -281,7 +281,8 @@ def test_desktop_intent_streams_acting_stage_and_thinking_deltas(tmp_path: Path)
         assert any("Need to launch Spotify first." in t["text"] for t in thoughts)
         assert any("launch_app" in t["text"] for t in thoughts)
         assert any(
-            st == PresenceState.THINKING and "Acting" in lbl for st, lbl in fake_pill.states
+            st == PresenceState.THINKING and "Opening Spotify" in lbl
+            for st, lbl in fake_pill.states
         )
     finally:
         mem.close()
@@ -531,13 +532,13 @@ def test_install_desktop_shortcut_script_dry_run_and_ico() -> None:
 def test_pill_dormant_180x28_expands_on_active_stage_and_stop_hit_test(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Slice 3: Pill defaults to 180x28 dormant, expands on THINKING with [STOP] hit-test."""
+    """Slice 3: Pill defaults to 160x38 dormant, expands on THINKING with [STOP] hit-test."""
     from types import SimpleNamespace
 
     import sushi.presence.pill as pill_mod
 
     pill = pill_mod.PresencePill(headless=True)
-    assert (pill._width, pill._height) == (180, 28)
+    assert (pill._width, pill._height) == (160, 38)
     pill.close()
 
     # Exercise _Win32PillBackend geometry & [STOP] hit-test without real Win32 HWND

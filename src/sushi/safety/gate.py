@@ -75,10 +75,16 @@ _TIER0_GREEN = frozenset(
         "coach_text",
         "coach_clear",
         "set_action_speed",
+        "set_execution_mode",
         "set_ui_theme",
         "show_labels",
         "hide_labels",
         "screenshot",
+        "desktop_observe",
+        "youtube_search",
+        "youtube_get_transcript",
+        "wispr_summarize",
+        "render_read",
         "stop",
         "overnight_read",
         "overnight_research",
@@ -112,7 +118,10 @@ _TIER0_YELLOW = frozenset(
         "gmail_label",
         "calendar_write",
         "github_draft",
+        "github_write",
         "canva_write",
+        "browser_open_url",
+        "run_orchestra_workflow",
         "fast_path",
     }
 )
@@ -131,23 +140,42 @@ _TIER0_RED = frozenset(
         "edit_settings",
         "tier3_markdown_write",
         "mcp_red",
+        "whatsapp_send",
         "gmail_send",
         "gmail_delete",
         "calendar_delete",
+        "merge_pr",
+        "github_push",
+        "render_deploy_mutate",
     }
 )
 
 _TIER1_GREEN = frozenset(
-    {"list_tabs", "page_info", "browser_screenshot", "read_dom", "dom_text", "dom_snapshot"}
+    {
+        "list_tabs",
+        "browser_list_tabs",
+        "page_info",
+        "browser_get_page_info",
+        "browser_screenshot",
+        "browser_open_url",
+        "read_dom",
+        "dom_text",
+        "dom_snapshot",
+        "browser_dom_snapshot",
+    }
 )
 _TIER1_YELLOW = frozenset(
     {
         "new_tab",
         "goto_url",
         "scroll",
+        "browser_scroll",
         "click_at_xy",
+        "browser_click",
         "click_number",
         "type_text",
+        "browser_type",
+        "browser_press_key",
         "schedule_cron",
         "schedule_trigger",
     }
@@ -165,6 +193,7 @@ _TIER2_YELLOW = frozenset(
         "move_mouse",
         "type",
         "type_text",
+        "paste_text",
         "scroll",
         "hotkey",
         "press_key",
@@ -194,9 +223,54 @@ _TIER0_SENSITIVE_TARGET_RE = re.compile(
 )
 _BROWSER_RED_ARG_RE = re.compile(
     r"\b(?:submit|resubmit|request\s+submit|checkout|pay|paypal|buy|send|send\s+beacon|"
+    r"compose\s+btn\s+send|data\s+icon\s+send|"
     r"post|delete|remove|password|passwords|passcode|2fa|otp|payment|payments|card|cvv)\b",
     re.IGNORECASE,
 )
+_MESSAGING_HOST_RE = re.compile(
+    r"(?:^|\.)(?:whatsapp\.com|discord\.com|slack\.com|telegram\.org|"
+    r"mail\.google\.com|outlook\.(?:office|live)\.com|messages\.google\.com)$",
+    re.IGNORECASE,
+)
+_MESSAGING_WINDOW_RE = re.compile(
+    r"\b(?:whatsapp|telegram|discord|slack|outlook|gmail|teams|messages)\b",
+    re.IGNORECASE,
+)
+_BROWSER_COMPOSER_HINT_RE = re.compile(
+    r"(?:contenteditable|data-tab|compose|message|chat|reply|type\s+a\s+message|comment)",
+    re.IGNORECASE,
+)
+
+
+def _is_unsafe_browser_url(raw_url: str) -> bool:
+    cleaned = raw_url.strip()
+    if not cleaned:
+        return False
+    parsed_url = urlparse(cleaned)
+    if parsed_url.scheme.lower() not in {"http", "https"}:
+        return True
+    return bool(_BROWSER_DANGEROUS_EXT_RE.search(cleaned) or _SENSITIVE_PATH_RE.search(cleaned))
+
+
+def _is_messaging_send_browser_action(tool: str, args: dict[str, Any]) -> bool:
+    if bool(args.get("whatsapp_send")):
+        return True
+    raw_url = str(args.get("url") or "").strip()
+    host = (urlparse(raw_url).hostname or "").lower() if raw_url else ""
+    is_msg_host = bool(host and _MESSAGING_HOST_RE.search(host))
+    if tool == "browser_type" and bool(args.get("press_enter")):
+        blob = _arg_text(args, "label", "selector", "field_type", "role", "tag")
+        if is_msg_host and (
+            bool(args.get("is_contenteditable"))
+            or bool(_BROWSER_COMPOSER_HINT_RE.search(blob))
+            or not blob.strip()
+        ):
+            return True
+    if tool == "browser_press_key":
+        key = str(args.get("key") or args.get("keys") or "").strip().lower()
+        if is_msg_host and key in {"enter", "return"}:
+            return True
+    return False
 _BROWSER_DANGEROUS_EXT_RE = re.compile(
     r"\.(?:exe|msi|bat|cmd|ps1|vbs|scr)(?:$|[?#])",
     re.IGNORECASE,
@@ -870,6 +944,10 @@ def _is_tier2_yellow_action_safe(tool: str, args: dict[str, Any]) -> bool:
     hotkey_norm = _normalize_hotkey(str(args.get("keys") or args.get("key") or ""))
     if tool in {"hotkey", "press_key"} and hotkey_norm in _RED_HOTKEYS:
         return False
+    if tool == "paste_text" and bool(args.get("press_enter")):
+        win_blob = _arg_text(args, "window_title", "process_name", "label", "target")
+        if _MESSAGING_WINDOW_RE.search(win_blob):
+            return False
     arg_blob = _arg_text(
         args,
         "label",
@@ -929,6 +1007,8 @@ def is_reversible_action(request: ExecutionRequest) -> bool:
                 or _matches_red_pattern(_TIER0_SENSITIVE_TARGET_RE, s)
                 for s in all_strings
             )
+        if tool == "whatsapp_desktop_send":
+            return bool(args.get("dry_run_draft", False))
         if tool == "launch_app":
             app = str(args.get("app") or args.get("app_alias") or "").strip().lower()
             return app in APP_ALLOWLIST
@@ -938,9 +1018,24 @@ def is_reversible_action(request: ExecutionRequest) -> bool:
             return False
         if tool == "js" and bool(args.get("mutating", True)):
             return False
+        if tool == "browser_open_url":
+            return not _is_unsafe_browser_url(str(args.get("url") or ""))
+        if tool == "browser_close_tab":
+            return True
         if tool in _TIER1_YELLOW:
+            if _is_messaging_send_browser_action(tool, args):
+                return False
             arg_blob = _arg_text(
-                args, "label", "selector", "field_type", "input_type", "action", "url"
+                args,
+                "label",
+                "text",
+                "aria_label",
+                "selector",
+                "field_type",
+                "input_type",
+                "action",
+                "action_hint",
+                "url",
             )
             if _matches_red_pattern(_BROWSER_RED_ARG_RE, arg_blob):
                 return False
@@ -1380,6 +1475,16 @@ class SafetyGate:
                 effective_ttl=effective_ttl,
             )
         )
+        from sushi.safety.humanize import humanize_action
+
+        human_info = humanize_action(
+            context.action_name,
+            {
+                "label": card_payload.get("control_label") or "",
+                "window_title": context.window_title or "",
+            },
+            fallback_summary=str(card_payload.get("prompt") or eff_assess.prompt),
+        )
         approval_event = {
             **card_payload,
             "type": "approval_request",
@@ -1390,6 +1495,7 @@ class SafetyGate:
                 f"{card_payload.get('control_label') or context.window_title or 'gui'}"
             ),
             "summary": str(card_payload.get("prompt") or eff_assess.prompt),
+            "human": human_info.to_dict(),
             "tool_name": context.action_name,
         }
         try:
@@ -1492,6 +1598,16 @@ class SafetyGate:
             self._pending_tasks[record.request_id] = cur_task
         for waiter in list(self._pending_created_waiters):
             waiter.set()
+        from sushi.safety.humanize import humanize_action
+
+        human_info = humanize_action(
+            context.action_name,
+            {
+                "label": card_payload.get("control_label") or "",
+                "window_title": context.window_title or "",
+            },
+            fallback_summary=str(card_payload.get("prompt") or assessment.prompt),
+        )
         approval_event = {
             **card_payload,
             "type": "approval_request",
@@ -1502,6 +1618,7 @@ class SafetyGate:
                 f"{card_payload.get('control_label') or context.window_title or 'gui'}"
             ),
             "summary": str(card_payload.get("prompt") or assessment.prompt),
+            "human": human_info.to_dict(),
             "tool_name": context.action_name,
         }
         try:
@@ -1875,6 +1992,12 @@ class SafetyGate:
                 ):
                     return SafetyTier.RED
                 return SafetyTier.YELLOW
+            if tool == "whatsapp_desktop_send":
+                return (
+                    SafetyTier.YELLOW
+                    if bool(args.get("dry_run_draft", False))
+                    else SafetyTier.RED
+                )
             if tool in _TIER0_RED:
                 return SafetyTier.RED
             if tool == "launch_app":
@@ -1893,6 +2016,19 @@ class SafetyGate:
             if tool in _TIER0_YELLOW:
                 if bool(args.get("overwrite")):
                     return SafetyTier.RED
+                if tool == "browser_open_url":
+                    raw_url = str(args.get("url") or "").strip()
+                    if raw_url:
+                        parsed_url = urlparse(raw_url)
+                        if parsed_url.scheme.lower() not in {"http", "https"}:
+                            return SafetyTier.RED
+                        if _BROWSER_DANGEROUS_EXT_RE.search(raw_url) or _SENSITIVE_PATH_RE.search(
+                            raw_url
+                        ):
+                            return SafetyTier.RED
+                        if _matches_red_pattern(_BROWSER_RED_ARG_RE, raw_url):
+                            return SafetyTier.RED
+                    return SafetyTier.YELLOW
                 if tool in {"gmail_draft", "gmail_label", "calendar_write", "github_draft"}:
                     return SafetyTier.YELLOW
                 all_strings = _all_arg_strings(args)
@@ -1910,9 +2046,22 @@ class SafetyGate:
                 return SafetyTier.RED
             if tool == "js":
                 return SafetyTier.RED if bool(args.get("mutating", True)) else SafetyTier.GREEN
+            if tool == "browser_close_tab":
+                return (
+                    SafetyTier.GREEN
+                    if bool(args.get("opened_by_sushi", False))
+                    else SafetyTier.YELLOW
+                )
+            if tool == "browser_open_url":
+                raw_url = str(args.get("url") or "").strip()
+                if _is_unsafe_browser_url(raw_url):
+                    return SafetyTier.RED
+                return SafetyTier.GREEN
             if tool in _TIER1_GREEN:
                 return SafetyTier.GREEN
             if tool in _TIER1_YELLOW:
+                if _is_messaging_send_browser_action(tool, args):
+                    return SafetyTier.RED
                 if tool == "click_at_xy":
                     has_named_target = bool(
                         str(
@@ -1930,16 +2079,19 @@ class SafetyGate:
                         return SafetyTier.RED
                 if tool == "goto_url":
                     raw_url = str(args.get("url") or "").strip()
-                    if raw_url:
-                        parsed_url = urlparse(raw_url)
-                        if parsed_url.scheme.lower() not in {"http", "https"}:
-                            return SafetyTier.RED
-                        if _BROWSER_DANGEROUS_EXT_RE.search(raw_url) or _SENSITIVE_PATH_RE.search(
-                            raw_url
-                        ):
-                            return SafetyTier.RED
+                    if _is_unsafe_browser_url(raw_url):
+                        return SafetyTier.RED
                 arg_blob = _arg_text(
-                    args, "label", "selector", "field_type", "input_type", "action", "url"
+                    args,
+                    "label",
+                    "text",
+                    "aria_label",
+                    "selector",
+                    "field_type",
+                    "input_type",
+                    "action",
+                    "action_hint",
+                    "url",
                 )
                 if _matches_red_pattern(_BROWSER_RED_ARG_RE, arg_blob):
                     return SafetyTier.RED
@@ -2054,6 +2206,7 @@ class SafetyGate:
             ),
             name=f"safety-modal-{record.request_id}",
         )
+        started_wait = asyncio.get_running_loop().time()
         try:
             done, _ = await asyncio.wait(
                 {wait_task, modal_task},
@@ -2072,7 +2225,18 @@ class SafetyGate:
                 modal_res = await modal_task
                 decision = str(getattr(modal_res, "decision", "deny")).lower()
                 modal_digest = str(getattr(modal_res, "digest", "") or "")
-                if decision in ("approve", "deny"):
+                if decision == "unavailable":
+                    # Native Win32 modal could not be created; keep the PWA approval card live
+                    # for the remaining TTL instead of prematurely auto-denying.
+                    elapsed = asyncio.get_running_loop().time() - started_wait
+                    remaining = max(0.05, effective_ttl - elapsed)
+                    logger.warning(
+                        "safety_gate.native_modal_unavailable request_id=%s remaining_s=%.1f",
+                        record.request_id,
+                        remaining,
+                    )
+                    await asyncio.wait_for(wait_task, timeout=remaining)
+                elif decision in ("approve", "deny"):
                     with contextlib.suppress(Exception):
                         resolved_rec = self.resolve_approval(record.request_id, decision=decision)
                         await self._emit(self._on_approval_resolved, resolved_rec)
@@ -2286,6 +2450,13 @@ class SafetyGate:
             waiter.set()
         modal_digest = ""
         try:
+            from sushi.safety.humanize import humanize_action
+
+            human_info = humanize_action(
+                record.action,
+                request.args,
+                fallback_summary=record.summary,
+            )
             card_payload: dict[str, Any] = {
                 "type": "approval_request",
                 "request_id": record.request_id,
@@ -2293,6 +2464,7 @@ class SafetyGate:
                 "tier": record.tier,
                 "action": record.action,
                 "summary": record.summary,
+                "human": human_info.to_dict(),
                 "details": record.details,
                 "expires_at": record.expires_at,
                 "approval_digest": issued_digest,

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
+import email.utils
 import json
 import logging
 import math
@@ -10,7 +12,8 @@ import random
 import re
 import threading
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -45,6 +48,32 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 COOLDOWN_SECONDS = 60.0
+GEMINI_429_RETRY_MIN_S = 3.0
+GEMINI_429_RETRY_MAX_S = 8.0
+LAST_RESORT_429_RETRY_MAX_S = 16.0
+GROQ_QWEN_MAX_EST_TOKENS = 3200
+GROQ_OLDER_TOOL_RESULT_MAX_CHARS = 300
+GROQ_LATEST_TOOL_RESULT_MAX_CHARS = 2000
+GROQ_OLDER_ASSISTANT_MAX_CHARS = 200
+HIGHER_TPM_PROVIDERS: frozenset[str] = frozenset(
+    {"gemini", "openrouter", "nvidia_nim", "openai"}
+)
+_RETRY_DELAY_RE = re.compile(r'"retryDelay"\s*:\s*"(\d+(?:\.\d+)?)s"', re.IGNORECASE)
+_RETRY_IN_TEXT_RE = re.compile(r"retry\s+in\s+(\d+(?:\.\d+)?)\s*s", re.IGNORECASE)
+_DAILY_QUOTA_RE = re.compile(
+    r"perday|per[\s_-]*day|daily[\s_-]*quota|requests[\s_-]*per[\s_-]*day",
+    re.IGNORECASE,
+)
+_BURST_429_RE = re.compile(
+    r"resource_exhausted|perminute|per[\s_-]*minute|rate[\s_-]*limit|\brpm\b|\btpm\b|"
+    r"too\s+many\s+requests|burst",
+    re.IGNORECASE,
+)
+_UNTRUSTED_BLOCK_RE = re.compile(
+    r'<untrusted_evidence\b([^>]*)>\s*(.*?)\s*</untrusted_evidence>',
+    re.DOTALL | re.IGNORECASE,
+)
+_ANTI_HALLUCINATION_PREFIX = "ANTI-HALLUCINATION CHECK:"
 FAST_TTFB_TIMEOUT_SECONDS = 6.0
 REASONING_TTFB_TIMEOUT_SECONDS = 12.0
 FAST_TOTAL_STREAM_TIMEOUT_SECONDS = 25.0
@@ -349,6 +378,15 @@ class ChatMessage:
 
 
 @dataclass(frozen=True, slots=True)
+class ToolCall:
+    """Structured native function/tool invocation returned by an LLM provider."""
+
+    name: str
+    args: dict[str, Any]
+    id: str = ""
+
+
+@dataclass(frozen=True, slots=True)
 class RouterResponse:
     """Completed non-streaming LLM response."""
 
@@ -356,6 +394,7 @@ class RouterResponse:
     provider: str
     model: str
     latency_ms: float
+    tool_calls: tuple[ToolCall, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -369,16 +408,19 @@ class ModelHealthResult:
     message: str
     banned: bool = False
     discovered_models: tuple[str, ...] = ()
+    rate_limited: bool = False
+    error_code: str = ""
 
 
 @dataclass(frozen=True, slots=True)
 class StreamChunk:
-    """Single streamed text (and optional thinking) delta."""
+    """Single streamed text (and optional thinking / native tool_calls) delta."""
 
     delta: str
     provider: str
     model: str
     thinking_delta: str = ""
+    tool_calls: tuple[ToolCall, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -423,12 +465,66 @@ class _CandidateAttemptError(Exception):
         reason: str,
         retryable_transient: bool = False,
         rate_limited: bool = False,
+        retry_after_s: float | None = None,
+        is_burst_429: bool = False,
     ) -> None:
         super().__init__(reason)
         self.status_code = status_code
         self.reason = reason
         self.retryable_transient = retryable_transient
         self.rate_limited = rate_limited
+        self.retry_after_s = retry_after_s
+        self.is_burst_429 = is_burst_429
+
+
+def _parse_retry_after_seconds(
+    headers: httpx.Headers | None,
+    *,
+    now_dt: datetime,
+) -> float | None:
+    if headers is None:
+        return None
+    raw = str(headers.get("retry-after") or "").strip()
+    if not raw:
+        return None
+    try:
+        secs = float(raw)
+        if math.isfinite(secs):
+            return max(0.0, secs)
+    except ValueError:
+        pass
+    try:
+        parsed_dt = email.utils.parsedate_to_datetime(raw)
+        if parsed_dt.tzinfo is None:
+            parsed_dt = parsed_dt.replace(tzinfo=UTC)
+        delta = (parsed_dt - now_dt.astimezone(UTC)).total_seconds()
+        return max(0.0, delta) if math.isfinite(delta) else None
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _parse_body_retry_delay_seconds(raw_body: str) -> float | None:
+    if not raw_body:
+        return None
+    m = _RETRY_DELAY_RE.search(raw_body)
+    if m:
+        with_val = float(m.group(1))
+        return max(0.0, with_val) if math.isfinite(with_val) else None
+    m2 = _RETRY_IN_TEXT_RE.search(raw_body)
+    if m2:
+        with_val = float(m2.group(1))
+        return max(0.0, with_val) if math.isfinite(with_val) else None
+    return None
+
+
+def _estimate_request_tokens(body: dict[str, Any]) -> int:
+    payload = {
+        "messages": body.get("messages", []),
+    }
+    if "tools" in body:
+        payload["tools"] = body["tools"]
+    serialized = json.dumps(payload, ensure_ascii=False, default=str)
+    return max(1, (len(serialized) + 3) // 4)
 
 
 def _profile_timeout(profile: TaskProfile) -> float:
@@ -483,6 +579,107 @@ def _openai_endpoint(provider: str) -> str:
     return endpoints[provider]
 
 
+def _normalize_chat_completions_url(base_url: str, default_url: str) -> str:
+    """Normalize custom OpenAI-compatible base URLs without double `/v1/v1`."""
+    cleaned = base_url.strip().rstrip("/")
+    if not cleaned:
+        return default_url
+    while "/v1/v1" in cleaned:
+        cleaned = cleaned.replace("/v1/v1", "/v1")
+    if cleaned.endswith("/chat/completions"):
+        return cleaned
+    if cleaned.endswith("/v1"):
+        return f"{cleaned}/chat/completions"
+    return f"{cleaned}/v1/chat/completions"
+
+
+_PROVIDER_DISPLAY_NAMES: dict[str, str] = {
+    "gemini": "Gemini",
+    "groq": "Groq",
+    "openrouter": "OpenRouter",
+    "nvidia_nim": "NVIDIA NIM",
+    "openai": "OpenAI",
+    "anthropic": "Anthropic",
+    "ollama": "Ollama",
+    "lmstudio": "LM Studio",
+    "own_server": "Custom server",
+}
+
+
+def _humanize_health_error(
+    provider: str,
+    status_code: int | None,
+    raw_reason: str,
+) -> tuple[str, str]:
+    """Convert raw HTTP/transport exceptions into clean user-facing messages."""
+    label = _PROVIDER_DISPLAY_NAMES.get(provider, provider.replace("_", " ").title())
+    low = (raw_reason or "").lower()
+    if status_code in {401, 403} or (
+        provider == "gemini"
+        and status_code == 400
+        and any(tok in low for tok in ("api_key_invalid", "api key not valid", "invalid api key"))
+    ):
+        return (
+            "Invalid API key — please double-check and try again.",
+            "invalid_api_key",
+        )
+    if status_code == 429 or "rate limit" in low or "quota" in low or "resource_exhausted" in low:
+        return (
+            "Key is valid (currently rate-limited on free tier — saved!)",
+            "rate_limited",
+        )
+    if status_code == 404 or "404 page not found" in low or "not found" in low:
+        return (
+            f"Couldn't find that model on {label} — try leaving the model blank.",
+            "model_not_found",
+        )
+    if any(
+        tok in low
+        for tok in ("readtimeout", "connecttimeout", "timeout", "timed out", "pooltimeout")
+    ):
+        return (
+            f"{label} took too long to respond — please try again in a moment.",
+            "timeout",
+        )
+    if any(tok in low for tok in ("connecterror", "network", "dns", "connection refused")):
+        return (
+            f"Couldn't reach {label} right now — check your internet connection.",
+            "network_error",
+        )
+    if status_code is not None and 500 <= status_code < 600:
+        return (
+            f"{label} is temporarily busy — please try again shortly.",
+            "provider_busy",
+        )
+    return (
+        f"Couldn't verify your {label} key right now — please double-check and try again.",
+        "verification_failed",
+    )
+
+
+def _select_live_nim_model(
+    requested: str, live_models: Sequence[str]
+) -> str:
+    """Pick requested model if live, else the best allowed chat model on NVIDIA NIM."""
+    req = requested.strip()
+    if req and req in live_models:
+        return req
+    preferred = (
+        "qwen/qwen2.5-72b-instruct",
+        "meta/llama-3.1-70b-instruct",
+        "meta/llama-3.1-8b-instruct",
+        "nvidia/llama-3.1-nemotron-70b-instruct",
+    )
+    for slug in preferred:
+        if slug in live_models:
+            return slug
+    for mid in live_models:
+        low = mid.lower()
+        if any(tok in low for tok in ("instruct", "chat", "qwen", "llama")):
+            return mid
+    return live_models[0] if live_models else req
+
+
 def _extract_anthropic_text(payload: dict[str, Any]) -> str:
     content = payload.get("content")
     if not isinstance(content, list) or not content:
@@ -525,7 +722,446 @@ def _build_anthropic_body(
     return body
 
 
-def _extract_gemini_text(payload: dict[str, Any]) -> str:
+def _normalize_tool_specs(tools: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Normalize OpenAI-style or flat tool definitions to `{name, description, parameters}`."""
+    normalized: list[dict[str, Any]] = []
+    for raw in tools:
+        if not isinstance(raw, dict):
+            continue
+        fn = raw.get("function") if raw.get("type") == "function" else None
+        spec = fn if isinstance(fn, dict) else raw
+        name = str(spec.get("name") or "").strip()
+        if not name:
+            continue
+        description = str(spec.get("description") or "").strip()
+        params = spec.get("parameters")
+        if not isinstance(params, dict):
+            params = {"type": "object", "properties": {}}
+        normalized.append(
+            {
+                "name": name,
+                "description": description,
+                "parameters": params,
+            }
+        )
+    return normalized
+
+
+_GEMINI_SCHEMA_TYPE_MAP: dict[str, str] = {
+    "object": "OBJECT",
+    "string": "STRING",
+    "integer": "INTEGER",
+    "number": "NUMBER",
+    "boolean": "BOOLEAN",
+    "array": "ARRAY",
+}
+
+
+def _to_gemini_schema(node: Any) -> Any:
+    if isinstance(node, list):
+        return [_to_gemini_schema(item) for item in node]
+    if not isinstance(node, dict):
+        return node
+    out: dict[str, Any] = {}
+    for k, v in node.items():
+        if k == "type" and isinstance(v, str):
+            out[k] = _GEMINI_SCHEMA_TYPE_MAP.get(v.strip().lower(), v.upper())
+        elif k == "properties" and isinstance(v, dict):
+            out[k] = {pk: _to_gemini_schema(pv) for pk, pv in v.items()}
+        elif k == "items":
+            out[k] = _to_gemini_schema(v)
+        elif k == "additionalProperties":
+            continue
+        else:
+            out[k] = v
+    return out
+
+
+def _tools_to_gemini(tools: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Serialize tool definitions into Gemini REST `functionDeclarations`."""
+    decls: list[dict[str, Any]] = []
+    for spec in _normalize_tool_specs(tools):
+        decl: dict[str, Any] = {
+            "name": spec["name"],
+            "description": spec["description"],
+            "parameters": _to_gemini_schema(spec["parameters"]),
+        }
+        decls.append(decl)
+    return [{"functionDeclarations": decls}] if decls else []
+
+
+def _tools_to_openai(tools: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Serialize tool definitions into OpenAI chat completions `tools` payload."""
+    return [
+        {
+            "type": "function",
+            "function": {
+                "name": spec["name"],
+                "description": spec["description"],
+                "parameters": spec["parameters"],
+            },
+        }
+        for spec in _normalize_tool_specs(tools)
+    ]
+
+
+_DYNAMIC_CTX_RE = re.compile(r"<dynamic_context>.*?</dynamic_context>", re.DOTALL | re.I)
+_TOOL_PROTOCOL_LINE_RE = re.compile(r"(?m)^-?\s*tool_protocol:.*(?:\n|$)")
+
+
+def _strip_dynamic_context_for_intent(text: str) -> str:
+    return _DYNAMIC_CTX_RE.sub("", text).lower()
+
+
+def _clip_chars(text: str, max_chars: int) -> str:
+    if len(text) <= max_chars:
+        return text
+    suffix = "...[compacted]"
+    if max_chars <= len(suffix):
+        return text[:max_chars]
+    return text[: max_chars - len(suffix)] + suffix
+
+
+def _summarize_tool_outcome_line(item: dict[str, Any]) -> str:
+    tool = str(item.get("tool") or "tool").strip()
+    ok = bool(item.get("ok"))
+    if not ok:
+        code = str(item.get("error_code") or "ERROR").strip()
+        err = " ".join(str(item.get("error") or "").split())[:60]
+        return f"- {tool}: FAIL ({code})" + (f" {err}" if err else "")
+    raw_out = item.get("output")
+    parsed_out: Any = raw_out
+    if isinstance(raw_out, str):
+        stripped = raw_out.strip()
+        if stripped.startswith("{") or stripped.startswith("["):
+            try:
+                parsed_out = json.loads(stripped)
+            except ValueError:
+                parsed_out = raw_out
+    if isinstance(parsed_out, dict):
+        tx_raw = str(
+            parsed_out.get("transcript_text") or parsed_out.get("transcript") or ""
+        ).strip()
+        if tx_raw:
+            tx_clean = " ".join(tx_raw.split())[:800]
+            tx_title = " ".join(str(parsed_out.get("title") or "").split())[:50]
+            tx_url = str(parsed_out.get("url") or "")[:60]
+            return f"- {tool}: ok title={tx_title} url={tx_url} transcript_text={tx_clean}"
+        if "url" in parsed_out:
+            return f"- {tool}: ok url={str(parsed_out['url'])[:70]}"
+        if isinstance(parsed_out.get("items"), list):
+            return f"- {tool}: ok ({len(parsed_out['items'])} items)"
+        if isinstance(parsed_out.get("results"), list):
+            return f"- {tool}: ok ({len(parsed_out['results'])} results)"
+        summary_s = " ".join(str(parsed_out.get("title") or parsed_out.get("status") or "").split())
+        if summary_s:
+            return f"- {tool}: ok {summary_s[:60]}"
+        return f"- {tool}: ok keys={','.join(list(parsed_out.keys())[:4])}"
+    if isinstance(parsed_out, list):
+        return f"- {tool}: ok ({len(parsed_out)} items)"
+    flat = " ".join(str(parsed_out or "").split())[:60]
+    return f"- {tool}: ok" + (f" {flat}" if flat else "")
+
+
+def _summarize_older_tool_result(
+    content: str, *, max_chars: int = GROQ_OLDER_TOOL_RESULT_MAX_CHARS
+) -> str:
+    match = _UNTRUSTED_BLOCK_RE.search(content)
+    inner = match.group(2).strip() if match else content.strip()
+    lines: list[str] = []
+    if inner.startswith("[") or inner.startswith("{"):
+        try:
+            parsed = json.loads(inner)
+            items = parsed if isinstance(parsed, list) else [parsed]
+            for entry in items:
+                if isinstance(entry, dict) and "tool" in entry:
+                    lines.append(_summarize_tool_outcome_line(entry))
+        except ValueError:
+            lines = []
+    if lines:
+        summary = "[tool_result summary]\n" + "\n".join(lines)
+        effective_cap = max(max_chars, 1050) if "transcript_text=" in summary else max_chars
+        return _clip_chars(summary, effective_cap)
+    flat = " ".join(inner.split())
+    return _clip_chars(f"[tool_result summary] {flat}", max_chars)
+
+
+def _cap_latest_tool_result(
+    content: str, *, max_chars: int = GROQ_LATEST_TOOL_RESULT_MAX_CHARS
+) -> str:
+    if len(content) <= max_chars:
+        return content
+    match = _UNTRUSTED_BLOCK_RE.search(content)
+    if match:
+        attrs = match.group(1)
+        body = match.group(2).strip()
+        open_tag = f"<untrusted_evidence{attrs}>\n"
+        close_tag = "\n</untrusted_evidence>"
+        overhead = len(open_tag) + len(close_tag)
+        if overhead < max_chars:
+            clipped_body = _clip_chars(body, max_chars - overhead)
+            return f"{open_tag}{clipped_body}{close_tag}"
+    return _clip_chars(content, max_chars)
+
+
+def _compact_openai_messages_for_groq(
+    messages: Sequence[ChatMessage],
+    *,
+    strip_tool_protocol: bool = True,
+) -> list[dict[str, Any]]:
+    """Aggressively compact ReAct history for low-TPM providers (Groq)."""
+    raw_out = _build_openai_messages(messages)
+    last_tool_idx = -1
+    for idx, item in enumerate(raw_out):
+        role = item.get("role")
+        content = item.get("content")
+        if role in {"user", "tool"} and isinstance(content, str) and "tool_result" in content:
+            last_tool_idx = idx
+
+    if last_tool_idx < 0:
+        for item in raw_out:
+            content = item.get("content")
+            if strip_tool_protocol and item.get("role") == "system" and isinstance(content, str):
+                item["content"] = _TOOL_PROTOCOL_LINE_RE.sub("", content).strip()
+        return raw_out
+
+    user_goal_idx = -1
+    for idx in range(last_tool_idx):
+        item = raw_out[idx]
+        content = item.get("content")
+        if (
+            item.get("role") == "user"
+            and isinstance(content, str)
+            and "tool_result" not in content
+            and not content.lstrip().startswith(_ANTI_HALLUCINATION_PREFIX)
+        ):
+            user_goal_idx = idx
+
+    compacted: list[dict[str, Any]] = []
+    for idx, item in enumerate(raw_out):
+        role = item.get("role")
+        content = item.get("content")
+        if role == "system":
+            if strip_tool_protocol and isinstance(content, str):
+                item["content"] = _TOOL_PROTOCOL_LINE_RE.sub("", content).strip()
+            compacted.append(item)
+            continue
+        if user_goal_idx >= 0 and idx < user_goal_idx:
+            # Drop stale pre-goal conversational turns to stay under Groq's tight ITPM cap.
+            continue
+        if not isinstance(content, str):
+            compacted.append(item)
+            continue
+        if idx == last_tool_idx:
+            item["content"] = _cap_latest_tool_result(
+                content, max_chars=GROQ_LATEST_TOOL_RESULT_MAX_CHARS
+            )
+            compacted.append(item)
+            continue
+        if idx < last_tool_idx:
+            if role in {"user", "tool"} and "tool_result" in content:
+                item["content"] = _summarize_older_tool_result(
+                    content, max_chars=GROQ_OLDER_TOOL_RESULT_MAX_CHARS
+                )
+            elif role == "assistant":
+                item["content"] = _clip_chars(
+                    " ".join(content.split()), GROQ_OLDER_ASSISTANT_MAX_CHARS
+                )
+        compacted.append(item)
+    return compacted
+
+
+def _compact_openai_tool(spec: dict[str, Any]) -> dict[str, Any]:
+    fn = spec["function"]
+    raw_params = fn.get("parameters") or {}
+    props: dict[str, Any] = {}
+    for pk, pv in (raw_params.get("properties") or {}).items():
+        if isinstance(pv, dict):
+            entry: dict[str, Any] = {"type": pv.get("type", "string")}
+            if "items" in pv:
+                entry["items"] = pv["items"]
+            props[pk] = entry
+    params: dict[str, Any] = {"type": "object", "properties": props}
+    if raw_params.get("required"):
+        params["required"] = raw_params["required"]
+    return {
+        "type": "function",
+        "function": {
+            "name": fn["name"],
+            "description": str(fn.get("description") or "")[:40],
+            "parameters": params,
+        },
+    }
+
+
+def _select_compact_openai_tools(
+    messages: Sequence[ChatMessage],
+    openai_tools: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Keep intent-relevant compact tool schemas for strict free-tier TPM caps (e.g. Groq)."""
+    if len(openai_tools) <= 10:
+        return [_compact_openai_tool(t) for t in openai_tools]
+    user_chunks = [
+        _strip_dynamic_context_for_intent(m.content)
+        for m in messages[-4:]
+        if m.role in {"user", "tool"} and "tool_result" not in m.content
+    ]
+    if not user_chunks:
+        user_chunks = [
+            _strip_dynamic_context_for_intent(m.content)
+            for m in messages
+            if m.role == "user" and "tool_result" not in m.content
+        ][-1:]
+    haystack = "\n".join(user_chunks)
+    is_yt_or_web = any(
+        kw in haystack
+        for kw in ("youtube", "short", "video", "transcript", "watch", "channel")
+    )
+    has_gui_intent = any(
+        kw in haystack
+        for kw in (
+            "whatsapp",
+            "spotify",
+            "notepad",
+            "calculator",
+            "calc",
+            "window",
+            "desktop",
+            "hotkey",
+            "clipboard",
+            "volume",
+            "mute",
+            "shell",
+            "powershell",
+            "theme",
+            "mode",
+            "workspace",
+            "file",
+            "folder",
+        )
+    )
+    if is_yt_or_web and not has_gui_intent:
+        selected: set[str] = {
+            "youtube_search",
+            "youtube_get_transcript",
+            "browser_open_url",
+            "browser_dom_snapshot",
+            "browser_click",
+            "browser_type",
+            "browser_get_page_info",
+            "browser_list_tabs",
+            "browser_close_tab",
+            "none",
+        }
+        for t in openai_tools:
+            t_name = str(t["function"]["name"])
+            if t_name.lower() in haystack:
+                selected.add(t_name)
+        out = [_compact_openai_tool(t) for t in openai_tools if t["function"]["name"] in selected]
+        return out or [_compact_openai_tool(t) for t in openai_tools[:10]]
+
+    selected = {
+        "launch_app",
+        "focus_window",
+        "list_windows",
+        "desktop_observe",
+        "wait",
+        "click",
+        "type_text",
+        "paste_text",
+        "hotkey",
+        "press_key",
+        "none",
+    }
+    if any(kw in haystack for kw in ("theme", "accent", "cyber", "dark", "light", "glass")):
+        selected.add("set_ui_theme")
+    if "mode" in haystack or "drive" in haystack or "guide" in haystack:
+        selected.add("set_execution_mode")
+    intent_groups: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = (
+        (
+            ("youtube", "short", "video", "transcript", "watch", "channel"),
+            (
+                "youtube_search",
+                "youtube_get_transcript",
+                "browser_open_url",
+                "browser_dom_snapshot",
+                "browser_click",
+                "browser_type",
+                "browser_get_page_info",
+                "browser_list_tabs",
+                "browser_close_tab",
+            ),
+        ),
+        (
+            ("browser", "web", "url", "http", "chrome", "edge", "tab", "search", "site", "page"),
+            (
+                "browser_open_url",
+                "browser_dom_snapshot",
+                "browser_click",
+                "browser_type",
+                "browser_get_page_info",
+                "browser_list_tabs",
+                "browser_close_tab",
+            ),
+        ),
+        (("cdp",), ("browser_cdp",)),
+        (
+            ("whatsapp", "message", "send", "chat"),
+            ("whatsapp_desktop_send",),
+        ),
+        (
+            ("shell", "powershell", "cmd", "approval"),
+            ("run_shell",),
+        ),
+        (("clipboard", "copy"), ("read_clipboard", "write_clipboard")),
+        (
+            ("git", "github", "pr ", "pull request", "branch", "commit", "push", "repo"),
+            ("github_action",),
+        ),
+        (("render", "deploy", "hosting"), ("render_deploy",)),
+        (("build", "agy", "antigravity", "code"), ("antigravity_build",)),
+        (("orchestra", "workflow", "phase"), ("run_orchestra_workflow",)),
+        (
+            ("volume", "mute", "unmute", "sound", "audio"),
+            ("get_volume", "set_volume", "mute", "unmute"),
+        ),
+        (
+            ("workspace", "file", "folder", "create", "delete", "remove"),
+            ("list_workspace", "create_workspace_item", "delete_file"),
+        ),
+        (("memory", "remember", "fact", "note"), ("memory_save",)),
+        (
+            ("wispr", "dictat", "clipboard"),
+            ("wispr_summarize", "read_clipboard", "write_clipboard"),
+        ),
+    )
+    for keywords, tool_names in intent_groups:
+        if any(kw in haystack for kw in keywords):
+            selected.update(tool_names)
+    for t in openai_tools:
+        t_name = str(t["function"]["name"])
+        if t_name.lower() in haystack:
+            selected.add(t_name)
+    out = [_compact_openai_tool(t) for t in openai_tools if t["function"]["name"] in selected]
+    return out or [_compact_openai_tool(t) for t in openai_tools[:14]]
+
+
+def _parse_tool_args(raw_args: Any) -> dict[str, Any]:
+    if isinstance(raw_args, dict):
+        return dict(raw_args)
+    if isinstance(raw_args, str):
+        stripped = raw_args.strip()
+        if not stripped:
+            return {}
+        try:
+            parsed = json.loads(stripped)
+            return dict(parsed) if isinstance(parsed, dict) else {}
+        except ValueError:
+            return {}
+    return {}
+
+
+def _extract_gemini_parts(payload: dict[str, Any]) -> tuple[str, tuple[ToolCall, ...]]:
     candidates = payload.get("candidates")
     if not isinstance(candidates, list) or not candidates:
         raise _CandidateAttemptError(status_code=None, reason="Empty Gemini candidates")
@@ -536,24 +1172,152 @@ def _extract_gemini_text(payload: dict[str, Any]) -> str:
         raise _CandidateAttemptError(
             status_code=None, reason="Malformed Gemini candidate content"
         )
-    texts = [
-        p["text"]
-        for p in parts
-        if isinstance(p, dict) and isinstance(p.get("text"), str) and not p.get("thought")
-    ]
-    return "".join(texts)
+    texts: list[str] = []
+    calls: list[ToolCall] = []
+    for idx, p in enumerate(parts):
+        if not isinstance(p, dict):
+            continue
+        if isinstance(p.get("text"), str) and not p.get("thought"):
+            texts.append(p["text"])
+        fc = p.get("functionCall")
+        if isinstance(fc, dict):
+            name = str(fc.get("name") or "").strip()
+            if name:
+                calls.append(
+                    ToolCall(
+                        name=name,
+                        args=_parse_tool_args(fc.get("args")),
+                        id=str(fc.get("id") or f"gemini-{idx}"),
+                    )
+                )
+    return "".join(texts), tuple(calls)
 
 
-def _extract_openai_text(payload: dict[str, Any]) -> str:
+def _extract_gemini_text(payload: dict[str, Any]) -> str:
+    return _extract_gemini_parts(payload)[0]
+
+
+def _extract_openai_result(payload: dict[str, Any]) -> tuple[str, tuple[ToolCall, ...]]:
     choices = payload.get("choices")
     if not isinstance(choices, list) or not choices:
         raise _CandidateAttemptError(status_code=None, reason="Empty OpenAI-style choices")
     first = choices[0]
     msg = first.get("message") if isinstance(first, dict) else None
-    content = msg.get("content") if isinstance(msg, dict) else None
-    if not isinstance(content, str):
+    if not isinstance(msg, dict):
+        raise _CandidateAttemptError(status_code=None, reason="Missing message object")
+    raw_content = msg.get("content")
+    text = raw_content if isinstance(raw_content, str) else ""
+    calls: list[ToolCall] = []
+    raw_calls = msg.get("tool_calls")
+    if isinstance(raw_calls, list):
+        for idx, tc in enumerate(raw_calls):
+            if not isinstance(tc, dict):
+                continue
+            fn = tc.get("function")
+            if not isinstance(fn, dict):
+                continue
+            name = str(fn.get("name") or "").strip()
+            if name:
+                calls.append(
+                    ToolCall(
+                        name=name,
+                        args=_parse_tool_args(fn.get("arguments")),
+                        id=str(tc.get("id") or f"call-{idx}"),
+                    )
+                )
+    if not isinstance(raw_content, str) and not calls:
         raise _CandidateAttemptError(status_code=None, reason="Missing message content")
-    return content
+    return text, tuple(calls)
+
+
+def _extract_openai_text(payload: dict[str, Any]) -> str:
+    return _extract_openai_result(payload)[0]
+
+
+def _extract_sse_gemini_tool_calls(data: dict[str, Any]) -> tuple[ToolCall, ...]:
+    candidates = data.get("candidates")
+    if (
+        not isinstance(candidates, list)
+        or not candidates
+        or not isinstance(candidates[0], dict)
+    ):
+        return ()
+    content = candidates[0].get("content")
+    parts = content.get("parts") if isinstance(content, dict) else None
+    if not isinstance(parts, list):
+        return ()
+    calls: list[ToolCall] = []
+    for idx, p in enumerate(parts):
+        if not isinstance(p, dict):
+            continue
+        fc = p.get("functionCall")
+        if isinstance(fc, dict):
+            name = str(fc.get("name") or "").strip()
+            if name:
+                calls.append(
+                    ToolCall(
+                        name=name,
+                        args=_parse_tool_args(fc.get("args")),
+                        id=str(fc.get("id") or f"gemini-{idx}"),
+                    )
+                )
+    return tuple(calls)
+
+
+def _accumulate_openai_sse_tool_calls(
+    accum: dict[int, dict[str, str]], data: dict[str, Any]
+) -> bool:
+    """Merge OpenAI SSE `delta.tool_calls` fragments; return True if finish_reason=='tool_calls'."""
+    choices = data.get("choices")
+    if (
+        not isinstance(choices, list)
+        or not choices
+        or not isinstance(choices[0], dict)
+    ):
+        return False
+    first = choices[0]
+    delta = first.get("delta")
+    if isinstance(delta, dict):
+        tc_list = delta.get("tool_calls")
+        if isinstance(tc_list, list):
+            for pos, tc in enumerate(tc_list):
+                if not isinstance(tc, dict):
+                    continue
+                raw_idx = tc.get("index")
+                idx = raw_idx if isinstance(raw_idx, int) and not isinstance(raw_idx, bool) else pos
+                slot = accum.setdefault(idx, {"id": "", "name": "", "arguments": ""})
+                tc_id = tc.get("id")
+                if isinstance(tc_id, str) and tc_id:
+                    slot["id"] = tc_id
+                fn = tc.get("function")
+                if isinstance(fn, dict):
+                    fn_name = fn.get("name")
+                    if isinstance(fn_name, str) and fn_name:
+                        slot["name"] += fn_name
+                    fn_args = fn.get("arguments")
+                    if isinstance(fn_args, str):
+                        slot["arguments"] += fn_args
+    return str(first.get("finish_reason") or "").strip().lower() == "tool_calls"
+
+
+def _flush_openai_sse_tool_calls(accum: dict[int, dict[str, str]]) -> tuple[ToolCall, ...]:
+    if not accum:
+        return ()
+    calls: list[ToolCall] = []
+    for idx in sorted(accum):
+        slot = accum[idx]
+        name = slot["name"].strip()
+        if not name:
+            continue
+        calls.append(
+            ToolCall(
+                name=name,
+                args=_parse_tool_args(slot["arguments"]),
+                id=slot["id"] or f"call-{idx}",
+            )
+        )
+    accum.clear()
+    return tuple(calls)
 
 
 def _extract_sse_deltas(provider: str, data: dict[str, Any]) -> tuple[str, str]:
@@ -654,6 +1418,42 @@ def _build_openai_messages(messages: Sequence[ChatMessage]) -> list[dict[str, An
             )
         encoded.append({"role": msg.role, "content": content_parts})
     return encoded
+
+
+_RATE_LIMIT_LISTENER: contextvars.ContextVar[Callable[[dict[str, Any]], None] | None] = (
+    contextvars.ContextVar("sushi_rate_limit_listener", default=None)
+)
+
+
+@contextmanager
+def attach_rate_limit_listener(
+    listener: Callable[[dict[str, Any]], None],
+) -> Iterator[None]:
+    """Attach a per-turn callback invoked when a provider returns HTTP 429."""
+    token = _RATE_LIMIT_LISTENER.set(listener)
+    try:
+        yield
+    finally:
+        _RATE_LIMIT_LISTENER.reset(token)
+
+
+def _emit_rate_limit_notice(
+    *,
+    provider: str,
+    model: str,
+    reason: str,
+    retry_after_s: float | None = None,
+) -> None:
+    cb = _RATE_LIMIT_LISTENER.get()
+    if cb is not None:
+        cb(
+            {
+                "provider": provider,
+                "model": model,
+                "reason": reason[:160],
+                "retry_after_s": retry_after_s,
+            }
+        )
 
 
 class LLMRouter:
@@ -857,6 +1657,14 @@ class LLMRouter:
 
     def _mark_cooldown(self, provider: str, model: str) -> None:
         self._cooldowns[(provider, model)] = self._clock() + COOLDOWN_SECONDS
+
+    def clear_provider_cooldown(self, provider: str) -> None:
+        """Clear active cooldowns for `provider` (e.g. after saving a fresh BYOK key)."""
+        norm = provider.strip().lower()
+        for key in [k for k in self._cooldowns if k[0].lower() == norm]:
+            self._cooldowns.pop(key, None)
+        if norm == "gemini":
+            self._gemini_429_cooldowns.clear()
 
     def _build_candidates(
         self,
@@ -1327,6 +2135,11 @@ class LLMRouter:
                 eff_model = cfg.local_llm_model.strip()
             if eff_provider and eff_model:
                 validate_model_allowed(eff_model, provider=eff_provider)
+                caps = get_provider_capabilities(eff_provider)
+                if (requires_vision and not caps.supports_vision) or (
+                    requires_audio and not caps.supports_audio
+                ):
+                    return []
                 key, extra = self._credentials_for(eff_provider)
                 if key:
                     if skip_cooldowns and self._is_in_cooldown(eff_provider, eff_model):
@@ -1399,8 +2212,10 @@ class LLMRouter:
         stream: bool,
         temperature: float,
         max_tokens: int | None,
+        tools: Sequence[dict[str, Any]] | None = None,
     ) -> tuple[str, dict[str, str], dict[str, Any]]:
         needs_vision, needs_audio = _detect_modalities(messages)
+        openai_tools = _tools_to_openai(tools) if tools else []
         if candidate.is_overflow:
             if needs_audio:
                 raise RouterError(
@@ -1421,6 +2236,9 @@ class LLMRouter:
             }
             if max_tokens is not None:
                 body["max_tokens"] = max_tokens
+            if openai_tools:
+                body["tools"] = openai_tools
+                body["tool_choice"] = "auto"
             return url, headers, body
 
         caps = get_provider_capabilities(candidate.provider)
@@ -1443,6 +2261,11 @@ class LLMRouter:
             if max_tokens is not None:
                 gen_cfg["maxOutputTokens"] = max_tokens
             body["generationConfig"] = gen_cfg
+            if tools:
+                gemini_tools = _tools_to_gemini(tools)
+                if gemini_tools:
+                    body["tools"] = gemini_tools
+                    body["toolConfig"] = {"functionCallingConfig": {"mode": "AUTO"}}
             return url, headers, body
 
         if candidate.provider == "cloudflare":
@@ -1508,6 +2331,9 @@ class LLMRouter:
             }
             if max_tokens is not None:
                 body["max_tokens"] = max_tokens
+            if openai_tools:
+                body["tools"] = openai_tools
+                body["tool_choice"] = "auto"
             return url, headers, body
 
         if candidate.provider == "anthropic":
@@ -1541,6 +2367,9 @@ class LLMRouter:
             }
             if max_tokens is not None:
                 body["max_tokens"] = max_tokens
+            if openai_tools:
+                body["tools"] = openai_tools
+                body["tool_choice"] = "auto"
             return url, headers, body
 
         if candidate.provider == "chatgpt_oauth" and candidate.extra:
@@ -1552,25 +2381,59 @@ class LLMRouter:
             "Authorization": f"Bearer {candidate.api_key}",
             "content-type": "application/json",
         }
+        has_tool_results = any(
+            m.role in {"user", "tool"} and "tool_result" in m.content for m in messages
+        )
+        groq_msgs = (
+            _compact_openai_messages_for_groq(
+                messages, strip_tool_protocol=bool(openai_tools)
+            )
+            if candidate.provider == "groq" and (openai_tools or has_tool_results)
+            else _build_openai_messages(messages)
+        )
         body = {
             "model": candidate.model,
-            "messages": _build_openai_messages(messages),
+            "messages": groq_msgs,
             "temperature": temperature,
             "stream": stream,
         }
         if max_tokens is not None:
             body["max_tokens"] = max_tokens
+        if openai_tools:
+            body["tools"] = (
+                _select_compact_openai_tools(messages, openai_tools)
+                if candidate.provider == "groq"
+                else openai_tools
+            )
+            body["tool_choice"] = "auto"
         return url, headers, body
 
     def _classify_http_error(self, response: httpx.Response) -> _CandidateAttemptError:
         status = response.status_code
+        raw_body = response.text[:8192]
         snippet = redact_secrets(
             response.text[:240].strip() or f"HTTP {status}",
             config=self._config,
         )
         if status == 429:
+            retry_after_s = _parse_retry_after_seconds(response.headers, now_dt=self._now())
+            if retry_after_s is None:
+                retry_after_s = _parse_body_retry_delay_seconds(raw_body)
+            is_daily = bool(_DAILY_QUOTA_RE.search(raw_body))
+            has_burst_signal = bool(_BURST_429_RE.search(raw_body)) or (
+                retry_after_s is not None
+            )
+            is_burst = (
+                not is_daily
+                and has_burst_signal
+                and (retry_after_s is None or retry_after_s <= GEMINI_429_RETRY_MAX_S)
+            )
             return _CandidateAttemptError(
-                status_code=status, reason=snippet, rate_limited=True
+                status_code=status,
+                reason=snippet,
+                rate_limited=True,
+                retry_after_s=retry_after_s,
+                is_burst_429=is_burst,
             )
         if 500 <= status < 600:
             return _CandidateAttemptError(
@@ -1578,7 +2441,61 @@ class LLMRouter:
             )
         return _CandidateAttemptError(status_code=status, reason=snippet)
 
-    async def _call_once(
+    def _gemini_429_retry_delay(self, err: _CandidateAttemptError) -> float:
+        if err.retry_after_s is not None:
+            return max(0.0, min(GEMINI_429_RETRY_MAX_S, err.retry_after_s))
+        return min(
+            GEMINI_429_RETRY_MAX_S,
+            random.uniform(GEMINI_429_RETRY_MIN_S, 5.5),
+        )
+
+    @staticmethod
+    def _last_resort_429_retry_delay(
+        err: _CandidateAttemptError,
+        *,
+        has_fallback: bool,
+        already_retried: bool,
+    ) -> float | None:
+        if (
+            already_retried
+            or has_fallback
+            or not err.rate_limited
+            or err.retry_after_s is None
+            or not (0.0 < err.retry_after_s <= LAST_RESORT_429_RETRY_MAX_S)
+        ):
+            return None
+        return min(LAST_RESORT_429_RETRY_MAX_S, err.retry_after_s + 0.5)
+
+    def _groq_qwen_token_skip_estimate(
+        self,
+        candidate: _Candidate,
+        body: dict[str, Any],
+        remaining_candidates: Sequence[_Candidate],
+        *,
+        gemini_rate_limited: bool,
+        overflow_appended: bool,
+        exclude_providers: Collection[str] | None = None,
+        exclude_models: Collection[str] | None = None,
+        requires_vision: bool = False,
+        requires_audio: bool = False,
+    ) -> int | None:
+        if candidate.provider != "groq" or "qwen3.8-27b" not in candidate.model.lower():
+            return None
+        est_tokens = _estimate_request_tokens(body)
+        if est_tokens <= GROQ_QWEN_MAX_EST_TOKENS:
+            return None
+        has_higher_tpm = any(c.provider in HIGHER_TPM_PROVIDERS for c in remaining_candidates)
+        if not has_higher_tpm and gemini_rate_limited and not overflow_appended:
+            overflow = self._build_overflow_candidates(
+                exclude_providers=exclude_providers,
+                exclude_models=exclude_models,
+                requires_vision=requires_vision,
+                requires_audio=requires_audio,
+            )
+            has_higher_tpm = any(c.provider in HIGHER_TPM_PROVIDERS for c in overflow)
+        return est_tokens if has_higher_tpm else None
+
+    async def _call_once_result(
         self,
         candidate: _Candidate,
         messages: Sequence[ChatMessage],
@@ -1586,13 +2503,16 @@ class LLMRouter:
         timeout: float | httpx.Timeout,
         temperature: float,
         max_tokens: int | None,
-    ) -> str:
-        url, headers, body = self._build_request(
+        tools: Sequence[dict[str, Any]] | None = None,
+        prepared_request: tuple[str, dict[str, str], dict[str, Any]] | None = None,
+    ) -> tuple[str, tuple[ToolCall, ...]]:
+        url, headers, body = prepared_request or self._build_request(
             candidate,
             messages,
             stream=False,
             temperature=temperature,
             max_tokens=max_tokens,
+            tools=tools,
         )
         try:
             response = await self._client.post(
@@ -1623,23 +2543,44 @@ class LLMRouter:
                 status_code=response.status_code, reason="Unexpected JSON payload type"
             )
 
+        tool_calls: tuple[ToolCall, ...] = ()
         if candidate.provider == "gemini":
-            text = _extract_gemini_text(payload)
+            text, tool_calls = _extract_gemini_parts(payload)
         elif candidate.provider == "anthropic":
             text = _extract_anthropic_text(payload)
         elif candidate.provider == "cloudflare":
             result_obj = payload.get("result", {})
             text = str(result_obj.get("response", "")) if isinstance(result_obj, dict) else ""
         else:
-            text = _extract_openai_text(payload)
+            text, tool_calls = _extract_openai_result(payload)
 
-        if not text:
+        if not text and not tool_calls:
             raise _CandidateAttemptError(
                 status_code=response.status_code, reason="Provider returned empty text"
             )
         if candidate.provider == "bedrock":
             in_tok, out_tok = _extract_bedrock_tokens(payload.get("usage"), messages, text)
             self._record_bedrock_usage(in_tok, out_tok)
+        return text, tool_calls
+
+    async def _call_once(
+        self,
+        candidate: _Candidate,
+        messages: Sequence[ChatMessage],
+        *,
+        timeout: float | httpx.Timeout,
+        temperature: float,
+        max_tokens: int | None,
+        tools: Sequence[dict[str, Any]] | None = None,
+    ) -> str:
+        text, _calls = await self._call_once_result(
+            candidate,
+            messages,
+            timeout=timeout,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            tools=tools,
+        )
         return text
 
     async def complete(
@@ -1654,13 +2595,17 @@ class LLMRouter:
         exclude_providers: Collection[str] | None = None,
         exclude_models: Collection[str] | None = None,
         requires_vision: bool = False,
+        require_vision: bool = False,
         requires_audio: bool = False,
         allow_cloud_fallback: bool = False,
+        tools: Sequence[dict[str, Any]] | None = None,
     ) -> RouterResponse:
         """Execute a non-streaming LLM request across the verified fallback chain."""
         self._enforce_no_honeytokens(messages)
         needs_vision, needs_audio = _detect_modalities(
-            messages, requires_vision=requires_vision, requires_audio=requires_audio
+            messages,
+            requires_vision=(requires_vision or require_vision),
+            requires_audio=requires_audio,
         )
         candidates, failures = self._partition_active_candidates(
             profile,
@@ -1716,17 +2661,70 @@ class LLMRouter:
                     )
                     continue
 
+            prepared = self._build_request(
+                candidate,
+                messages,
+                stream=False,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                tools=tools,
+            )
+            skip_est = self._groq_qwen_token_skip_estimate(
+                candidate,
+                prepared[2],
+                candidates[idx:],
+                gemini_rate_limited=gemini_rate_limited,
+                overflow_appended=overflow_appended,
+                exclude_providers=exclude_providers,
+                exclude_models=exclude_models,
+                requires_vision=needs_vision,
+                requires_audio=needs_audio,
+            )
+            if skip_est is not None:
+                logger.warning(
+                    "router.groq_qwen_skipped_tpm model=%s est_tokens=%d limit=%d",
+                    candidate.model,
+                    skip_est,
+                    GROQ_QWEN_MAX_EST_TOKENS,
+                )
+                failures.append(
+                    ProviderFailure(
+                        provider=candidate.provider,
+                        model=candidate.model,
+                        status_code=None,
+                        reason=(
+                            f"Skipped {candidate.model}: estimated {skip_est} tokens > "
+                            f"{GROQ_QWEN_MAX_EST_TOKENS} TPM guard (higher-TPM fallback available)"
+                        ),
+                    )
+                )
+                if idx >= len(candidates) and gemini_rate_limited and not overflow_appended:
+                    candidates.extend(
+                        self._build_overflow_candidates(
+                            exclude_providers=exclude_providers,
+                            exclude_models=exclude_models,
+                            requires_vision=needs_vision,
+                            requires_audio=needs_audio,
+                        )
+                    )
+                    overflow_appended = True
+                continue
+
             try:
-                max_attempts = 1 if has_fallback else 2
-                for attempt in range(max_attempts):
+                max_transient_attempts = 1 if has_fallback else 2
+                transient_attempt = 0
+                burst_429_retried = False
+                while True:
                     started = self._clock()
                     try:
-                        text = await self._call_once(
+                        text, tool_calls = await self._call_once_result(
                             candidate,
                             messages,
                             timeout=timeout,
                             temperature=temperature,
                             max_tokens=max_tokens,
+                            tools=tools,
+                            prepared_request=prepared,
                         )
                         latency_ms = max(0.0, (self._clock() - started) * 1000.0)
                         return RouterResponse(
@@ -1734,8 +2732,47 @@ class LLMRouter:
                             provider=candidate.provider,
                             model=candidate.model,
                             latency_ms=latency_ms,
+                            tool_calls=tool_calls,
                         )
                     except _CandidateAttemptError as err:
+                        if (
+                            err.rate_limited
+                            and err.is_burst_429
+                            and not burst_429_retried
+                            and (
+                                candidate.provider == "gemini"
+                                or (
+                                    not has_fallback
+                                    and err.retry_after_s is not None
+                                    and err.retry_after_s <= GEMINI_429_RETRY_MAX_S
+                                )
+                            )
+                        ):
+                            burst_429_retried = True
+                            delay_s = self._gemini_429_retry_delay(err)
+                            logger.warning(
+                                "router.burst_429_retry provider=%s model=%s delay_s=%.2f",
+                                candidate.provider,
+                                candidate.model,
+                                delay_s,
+                            )
+                            await self._sleep(delay_s)
+                            continue
+                        last_resort_delay = self._last_resort_429_retry_delay(
+                            err,
+                            has_fallback=has_fallback,
+                            already_retried=burst_429_retried,
+                        )
+                        if last_resort_delay is not None:
+                            burst_429_retried = True
+                            logger.warning(
+                                "router.last_resort_429_retry provider=%s model=%s delay_s=%.2f",
+                                candidate.provider,
+                                candidate.model,
+                                last_resort_delay,
+                            )
+                            await self._sleep(last_resort_delay)
+                            continue
                         if err.rate_limited or err.retryable_transient:
                             self._mark_cooldown(candidate.provider, candidate.model)
                         if err.rate_limited:
@@ -1745,9 +2782,13 @@ class LLMRouter:
                                     self._clock() + COOLDOWN_SECONDS
                                 )
                             logger.warning(
-                                "router.rate_limited provider=%s model=%s",
+                                "router.rate_limited provider=%s model=%s burst=%s "
+                                "retry_after=%s reason=%s",
                                 candidate.provider,
                                 candidate.model,
+                                err.is_burst_429,
+                                err.retry_after_s,
+                                err.reason[:160],
                             )
                             failures.append(
                                 ProviderFailure(
@@ -1757,8 +2798,18 @@ class LLMRouter:
                                     reason=err.reason,
                                 )
                             )
+                            _emit_rate_limit_notice(
+                                provider=candidate.provider,
+                                model=candidate.model,
+                                reason=err.reason,
+                                retry_after_s=err.retry_after_s,
+                            )
                             break
-                        if err.retryable_transient and attempt == 0 and not has_fallback:
+                        if (
+                            err.retryable_transient
+                            and transient_attempt + 1 < max_transient_attempts
+                        ):
+                            transient_attempt += 1
                             jitter = random.uniform(
                                 FAST_RETRY_BACKOFF_MIN_S, FAST_RETRY_BACKOFF_MAX_S
                             )
@@ -1821,13 +2872,17 @@ class LLMRouter:
         model_override: str | None = None,
         provider_override: str | None = None,
         requires_vision: bool = False,
+        require_vision: bool = False,
         requires_audio: bool = False,
         allow_cloud_fallback: bool = False,
+        tools: Sequence[dict[str, Any]] | None = None,
     ) -> AsyncIterator[StreamChunk]:
-        """Stream LLM deltas, allowing failover only before the first emitted token."""
+        """Stream LLM deltas and native tool calls; failover only before first emitted output."""
         self._enforce_no_honeytokens(messages)
         needs_vision, needs_audio = _detect_modalities(
-            messages, requires_vision=requires_vision, requires_audio=requires_audio
+            messages,
+            requires_vision=(requires_vision or require_vision),
+            requires_audio=requires_audio,
         )
         candidates, failures = self._partition_active_candidates(
             profile,
@@ -1886,17 +2941,57 @@ class LLMRouter:
                 stream=True,
                 temperature=temperature,
                 max_tokens=max_tokens,
+                tools=tools,
             )
+            skip_est = self._groq_qwen_token_skip_estimate(
+                candidate,
+                body,
+                candidates[idx:],
+                gemini_rate_limited=gemini_rate_limited,
+                overflow_appended=overflow_appended,
+                requires_vision=needs_vision,
+                requires_audio=needs_audio,
+            )
+            if skip_est is not None:
+                logger.warning(
+                    "router.groq_qwen_skipped_tpm model=%s est_tokens=%d limit=%d",
+                    candidate.model,
+                    skip_est,
+                    GROQ_QWEN_MAX_EST_TOKENS,
+                )
+                failures.append(
+                    ProviderFailure(
+                        provider=candidate.provider,
+                        model=candidate.model,
+                        status_code=None,
+                        reason=(
+                            f"Skipped {candidate.model}: estimated {skip_est} tokens > "
+                            f"{GROQ_QWEN_MAX_EST_TOKENS} TPM guard (higher-TPM fallback available)"
+                        ),
+                    )
+                )
+                if idx >= len(candidates) and gemini_rate_limited and not overflow_appended:
+                    candidates.extend(
+                        self._build_overflow_candidates(
+                            requires_vision=needs_vision,
+                            requires_audio=needs_audio,
+                        )
+                    )
+                    overflow_appended = True
+                continue
 
             try:
-                max_attempts = 1 if has_fallback else 2
-                for attempt in range(max_attempts):
+                max_transient_attempts = 1 if has_fallback else 2
+                transient_attempt = 0
+                burst_429_retried = False
+                while True:
                     emitted_any = False
                     saw_http_200 = False
                     aborted_after_200 = False
                     streamed_chars = 0
                     reported_usage: Any = None
                     usage_recorded = False
+                    openai_tc_accum: dict[int, dict[str, str]] = {}
                     try:
                         async with asyncio.timeout(total_stream_timeout):
                             async with self._client.stream(
@@ -1925,8 +3020,19 @@ class LLMRouter:
                                     delta, thought_delta = _extract_sse_deltas(
                                         candidate.provider, parsed
                                     )
-                                    if delta or thought_delta:
-                                        if delta:
+                                    sse_tool_calls: tuple[ToolCall, ...] = ()
+                                    if candidate.provider == "gemini":
+                                        sse_tool_calls = _extract_sse_gemini_tool_calls(parsed)
+                                    elif candidate.provider not in {"cloudflare", "anthropic"}:
+                                        finished_tools = _accumulate_openai_sse_tool_calls(
+                                            openai_tc_accum, parsed
+                                        )
+                                        if finished_tools:
+                                            sse_tool_calls = _flush_openai_sse_tool_calls(
+                                                openai_tc_accum
+                                            )
+                                    if delta or thought_delta or sse_tool_calls:
+                                        if delta or sse_tool_calls:
                                             emitted_any = True
                                             streamed_chars += len(delta)
                                         yield StreamChunk(
@@ -1934,7 +3040,17 @@ class LLMRouter:
                                             provider=candidate.provider,
                                             model=candidate.model,
                                             thinking_delta=thought_delta,
+                                            tool_calls=sse_tool_calls,
                                         )
+                                trailing_calls = _flush_openai_sse_tool_calls(openai_tc_accum)
+                                if trailing_calls:
+                                    emitted_any = True
+                                    yield StreamChunk(
+                                        delta="",
+                                        provider=candidate.provider,
+                                        model=candidate.model,
+                                        tool_calls=trailing_calls,
+                                    )
                         if emitted_any:
                             if candidate.provider == "bedrock":
                                 in_tok, out_tok = _extract_bedrock_tokens(
@@ -1947,6 +3063,44 @@ class LLMRouter:
                             status_code=200, reason="Stream ended with zero tokens"
                         )
                     except _CandidateAttemptError as err:
+                        if (
+                            err.rate_limited
+                            and err.is_burst_429
+                            and not burst_429_retried
+                            and (
+                                candidate.provider == "gemini"
+                                or (
+                                    not has_fallback
+                                    and err.retry_after_s is not None
+                                    and err.retry_after_s <= GEMINI_429_RETRY_MAX_S
+                                )
+                            )
+                        ):
+                            burst_429_retried = True
+                            delay_s = self._gemini_429_retry_delay(err)
+                            logger.warning(
+                                "router.burst_429_retry provider=%s model=%s delay_s=%.2f",
+                                candidate.provider,
+                                candidate.model,
+                                delay_s,
+                            )
+                            await self._sleep(delay_s)
+                            continue
+                        last_resort_delay = self._last_resort_429_retry_delay(
+                            err,
+                            has_fallback=has_fallback,
+                            already_retried=burst_429_retried,
+                        )
+                        if last_resort_delay is not None:
+                            burst_429_retried = True
+                            logger.warning(
+                                "router.last_resort_429_retry provider=%s model=%s delay_s=%.2f",
+                                candidate.provider,
+                                candidate.model,
+                                last_resort_delay,
+                            )
+                            await self._sleep(last_resort_delay)
+                            continue
                         if err.rate_limited or err.retryable_transient:
                             self._mark_cooldown(candidate.provider, candidate.model)
                         if err.rate_limited:
@@ -1955,6 +3109,15 @@ class LLMRouter:
                                 self._gemini_429_cooldowns[candidate.model] = (
                                     self._clock() + COOLDOWN_SECONDS
                                 )
+                            logger.warning(
+                                "router.rate_limited provider=%s model=%s burst=%s "
+                                "retry_after=%s reason=%s",
+                                candidate.provider,
+                                candidate.model,
+                                err.is_burst_429,
+                                err.retry_after_s,
+                                err.reason[:160],
+                            )
                             failures.append(
                                 ProviderFailure(
                                     provider=candidate.provider,
@@ -1963,8 +3126,18 @@ class LLMRouter:
                                     reason=err.reason,
                                 )
                             )
+                            _emit_rate_limit_notice(
+                                provider=candidate.provider,
+                                model=candidate.model,
+                                reason=err.reason,
+                                retry_after_s=err.retry_after_s,
+                            )
                             break
-                        if err.retryable_transient and attempt == 0 and not has_fallback:
+                        if (
+                            err.retryable_transient
+                            and transient_attempt + 1 < max_transient_attempts
+                        ):
+                            transient_attempt += 1
                             await self._sleep(
                                 random.uniform(FAST_RETRY_BACKOFF_MIN_S, FAST_RETRY_BACKOFF_MAX_S)
                             )
@@ -1989,7 +3162,8 @@ class LLMRouter:
                                 candidate.provider, candidate.model, reason
                             ) from exc
                         self._mark_cooldown(candidate.provider, candidate.model)
-                        if attempt == 0 and not has_fallback:
+                        if transient_attempt + 1 < max_transient_attempts:
+                            transient_attempt += 1
                             await self._sleep(
                                 random.uniform(FAST_RETRY_BACKOFF_MIN_S, FAST_RETRY_BACKOFF_MAX_S)
                             )
@@ -2092,6 +3266,94 @@ class LLMRouter:
             allowed.append(mid)
         return allowed
 
+    async def _probe_models_endpoint(
+        self,
+        *,
+        provider: str,
+        api_key: str,
+        base_url: str,
+        timeout: httpx.Timeout,
+    ) -> tuple[str, list[str], int | None, str]:
+        """Lightweight GET key/models check returning `(status, models, http_code, err)`."""
+        norm_p = provider.strip().lower()
+        if norm_p == "gemini":
+            url = "https://generativelanguage.googleapis.com/v1beta/models?pageSize=1"
+            headers = {"x-goog-api-key": api_key}
+        elif norm_p == "nvidia_nim":
+            clean_base = base_url.strip().rstrip("/")
+            if clean_base:
+                while "/v1/v1" in clean_base:
+                    clean_base = clean_base.replace("/v1/v1", "/v1")
+                if clean_base.endswith("/chat/completions"):
+                    clean_base = clean_base[: -len("/chat/completions")]
+                url = f"{clean_base}/models" if clean_base.endswith("/v1") else f"{clean_base}/v1/models"
+            else:
+                url = "https://integrate.api.nvidia.com/v1/models"
+            headers = {"Authorization": f"Bearer {api_key}"}
+        elif norm_p == "openrouter":
+            url = "https://openrouter.ai/api/v1/auth/key"
+            headers = {"Authorization": f"Bearer {api_key}"}
+        elif norm_p == "groq":
+            url = "https://api.groq.com/openai/v1/models"
+            headers = {"Authorization": f"Bearer {api_key}"}
+        elif norm_p in {"openai", "chatgpt_oauth"}:
+            url = "https://api.openai.com/v1/models"
+            headers = {"Authorization": f"Bearer {api_key}"}
+        elif norm_p == "anthropic":
+            anth_base = (base_url or "https://api.anthropic.com").rstrip("/")
+            url = f"{anth_base}/v1/models"
+            headers = {
+                "x-api-key": api_key,
+                "anthropic-version": "2023-06-01",
+            }
+        else:
+            return "skip", [], None, ""
+
+        try:
+            resp = await self._client.get(url, headers=headers, timeout=timeout)
+        except (httpx.TimeoutException, httpx.TransportError) as exc:
+            return "error", [], None, f"{type(exc).__name__}: {exc}"
+
+        if resp.status_code == 429:
+            return "rate_limited", [], 429, "rate limited"
+        if resp.status_code in {401, 403}:
+            return "invalid_key", [], resp.status_code, resp.text[:200]
+        if norm_p == "gemini" and resp.status_code == 400:
+            body_low = resp.text[:400].lower()
+            if any(
+                tok in body_low
+                for tok in ("api_key_invalid", "api key not valid", "invalid api key")
+            ):
+                return "invalid_key", [], 400, resp.text[:200]
+            return "error", [], 400, resp.text[:200]
+        if resp.status_code in {404, 405} and norm_p == "anthropic":
+            return "skip", [], resp.status_code, ""
+        if resp.status_code >= 400:
+            return "error", [], resp.status_code, resp.text[:200]
+
+        discovered: list[str] = []
+        try:
+            payload = resp.json()
+        except ValueError:
+            payload = {}
+        if isinstance(payload, dict):
+            raw_list = payload.get("data") or payload.get("models")
+            if isinstance(raw_list, list):
+                for item in raw_list:
+                    if not isinstance(item, dict):
+                        continue
+                    raw_id = str(item.get("id") or item.get("name") or "").strip()
+                    if norm_p == "gemini" and raw_id.startswith("models/"):
+                        raw_id = raw_id[len("models/") :]
+                    if not raw_id or raw_id in discovered:
+                        continue
+                    try:
+                        validate_model_allowed(raw_id, provider=norm_p)
+                    except BannedModelError:
+                        continue
+                    discovered.append(raw_id)
+        return "ok", discovered, resp.status_code, ""
+
     async def check_model_health(
         self,
         *,
@@ -2099,10 +3361,19 @@ class LLMRouter:
         model: str = "",
         base_url: str = "",
         api_key: str = "",
-        timeout_s: float = 8.0,
+        timeout_s: float = 20.0,
     ) -> ModelHealthResult:
-        """Run a bounded reachability & banlist check for 'Test this model'."""
+        """Run a fast, resilient reachability & banlist check for 'Test this model'."""
         norm_p = provider.strip().lower() or "gemini"
+        display_name = _PROVIDER_DISPLAY_NAMES.get(norm_p, norm_p.replace("_", " ").title())
+        eff_timeout_s = max(20.0, float(timeout_s))
+        http_timeout = httpx.Timeout(
+            eff_timeout_s,
+            connect=8.0,
+            read=eff_timeout_s,
+            write=8.0,
+            pool=8.0,
+        )
         eff_model = model.strip()
         if not eff_model:
             try:
@@ -2114,6 +3385,7 @@ class LLMRouter:
                     model="",
                     latency_ms=0.0,
                     message=redact_secrets(str(exc), config=self._config),
+                    error_code="unsupported_provider",
                 )
         try:
             validate_model_allowed(eff_model, provider=norm_p)
@@ -2125,6 +3397,7 @@ class LLMRouter:
                 latency_ms=0.0,
                 message=str(exc),
                 banned=True,
+                error_code="banned_model",
             )
 
         if norm_p in {"ollama", "lmstudio"}:
@@ -2136,6 +3409,7 @@ class LLMRouter:
                     model=eff_model,
                     latency_ms=0.0,
                     message="Local model URL must use loopback (127.0.0.1, localhost, or ::1).",
+                    error_code="invalid_url",
                 )
             eff_key = "local"
             eff_extra = eff_base
@@ -2148,6 +3422,7 @@ class LLMRouter:
                     model=eff_model,
                     latency_ms=0.0,
                     message="Own server URL must use https:// (or loopback http://) with a model.",
+                    error_code="invalid_url",
                 )
             eff_key = api_key.strip() or self._config.own_server_api_key.strip() or "no-key"
             eff_extra = eff_base
@@ -2161,37 +3436,157 @@ class LLMRouter:
                     provider=norm_p,
                     model=eff_model,
                     latency_ms=0.0,
-                    message=f"No credential configured for '{norm_p}'.",
+                    message=f"Paste a {display_name} API key first.",
+                    error_code="missing_key",
                 )
 
-        candidate = _Candidate(provider=norm_p, model=eff_model, api_key=eff_key, extra=eff_extra)
         started = self._clock()
         extra_secs = (api_key.strip(),) if api_key.strip() else ()
-        try:
-            await self._call_once(
-                candidate,
-                [ChatMessage(role="user", content="ping")],
-                timeout=timeout_s,
-                temperature=0.0,
-                max_tokens=8,
+        discovered: tuple[str, ...] = ()
+        fast_verified = False
+
+        if norm_p in {"gemini", "nvidia_nim", "openrouter", "groq", "openai", "chatgpt_oauth", "anthropic"}:
+            probe_status, live_models, probe_code, probe_err = (
+                await self._probe_models_endpoint(
+                    provider=norm_p,
+                    api_key=eff_key,
+                    base_url=eff_extra,
+                    timeout=http_timeout,
+                )
             )
+            discovered = tuple(live_models)
             latency_ms = round(max(0.0, (self._clock() - started) * 1000.0), 1)
+            if probe_status == "rate_limited":
+                return ModelHealthResult(
+                    ok=True,
+                    provider=norm_p,
+                    model=eff_model,
+                    latency_ms=latency_ms,
+                    message="Key is valid (currently rate-limited on free tier — saved!)",
+                    discovered_models=discovered,
+                    rate_limited=True,
+                    error_code="rate_limited",
+                )
+            if probe_status == "invalid_key":
+                msg, code = _humanize_health_error(norm_p, probe_code, probe_err)
+                return ModelHealthResult(
+                    ok=False,
+                    provider=norm_p,
+                    model=eff_model,
+                    latency_ms=latency_ms,
+                    message=msg,
+                    error_code=code,
+                )
+            if probe_status == "ok":
+                fast_verified = True
+                if norm_p == "nvidia_nim" and live_models:
+                    eff_model = _select_live_nim_model(eff_model, live_models)
+                    # Normalize base URL if user supplied a custom NIM endpoint.
+                    if eff_extra:
+                        eff_extra = _normalize_chat_completions_url(
+                            eff_extra,
+                            "https://integrate.api.nvidia.com/v1/chat/completions",
+                        )
+            elif probe_status == "error":
+                # Keep Gemini/NIM key checks helpful even if the models endpoint timed out.
+                if norm_p != "gemini" and probe_code not in {404, 405}:
+                    clean_err = redact_secrets(
+                        probe_err, extra_secrets=extra_secs, config=self._config
+                    )
+                    msg, code = _humanize_health_error(norm_p, probe_code, clean_err)
+                    return ModelHealthResult(
+                        ok=False,
+                        provider=norm_p,
+                        model=eff_model,
+                        latency_ms=latency_ms,
+                        message=msg,
+                        error_code=code,
+                    )
+
+        # Build generation probe fallback list (Gemini checks primary + gemini-2.5-flash).
+        probe_models: list[str] = [eff_model]
+        if norm_p == "gemini" and "gemini-2.5-flash" not in probe_models:
+            probe_models.append("gemini-2.5-flash")
+
+        last_err: _CandidateAttemptError | RouterError | None = None
+        for probe_model in probe_models:
+            candidate = _Candidate(
+                provider=norm_p, model=probe_model, api_key=eff_key, extra=eff_extra
+            )
+            try:
+                await self._call_once(
+                    candidate,
+                    [ChatMessage(role="user", content="ping")],
+                    timeout=http_timeout,
+                    temperature=0.0,
+                    max_tokens=8,
+                )
+                latency_ms = round(max(0.0, (self._clock() - started) * 1000.0), 1)
+                return ModelHealthResult(
+                    ok=True,
+                    provider=norm_p,
+                    model=probe_model,
+                    latency_ms=latency_ms,
+                    message=f"Connected to {display_name} ({probe_model}) in {latency_ms:.0f} ms.",
+                    discovered_models=discovered,
+                )
+            except _CandidateAttemptError as exc:
+                last_err = exc
+                if exc.rate_limited or exc.status_code == 429:
+                    latency_ms = round(max(0.0, (self._clock() - started) * 1000.0), 1)
+                    return ModelHealthResult(
+                        ok=True,
+                        provider=norm_p,
+                        model=probe_model,
+                        latency_ms=latency_ms,
+                        message="Key is valid (currently rate-limited on free tier — saved!)",
+                        discovered_models=discovered,
+                        rate_limited=True,
+                        error_code="rate_limited",
+                    )
+                if exc.status_code in {401, 403}:
+                    break
+                continue
+            except RouterError as exc:
+                last_err = exc
+                break
+
+        latency_ms = round(max(0.0, (self._clock() - started) * 1000.0), 1)
+        if fast_verified:
+            # Lightweight /models endpoint already proved the key is valid.
+            if isinstance(last_err, _CandidateAttemptError) and last_err.status_code in {401, 403}:
+                msg, code = _humanize_health_error(norm_p, last_err.status_code, last_err.reason)
+                return ModelHealthResult(
+                    ok=False,
+                    provider=norm_p,
+                    model=eff_model,
+                    latency_ms=latency_ms,
+                    message=msg,
+                    discovered_models=discovered,
+                    error_code=code,
+                )
             return ModelHealthResult(
                 ok=True,
                 provider=norm_p,
                 model=eff_model,
                 latency_ms=latency_ms,
-                message=f"Connected to {norm_p}:{eff_model} in {latency_ms:.0f} ms.",
+                message=f"Connected to {display_name} (key verified; model warmup pending).",
+                discovered_models=discovered,
             )
-        except (_CandidateAttemptError, RouterError) as exc:
-            latency_ms = round(max(0.0, (self._clock() - started) * 1000.0), 1)
-            clean_msg = redact_secrets(
-                str(exc), extra_secrets=extra_secs, config=self._config
-            )
-            return ModelHealthResult(
-                ok=False,
-                provider=norm_p,
-                model=eff_model,
-                latency_ms=latency_ms,
-                message=clean_msg,
-            )
+
+        status_code = last_err.status_code if isinstance(last_err, _CandidateAttemptError) else None
+        raw_err = redact_secrets(
+            str(last_err or "verification failed"),
+            extra_secrets=extra_secs,
+            config=self._config,
+        )
+        msg, code = _humanize_health_error(norm_p, status_code, raw_err)
+        return ModelHealthResult(
+            ok=False,
+            provider=norm_p,
+            model=eff_model,
+            latency_ms=latency_ms,
+            message=msg,
+            discovered_models=discovered,
+            error_code=code,
+        )

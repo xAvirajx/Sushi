@@ -11,7 +11,7 @@ from typing import Any
 
 logger = logging.getLogger(__name__)
 
-VALID_ACCENTS: tuple[str, ...] = ("teal", "rust", "obsidian", "cobalt", "sage")
+VALID_ACCENTS: tuple[str, ...] = ("teal", "rust", "obsidian", "cobalt", "sage", "cyber")
 VALID_APPEARANCES: tuple[str, ...] = ("dark", "light")
 
 DEFAULT_ACCENT = "teal"
@@ -48,6 +48,11 @@ _ACCENT_ALIASES: dict[str, str] = {
     "mint": "sage",
     "green": "sage",
     "emerald": "sage",
+    "cyber": "cyber",
+    "cyberpunk": "cyber",
+    "neon": "cyber",
+    "synthwave": "cyber",
+    "magenta": "cyber",
 }
 
 _THEME_ACCENT_RE = re.compile(
@@ -351,6 +356,52 @@ _PALETTES: dict[tuple[str, str], NativeThemePalette] = {
         overlay_text_hex="#0C281D",
         overlay_accent_hex="#059669",
         acrylic_abgr=0xB8F7FCF2,
+    ),
+    ("cyber", "dark"): NativeThemePalette(
+        accent="cyber",
+        appearance="dark",
+        label="Neon Cyber Glass",
+        bg_rgba=(10, 12, 28, 160),
+        bg_solid_rgba=(12, 14, 34, 246),
+        scrim_rgba=(8, 10, 24, 204),
+        rim_rgba=(255, 43, 214, 138),
+        accent_rgba=(0, 240, 255, 255),
+        accent_soft_rgba=(255, 43, 214, 96),
+        ink_rgba=(236, 254, 255, 255),
+        muted_ink_rgba=(165, 243, 252, 245),
+        danger_rgba=(255, 77, 109, 255),
+        warn_rgba=(251, 191, 36, 255),
+        good_rgba=(0, 240, 255, 255),
+        theme_hex="#0A0C1C",
+        accent_hex="#00F0FF",
+        ink_hex="#ECFEFF",
+        overlay_bg_hex="#0A0C1C",
+        overlay_text_hex="#ECFEFF",
+        overlay_accent_hex="#00F0FF",
+        acrylic_abgr=0x901C0C0A,
+    ),
+    ("cyber", "light"): NativeThemePalette(
+        accent="cyber",
+        appearance="light",
+        label="Prism Cyber Frost",
+        bg_rgba=(244, 248, 255, 210),
+        bg_solid_rgba=(246, 249, 255, 248),
+        scrim_rgba=(236, 242, 254, 224),
+        rim_rgba=(255, 255, 255, 236),
+        accent_rgba=(192, 38, 211, 255),
+        accent_soft_rgba=(6, 182, 212, 72),
+        ink_rgba=(17, 15, 44, 255),
+        muted_ink_rgba=(76, 53, 117, 245),
+        danger_rgba=(220, 38, 38, 255),
+        warn_rgba=(180, 83, 9, 255),
+        good_rgba=(8, 145, 178, 255),
+        theme_hex="#F4F8FF",
+        accent_hex="#C026D3",
+        ink_hex="#110F2C",
+        overlay_bg_hex="#F4F8FF",
+        overlay_text_hex="#110F2C",
+        overlay_accent_hex="#C026D3",
+        acrylic_abgr=0xB8FFF8F4,
     ),
 }
 

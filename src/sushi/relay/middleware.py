@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import ipaddress
 import json
+import re
 import time
 from collections.abc import Callable, Collection
 from typing import Any
+from urllib.parse import urlparse
 
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
@@ -16,6 +19,11 @@ ORIGIN_SIGNATURE_HEADER = "X-Sushi-Origin-Signature"
 MAX_ORIGIN_SKEW_SECONDS = 60
 MAX_ORIGIN_BODY_BYTES = 11 * 1024 * 1024  # 11 MB (covers 10 MB voice + multipart framing)
 _TRUE_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1"})
+_TS_IPV4_NET = ipaddress.IPv4Network("100.64.0.0/10")
+_TS_IPV6_NET = ipaddress.IPv6Network("fd7a:115c:a1e0::/48")
+_TS_NET_HOST_RE = re.compile(
+    r"^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*\.ts\.net$"
+)
 _PROXY_FORWARDING_HEADERS = frozenset(
     {
         "x-forwarded-for",
@@ -113,6 +121,43 @@ def _is_direct_true_loopback(scope: Scope) -> bool:
     return True
 
 
+def _is_tailscale_ip(raw_host: str) -> bool:
+    try:
+        addr = ipaddress.ip_address(raw_host.strip("[]"))
+    except ValueError:
+        return False
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
+    return bool(
+        (isinstance(addr, ipaddress.IPv4Address) and addr in _TS_IPV4_NET)
+        or (isinstance(addr, ipaddress.IPv6Address) and addr in _TS_IPV6_NET)
+    )
+
+
+def _is_tailscale_private_traffic(scope: Scope) -> bool:
+    """Return True for private Tailscale tailnet / `tailscale serve` traffic (never CF Relay)."""
+    if _extract_header(scope, "cf-connecting-ip"):
+        return False
+    client = scope.get("client")
+    if not isinstance(client, (tuple, list)) or not client:
+        return False
+    client_host = str(client[0]).strip().lower()
+    if _is_tailscale_ip(client_host):
+        return True
+    if client_host not in _TRUE_LOOPBACK_HOSTS:
+        return False
+    if (_extract_header(scope, "tailscale-user-login") or "").strip():
+        return True
+    raw_host = (_extract_header(scope, "host") or "").strip().lower()
+    if not raw_host or "@" in raw_host:
+        return False
+    try:
+        hostname = (urlparse(f"http://{raw_host}").hostname or "").lower()
+    except ValueError:
+        return False
+    return bool(_TS_NET_HOST_RE.fullmatch(hostname))
+
+
 def _extract_header(scope: Scope, target_name: str) -> str | None:
     target_bytes = target_name.lower().encode("ascii")
     raw_headers: list[tuple[bytes, bytes]] = scope.get("headers", [])
@@ -165,7 +210,7 @@ class OriginAuthMiddleware:
             await self.app(scope, receive, send)
             return
 
-        if _is_direct_true_loopback(scope):
+        if _is_direct_true_loopback(scope) or _is_tailscale_private_traffic(scope):
             await self.app(scope, receive, send)
             return
 

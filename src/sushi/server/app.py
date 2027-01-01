@@ -10,11 +10,15 @@ import hashlib
 import hmac
 import importlib.util
 import inspect
+import io
 import json
 import logging
 import os
 import re
 import secrets
+import shutil
+import socket
+import subprocess
 import sys
 import threading
 import time
@@ -46,19 +50,23 @@ from fastapi import (
     WebSocket,
     WebSocketDisconnect,
 )
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, ValidationError
 from starlette.datastructures import MutableHeaders
 from starlette.datastructures import UploadFile as StarletteUploadFile
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from sushi.body.browser_harness import BrowserHarness
 from sushi.body.consent_overlay import Win32ConsentOverlay
 from sushi.body.cua_mcp import CuaMcpBridge
 from sushi.body.desktop_tools import (
+    BROWSER_ACT_TOOLS,
     DESKTOP_TOOL_DECLARATIONS,
-    MAX_TOOL_CALLS_PER_TURN,
-    MAX_TOOL_ITERATIONS,
+    DESKTOP_TOOL_SCHEMAS,
+    GUI_ACT_TOOLS,
+    MULTIMODAL_OBSERVE_TOOLS,
+    OBSERVE_ONLY_TOOLS,
     DesktopToolDispatcher,
     ToolCallOutcome,
     build_desktop_context_snapshot,
@@ -66,6 +74,7 @@ from sushi.body.desktop_tools import (
     format_tool_results,
     is_desktop_action_intent,
     parse_tool_calls,
+    strip_tool_json_from_prose,
 )
 from sushi.body.executor import ActionExecutor
 from sushi.body.fast_path import FastPathError, FastPathRouter, OSHandlers
@@ -103,8 +112,10 @@ from sushi.channels.urgent_alerts import (
 from sushi.config.keyring_store import CredentialKeyringStore
 from sushi.connectors.calendar import CalendarConnector
 from sushi.connectors.canva import register_canva_connector
+from sushi.connectors.github_cli import GitHubCliConnector
 from sushi.connectors.gmail import GmailConnector
 from sushi.connectors.google_oauth import GoogleOAuthClient
+from sushi.connectors.render_api import RenderApiClient
 from sushi.core.config import (
     DEFAULT_EXCLUDE_APPS,
     DEFAULT_LMSTUDIO_BASE_URL,
@@ -151,6 +162,8 @@ from sushi.core.router import (
     RouterExhaustedError,
     StreamingThoughtStripper,
     TaskProfile,
+    attach_rate_limit_listener,
+    get_provider_capabilities,
     strip_thought_blocks,
 )
 from sushi.core.task_inbox import BackgroundTaskInbox
@@ -178,12 +191,14 @@ from sushi.presence.circle_search import (
     RegionCaptureResult,
     check_circle_privacy,
 )
+from sushi.presence.cursor_overlay import CursorOverlay
 from sushi.presence.deck_launcher import DeckLauncher, DeckLauncherProtocol
 from sushi.presence.dpi_and_dll import OrtShadowingError, init_dpi_and_ort_dll_guard
 from sushi.presence.hold_to_talk import HoldToTalkMonitor, parse_shortcut_spec
 from sushi.presence.pill import PresencePill, PresencePillProtocol
 from sushi.presence.red_modal import NativeRedModal
 from sushi.presence.settings_dialog import NativeSettingsDialog
+from sushi.presence.speech_bubble import FloatingSpeechBubble
 from sushi.presence.tray import PairingTicket, PresenceState, TrayController, TrayControllerProtocol
 from sushi.relay.client import RelayClient
 from sushi.relay.middleware import (
@@ -221,7 +236,9 @@ from sushi.server.auth import (
     is_browser_extension_origin,
     is_https_connection,
     is_mobile_client_request,
+    is_mobile_user_agent,
     is_strict_local_device_request,
+    is_tailscale_request,
     is_trusted_tailscale_serve_user,
     sign_session_token,
     verify_app_secret,
@@ -622,6 +639,28 @@ class SetupProviderKeyPayload(BaseModel):
     account: str = Field(default="default", max_length=64)
 
 
+class SetupProviderTestPayload(BaseModel):
+    """JSON body for POST /api/setup/providers/test (resilient key health probe)."""
+
+    provider: Literal["gemini", "groq", "openrouter", "nvidia_nim", "openai", "anthropic"]
+    api_key: str = Field(default="", max_length=512)
+    model: str = Field(default="", max_length=160)
+
+
+class SessionCreatePayload(BaseModel):
+    """JSON body for POST /api/sessions."""
+
+    title: str = Field(default="New Chat", max_length=64)
+
+
+class TipsAndSpeedPayload(BaseModel):
+    """JSON body for POST /api/settings/tips-and-speed."""
+
+    response_speed: Literal["balanced", "fastest"] | None = None
+    action_speed: Literal["deliberate", "normal", "instant"] | None = None
+    custom_instructions: str | None = Field(default=None, max_length=1500)
+
+
 class SetupDryRunPayload(BaseModel):
     """JSON body for POST /api/setup/dry-run."""
 
@@ -816,6 +855,13 @@ def _serialize_vision_region_result(res: VisionRegionResult) -> dict[str, Any]:
 def _approval_to_event(
     record: ApprovalRecord, *, browser_approve_allowed: bool = True
 ) -> dict[str, Any]:
+    from sushi.safety.humanize import humanize_action
+
+    human = humanize_action(
+        record.action,
+        record.details if isinstance(record.details, dict) else None,
+        fallback_summary=record.summary,
+    )
     return {
         "type": "approval_request",
         "request_id": record.request_id,
@@ -823,6 +869,7 @@ def _approval_to_event(
         "tier": record.tier,
         "action": record.action,
         "summary": record.summary,
+        "human": human.to_dict(),
         "details": record.details,
         "expires_at": record.expires_at,
         "browser_approve_allowed": browser_approve_allowed,
@@ -898,6 +945,9 @@ def create_app(
     safety_gate: SafetyGate | None = None,
     fast_path: FastPathRouter | None = None,
     cua_bridge: CuaMcpBridge | None = None,
+    browser_harness: BrowserHarness | None = None,
+    github_connector: GitHubCliConnector | None = None,
+    render_client: RenderApiClient | None = None,
     os_handlers: OSHandlers | None = None,
     verification_pipeline: VerificationPipeline | None = None,
     antigravity_bridge: AntigravityBridge | None = None,
@@ -932,6 +982,7 @@ def create_app(
     owns_relay_client = relay_client is None
     owns_safety_gate = safety_gate is None
     owns_cua_bridge = cua_bridge is None
+    owns_browser_harness = browser_harness is None
 
     memory_store = memory or MemoryStore(
         data_dir=config.data_dir,
@@ -971,6 +1022,8 @@ def create_app(
     pairing_rate_limiter = IPRateLimiter(clock=clock)
     trigger_rate_window: deque[float] = deque()
     active_sockets: set[WebSocket] = set()
+    live_voice_sockets: set[WebSocket] = set()
+    live_voice_client_playback: dict[WebSocket, bool] = {}
     socket_locks: dict[WebSocket, asyncio.Lock] = {}
     all_ws_tasks: set[asyncio.Task[None]] = set()
     active_turn_tasks: dict[str, asyncio.Task[None]] = {}
@@ -980,6 +1033,29 @@ def create_app(
         lock = socket_locks.setdefault(sock, asyncio.Lock())
         async with lock:
             await sock.send_json(payload)
+
+    async def _send_ws_bytes(sock: WebSocket, data: bytes) -> None:
+        lock = socket_locks.setdefault(sock, asyncio.Lock())
+        async with lock:
+            await sock.send_bytes(data)
+
+    async def _broadcast_live_audio(pcm_bytes: bytes) -> None:
+        if not pcm_bytes or not live_voice_sockets:
+            return
+        stale: list[WebSocket] = []
+        for sock in list(live_voice_sockets):
+            try:
+                await _send_ws_bytes(sock, pcm_bytes)
+            except (WebSocketDisconnect, RuntimeError):
+                stale.append(sock)
+        for sock in stale:
+            live_voice_sockets.discard(sock)
+            live_voice_client_playback.pop(sock, None)
+            active_sockets.discard(sock)
+            socket_locks.pop(sock, None)
+
+    def _has_live_client_playback() -> bool:
+        return any(live_voice_client_playback.get(sock, False) for sock in live_voice_sockets)
 
     live_step_history: deque[dict[str, Any]] = deque(maxlen=25)
     active_plan_store = EditablePlanStore()
@@ -1168,7 +1244,7 @@ def create_app(
             return f"Triggered numbered control #{num} ({lbl})."
         return f"Triggered numbered control #{num}."
 
-    async def _fast_path_allow_amber_cb() -> dict[str, Any]:
+    async def _fast_path_allow_amber_cb(source: str = "") -> dict[str, Any]:
         if sidepanel_amber_confirms:
             action_id, confirm_ev = next(reversed(list(sidepanel_amber_confirms.items())))
             confirm_ev.set()
@@ -1189,20 +1265,47 @@ def create_app(
             rec for rec in memory_store.list_pending_approvals() if rec.tier == "red"
         ]
         if pending_red:
+            target_rec = pending_red[-1]
+            if source in {"pwa_desktop", "loopback_desktop"}:
+                try:
+                    resolved = await _resolve_approval_and_skill_draft(
+                        target_rec.request_id, decision="approve"
+                    )
+                except (ApprovalError, SecurityPolicyError) as exc:
+                    return {
+                        "confirmed": False,
+                        "blocked_red": True,
+                        "request_id": target_rec.request_id,
+                        "message": f"Approval {target_rec.request_id} could not proceed: {exc}",
+                    }
+                _resume_execution_state(reason="approval_approved")
+                await _broadcast(_resolved_to_event(resolved, "approve"))
+                return {
+                    "confirmed": True,
+                    "request_id": target_rec.request_id,
+                    "message": (
+                        f"Approved pending Red request {target_rec.request_id} "
+                        f"({target_rec.summary})."
+                    ),
+                }
+            # Re-broadcast the pending card to desktop PWA so user is never stuck with a ghost card
+            await _broadcast(_approval_to_event(target_rec, browser_approve_allowed=True))
             return {
                 "confirmed": False,
                 "blocked_red": True,
                 "pending_red_count": len(pending_red),
+                "request_id": target_rec.request_id,
                 "message": (
-                    "Red-tier approvals (pay, delete, send, or skill/memory writes) "
-                    "require a physical click or key press — voice confirmation is "
-                    "only allowed for Amber countdown actions."
+                    f"Pending Red-tier approval {target_rec.request_id} ({target_rec.summary}) "
+                    "requires approval from the local desktop PWA card or native modal — "
+                    "remote/voice confirmation is blocked."
                 ),
             }
         return {
             "confirmed": False,
             "blocked_red": False,
-            "message": "No Amber countdown action is waiting.",
+            "passthrough": True,
+            "message": "",
         }
 
     def _fast_path_active_title() -> str:
@@ -1290,7 +1393,15 @@ def create_app(
     active_consent_overlay = Win32ConsentOverlay(headless=(sys.platform != "win32"))
 
     async def _on_physical_user_control(ev: UserControlEvent) -> None:
+        cur_ov = cursor_overlay_holder[0] if cursor_overlay_holder else None
+        if cur_ov is not None:
+            with contextlib.suppress(Exception):
+                cur_ov.hide()
         active_safety_gate.record_user_control(ev)
+        with contextlib.suppress(Exception):
+            pill_ref = pill_holder[0] if pill_holder else None
+            if pill_ref is not None:
+                pill_ref.show_state(PresenceState.IDLE, "Paused — you have control")
         with contextlib.suppress(Exception):
             active_correction_learner.record_takeover(
                 reason=ev.reason,
@@ -1338,10 +1449,39 @@ def create_app(
         privacy_guard=active_privacy_guard,
         app_trust=active_app_trust,
     )
+    cursor_overlay_holder: list[CursorOverlay] = []
+    pill_holder: list[PresencePillProtocol] = []
+    active_cursor_overlay = CursorOverlay(
+        headless=(not config.tray_enabled) or (sys.platform != "win32"),
+        accent_hex=load_ui_theme(config.data_dir).palette.accent_hex,
+    )
+    cursor_overlay_holder.append(active_cursor_overlay)
+    active_browser_harness = browser_harness or BrowserHarness(
+        config=config,
+        safety_gate=active_safety_gate,
+        allow_auto_launch=True,
+        amber_countdown_s=config.amber_countdown_s,
+        cursor_overlay=active_cursor_overlay,
+    )
+    active_github_connector = github_connector or GitHubCliConnector(
+        safety_gate=active_safety_gate,
+        config=config,
+    )
+    active_render_client = render_client or RenderApiClient(
+        safety_gate=active_safety_gate,
+        config=config,
+        keyring_store=active_keyring,
+        browser_harness=active_browser_harness,
+    )
     desktop_dispatcher = DesktopToolDispatcher(
         safety_gate=active_safety_gate,
         handlers=active_os_handlers,
         cua_bridge=active_cua_bridge,
+        browser_harness=active_browser_harness,
+        config=config,
+        github_connector=active_github_connector,
+        render_client=active_render_client,
+        cursor_overlay=active_cursor_overlay,
     )
     active_escalation_waiter = EscalationWaiter(
         on_escalate=_broadcast,
@@ -1554,6 +1694,8 @@ def create_app(
         executor_kwargs["undo_journal"] = active_undo_journal
     if "app_trust" in executor_sig:
         executor_kwargs["app_trust"] = active_app_trust
+    if "cursor_overlay" in executor_sig:
+        executor_kwargs["cursor_overlay"] = active_cursor_overlay
     active_action_executor = ActionExecutor(**executor_kwargs)
     silero_model_path = Path(config.data_dir) / "models" / "silero_vad.onnx"
     shared_vad_gate: SileroVadGate | None = None
@@ -1898,7 +2040,26 @@ def create_app(
         pill_kwargs["on_undo"] = active_undo_journal.undo_last
     if "focus_hotkey" in pill_sig:
         pill_kwargs["focus_hotkey"] = config.pill_focus_hotkey
+    if "on_mic" in pill_sig:
+        pill_kwargs["on_mic"] = lambda: _handle_tray_action("toggle_live")
+    if "on_orb_click" in pill_sig:
+        pill_kwargs["on_orb_click"] = lambda: _handle_tray_action("toggle_live")
+    if "on_open" in pill_sig:
+        pill_kwargs["on_open"] = lambda: _handle_tray_action("open_pwa")
+    if "compact_skydive" in pill_sig:
+        pill_kwargs["compact_skydive"] = True
     active_pill = presence_pill or PresencePill(**pill_kwargs)
+    pill_holder.append(active_pill)
+    active_speech_bubble = FloatingSpeechBubble(headless=presence_headless, duration_s=5.0)
+
+    def _show_reply_bubble(reply_text: str) -> None:
+        clean = " ".join(str(reply_text or "").split()).strip()
+        if not clean:
+            return
+        with contextlib.suppress(Exception):
+            get_rect_fn = getattr(active_pill, "get_window_rect", None)
+            anchor = get_rect_fn() if callable(get_rect_fn) else None
+            active_speech_bubble.show(clean[:220], anchor_rect=anchor)
     active_deck_launcher: DeckLauncherProtocol | None = deck_launcher or (
         DeckLauncher() if (not presence_headless and tray_controller is None) else None
     )
@@ -2154,8 +2315,36 @@ def create_app(
         if callable(hud_setter):
             with contextlib.suppress(Exception):
                 hud_setter(accent=state.accent, appearance=state.appearance)
+        modal_setter = getattr(active_red_modal, "set_theme", None)
+        if callable(modal_setter):
+            with contextlib.suppress(Exception):
+                modal_setter(
+                    accent=state.accent,
+                    appearance=state.appearance,
+                    reduce_transparency=state.reduce_transparency,
+                )
+        cursor_setter = getattr(active_cursor_overlay, "set_theme", None)
+        if callable(cursor_setter):
+            with contextlib.suppress(Exception):
+                cursor_setter(
+                    accent=state.accent,
+                    appearance=state.appearance,
+                    reduce_transparency=state.reduce_transparency,
+                )
 
     _sync_native_theme_surfaces(current_ui_theme)
+
+    _saved_exec_mode_raw = str(
+        memory_store.get_setting("execution_mode", ExecutionMode.BACKGROUND.value)
+        or ExecutionMode.BACKGROUND.value
+    )
+    try:
+        _initial_exec_mode = normalize_execution_mode(_saved_exec_mode_raw)
+        if _initial_exec_mode == ExecutionMode.DEMO:
+            _initial_exec_mode = ExecutionMode.BACKGROUND
+    except ValueError:
+        _initial_exec_mode = ExecutionMode.BACKGROUND
+    active_action_executor._mode = _initial_exec_mode
 
     presence_flags: dict[str, Any] = {
         "wake_enabled": bool(config.wake_enabled),
@@ -2173,12 +2362,13 @@ def create_app(
         "voice_badge": "[IDLE]",
         "tts_badge": "[TTS ON]",
         "live_voice_active": False,
+        "live_voice_mode": "off",
         "screen_share_active": False,
         "tts_muted": False,
         "speak_text_replies": bool(config.speak_text_replies),
         "tts_backend": str(config.tts_backend),
         "active_speech_worker": "none",
-        "execution_mode": ExecutionMode.BACKGROUND.value,
+        "execution_mode": _initial_exec_mode.value,
         "private_mode": False,
         "private_app_hwnd": None,
         "private_app_title": "",
@@ -2222,14 +2412,37 @@ def create_app(
     def _current_execution_mode_str() -> str:
         return str(presence_flags.get("execution_mode", ExecutionMode.BACKGROUND.value))
 
+    async def _set_execution_mode_and_broadcast(raw_mode: str) -> str:
+        switched = _set_execution_mode_state(raw_mode)
+        await _broadcast(
+            {
+                "type": "presence_state",
+                "execution_mode": switched,
+                "user_control_active": bool(active_safety_gate.user_control_active),
+                "private_mode": bool(presence_flags["private_mode"]),
+                "private_app_hwnd": presence_flags["private_app_hwnd"],
+            }
+        )
+        return switched
+
     desktop_dispatcher.attach_execution_runtime(
         action_executor=active_action_executor,
         observer=active_observer,
         execution_mode_fn=_current_execution_mode_str,
+        set_execution_mode_fn=_set_execution_mode_and_broadcast,
+        ui_theme_fn=_fast_path_theme_cb,
     )
     desktop_dispatcher.attach_memory_runtime(
         memory_store=memory_store,
         embedding_provider=active_embedding_provider,
+    )
+    desktop_dispatcher.attach_slice2_runtime(
+        config=config,
+        browser_harness=active_browser_harness,
+        github_connector=active_github_connector,
+        antigravity_bridge=active_antigravity_bridge,
+        render_client=active_render_client,
+        orchestra_engine=active_orchestra_engine,
     )
     active_cua_bridge.attach_execution_runtime(
         observer=active_observer,
@@ -2345,9 +2558,23 @@ def create_app(
 
     pending_elevation_tasks: dict[str, str] = {}
     _mode_switch_re = re.compile(
-        r"^\s*(?:please\s+)?(?:switch|change|set|go)\s+(?:to|into)\s+"
+        r"^\s*(?:(?:yes|yeah|yep|yup|ok|okay|sure|alright|fine|please|go\s+ahead)[,!.\s]+)*"
+        r"(?:(?:can|could|would)\s+you\s+(?:please\s+)?)?"
+        r"(?:switch|change|set|go|move|put\s+(?:it|us|me|sushi))\s+"
+        r"(?:back\s+)?(?:to|into)\s+"
         r"(quiet|background|guide|drive|take[\s_-]*over|preview|dry[\s_-]*run)"
-        r"(?:\s+mode)?\s*(?:[,:;]\s*|\s+and\s+|\s+then\s+)(.+)$",
+        r"(?:\s+mode)?"
+        r"(?:\s*(?:[,:;!.]\s*|\s+and\s+|\s+then\s+)(.+?))?\s*[.!?]*\s*$",
+        re.IGNORECASE,
+    )
+    _generic_continuation_re = re.compile(
+        r"^(?:please\s+)?(?:perform(?:\s+(?:it|that|this|the\s+task|now))?|"
+        r"do(?:\s+(?:it|that|this|the\s+task|now))?|"
+        r"continue(?:\s+(?:it|that|this|now))?|"
+        r"proceed(?:\s+(?:now))?|go\s+ahead|"
+        r"redo(?:\s+(?:it|that|this))?|"
+        r"execute(?:\s+(?:it|that|this|now))?|"
+        r"run\s+(?:it|that|this)|try\s+again|resume|please)?[.!?]*$",
         re.IGNORECASE,
     )
 
@@ -2365,6 +2592,10 @@ def create_app(
                 detail=f"Unsupported execution mode '{raw_mode}'.",
             )
         presence_flags["execution_mode"] = mode_enum.value
+        try:
+            memory_store.set_setting("execution_mode", mode_enum.value)
+        except Exception as exc:
+            logger.warning("execution_mode.persist_failed mode=%s err=%s", mode_enum.value, exc)
         _resume_execution_state(reason=f"mode_switch:{mode_enum.value}", mode=mode_enum)
         active_action_executor._mode = mode_enum
         if mode_enum == ExecutionMode.DRIVE:
@@ -2418,22 +2649,58 @@ def create_app(
     sidepanel_amber_aborts: dict[str, asyncio.Event] = {}
     sidepanel_amber_tasks: set[asyncio.Task[None]] = set()
 
+    def _sync_live_voice_flags(sess: Any | None) -> tuple[bool, str]:
+        if sess is None:
+            presence_flags["live_voice_active"] = False
+            presence_flags["live_voice_mode"] = "off"
+            return False, "off"
+        if getattr(sess, "is_running", False) and not getattr(sess, "in_offline_fallback", False):
+            presence_flags["live_voice_active"] = True
+            presence_flags["live_voice_mode"] = "live"
+            return True, "live"
+        if getattr(sess, "is_offline_duplex_active", False):
+            presence_flags["live_voice_active"] = True
+            presence_flags["live_voice_mode"] = "offline_duplex"
+            return True, "offline_duplex"
+        presence_flags["live_voice_active"] = False
+        presence_flags["live_voice_mode"] = "off"
+        return False, "off"
+
     async def presence_action_toggle_live() -> None:
         sess = active_live_session or getattr(app.state, "live_session", None)
-        if sess is not None and sess.is_running:
+        if sess is not None and getattr(
+            sess, "is_accepting_audio", getattr(sess, "is_running", False)
+        ):
             await _stop_live_session()
         else:
             await _get_or_start_live_session()
 
     async def _handle_live_event(ev: dict[str, Any]) -> None:
         ev_type = ev.get("type")
+        sess = active_live_session or getattr(app.state, "live_session", None)
         if ev_type == "presence_state":
-            presence_flags["live_voice_active"] = bool(ev.get("live_voice", False))
+            mode_val = ev.get("live_voice_mode")
+            if isinstance(mode_val, str) and mode_val in {"live", "offline_duplex", "off"}:
+                presence_flags["live_voice_mode"] = mode_val
+                presence_flags["live_voice_active"] = mode_val != "off"
+            else:
+                presence_flags["live_voice_active"] = bool(ev.get("live_voice", False))
+                presence_flags["live_voice_mode"] = (
+                    "live" if presence_flags["live_voice_active"] else "off"
+                )
             presence_flags["screen_share_active"] = bool(ev.get("screen_share", False))
         elif ev_type == "error" and ev.get("code") == "VISION_PRIVACY_BLOCKED":
             presence_flags["screen_share_active"] = False
         elif ev_type == "live_voice_fallback":
-            presence_flags["live_voice_active"] = False
+            offline_dup = bool(ev.get("offline_duplex", False))
+            mode_fb = str(
+                ev.get("live_voice_mode")
+                or ("offline_duplex" if offline_dup else "off")
+            )
+            presence_flags["live_voice_mode"] = mode_fb
+            presence_flags["live_voice_active"] = mode_fb != "off"
+            if not offline_dup and sess is not None:
+                _sync_live_voice_flags(sess)
             presence_flags["screen_share_active"] = False
         await _broadcast(ev)
 
@@ -2470,6 +2737,23 @@ def create_app(
             session_id="voice",
             text=spoken_text,
             profile=TaskProfile.FAST,
+        ):
+            if ev["type"] == "assistant_done":
+                return str(ev["full_text"])
+            if ev["type"] == "assistant_chunk":
+                chunks.append(str(ev["delta"]))
+            elif ev["type"] == "error":
+                return str(ev["message"])
+        return "".join(chunks)
+
+    async def _live_voice_agent_fallback(spoken_text: str) -> str:
+        chunks: list[str] = []
+        async for ev in _stream_chat_turn(
+            session_id="live",
+            text=spoken_text,
+            profile=TaskProfile.FAST,
+            turn_id=f"live-{uuid.uuid4().hex[:8]}",
+            speak_reply=False,
         ):
             if ev["type"] == "assistant_done":
                 return str(ev["full_text"])
@@ -2712,20 +2996,49 @@ def create_app(
                                 "private_app_hwnd": presence_flags["private_app_hwnd"],
                             }
                         )
-                fp = await fast_path_router.handle(instruction, session_id="live")
-                if fp.matched:
-                    return {"ok": True, "fast_path": True, "summary": fp.reply}
                 final_txt = ""
+                error_txt = ""
+                error_code = ""
+                chunks: list[str] = []
+                last_spoken_status = ""
                 async for ev in _stream_chat_turn(
                     session_id="live",
                     text=instruction,
                     profile=TaskProfile.FAST,
                     turn_id=f"live-{uuid.uuid4().hex[:8]}",
+                    speak_reply=False,
                 ):
-                    if ev.get("type") == "assistant_done":
+                    ev_type = ev.get("type")
+                    if ev_type == "turn_stage" and ev.get("stage") == "ACTING":
+                        label = str(ev.get("label") or "").strip()
+                        if label and label != last_spoken_status:
+                            last_spoken_status = label
+                            await _broadcast(
+                                {
+                                    "type": "live_voice_transcript",
+                                    "role": "assistant",
+                                    "text": label,
+                                    "final": False,
+                                    "status_update": True,
+                                }
+                            )
+                    elif ev_type == "assistant_chunk":
+                        chunks.append(str(ev.get("delta") or ""))
+                    elif ev_type == "assistant_done":
                         final_txt = str(ev.get("full_text") or "")
+                    elif ev_type == "error":
+                        error_txt = str(ev.get("message") or "Task failed.")
+                        error_code = str(ev.get("code") or "LIVE_TASK_ERROR")
                     await _broadcast(ev)
-                return {"ok": True, "summary": final_txt or "Completed desktop task."}
+                if error_txt and not final_txt:
+                    return {
+                        "ok": False,
+                        "error_code": error_code,
+                        "error": error_txt,
+                        "summary": error_txt,
+                    }
+                summary_txt = final_txt or "".join(chunks).strip() or "Completed desktop task."
+                return {"ok": True, "summary": summary_txt}
 
             async def _live_guide_on_screen(instruction: str) -> dict[str, Any]:
                 _set_execution_mode_state("guide")
@@ -2792,8 +3105,10 @@ def create_app(
                 vad_gate=shared_vad_gate,
                 offline_stt=active_offline_stt,
                 offline_tts=active_tts_engine,
-                offline_reply_fn=_voice_agent_fallback,
+                offline_reply_fn=_live_voice_agent_fallback,
                 on_event=_handle_live_event,
+                on_output_audio=_broadcast_live_audio,
+                suppress_local_playback_fn=_has_live_client_playback,
                 execute_desktop_task_fn=_live_execute_desktop_task,
                 guide_on_screen_fn=_live_guide_on_screen,
                 set_execution_mode_fn=_live_set_execution_mode,
@@ -2802,13 +3117,17 @@ def create_app(
             )
             app.state.live_session = active_live_session
         active_live_session.set_private_mode(bool(presence_flags["private_mode"]))
-        if not active_live_session.is_running:
+        if not getattr(
+            active_live_session,
+            "is_accepting_audio",
+            getattr(active_live_session, "is_running", False),
+        ):
             from sushi.voice.live_session import LiveSessionConfig
 
             await active_live_session.start(
                 LiveSessionConfig.from_sushi_config(config)
             )
-            presence_flags["live_voice_active"] = not active_live_session.in_offline_fallback
+            _sync_live_voice_flags(active_live_session)
         return active_live_session
 
     async def _stop_live_session() -> None:
@@ -2819,27 +3138,41 @@ def create_app(
             active_live_session = None
             app.state.live_session = None
         presence_flags["live_voice_active"] = False
+        presence_flags["live_voice_mode"] = "off"
         presence_flags["screen_share_active"] = False
 
-    async def _handle_live_control(action: str) -> dict[str, Any]:
+    async def _handle_live_control(
+        action: str,
+        *,
+        client_playback: bool | None = None,
+        websocket: WebSocket | None = None,
+    ) -> dict[str, Any]:
         act = action.strip().lower()
+        if websocket is not None and client_playback is not None:
+            live_voice_client_playback[websocket] = bool(client_playback)
         sess = active_live_session or getattr(app.state, "live_session", None)
         if act == "start":
             if voice_mode_controller.mode == VoiceMode.ONE_SHOT:
                 await voice_mode_controller.cancel_one_shot(reason="mode_switch")
             sess = await _get_or_start_live_session()
+            live_active, live_mode = _sync_live_voice_flags(sess)
             presence_flags["voice_mode"] = VoiceMode.LIVE_DUPLEX.value
-            presence_flags["voice_badge"] = "[LIVE JARVIS]"
-            _sync_voice_mode_badges(VoiceMode.LIVE_DUPLEX, "[LIVE JARVIS]")
+            presence_flags["voice_badge"] = (
+                "[LIVE JARVIS]" if live_mode == "live" else "[LIVE OFFLINE]"
+            )
+            _sync_voice_mode_badges(
+                VoiceMode.LIVE_DUPLEX, str(presence_flags["voice_badge"])
+            )
             payload: dict[str, Any] = {
                 "type": "presence_state",
                 "state": PresenceState.LISTENING.value,
-                "detail": "Live Voice",
+                "detail": "Live Voice" if live_mode == "live" else "Offline Voice Fallback",
                 "voice_mode": VoiceMode.LIVE_DUPLEX.value,
-                "voice_badge": "[LIVE JARVIS]",
+                "voice_badge": str(presence_flags["voice_badge"]),
                 "tts_muted": bool(presence_flags["tts_muted"]),
                 "tts_badge": "[MUTED]" if presence_flags["tts_muted"] else "[TTS ON]",
-                "live_voice": not sess.in_offline_fallback or sess.is_offline_duplex_active,
+                "live_voice": live_active,
+                "live_voice_mode": live_mode,
                 "screen_share": sess.screen_share_enabled,
             }
             await _broadcast(payload)
@@ -2856,6 +3189,7 @@ def create_app(
                 "tts_muted": bool(presence_flags["tts_muted"]),
                 "tts_badge": "[MUTED]" if presence_flags["tts_muted"] else "[TTS ON]",
                 "live_voice": False,
+                "live_voice_mode": "off",
                 "screen_share": False,
             }
             await _broadcast(payload)
@@ -2963,6 +3297,9 @@ def create_app(
         fastapi_app.state.observer = active_observer
         fastapi_app.state.action_executor = active_action_executor
         fastapi_app.state.desktop_dispatcher = desktop_dispatcher
+        fastapi_app.state.browser_harness = active_browser_harness
+        fastapi_app.state.github_connector = active_github_connector
+        fastapi_app.state.render_client = active_render_client
         fastapi_app.state.double_esc_monitor = active_double_esc_monitor
         fastapi_app.state.red_modal = active_red_modal
         fastapi_app.state.speech_reaper = active_speech_reaper
@@ -3070,6 +3407,8 @@ def create_app(
                 with contextlib.suppress(Exception):
                     await sock.close()
             active_sockets.clear()
+            live_voice_sockets.clear()
+            live_voice_client_playback.clear()
             socket_locks.clear()
             await _run_cleanup_step("local_triggers.stop", active_local_triggers.stop)
             await _run_cleanup_step("memory_extractor.stop", active_memory_extractor.stop)
@@ -3094,6 +3433,7 @@ def create_app(
             await _run_cleanup_step("skydive_session.stop", _stop_skydive_session)
             await _run_cleanup_step("double_esc_monitor.stop", active_double_esc_monitor.stop)
             await _run_cleanup_step("annotation_overlay.close", active_annotation_overlay.close)
+            await _run_cleanup_step("cursor_overlay.close", active_cursor_overlay.close)
             await _run_cleanup_step("guide_hud.shutdown", active_guide_hud.shutdown)
             await _run_cleanup_step("live_session.stop", _stop_live_session)
             await _run_cleanup_step("tts_engine.unload", active_tts_engine.unload)
@@ -3114,6 +3454,7 @@ def create_app(
             await _run_cleanup_step("consent_overlay.close", active_consent_overlay.close)
             await _run_cleanup_step("hold_to_talk.stop", active_hold_to_talk.stop)
             await _run_cleanup_step("settings_dialog.close", active_settings_dialog.close)
+            await _run_cleanup_step("speech_bubble.close", active_speech_bubble.close)
             await _run_cleanup_step("presence_pill.close", active_pill.close)
             await _run_cleanup_step("tray_controller.stop", active_tray.stop)
             if active_deck_launcher is not None:
@@ -3121,6 +3462,10 @@ def create_app(
                     "deck_launcher.close_deck", active_deck_launcher.close_deck
                 )
             await _run_cleanup_step("antigravity_bridge.aclose", active_antigravity_bridge.aclose)
+            if owns_browser_harness:
+                await _run_cleanup_step(
+                    "browser_harness.close", active_browser_harness.close
+                )
             if owns_cua_bridge:
                 await _run_cleanup_step(
                     "cua_bridge.reap_idle",
@@ -3189,6 +3534,9 @@ def create_app(
     app.state.observer = active_observer
     app.state.action_executor = active_action_executor
     app.state.desktop_dispatcher = desktop_dispatcher
+    app.state.browser_harness = active_browser_harness
+    app.state.github_connector = active_github_connector
+    app.state.render_client = active_render_client
     app.state.circle_controller = active_circle_controller
     app.state.handle_pill_submit = _handle_pill_submit
     app.state.handle_pill_stop = _handle_pill_stop
@@ -3198,6 +3546,7 @@ def create_app(
     app.state.skydive_session = active_skydive_session
     app.state.speech_reaper = active_speech_reaper
     app.state.audio_bus = active_audio_bus
+    app.state.offline_stt = active_offline_stt
     app.state.tts_engine = active_tts_engine
     app.state.wake_engine = active_wake_engine
     app.state.presence_flags = presence_flags
@@ -3266,7 +3615,7 @@ def create_app(
     app.include_router(create_mobile_router(static_dir=STATIC_DIR, config=config))
 
     def _require_cookie_auth(request: Request) -> None:
-        if has_tailscale_identity_header(request):
+        if has_tailscale_identity_header(request) and config.tailscale_allowed_users:
             if is_trusted_tailscale_serve_user(
                 request, config.tailscale_allowed_users
             ):
@@ -3316,7 +3665,7 @@ def create_app(
         raise HTTPException(status_code=401, detail="Bearer authentication required.")
 
     def _require_cookie_or_bearer_auth(request: Request) -> None:
-        if has_tailscale_identity_header(request):
+        if has_tailscale_identity_header(request) and config.tailscale_allowed_users:
             if is_trusted_tailscale_serve_user(
                 request, config.tailscale_allowed_users
             ):
@@ -3349,6 +3698,8 @@ def create_app(
         critical: bool = False,
         turn_id: str | None = None,
         images: Sequence[ImagePart] | None = None,
+        input_source: str = "",
+        speak_reply: bool | None = None,
     ) -> AsyncIterator[dict[str, Any]]:
         message_id = turn_id or str(uuid.uuid4())
         started_mono = time.monotonic()
@@ -3359,13 +3710,29 @@ def create_app(
             *,
             tier: str = "T1",
             provider: str = "local",
+            human_label: str = "",
         ) -> dict[str, Any]:
-            _mirror_turn_presence(stage, label)
+            from sushi.safety.humanize import humanize_error
+
+            if human_label:
+                friendly = human_label
+            elif stage == "ROUTING" or stage == "THINKING":
+                friendly = "Thinking…"
+            elif stage == "VERIFYING":
+                friendly = "Checking result…"
+            elif stage == "DONE":
+                friendly = "Ready"
+            elif stage == "ERROR":
+                friendly = humanize_error(label)
+            else:
+                friendly = "Working on it…"
+            _mirror_turn_presence(stage, friendly)
             return {
                 "type": "turn_stage",
                 "turn_id": message_id,
                 "stage": stage,
                 "label": label,
+                "human_label": friendly,
                 "tier": tier,
                 "provider": provider,
                 "elapsed_ms": max(0, int(round((time.monotonic() - started_mono) * 1000.0))),
@@ -3380,12 +3747,16 @@ def create_app(
 
         yield _stage_ev("ROUTING", "Routing...", tier="T0", provider="router")
 
-        # Handle "switch to <mode> and <task>" without dropping the pending task
+        # Handle natural mode-switching ("Yes, switch to drive mode and perform.", bare switches)
         ms_match = _mode_switch_re.match(text)
         if ms_match:
-            target_mode_raw, trailing_task = ms_match.group(1), ms_match.group(2).strip()
-            with contextlib.suppress(HTTPException):
+            target_mode_raw = ms_match.group(1)
+            trailing_task = (ms_match.group(2) or "").strip()
+            try:
                 switched_mode = _set_execution_mode_state(target_mode_raw)
+            except HTTPException:
+                switched_mode = ""
+            if switched_mode:
                 await _broadcast(
                     {
                         "type": "presence_state",
@@ -3395,15 +3766,91 @@ def create_app(
                         "private_app_hwnd": presence_flags["private_app_hwnd"],
                     }
                 )
-                yield _thought_ev(f"Switched mode to {switched_mode}; continuing task.")
-                if trailing_task:
+                is_generic_cont = (not trailing_task) or bool(
+                    _generic_continuation_re.fullmatch(trailing_task)
+                )
+                if switched_mode == ExecutionMode.DRIVE.value and is_generic_cont:
+                    queued_task = pending_elevation_tasks.pop(session_id, None)
+                    if queued_task is None and pending_elevation_tasks:
+                        _q_sid, queued_task = pending_elevation_tasks.popitem()
+                    if queued_task:
+                        yield _thought_ev(
+                            f"Switched mode to {switched_mode}; replaying pending task."
+                        )
+                        text = queued_task
+                    else:
+                        confirm_msg = f"Switched execution mode to {switched_mode}."
+                        memory_store.add_message(session_id, "user", text)
+                        memory_store.add_message(session_id, "assistant", confirm_msg)
+                        yield {
+                            "type": "assistant_chunk",
+                            "turn_id": message_id,
+                            "message_id": message_id,
+                            "delta": confirm_msg,
+                            "provider": "mode_switch",
+                        }
+                        elapsed_ms = max(
+                            0, int(round((time.monotonic() - started_mono) * 1000.0))
+                        )
+                        yield {
+                            "type": "assistant_done",
+                            "turn_id": message_id,
+                            "message_id": message_id,
+                            "full_text": confirm_msg,
+                            "provider": "mode_switch",
+                            "metrics": {
+                                "context_tokens": max(1, len(text) // 4),
+                                "output_tokens": max(1, len(confirm_msg) // 4),
+                                "total_tokens": max(2, (len(text) + len(confirm_msg)) // 4),
+                                "cost_inr": 0.0,
+                                "latency_ms": elapsed_ms,
+                            },
+                        }
+                        yield _stage_ev(
+                            "DONE", f"Mode: {switched_mode}", tier="T0", provider="mode"
+                        )
+                        return
+                elif is_generic_cont:
+                    confirm_msg = f"Switched execution mode to {switched_mode}."
+                    memory_store.add_message(session_id, "user", text)
+                    memory_store.add_message(session_id, "assistant", confirm_msg)
+                    yield {
+                        "type": "assistant_chunk",
+                        "turn_id": message_id,
+                        "message_id": message_id,
+                        "delta": confirm_msg,
+                        "provider": "mode_switch",
+                    }
+                    elapsed_ms = max(
+                        0, int(round((time.monotonic() - started_mono) * 1000.0))
+                    )
+                    yield {
+                        "type": "assistant_done",
+                        "turn_id": message_id,
+                        "message_id": message_id,
+                        "full_text": confirm_msg,
+                        "provider": "mode_switch",
+                        "metrics": {
+                            "context_tokens": max(1, len(text) // 4),
+                            "output_tokens": max(1, len(confirm_msg) // 4),
+                            "total_tokens": max(2, (len(text) + len(confirm_msg)) // 4),
+                            "cost_inr": 0.0,
+                            "latency_ms": elapsed_ms,
+                        },
+                    }
+                    yield _stage_ev("DONE", f"Mode: {switched_mode}", tier="T0", provider="mode")
+                    return
+                else:
+                    yield _thought_ev(f"Switched mode to {switched_mode}; continuing task.")
                     text = trailing_task
 
         if images:
             fp_res = None
         else:
             try:
-                fp_res = await fast_path_router.handle(text, session_id=session_id)
+                fp_res = await fast_path_router.handle(
+                    text, session_id=session_id, source=input_source
+                )
             except SafetyError as exc:
                 memory_store.add_message(session_id, "user", text)
                 safe_msg = redact_secrets(exc.message, config=config)
@@ -3433,8 +3880,12 @@ def create_app(
         active_style = load_style_profile(config)
 
         def _should_speak_turn(sid: str) -> bool:
+            if speak_reply is False:
+                return False
             if presence_flags["tts_muted"]:
                 return False
+            if speak_reply is True:
+                return True
             if sid in {"voice", "pill"}:
                 return True
             return bool(presence_flags["speak_text_replies"])
@@ -3445,6 +3896,8 @@ def create_app(
                 await active_tts_engine.enqueue_speak(filtered)
 
         async def _speak_full_text(reply_text: str) -> None:
+            if session_id in {"voice", "pill", "live"} and reply_text.strip():
+                _show_reply_bubble(reply_text)
             if not _should_speak_turn(session_id) or not reply_text.strip():
                 return
             chunker = SentenceChunker()
@@ -3579,9 +4032,23 @@ def create_app(
         style_inst = active_style.prompt_instruction()
         if style_inst:
             dyn_state["style_profile"] = style_inst
+        custom_inst = memory_store.get_custom_instructions(
+            runtime_config_box[0].custom_instructions
+        )
+        if custom_inst.strip():
+            dyn_state["custom_instructions"] = custom_inst.strip()
+        resp_speed = memory_store.get_response_speed(runtime_config_box[0].response_speed)
+        if resp_speed == "fastest":
+            ctx_max_chars = 16_000
+            ctx_max_turns = 16
+        else:
+            ctx_max_chars = 10_000
+            ctx_max_turns = 12
         prompt_messages = memory_store.build_prompt_context(
             session_id=session_id,
             query=text,
+            max_chars=ctx_max_chars,
+            max_history_turns=ctx_max_turns,
             dynamic_state=dyn_state,
             tool_declarations=DESKTOP_TOOL_DECLARATIONS,
         )
@@ -3639,7 +4106,54 @@ def create_app(
             else ("T2" if (desktop_intent or profile == TaskProfile.REASONING) else "T1")
         )
         tool_history: list[ToolCallOutcome] = []
+        mutation_calls = 0
+        observe_calls = 0
+        consecutive_failures = 0
+        max_iters = max(1, int(config.max_tool_iterations))
+        max_mutations = max(1, int(config.max_tool_calls_per_turn))
+        max_consec_fails = max(1, int(config.max_consecutive_tool_failures))
+        _tool_json_marker_re = re.compile(r'\{\s*"tools?"\s*:')
+
+        def _has_tool_json_marker(buf: str) -> bool:
+            if not buf:
+                return False
+            low_b = buf.lower()
+            return (
+                "```json" in low_b
+                or '{"tool"' in low_b
+                or '{"tools"' in low_b
+                or bool(_tool_json_marker_re.search(buf))
+            )
+
+        def _router_call_kwargs(fn: Any, *, use_tools: bool) -> dict[str, Any]:
+            extra: dict[str, Any] = {}
+            try:
+                params: Any = inspect.signature(fn).parameters
+                has_var_kw = any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+                )
+            except (TypeError, ValueError):
+                params = {}
+                has_var_kw = False
+            if use_tools and (has_var_kw or "tools" in params):
+                extra["tools"] = DESKTOP_TOOL_SCHEMAS
+            if (images or latest_visual_part is not None) and (
+                has_var_kw or "require_vision" in params
+            ):
+                extra["require_vision"] = True
+            return extra
+
         retried_anti_hallucination = False
+        latest_visual_part: ImagePart | None = None
+        auto_visual_indices: set[int] = set()
+        deterministic_text_tools = frozenset(
+            {
+                "browser_open_url",
+                "browser_dom_snapshot",
+                "youtube_search",
+                "youtube_get_transcript",
+            }
+        )
         streamed_live_to_client = False
         full_text = ""
         last_provider = "unknown"
@@ -3689,9 +4203,12 @@ def create_app(
 
         try:
             active_safety_gate.enforce_no_honeytokens(loop_messages, source="pre_inference")
-            for _iteration in range(MAX_TOOL_ITERATIONS):
+            active_tools_enabled = True
+            for _iteration in range(max_iters):
                 parts: list[str] = []
                 sniff_chunks: list[tuple[str, str]] = []
+                native_tool_calls: list[Any] = []
+                saw_tool_marker = False
                 if desktop_intent and not verify and _iteration == 0:
                     yield _thought_ev("Planning desktop action...")
                     yield {
@@ -3712,8 +4229,130 @@ def create_app(
                 tts_chunker = SentenceChunker() if _should_speak_turn(session_id) else None
                 thought_stripper = StreamingThoughtStripper()
 
+                def _strip_auto_visual_messages() -> None:
+                    nonlocal latest_visual_part
+                    latest_visual_part = None
+                    targets = (
+                        sorted(auto_visual_indices)
+                        if auto_visual_indices
+                        else (range(len(loop_messages)) if not images else ())
+                    )
+                    for idx in targets:
+                        if idx < 0 or idx >= len(loop_messages):
+                            continue
+                        msg = loop_messages[idx]
+                        if msg.has_image or msg.images:
+                            note = (
+                                "\n[Post-action screenshot omitted: no vision LLM available; "
+                                "continue using text tool results.]"
+                            )
+                            loop_messages[idx] = ChatMessage(
+                                role=msg.role,
+                                content=msg.content + note,
+                                has_image=False,
+                                has_audio=msg.has_audio,
+                                images=(),
+                            )
+                    auto_visual_indices.clear()
+
                 if not verify:
-                    async for chunk in llm_router.stream(loop_messages, profile=profile):
+                    async def _run_stream_iter(
+                        *,
+                        use_vision_retry: bool,
+                        cur_visual: ImagePart | None,
+                        cur_parts: list[str],
+                        cur_tool_calls: list[Any],
+                    ) -> AsyncIterator[Any]:
+                        stream_kw = _router_call_kwargs(
+                            llm_router.stream, use_tools=active_tools_enabled
+                        )
+                        rl_notices: list[dict[str, Any]] = []
+                        stream_iter = llm_router.stream(
+                            loop_messages, profile=profile, **stream_kw
+                        ).__aiter__()
+                        try:
+                            while True:
+                                with attach_rate_limit_listener(rl_notices.append):
+                                    try:
+                                        chunk = await stream_iter.__anext__()
+                                    except StopAsyncIteration:
+                                        break
+                                if rl_notices:
+                                    for notice in rl_notices:
+                                        limited = str(notice.get("provider") or "")
+                                        fallback = str(getattr(chunk, "provider", "") or "")
+                                        if limited:
+                                            yield {
+                                                "type": "provider_rate_limit",
+                                                "rate_limited_provider": limited,
+                                                "rate_limited_model": str(
+                                                    notice.get("model") or ""
+                                                ),
+                                                "fallback_provider": fallback,
+                                                "fallback_model": str(
+                                                    getattr(chunk, "model", "") or ""
+                                                ),
+                                                "reason": str(notice.get("reason") or ""),
+                                                "message": (
+                                                    f"{limited} hit its rate limit — "
+                                                    f"switched to backup provider {fallback}."
+                                                    if fallback and fallback != limited
+                                                    else (
+                                                        f"{limited} hit its rate limit. "
+                                                        "Add a free backup key in Settings."
+                                                    )
+                                                ),
+                                            }
+                                    rl_notices.clear()
+                                yield chunk
+                        except RouterExhaustedError:
+                            if rl_notices:
+                                for notice in rl_notices:
+                                    limited = str(notice.get("provider") or "")
+                                    if limited:
+                                        yield {
+                                            "type": "provider_rate_limit",
+                                            "rate_limited_provider": limited,
+                                            "rate_limited_model": str(
+                                                notice.get("model") or ""
+                                            ),
+                                            "fallback_provider": "",
+                                            "fallback_model": "",
+                                            "reason": str(notice.get("reason") or ""),
+                                            "message": (
+                                                f"{limited} hit its rate limit with no "
+                                                "backup key available. Add a free backup key "
+                                                "in Settings."
+                                            ),
+                                        }
+                                rl_notices.clear()
+                            if (
+                                not use_vision_retry
+                                or images
+                                or cur_visual is None
+                                or cur_parts
+                                or cur_tool_calls
+                            ):
+                                raise
+                            _strip_auto_visual_messages()
+                            retry_kw = _router_call_kwargs(
+                                llm_router.stream, use_tools=active_tools_enabled
+                            )
+                            retry_kw.pop("require_vision", None)
+                            async for chunk in llm_router.stream(
+                                loop_messages, profile=profile, **retry_kw
+                            ):
+                                yield chunk
+
+                    async for chunk in _run_stream_iter(
+                        use_vision_retry=True,
+                        cur_visual=latest_visual_part,
+                        cur_parts=parts,
+                        cur_tool_calls=native_tool_calls,
+                    ):
+                        if isinstance(chunk, dict) and chunk.get("type") == "provider_rate_limit":
+                            yield chunk
+                            continue
                         if chunk.provider and chunk.provider != announced_provider:
                             announced_provider = chunk.provider
                             yield _stage_ev(
@@ -3722,6 +4361,12 @@ def create_app(
                                 tier=turn_tier,
                                 provider=chunk.model or chunk.provider,
                             )
+                        chunk_tcs = getattr(chunk, "tool_calls", ())
+                        if chunk_tcs:
+                            native_tool_calls.extend(chunk_tcs)
+                            saw_tool_marker = True
+                            streaming_live = False
+                            can_stream_live = False
                         thought_chunk = getattr(chunk, "thinking_delta", "")
                         if thought_chunk:
                             yield _thought_ev(thought_chunk)
@@ -3736,7 +4381,23 @@ def create_app(
                         last_model = chunk.model
                         if not can_stream_live or not clean_delta:
                             continue
+                        probe = "".join(parts)
+                        if active_tools_enabled and (
+                            native_tool_calls or _has_tool_json_marker(probe)
+                        ):
+                            saw_tool_marker = True
+                            streaming_live = False
+                            can_stream_live = False
+                            sniff_chunks.clear()
+                            continue
                         if streaming_live:
+                            # Hold back once a fence/brace appears until we confirm it's non-tool
+                            if active_tools_enabled and (
+                                "```" in clean_delta or "{" in clean_delta
+                            ):
+                                streaming_live = False
+                                sniff_chunks.append((clean_delta, chunk.provider))
+                                continue
                             if tts_chunker is not None and not presence_flags["tts_muted"]:
                                 for sentence in tts_chunker.feed(clean_delta):
                                     await _speak_sentence(sentence)
@@ -3749,12 +4410,23 @@ def create_app(
                             }
                             continue
                         sniff_chunks.append((clean_delta, chunk.provider))
-                        probe = "".join(parts).lstrip()
-                        if probe and not (
-                            probe[0] in {"{", "["}
-                            or "```".startswith(probe[:3])
-                            or probe.startswith("```")
-                        ):
+                        probe_lstrip = probe.lstrip()
+                        has_pending_prefix = bool(
+                            probe_lstrip
+                            and (
+                                probe_lstrip[0] in {"{", "["}
+                                or "```".startswith(probe_lstrip[:3])
+                                or probe_lstrip.startswith("```")
+                                or (
+                                    active_tools_enabled
+                                    and (
+                                        "```" in probe_lstrip
+                                        or "{" in probe_lstrip
+                                    )
+                                )
+                            )
+                        )
+                        if probe_lstrip and not has_pending_prefix and not saw_tool_marker:
                             streaming_live = True
                             streamed_live_to_client = True
                             for delta_s, prov_s in sniff_chunks:
@@ -3774,7 +4446,11 @@ def create_app(
                         yield _thought_ev(rem_thought)
                     if rem_vis:
                         parts.append(rem_vis)
-                        if streaming_live and can_stream_live:
+                        probe_final = "".join(parts)
+                        if active_tools_enabled and _has_tool_json_marker(probe_final):
+                            saw_tool_marker = True
+                            streaming_live = False
+                        elif streaming_live and can_stream_live and not saw_tool_marker:
                             if tts_chunker is not None and not presence_flags["tts_muted"]:
                                 for sentence in tts_chunker.feed(rem_vis):
                                     await _speak_sentence(sentence)
@@ -3786,7 +4462,28 @@ def create_app(
                                 "provider": last_provider,
                             }
                 else:
-                    initial = await llm_router.complete(loop_messages, profile=profile)
+                    complete_kw = _router_call_kwargs(
+                        llm_router.complete, use_tools=active_tools_enabled
+                    )
+                    try:
+                        initial = await llm_router.complete(
+                            loop_messages, profile=profile, **complete_kw
+                        )
+                    except RouterExhaustedError:
+                        if images or latest_visual_part is None:
+                            raise
+                        _strip_auto_visual_messages()
+                        retry_kw = _router_call_kwargs(
+                            llm_router.complete, use_tools=active_tools_enabled
+                        )
+                        retry_kw.pop("require_vision", None)
+                        initial = await llm_router.complete(
+                            loop_messages, profile=profile, **retry_kw
+                        )
+                    init_tcs = getattr(initial, "tool_calls", ())
+                    if init_tcs:
+                        native_tool_calls.extend(init_tcs)
+                        saw_tool_marker = True
                     parts.append(strip_thought_blocks(initial.text))
                     last_provider = initial.provider
                     last_model = initial.model
@@ -3815,14 +4512,26 @@ def create_app(
                     image_bytes=img_bytes_sent,
                     image_format=img_fmt_sent,
                 )
-                if streaming_live:
+                parsed_calls: list[tuple[str, dict[str, Any]]] | None
+                if native_tool_calls:
+                    parsed_calls = [
+                        (str(tc.name).strip().lower(), dict(tc.args))
+                        for tc in native_tool_calls
+                        if str(getattr(tc, "name", "")).strip()
+                    ] or None
+                elif (
+                    streaming_live
+                    and not saw_tool_marker
+                    and not _has_tool_json_marker(turn_text)
+                ):
                     if tts_chunker is not None and not presence_flags["tts_muted"]:
                         for sentence in tts_chunker.flush():
                             await _speak_sentence(sentence)
-                    full_text = turn_text
+                    full_text = strip_tool_json_from_prose(turn_text)
                     break
+                else:
+                    parsed_calls = parse_tool_calls(turn_text)
 
-                parsed_calls = parse_tool_calls(turn_text)
                 if parsed_calls is not None:
                     if len(parsed_calls) == 1 and parsed_calls[0][0] == "none":
                         reason = str(parsed_calls[0][1].get("reason") or "").strip()
@@ -3834,8 +4543,10 @@ def create_app(
                         break
 
                     batch_outcomes: list[ToolCallOutcome] = []
+                    hit_circuit_breaker = False
                     for t_name, t_args in parsed_calls:
-                        if len(tool_history) >= MAX_TOOL_CALLS_PER_TURN:
+                        is_observe = t_name in OBSERVE_ONLY_TOOLS
+                        if not is_observe and mutation_calls >= max_mutations:
                             batch_outcomes.append(
                                 ToolCallOutcome(
                                     tool=t_name,
@@ -3843,17 +4554,21 @@ def create_app(
                                     ok=False,
                                     error_code="TOOL_BUDGET_EXCEEDED",
                                     error=(
-                                        f"Exceeded {MAX_TOOL_CALLS_PER_TURN} tool calls per turn."
+                                        f"Exceeded {max_mutations} mutating tool calls per turn."
                                     ),
                                 )
                             )
                             break
+                        from sushi.safety.humanize import humanize_tool_status
+
+                        friendly_tool = humanize_tool_status(t_name, t_args)
                         tool_tier = "T3" if t_name in {"delete_file", "run_shell"} else "T2"
                         yield _stage_ev(
                             "ACTING",
                             f"Acting: {t_name}",
                             tier=tool_tier,
                             provider=t_name,
+                            human_label=friendly_tool,
                         )
                         yield _thought_ev(f"Running {t_name}...")
                         if not verify:
@@ -3865,6 +4580,11 @@ def create_app(
                                 "provider": "body",
                             }
                             streamed_live_to_client = True
+                        # Keep ActionExecutor execution mode strictly synced before running any tool
+                        with contextlib.suppress(ValueError):
+                            active_action_executor._mode = normalize_execution_mode(
+                                _current_execution_mode_str()
+                            )
                         try:
                             outcome = await desktop_dispatcher.execute(
                                 t_name, t_args, session_id=session_id
@@ -3893,6 +4613,14 @@ def create_app(
                         yield _thought_ev(
                             f"{t_name}: {'ok' if outcome.ok else (outcome.error_code or 'failed')}"
                         )
+                        if is_observe:
+                            observe_calls += 1
+                        else:
+                            mutation_calls += 1
+                        if outcome.ok:
+                            consecutive_failures = 0
+                        else:
+                            consecutive_failures += 1
                         if (
                             not outcome.ok
                             and outcome.error_code == "BackgroundUnsupported"
@@ -3901,11 +4629,94 @@ def create_app(
                             pending_elevation_tasks[session_id] = text
                         tool_history.append(outcome)
                         batch_outcomes.append(outcome)
+                        if consecutive_failures >= max_consec_fails:
+                            hit_circuit_breaker = True
+                            break
 
-                    loop_messages.append(ChatMessage(role="assistant", content=turn_text))
-                    loop_messages.append(
-                        ChatMessage(role="user", content=format_tool_results(batch_outcomes))
+                    if hit_circuit_breaker:
+                        fail_detail = "; ".join(
+                            f"{o.tool} failed ({o.error_code or 'ERROR'}: {o.error})"
+                            for o in tool_history
+                            if not o.ok
+                        )
+                        full_text = enforce_honest_reply(
+                            f"Stopped after {consecutive_failures} consecutive tool failures: "
+                            f"{fail_detail}",
+                            tool_history,
+                        )
+                        break
+
+                    clean_hist = strip_tool_json_from_prose(turn_text)
+                    hist_summary = clean_hist or json.dumps(
+                        [{"tool": n, "args": a} for n, a in parsed_calls], ensure_ascii=False
                     )
+                    captured_img = desktop_dispatcher.consume_latest_image(session_id)
+                    ran_deterministic_ok = any(
+                        o.ok and o.tool in deterministic_text_tools for o in batch_outcomes
+                    )
+                    ran_explicit_visual_ok = any(
+                        o.ok and o.tool in MULTIMODAL_OBSERVE_TOOLS for o in batch_outcomes
+                    )
+                    if ran_deterministic_ok and not ran_explicit_visual_ok:
+                        captured_img = None
+                        if latest_visual_part is not None or auto_visual_indices:
+                            _strip_auto_visual_messages()
+                    elif captured_img is None and not bool(presence_flags.get("private_mode")):
+                        ran_browser = any(
+                            o.ok
+                            and o.tool in BROWSER_ACT_TOOLS
+                            and o.tool not in deterministic_text_tools
+                            for o in batch_outcomes
+                        )
+                        ran_gui = any(o.ok and o.tool in GUI_ACT_TOOLS for o in batch_outcomes)
+                        if ran_browser and active_browser_harness._ws is not None:
+                            with contextlib.suppress(Exception):
+                                bshot = await active_browser_harness.browser_screenshot(
+                                    image_format="jpeg", quality=70, session_id=session_id
+                                )
+                                bdata = (
+                                    str(bshot.output.get("data") or "")
+                                    if isinstance(bshot.output, dict)
+                                    else ""
+                                )
+                                if bshot.ok and bdata:
+                                    bmime: Literal["image/png", "image/jpeg"] = (
+                                        "image/jpeg" if bdata.startswith("/9j/") else "image/png"
+                                    )
+                                    captured_img = ImagePart(
+                                        mime_type=bmime, data_b64=bdata, detail="high"
+                                    )
+                        elif (
+                            ran_gui
+                            and _current_execution_mode_str() == ExecutionMode.DRIVE.value
+                            and sys.platform == "win32"
+                        ):
+                            with contextlib.suppress(Exception):
+                                await desktop_dispatcher.capture_desktop_observe(
+                                    session_id=session_id,
+                                    include_screenshot=True,
+                                    include_som=True,
+                                    include_uia=False,
+                                )
+                                captured_img = desktop_dispatcher.consume_latest_image(
+                                    session_id
+                                )
+                    loop_messages.append(ChatMessage(role="assistant", content=hist_summary))
+                    if captured_img is not None:
+                        latest_visual_part = captured_img
+                        auto_visual_indices.add(len(loop_messages))
+                        loop_messages.append(
+                            ChatMessage(
+                                role="user",
+                                content=format_tool_results(batch_outcomes),
+                                has_image=True,
+                                images=(captured_img,),
+                            )
+                        )
+                    else:
+                        loop_messages.append(
+                            ChatMessage(role="user", content=format_tool_results(batch_outcomes))
+                        )
                     continue
 
                 if desktop_intent and not tool_history:
@@ -3914,7 +4725,12 @@ def create_app(
                         yield _thought_ev(
                             "No OS tool invoked yet; requesting structured tool call..."
                         )
-                        loop_messages.append(ChatMessage(role="assistant", content=turn_text))
+                        loop_messages.append(
+                            ChatMessage(
+                                role="assistant",
+                                content=strip_tool_json_from_prose(turn_text) or turn_text,
+                            )
+                        )
                         loop_messages.append(
                             ChatMessage(
                                 role="user",
@@ -3933,7 +4749,29 @@ def create_app(
                     )
                     break
 
-                full_text = enforce_honest_reply(turn_text, tool_history)
+                full_text = enforce_honest_reply(
+                    strip_tool_json_from_prose(turn_text), tool_history
+                )
+                if (
+                    not verify
+                    and not streaming_live
+                    and streamed_live_to_client
+                    and not tool_history
+                    and not saw_tool_marker
+                    and sniff_chunks
+                ):
+                    tail_clean = strip_tool_json_from_prose(
+                        "".join(d for d, _ in sniff_chunks)
+                    )
+                    if tail_clean:
+                        yield {
+                            "type": "assistant_chunk",
+                            "turn_id": message_id,
+                            "message_id": message_id,
+                            "delta": tail_clean,
+                            "provider": last_provider,
+                        }
+                    sniff_chunks.clear()
                 break
             else:
                 full_text = enforce_honest_reply(
@@ -4224,7 +5062,12 @@ def create_app(
         )
 
     @app.get("/")
-    async def pwa_index() -> FileResponse:
+    async def pwa_index(request: Request) -> Response:
+        if is_tailscale_request(request) or (
+            is_mobile_user_agent(request)
+            and not is_strict_local_device_request(request, allowed_ports=(config.port,))
+        ):
+            return RedirectResponse(url="/m", status_code=302)
         return FileResponse(STATIC_DIR / "index.html", media_type="text/html")
 
     @app.get("/manifest.json")
@@ -4272,7 +5115,7 @@ def create_app(
     async def auth_me(request: Request, response: Response) -> JSONResponse:
         setup_state = memory_store.get_setup_state()
         setup_complete = bool(setup_state.get("setup_complete", False))
-        if has_tailscale_identity_header(request):
+        if has_tailscale_identity_header(request) and config.tailscale_allowed_users:
             ts_user = is_trusted_tailscale_serve_user(
                 request, config.tailscale_allowed_users
             )
@@ -4292,7 +5135,7 @@ def create_app(
                     value=new_token,
                     max_age=TAILSCALE_SESSION_TTL_SECONDS,
                     httponly=True,
-                    samesite="strict",
+                    samesite="lax",
                     secure=True,
                     path="/",
                 )
@@ -4421,6 +5264,245 @@ def create_app(
             if val or (keyring_store is not None and active_keyring.has_api_key(slug)):
                 configured.append(slug)
         return configured
+
+    _byok_specs: tuple[tuple[str, str, str, str, str, str], ...] = (
+        (
+            "gemini",
+            "Google Gemini",
+            "free_recommended",
+            "gemini_api_key",
+            "GEMINI_API_KEY",
+            "https://aistudio.google.com/apikey",
+        ),
+        (
+            "groq",
+            "Groq",
+            "free_backup",
+            "groq_api_key",
+            "GROQ_API_KEY",
+            "https://console.groq.com/keys",
+        ),
+        (
+            "openrouter",
+            "OpenRouter",
+            "free_backup",
+            "openrouter_api_key",
+            "OPENROUTER_API_KEY",
+            "https://openrouter.ai/keys",
+        ),
+        (
+            "nvidia_nim",
+            "NVIDIA NIM",
+            "free_backup",
+            "nvidia_nim_api_key",
+            "NVIDIA_API_KEY",
+            "https://build.nvidia.com/",
+        ),
+        (
+            "openai",
+            "OpenAI",
+            "paid_optional",
+            "openai_api_key",
+            "OPENAI_API_KEY",
+            "https://platform.openai.com/api-keys",
+        ),
+        (
+            "anthropic",
+            "Anthropic",
+            "paid_optional",
+            "anthropic_api_key",
+            "ANTHROPIC_API_KEY",
+            "https://console.anthropic.com/settings/keys",
+        ),
+    )
+
+    def _mask_key_last4(raw: str) -> str:
+        clean = raw.strip()
+        if not clean:
+            return ""
+        return clean[-4:] if len(clean) >= 8 else "****"
+
+    def _byok_default_model(slug: str, cur_cfg: SushiConfig) -> str:
+        mapping = {
+            "gemini": cur_cfg.primary_model,
+            "groq": cur_cfg.groq_fast_model,
+            "openrouter": cur_cfg.openrouter_model,
+            "nvidia_nim": cur_cfg.nvidia_nim_model,
+            "openai": cur_cfg.openai_compat_model,
+            "anthropic": cur_cfg.anthropic_model,
+        }
+        return mapping.get(slug, "")
+
+    def _build_byok_providers_snapshot() -> dict[str, Any]:
+        cur = runtime_config_box[0]
+        rows: list[dict[str, Any]] = []
+        configured_chain: list[str] = []
+        for slug, label, tier, cfg_attr, _env_name, portal_url in _byok_specs:
+            cfg_val = str(getattr(cur, cfg_attr, "") or "").strip()
+            kr_val = (active_keyring.get_api_key(slug) or "").strip()
+            if kr_val and (not cfg_val or hmac.compare_digest(cfg_val, kr_val)):
+                source = "keyring"
+                raw_val = kr_val
+            elif cfg_val:
+                source = "env"
+                raw_val = cfg_val
+            elif kr_val:
+                source = "keyring"
+                raw_val = kr_val
+            else:
+                source = ""
+                raw_val = ""
+            is_cfg = bool(raw_val)
+            if is_cfg:
+                configured_chain.append(slug)
+            caps = get_provider_capabilities(slug)
+            rows.append(
+                {
+                    "provider": slug,
+                    "label": label,
+                    "tier": tier,
+                    "default_model": _byok_default_model(slug, cur),
+                    "supports_vision": bool(caps.supports_vision),
+                    "key_portal_url": portal_url,
+                    "configured": is_cfg,
+                    "last4": _mask_key_last4(raw_val),
+                    "source": source,
+                }
+            )
+        primary = configured_chain[0] if configured_chain else ""
+        fallback = configured_chain[1:] if len(configured_chain) > 1 else []
+        return {
+            "providers": rows,
+            "primary": primary,
+            "fallback": fallback,
+            "any_configured": bool(configured_chain),
+            "storage": "Windows Credential Manager",
+        }
+
+    def _hot_reload_provider_key(slug: str, value: str) -> SushiConfig:
+        cur = runtime_config_box[0]
+        if slug == "gemini":
+            updated_cfg = dataclass_replace(cur, gemini_api_key=value)
+        elif slug == "groq":
+            updated_cfg = dataclass_replace(cur, groq_api_key=value)
+        elif slug == "openrouter":
+            updated_cfg = dataclass_replace(cur, openrouter_api_key=value)
+        elif slug == "nvidia_nim":
+            updated_cfg = dataclass_replace(cur, nvidia_nim_api_key=value)
+        elif slug == "openai":
+            updated_cfg = dataclass_replace(cur, openai_api_key=value)
+        else:
+            updated_cfg = dataclass_replace(cur, anthropic_api_key=value)
+        runtime_config_box[0] = updated_cfg
+        app.state.config = updated_cfg
+        llm_router._config = updated_cfg  # noqa: SLF001
+        clear_fn = getattr(llm_router, "clear_provider_cooldown", None)
+        if callable(clear_fn):
+            clear_fn(slug)
+        if value:
+            extra = tuple(s for s in (local_device_secret_box[0], value) if s)
+            memory_store.register_redaction_secrets((value,))
+            install_root_redaction_filter(updated_cfg, extra_secrets=extra)
+        return updated_cfg
+
+    @app.get("/api/setup/providers")
+    async def get_setup_providers_endpoint(request: Request) -> JSONResponse:
+        _require_cookie_auth(request)
+        return JSONResponse(_build_byok_providers_snapshot())
+
+    @app.post("/api/setup/providers")
+    async def save_setup_provider_endpoint(request: Request) -> JSONResponse:
+        _require_cookie_auth(request)
+        if not is_strict_local_device_request(request, allowed_ports=(config.port,)):
+            raise HTTPException(
+                status_code=403,
+                detail="API keys can only be stored from the local device.",
+            )
+        payload = await _read_json_payload(request, SetupProviderKeyPayload)
+        clean_key = payload.api_key.strip()
+        if not clean_key:
+            raise HTTPException(status_code=400, detail="API key cannot be empty.")
+        active_keyring.set_api_key(payload.provider, clean_key, account=payload.account)
+        _hot_reload_provider_key(payload.provider, clean_key)
+        memory_store.update_setup_state(
+            {
+                "ai_provider_ref": {
+                    "mode": "api_key",
+                    "provider": payload.provider,
+                    "keyring_account": payload.account,
+                }
+            }
+        )
+        snap = _build_byok_providers_snapshot()
+        return JSONResponse(
+            {
+                "saved": True,
+                "provider": payload.provider,
+                "account": payload.account,
+                "configured": True,
+                "last4": _mask_key_last4(clean_key),
+                "source": "keyring",
+                **snap,
+            }
+        )
+
+    @app.post("/api/setup/providers/test")
+    async def test_setup_provider_endpoint(request: Request) -> JSONResponse:
+        _require_cookie_auth(request)
+        payload = await _read_json_payload(request, SetupProviderTestPayload)
+        if payload.api_key.strip() and not is_strict_local_device_request(
+            request, allowed_ports=(config.port,)
+        ):
+            raise HTTPException(
+                status_code=403,
+                detail="Testing pasted API keys is restricted to the local device.",
+            )
+        caps = get_provider_capabilities(payload.provider)
+        res = await llm_router.check_model_health(
+            provider=payload.provider,
+            model=payload.model.strip(),
+            api_key=payload.api_key.strip(),
+            timeout_s=20.0,
+        )
+        err_text = "" if res.ok else redact_secrets(
+            str(res.message or "Could not verify that API key."),
+            extra_secrets=((payload.api_key.strip(),) if payload.api_key.strip() else ()),
+            config=runtime_config_box[0],
+        )
+        return JSONResponse(
+            {
+                "ok": bool(res.ok),
+                "provider": res.provider,
+                "model": res.model,
+                "latency_ms": res.latency_ms,
+                "supports_vision": bool(caps.supports_vision),
+                "rate_limited": bool(getattr(res, "rate_limited", False)),
+                "error_code": str(getattr(res, "error_code", "")),
+                "discovered_models": list(getattr(res, "discovered_models", ())),
+                "error": err_text,
+                "message": res.message if res.ok else err_text,
+            }
+        )
+
+    @app.delete("/api/setup/providers/{provider}")
+    async def delete_setup_provider_endpoint(
+        provider: str, request: Request
+    ) -> JSONResponse:
+        _require_cookie_auth(request)
+        if not is_strict_local_device_request(request, allowed_ports=(config.port,)):
+            raise HTTPException(
+                status_code=403,
+                detail="API keys can only be removed from the local device.",
+            )
+        slug = provider.strip().lower()
+        spec_map = {s: e for s, _l, _t, _a, e, _u in _byok_specs}
+        if slug not in spec_map:
+            raise HTTPException(status_code=400, detail=f"Unsupported provider '{provider}'.")
+        active_keyring.delete_api_key(slug)
+        env_fallback = os.environ.get(spec_map[slug], "").strip()
+        _hot_reload_provider_key(slug, env_fallback)
+        snap = _build_byok_providers_snapshot()
+        return JSONResponse({"deleted": True, "provider": slug, **snap})
 
     @app.get("/api/setup/state")
     async def get_setup_state_endpoint(request: Request) -> JSONResponse:
@@ -5962,6 +7044,7 @@ def create_app(
             "voice_badge": str(presence_flags.get("voice_badge", "[IDLE]")),
             "tts_badge": "[MUTED]" if presence_flags["tts_muted"] else "[TTS ON]",
             "live_voice_active": bool(presence_flags["live_voice_active"]),
+            "live_voice_mode": str(presence_flags.get("live_voice_mode", "off")),
             "screen_share_active": bool(presence_flags["screen_share_active"]),
             "tts_muted": bool(presence_flags["tts_muted"]),
             "speak_text_replies": bool(presence_flags["speak_text_replies"]),
@@ -6003,11 +7086,13 @@ def create_app(
         )
 
     @app.post("/api/presence/pair/claim")
-    async def presence_pair_claim(request: Request) -> JSONResponse:
-        if not _is_direct_true_loopback(request.scope):
+    async def presence_pair_claim(request: Request, response: Response) -> JSONResponse:
+        is_loopback = _is_direct_true_loopback(request.scope)
+        is_ts = is_tailscale_request(request)
+        if not (is_loopback or is_ts):
             raise HTTPException(
                 status_code=403,
-                detail="Pairing claim requires direct loopback access.",
+                detail="Pairing claim requires direct loopback or private Tailscale access.",
             )
         if not config.app_secret:
             raise HTTPException(
@@ -6044,10 +7129,238 @@ def create_app(
         pairing_state["ticket"] = None
         pairing_state["expires_mono"] = 0.0
         pairing_rate_limiter.reset(ip)
+        if is_ts or is_mobile_client_request(request):
+            signing_secret = _effective_signing_secret()
+            token = sign_session_token(
+                signing_secret,
+                ttl_seconds=TAILSCALE_SESSION_TTL_SECONDS,
+            )
+            response.set_cookie(
+                key=SESSION_COOKIE_NAME,
+                value=token,
+                max_age=TAILSCALE_SESSION_TTL_SECONDS,
+                httponly=True,
+                samesite="lax",
+                secure=is_https_connection(request),
+                path="/",
+            )
+            return JSONResponse(
+                {"authenticated": True, "auth_method": "pairing_code"},
+                headers=dict(response.headers),
+            )
         return JSONResponse(
             {
                 "secret": config.app_secret,
                 "extension_id": config.extension_id,
+            }
+        )
+
+    def _detect_local_lan_ip() -> str:
+        sock: socket.socket | None = None
+        try:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            sock.settimeout(0.5)
+            sock.connect(("10.255.255.255", 1))
+            return str(sock.getsockname()[0])
+        except OSError:
+            return "127.0.0.1"
+        finally:
+            if sock is not None:
+                with contextlib.suppress(OSError):
+                    sock.close()
+
+    def _build_qr_data_uri(target_url: str) -> str:
+        try:
+            import qrcode
+
+            qr = qrcode.QRCode(border=2, box_size=5)
+            qr.add_data(target_url)
+            qr.make(fit=True)
+            img = qr.make_image(fill_color="#0A1A1E", back_color="#FFFFFF")
+            buf = io.BytesIO()
+            img.save(buf, format="PNG")
+            encoded = base64.b64encode(buf.getvalue()).decode("ascii")
+            return f"data:image/png;base64,{encoded}"
+        except Exception as exc:
+            logger.debug("phone_access.qr_failed err=%s", exc)
+            return ""
+
+    def _detect_tailscale_phone_access(*, issue_pair_code: bool = False) -> dict[str, Any]:
+        ts_bin = shutil.which("tailscale") or ""
+        ts_installed = bool(ts_bin)
+        ts_running = False
+        tailnet_hostname = ""
+        tailscale_ip = ""
+        serve_active = False
+        status_note = ""
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+        if ts_installed:
+            try:
+                proc = subprocess.run(
+                    [ts_bin, "status", "--json"],
+                    shell=False,
+                    capture_output=True,
+                    text=True,
+                    timeout=3.0,
+                    check=False,
+                    creationflags=creationflags,
+                )
+                if proc.returncode == 0 and proc.stdout.strip():
+                    data = json.loads(proc.stdout)
+                    backend_state = str(data.get("BackendState") or "")
+                    ts_running = backend_state.lower() == "running"
+                    self_info = data.get("Self") if isinstance(data.get("Self"), dict) else {}
+                    raw_dns = str(self_info.get("DNSName") or "").strip().rstrip(".")
+                    tailnet_hostname = raw_dns
+                    ips = self_info.get("TailscaleIPs")
+                    if isinstance(ips, list):
+                        for raw_ip in ips:
+                            s_ip = str(raw_ip).strip()
+                            if "." in s_ip:
+                                tailscale_ip = s_ip
+                                break
+                        if not tailscale_ip and ips:
+                            tailscale_ip = str(ips[0]).strip()
+                else:
+                    status_note = "Tailscale is installed — sign in to connect your devices."
+            except (subprocess.TimeoutExpired, OSError, ValueError):
+                status_note = "Couldn't read Tailscale status yet."
+
+        if ts_installed and ts_running:
+            try:
+                serve_proc = subprocess.run(
+                    [ts_bin, "serve", "status", "--json"],
+                    shell=False,
+                    capture_output=True,
+                    text=True,
+                    timeout=2.5,
+                    check=False,
+                    creationflags=creationflags,
+                )
+                if serve_proc.returncode == 0 and serve_proc.stdout.strip():
+                    raw_serve = serve_proc.stdout.lower()
+                    serve_active = f":{config.port}" in raw_serve or f"/{config.port}" in raw_serve
+            except (subprocess.TimeoutExpired, OSError):
+                serve_active = False
+
+        local_lan_ip = _detect_local_lan_ip()
+        if serve_active and tailnet_hostname:
+            base_url = f"https://{tailnet_hostname}"
+            phone_url = f"{base_url}/m"
+        elif tailscale_ip:
+            base_url = f"http://{tailscale_ip}:{config.port}"
+            phone_url = f"{base_url}/m"
+        elif local_lan_ip and local_lan_ip != "127.0.0.1":
+            base_url = f"http://{local_lan_ip}:{config.port}"
+            phone_url = f"{base_url}/m"
+        else:
+            base_url = f"http://127.0.0.1:{config.port}"
+            phone_url = f"{base_url}/m"
+
+        pairing_code = ""
+        pairing_expires_at = ""
+        if issue_pair_code:
+            cur_ticket = pairing_state.get("ticket")
+            expires_mono = float(pairing_state.get("expires_mono") or 0.0)
+            now_mono = clock() if clock is not None else time.monotonic()
+            if isinstance(cur_ticket, PairingTicket) and (expires_mono - now_mono) > 30.0:
+                pairing_code = cur_ticket.code
+                pairing_expires_at = cur_ticket.expires_at
+            else:
+                new_ticket = _issue_pairing_ticket(ttl_s=300.0)
+                pairing_code = new_ticket.code
+                pairing_expires_at = new_ticket.expires_at
+
+        qr_target = f"{base_url}/m/pair?code={pairing_code}" if pairing_code else phone_url
+        qr_data_uri = _build_qr_data_uri(qr_target)
+        return {
+            "tailscale_installed": ts_installed,
+            "tailscale_running": ts_running,
+            "tailnet_hostname": tailnet_hostname,
+            "tailscale_ip": tailscale_ip,
+            "serve_active": serve_active,
+            "local_lan_ip": local_lan_ip,
+            "phone_url": phone_url,
+            "pairing_url": qr_target if pairing_code else phone_url,
+            "pairing_code": pairing_code,
+            "pairing_expires_at": pairing_expires_at,
+            "qr_data_uri": qr_data_uri,
+            "connected": bool(ts_installed and ts_running and (serve_active or tailscale_ip)),
+            "note": status_note,
+        }
+
+    @app.get("/api/setup/phone-access")
+    async def get_phone_access_endpoint(
+        request: Request,
+        refresh: bool = False,
+    ) -> JSONResponse:
+        _require_cookie_or_bearer_auth(request)
+        is_local = is_strict_local_device_request(request, allowed_ports=(config.port,))
+        if is_local and refresh:
+            _issue_pairing_ticket(ttl_s=300.0)
+        info = await asyncio.to_thread(
+            _detect_tailscale_phone_access,
+            issue_pair_code=is_local,
+        )
+        return JSONResponse(info)
+
+    @app.post("/api/setup/phone-access/enable-serve")
+    async def enable_phone_access_serve_endpoint(request: Request) -> JSONResponse:
+        _require_cookie_auth(request)
+        if not is_strict_local_device_request(request, allowed_ports=(config.port,)):
+            raise HTTPException(
+                status_code=403,
+                detail="Enabling the Tailscale phone link is restricted to this laptop.",
+            )
+        ts_bin = shutil.which("tailscale") or ""
+        if not ts_bin:
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "ok": False,
+                    "message": "Tailscale is not installed yet. Install it from tailscale.com/download first.",
+                },
+            )
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        try:
+            proc = await asyncio.to_thread(
+                subprocess.run,
+                [ts_bin, "serve", "--bg", str(config.port)],
+                shell=False,
+                capture_output=True,
+                text=True,
+                timeout=10.0,
+                check=False,
+                creationflags=creationflags,
+            )
+        except (subprocess.TimeoutExpired, OSError):
+            return JSONResponse(
+                status_code=500,
+                content={
+                    "ok": False,
+                    "message": "Couldn't run tailscale serve right now. Make sure Tailscale is running and signed in.",
+                },
+            )
+        if proc.returncode != 0:
+            err_tail = " ".join((proc.stderr or proc.stdout or "").split())[:200]
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "ok": False,
+                    "message": (
+                        f"Tailscale Serve needs setup: {err_tail}"
+                        if err_tail
+                        else "Make sure Tailscale Serve / HTTPS is enabled in your Tailscale admin console."
+                    ),
+                },
+            )
+        info = await asyncio.to_thread(_detect_tailscale_phone_access, issue_pair_code=True)
+        return JSONResponse(
+            {
+                "ok": True,
+                "message": "Private phone link is ready!",
+                **info,
             }
         )
 
@@ -6492,7 +7805,90 @@ def create_app(
             updated = set_action_speed(raw_speed)
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        runtime_config_box[0] = dataclass_replace(
+            runtime_config_box[0], action_speed=updated
+        )
         return JSONResponse({"ok": True, "action_speed": updated})
+
+    @app.get("/api/settings/tips-and-speed")
+    async def get_tips_and_speed_endpoint(request: Request) -> JSONResponse:
+        _require_cookie_or_bearer_auth(request)
+        cur = runtime_config_box[0]
+        return JSONResponse(
+            {
+                "response_speed": memory_store.get_response_speed(cur.response_speed),
+                "action_speed": get_action_speed(),
+                "custom_instructions": memory_store.get_custom_instructions(
+                    cur.custom_instructions
+                ),
+            }
+        )
+
+    @app.post("/api/settings/tips-and-speed")
+    async def update_tips_and_speed_endpoint(request: Request) -> JSONResponse:
+        _require_cookie_or_bearer_auth(request)
+        payload = await _read_json_payload(request, TipsAndSpeedPayload)
+        cur = runtime_config_box[0]
+        resp_speed = cur.response_speed
+        act_speed = get_action_speed()
+        cust_inst = memory_store.get_custom_instructions(cur.custom_instructions)
+        if payload.response_speed is not None:
+            resp_speed = memory_store.set_response_speed(payload.response_speed)
+        if payload.action_speed is not None:
+            act_speed = set_action_speed(payload.action_speed)
+        if payload.custom_instructions is not None:
+            cust_inst = memory_store.set_custom_instructions(payload.custom_instructions)
+        runtime_config_box[0] = dataclass_replace(
+            cur,
+            response_speed=resp_speed,
+            action_speed=act_speed,
+            custom_instructions=cust_inst,
+        )
+        return JSONResponse(
+            {
+                "ok": True,
+                "response_speed": resp_speed,
+                "action_speed": act_speed,
+                "custom_instructions": cust_inst,
+            }
+        )
+
+    @app.get("/api/sessions")
+    async def list_chat_sessions_endpoint(
+        request: Request,
+        limit: int = Query(default=30, ge=1, le=100),
+    ) -> JSONResponse:
+        _require_cookie_or_bearer_auth(request)
+        return JSONResponse({"sessions": memory_store.list_sessions(limit=limit)})
+
+    @app.post("/api/sessions")
+    async def create_chat_session_endpoint(request: Request) -> JSONResponse:
+        _require_cookie_or_bearer_auth(request)
+        payload = await _read_json_payload(request, SessionCreatePayload)
+        session = memory_store.create_session(title=payload.title)
+        return JSONResponse(session)
+
+    @app.get("/api/sessions/{session_id}/messages")
+    async def get_chat_session_messages_endpoint(
+        session_id: str,
+        request: Request,
+        limit: int = Query(default=100, ge=1, le=500),
+    ) -> JSONResponse:
+        _require_cookie_or_bearer_auth(request)
+        sid = session_id.strip()
+        if not sid:
+            raise HTTPException(status_code=400, detail="Invalid session ID.")
+        messages = memory_store.get_session_messages(sid, limit=limit)
+        return JSONResponse({"session_id": sid, "messages": messages})
+
+    @app.delete("/api/sessions/{session_id}")
+    async def delete_chat_session_endpoint(
+        session_id: str,
+        request: Request,
+    ) -> JSONResponse:
+        _require_cookie_or_bearer_auth(request)
+        deleted = memory_store.delete_session(session_id)
+        return JSONResponse({"deleted": deleted, "session_id": session_id})
 
     @app.get("/api/settings/startup")
     async def get_startup_settings(request: Request) -> JSONResponse:
@@ -7494,11 +8890,6 @@ def create_app(
     async def voice_transcribe(request: Request) -> JSONResponse:
         _require_cookie_auth(request)
         validate_model_allowed(config.groq_stt_model, provider="groq")
-        if not config.groq_api_key:
-            raise HTTPException(
-                status_code=503,
-                detail="GROQ_API_KEY is not configured for voice transcription.",
-            )
 
         raw_cl = request.headers.get("content-length")
         if raw_cl is not None:
@@ -7527,13 +8918,69 @@ def create_app(
                 status_code=413, detail="Audio upload exceeds 10 MB limit."
             )
 
-        try:
-            from sushi.voice.stt_worker import resolve_stt_language_arg
+        from sushi.voice.stt_worker import resolve_stt_language_arg
 
-            stt_data: dict[str, str] = {"model": config.groq_stt_model}
-            lang_code = resolve_stt_language_arg(
-                memory_store.get_language_settings().get("voice_language", "en")
+        lang_code = resolve_stt_language_arg(
+            memory_store.get_language_settings().get("voice_language", "en")
+        )
+        if not config.groq_api_key:
+            audio_payload = raw_bytes
+            if audio_payload[:4] != b"RIFF":
+                import subprocess
+
+                from sushi.body.os_primitives import resolve_safe_executable
+                from sushi.core.redaction import scrub_child_env
+
+                ffmpeg_bin = resolve_safe_executable("ffmpeg.exe") or resolve_safe_executable(
+                    "ffmpeg"
+                )
+                if ffmpeg_bin:
+                    try:
+                        conv = await asyncio.to_thread(
+                            subprocess.run,
+                            [
+                                ffmpeg_bin,
+                                "-hide_banner",
+                                "-loglevel",
+                                "error",
+                                "-i",
+                                "pipe:0",
+                                "-f",
+                                "wav",
+                                "-ar",
+                                "16000",
+                                "-ac",
+                                "1",
+                                "pipe:1",
+                            ],
+                            input=raw_bytes,
+                            shell=False,
+                            env=scrub_child_env(),
+                            capture_output=True,
+                            timeout=30.0,
+                            check=False,
+                        )
+                        if conv.returncode == 0 and conv.stdout:
+                            audio_payload = conv.stdout
+                    except (OSError, subprocess.TimeoutExpired) as exc:
+                        logger.warning("voice.local_ffmpeg_convert_failed err=%s", exc)
+            try:
+                local_text = await active_offline_stt.transcribe(
+                    audio_payload, language=lang_code or "en"
+                )
+            except Exception as exc:
+                raise HTTPException(
+                    status_code=502,
+                    detail=redact_secrets(
+                        f"Local faster-whisper STT failed: {exc}", config=config
+                    ),
+                ) from exc
+            return JSONResponse(
+                {"text": local_text.strip(), "backend": "local_faster_whisper"}
             )
+
+        try:
+            stt_data: dict[str, str] = {"model": config.groq_stt_model}
             if lang_code:
                 stt_data["language"] = lang_code
             groq_res = await voice_http.post(
@@ -7566,7 +9013,7 @@ def create_app(
                 detail=redact_secrets(f"Invalid Groq STT JSON: {exc}", config=config),
             ) from exc
         text = str(payload.get("text", "")).strip()
-        return JSONResponse({"text": text})
+        return JSONResponse({"text": text, "backend": "groq"})
 
     @app.post("/api/turns/{turn_id}/abort")
     async def abort_turn_http(turn_id: str, request: Request) -> JSONResponse:
@@ -7586,6 +9033,12 @@ def create_app(
         turn_id = str(uuid.uuid4())
         _resume_execution_state(reason="new_chat_turn")
 
+        chat_input_source = (
+            "extension"
+            if is_browser_extension_origin(request)
+            else ("mobile" if is_mobile_client_request(request) else "pwa_desktop")
+        )
+
         async def event_stream() -> AsyncIterator[str]:
             cur_task = asyncio.current_task()
             if cur_task is not None:
@@ -7598,6 +9051,7 @@ def create_app(
                     verify=payload.verify,
                     critical=payload.critical,
                     turn_id=turn_id,
+                    input_source=chat_input_source,
                 ):
                     ev_type = ev["type"]
                     if ev_type == "turn_stage":
@@ -7754,6 +9208,8 @@ def create_app(
             return
         socket_locks[websocket] = asyncio.Lock()
         active_sockets.add(websocket)
+        live_voice_sockets.add(websocket)
+        live_voice_client_playback[websocket] = False
         try:
             await _send_ws_json(
                 websocket,
@@ -7762,6 +9218,7 @@ def create_app(
                     "model": config.live_model,
                     "duplex": config.live_duplex,
                     "screen_share": bool(presence_flags["screen_share_active"]),
+                    "live_voice_mode": str(presence_flags.get("live_voice_mode", "off")),
                 },
             )
             while True:
@@ -7786,7 +9243,11 @@ def create_app(
                     try:
                         if sky_sess is not None and sky_sess.is_running:
                             await sky_sess.feed_audio_pcm(bytes(raw_bytes))
-                        elif live_sess is not None and live_sess.is_running:
+                        elif live_sess is not None and getattr(
+                            live_sess,
+                            "is_accepting_audio",
+                            getattr(live_sess, "is_running", False),
+                        ):
                             await live_sess.feed_audio_pcm(bytes(raw_bytes))
                     except Exception as exc:
                         logger.warning(
@@ -7847,7 +9308,16 @@ def create_app(
                         )
                 elif msg_type == "live_voice_control":
                     try:
-                        await _handle_live_control(str(msg.get("action") or ""))
+                        cp_opt = (
+                            bool(msg["client_playback"])
+                            if "client_playback" in msg
+                            else None
+                        )
+                        await _handle_live_control(
+                            str(msg.get("action") or ""),
+                            client_playback=cp_opt,
+                            websocket=websocket,
+                        )
                     except (ValueError, HTTPException, PrivacyBlockedError, PermissionError) as exc:
                         await _send_ws_json(
                             websocket,
@@ -7912,23 +9382,40 @@ def create_app(
                                     "redacted_preview": exc.redacted_preview,
                                 },
                             )
-                elif msg_type == "text" and active_live_session is not None:
-                    try:
-                        await active_live_session.feed_text(str(msg.get("text") or ""))
-                    except PrivacyBlockedError as exc:
-                        await _send_ws_json(
-                            websocket,
-                            {
-                                "type": "privacy_blocked",
-                                "categories": list(exc.categories),
-                                "redacted_preview": exc.redacted_preview,
-                            },
-                        )
+                elif msg_type == "playback_mode":
+                    live_voice_client_playback[websocket] = bool(
+                        msg.get("client_playback", True)
+                    )
+                    await _send_ws_json(
+                        websocket,
+                        {
+                            "type": "playback_mode",
+                            "client_playback": live_voice_client_playback[websocket],
+                        },
+                    )
+                elif msg_type == "text":
+                    live_sess = active_live_session or getattr(
+                        app.state, "live_session", None
+                    )
+                    if live_sess is not None:
+                        try:
+                            await live_sess.feed_text(str(msg.get("text") or ""))
+                        except PrivacyBlockedError as exc:
+                            await _send_ws_json(
+                                websocket,
+                                {
+                                    "type": "privacy_blocked",
+                                    "categories": list(exc.categories),
+                                    "redacted_preview": exc.redacted_preview,
+                                },
+                            )
         except (WebSocketDisconnect, RuntimeError):
             logger.debug("ws_live_voice.disconnected ip=%s", ip)
         finally:
             active_audio_bus.clear_browser_mic()
             active_audio_bus.release_mic_lease("browser_mic")
+            live_voice_sockets.discard(websocket)
+            live_voice_client_playback.pop(websocket, None)
             active_sockets.discard(websocket)
             socket_locks.pop(websocket, None)
 
@@ -7980,6 +9467,11 @@ def create_app(
                         verify=verify,
                         critical=critical,
                         turn_id=tid,
+                        input_source=(
+                            "extension"
+                            if ws_is_ext
+                            else ("mobile" if ws_is_mobile else "pwa_desktop")
+                        ),
                     ):
                         if websocket in active_sockets:
                             try:

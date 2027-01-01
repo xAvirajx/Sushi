@@ -8,6 +8,7 @@ import ctypes
 import inspect
 import json
 import logging
+import math
 import os
 import re
 import sys
@@ -79,12 +80,24 @@ WM_DPICHANGED = 0x02E0
 WM_MOUSEMOVE = 0x0200
 WM_LBUTTONDOWN = 0x0201
 WM_LBUTTONUP = 0x0202
+WM_LBUTTONDBLCLK = 0x0203
+WM_MOUSELEAVE = 0x02A3
+WM_TIMER = 0x0113
 WM_CAPTURECHANGED = 0x0215
 WM_KEYDOWN = 0x0100
 WM_APP_PILL_RENDER = 0x8011
 WM_APP_PILL_NOACTIVATE = 0x8012
 WM_APP_PILL_CLEAR_EDIT = 0x8013
 WM_APP_PILL_FOCUS_CHIP = 0x8014
+CS_DBLCLKS = 0x0008
+TME_LEAVE = 0x00000002
+_TIMER_ORB_ANIM_ID = 7801
+_ORB_ANIM_INTERVAL_MS = 60
+_ORB_DIAMETER_PX = 44
+_ORB_HALO_PAD_PX = 16
+_ORB_TO_PILL_GAP_PX = 6
+_MICRO_PILL_HEIGHT_PX = 30
+_AUDIO_LEVEL_MIN_INTERVAL_S = 0.04
 WM_COMMAND = 0x0111
 CMD_PILL_STOP = 1001
 CMD_PILL_CIRCLE = 1002
@@ -94,6 +107,8 @@ CMD_PILL_PRIVATE = 1005
 CMD_PILL_UNDO = 1006
 CMD_PILL_FOCUS = 1007
 CMD_PILL_TYPE = 1008
+CMD_PILL_MIC = 1009
+CMD_PILL_OPEN = 1010
 MA_NOACTIVATE = 3
 
 
@@ -110,10 +125,10 @@ def _load_native_pill_uia() -> Any | None:
 
 EXECUTION_MODE_ORDER: tuple[str, ...] = ("background", "guide", "dry_run", "drive")
 _MODE_CHIP_LABELS: dict[str, str] = {
-    "background": "Background",
-    "guide": "Guide",
-    "dry_run": "Dry-Run",
-    "drive": "Drive",
+    "background": "Quiet",
+    "guide": "Guide Me",
+    "dry_run": "Preview Only",
+    "drive": "Active Control",
 }
 _BRACKET_TAG_RE = re.compile(r"^(?:\[[^\]]+\]\s*)+")
 _WCA_ACCENT_POLICY = 19
@@ -463,6 +478,15 @@ _WNDPROC_TYPE = ctypes.WINFUNCTYPE(
 )
 
 
+class _TRACKMOUSEEVENT(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.DWORD),
+        ("dwFlags", wintypes.DWORD),
+        ("hwndTrack", wintypes.HWND),
+        ("dwHoverTime", wintypes.DWORD),
+    ]
+
+
 class _PAINTSTRUCT(ctypes.Structure):
     _fields_ = [
         ("hdc", wintypes.HDC),
@@ -616,6 +640,9 @@ class _Win32PillBackend:
         self._ask_rects: dict[int, tuple[int, int, int, int]] = {}
         self._undo_rects: dict[int, tuple[int, int, int, int]] = {}
         self._focus_rects: dict[int, tuple[int, int, int, int]] = {}
+        self._orb_rects: dict[int, tuple[int, int, int, int]] = {}
+        self._mic_rects: dict[int, tuple[int, int, int, int]] = {}
+        self._open_rects: dict[int, tuple[int, int, int, int]] = {}
         self._drag_origin: dict[int, tuple[int, int, int, int, bool]] = {}
         self._position_path: Path | None = None
         self._theme_state: UIThemeState = DEFAULT_UI_THEME
@@ -640,9 +667,21 @@ class _Win32PillBackend:
         self._undo_hotkey: str = "ctrl+shift+z"
         self._focus_hotkey: str = "ctrl+alt+shift+p"
         self._on_focus_toggle: Callable[[], None] | None = None
+        self._on_mic: Callable[[], None] | None = None
+        self._on_open: Callable[[], None] | None = None
+        self._on_orb_click: Callable[[], None] | None = None
+        self._compact_skydive: bool = False
         self._execution_mode: str = "background"
         self._private_mode: bool = False
         self._focus_quiet: bool = False
+        self._hovered: dict[int, bool] = {}
+        self._tracking_leave: set[int] = set()
+        self._audio_level: float = 0.0
+        self._last_audio_render_mono: float = 0.0
+        self._anim_phase: float = 0.0
+        self._anim_timer_active: set[int] = set()
+        self._last_orb_center_x: dict[int, int] = {}
+        self._last_win_rect: dict[int, tuple[int, int, int, int]] = {}
         self._wda_affinity: dict[int, int] = {}
         self._wda_retried: set[int] = set()
         self._pill_uia: Any | None = _load_native_pill_uia()
@@ -681,6 +720,22 @@ class _Win32PillBackend:
         """Register callback invoked when the inline Focus Guard `[Quiet/Focus]` chip is clicked."""
         self._on_focus_toggle = on_focus_toggle
 
+    def set_on_mic(self, on_mic: Callable[[], None] | None) -> None:
+        """Register callback invoked when the inline Mic button or orb is clicked."""
+        self._on_mic = on_mic
+
+    def set_on_open(self, on_open: Callable[[], None] | None) -> None:
+        """Register callback invoked when the inline Open button is clicked."""
+        self._on_open = on_open
+
+    def set_on_orb_click(self, on_orb_click: Callable[[], None] | None) -> None:
+        """Register callback invoked when the glowing left Sushi orb is clicked."""
+        self._on_orb_click = on_orb_click
+
+    def set_compact_skydive(self, enabled: bool) -> None:
+        """Enable sleek Skydive compact capsule mode (~160x38 idle, ~340x42 active)."""
+        self._compact_skydive = bool(enabled)
+
     def set_focus_hotkey(self, hotkey: str) -> None:
         """Configure global hotkey that activates Pill keyboard chip navigation."""
         clean = str(hotkey or "").strip()
@@ -709,15 +764,32 @@ class _Win32PillBackend:
 
     def _load_saved_position(self, screen_w: int, width: int) -> tuple[int, int]:
         default_x = max(16, (screen_w - width) // 2)
-        default_y = 16
+        default_y = 14
         if self._position_path is None or not self._position_path.is_file():
             return default_x, default_y
         try:
             raw = json.loads(self._position_path.read_text(encoding="utf-8"))
             sx = int(raw["x"])
             sy = int(raw["y"])
-            if 0 <= sx <= max(16, screen_w - 80) and 0 <= sy <= 2400:
+            get_m = getattr(self._u32, "GetSystemMetrics", None)
+            if callable(get_m):
+                vx = int(get_m(76) or 0)
+                vy = int(get_m(77) or 0)
+                vw = int(get_m(78) or 0)
+                vh = int(get_m(79) or 0)
+                if vw <= 0 or vh <= 0:
+                    vx, vy = 0, 0
+                    vw = max(1, int(screen_w))
+                    vh = max(1, int(get_m(1) or 1080))
+            else:
+                vx, vy, vw, vh = 0, 0, max(1, int(screen_w)), 1080
+            if vx <= sx <= (vx + vw - 60) and vy <= sy <= (vy + vh - 24):
                 return sx, sy
+            logger.info(
+                "pill.saved_position_offscreen_reset saved=(%d,%d) "
+                "bounds=(%d,%d,%d,%d) reset=(%d,%d)",
+                sx, sy, vx, vy, vw, vh, default_x, default_y,
+            )
         except Exception as exc:
             logger.debug("pill.load_position_failed path=%s err=%s", self._position_path, exc)
         return default_x, default_y
@@ -786,6 +858,18 @@ class _Win32PillBackend:
         """Return inline `[Focus/Quiet]` hit-test rectangle `(x1, y1, x2, y2)` or None."""
         return self._focus_rects.get(hwnd)
 
+    def get_orb_rect(self, hwnd: int) -> tuple[int, int, int, int] | None:
+        """Return glowing Sushi orb hit-test rectangle `(x1, y1, x2, y2)` or None."""
+        return self._orb_rects.get(hwnd)
+
+    def get_mic_rect(self, hwnd: int) -> tuple[int, int, int, int] | None:
+        """Return inline `[Mic]` hit-test rectangle `(x1, y1, x2, y2)` or None."""
+        return self._mic_rects.get(hwnd)
+
+    def get_open_rect(self, hwnd: int) -> tuple[int, int, int, int] | None:
+        """Return inline `[Open]` hit-test rectangle `(x1, y1, x2, y2)` or None."""
+        return self._open_rects.get(hwnd)
+
     def _dispatch_action(self, cb: Callable[[], None] | None) -> None:
         """Invoke pill callbacks without blocking the Win32 GetMessageW/DispatchMessageW loop."""
         if cb is None:
@@ -841,6 +925,18 @@ class _Win32PillBackend:
         """Return True when client coordinate `(x, y)` lies inside the Focus Guard chip."""
         return self._rect_contains(self._focus_rects.get(hwnd), x, y)
 
+    def hit_test_orb(self, hwnd: int, x: int, y: int) -> bool:
+        """Return True when client coordinate `(x, y)` lies inside the left Sushi orb."""
+        return self._rect_contains(self._orb_rects.get(hwnd), x, y)
+
+    def hit_test_mic(self, hwnd: int, x: int, y: int) -> bool:
+        """Return True when client coordinate `(x, y)` lies inside the Mic button."""
+        return self._rect_contains(self._mic_rects.get(hwnd), x, y)
+
+    def hit_test_open(self, hwnd: int, x: int, y: int) -> bool:
+        """Return True when client coordinate `(x, y)` lies inside the Open button."""
+        return self._rect_contains(self._open_rects.get(hwnd), x, y)
+
     def _is_on_action_chip(self, hwnd: int, x: int, y: int) -> bool:
         return (
             self.hit_test_stop(hwnd, x, y)
@@ -851,6 +947,9 @@ class _Win32PillBackend:
             or self.hit_test_ask(hwnd, x, y)
             or self.hit_test_undo(hwnd, x, y)
             or self.hit_test_focus(hwnd, x, y)
+            or self.hit_test_mic(hwnd, x, y)
+            or self.hit_test_open(hwnd, x, y)
+            or self.hit_test_orb(hwnd, x, y)
         )
 
     def _build_uia_chip_specs(self, hwnd: int) -> list[Any]:
@@ -1262,6 +1361,15 @@ class _Win32PillBackend:
         u32.DestroyWindow.restype = wintypes.BOOL
         u32.GetSystemMetrics.argtypes = [ctypes.c_int]
         u32.GetSystemMetrics.restype = ctypes.c_int
+        if hasattr(u32, "SetTimer"):
+            u32.SetTimer.argtypes = [wintypes.HWND, ctypes.c_size_t, wintypes.UINT, ctypes.c_void_p]
+            u32.SetTimer.restype = ctypes.c_size_t
+        if hasattr(u32, "KillTimer"):
+            u32.KillTimer.argtypes = [wintypes.HWND, ctypes.c_size_t]
+            u32.KillTimer.restype = wintypes.BOOL
+        if hasattr(u32, "TrackMouseEvent"):
+            u32.TrackMouseEvent.argtypes = [ctypes.POINTER(_TRACKMOUSEEVENT)]
+            u32.TrackMouseEvent.restype = wintypes.BOOL
         u32.GetDC.argtypes = [wintypes.HWND]
         u32.GetDC.restype = wintypes.HDC
         u32.ReleaseDC.argtypes = [wintypes.HWND, wintypes.HDC]
@@ -1401,8 +1509,37 @@ class _Win32PillBackend:
                 if not self._is_on_action_chip(hwnd, lx, ly):
                     self._begin_non_modal_drag(hwnd)
                 return 0
+            if msg == WM_LBUTTONDBLCLK:
+                lx = ctypes.c_short(lparam & 0xFFFF).value
+                ly = ctypes.c_short((lparam >> 16) & 0xFFFF).value
+                if self.hit_test_orb(hwnd, lx, ly) and self._on_open is not None:
+                    self._dispatch_action(self._on_open)
+                    return 0
+                return 0
             if msg == WM_MOUSEMOVE:
+                if hwnd not in self._tracking_leave:
+                    tme_fn = getattr(self._u32, "TrackMouseEvent", None)
+                    if callable(tme_fn):
+                        tme = _TRACKMOUSEEVENT(
+                            ctypes.sizeof(_TRACKMOUSEEVENT), TME_LEAVE, hwnd, 0
+                        )
+                        if bool(tme_fn(ctypes.byref(tme))):
+                            self._tracking_leave.add(hwnd)
+                was_hovered = self._hovered.get(hwnd, False)
+                self._hovered[hwnd] = True
+                if not was_hovered and hwnd not in self._drag_origin:
+                    self._repaint_cached_state(hwnd)
                 self._update_non_modal_drag(hwnd)
+                return 0
+            if msg == WM_MOUSELEAVE:
+                self._tracking_leave.discard(hwnd)
+                if self._hovered.get(hwnd, False):
+                    self._hovered[hwnd] = False
+                    self._repaint_cached_state(hwnd)
+                return 0
+            if msg == WM_TIMER and int(wparam) == _TIMER_ORB_ANIM_ID:
+                self._anim_phase = (self._anim_phase + 0.24) % math.tau
+                self._repaint_cached_state(hwnd)
                 return 0
             if msg == WM_LBUTTONUP:
                 was_drag = self._end_non_modal_drag(hwnd)
@@ -1422,6 +1559,19 @@ class _Win32PillBackend:
                     if self._trigger_undo_if_hit(hwnd, lx, ly):
                         return 0
                     if self._trigger_focus_if_hit(hwnd, lx, ly):
+                        return 0
+                    if self.hit_test_open(hwnd, lx, ly) and self._on_open is not None:
+                        self._dispatch_action(self._on_open)
+                        return 0
+                    if self.hit_test_mic(hwnd, lx, ly):
+                        self._dispatch_action(
+                            self._on_mic or self._on_orb_click or self._on_skydive
+                        )
+                        return 0
+                    if self.hit_test_orb(hwnd, lx, ly):
+                        self._dispatch_action(
+                            self._on_orb_click or self._on_mic or self._on_skydive or self._on_click
+                        )
                         return 0
                     self._dispatch_action(self._on_click)
                 return 0
@@ -1453,6 +1603,12 @@ class _Win32PillBackend:
                     return 0
                 if cmd_id == CMD_PILL_TYPE and self._on_click is not None:
                     self._dispatch_action(self._on_click)
+                    return 0
+                if cmd_id == CMD_PILL_MIC:
+                    self._dispatch_action(self._on_mic or self._on_orb_click or self._on_skydive)
+                    return 0
+                if cmd_id == CMD_PILL_OPEN and self._on_open is not None:
+                    self._dispatch_action(self._on_open)
                     return 0
             if msg == WM_HOTKEY and wparam == self._HOTKEY_ID and self._on_hotkey is not None:
                 self._dispatch_action(self._on_hotkey)
@@ -1536,6 +1692,7 @@ class _Win32PillBackend:
                 self._clear_edit_text_ui(hwnd)
                 return 0
             if msg == WM_CLOSE:
+                self._sync_anim_timer(hwnd, active=False)
                 if self._pill_uia is not None:
                     with contextlib.suppress(Exception):
                         self._pill_uia.unregister_pill(hwnd)
@@ -1554,6 +1711,7 @@ class _Win32PillBackend:
         self._wndproc_ref = _WNDPROC_TYPE(_wndproc)
         wc = _WNDCLASSEXW()
         wc.cbSize = ctypes.sizeof(_WNDCLASSEXW)
+        wc.style = CS_DBLCLKS
         wc.lpfnWndProc = self._wndproc_ref
         wc.hInstance = hinst
         wc.hCursor = self._arrow_cursor
@@ -1561,11 +1719,13 @@ class _Win32PillBackend:
         self._u32.RegisterClassExW(ctypes.byref(wc))
 
         screen_w = int(self._u32.GetSystemMetrics(0) or 1920)
-        x, y = self._load_saved_position(screen_w, width)
+        init_w = _ORB_DIAMETER_PX + _ORB_HALO_PAD_PX * 2
+        init_h = _ORB_DIAMETER_PX + _ORB_HALO_PAD_PX * 2
+        x, y = self._load_saved_position(screen_w, init_w)
         hwnd = int(
             self._u32.CreateWindowExW(
-                ex_style, cls_name, "Sushi Pill", WS_POPUP | WS_VISIBLE,
-                x, y, width, height, None, None, hinst, None,
+                ex_style, cls_name, "Sushi Orb", WS_POPUP | WS_VISIBLE,
+                x, y, init_w, init_h, None, None, hinst, None,
             )
             or 0
         )
@@ -1573,8 +1733,8 @@ class _Win32PillBackend:
             self._u32.UnregisterClassW(cls_name, hinst)
             raise RuntimeError("CreateWindowExW failed for PresencePill.")
         self._classes[hwnd] = cls_name
-        if self._uses_lwa_bitblt():
-            self._u32.SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA)
+        self._last_orb_center_x[hwnd] = x + init_w // 2
+        self._last_win_rect[hwnd] = (x, y, x + init_w, y + init_h)
         self._u32.ShowWindow(hwnd, SW_SHOWNOACTIVATE)
         pal = self._theme_state.palette
         apply_dwm_acrylic_composition(
@@ -1617,8 +1777,46 @@ class _Win32PillBackend:
             self._u32.RegisterHotKey(hwnd, self._FOCUS_HOTKEY_ID, f_mods, f_vk)
         return hwnd
 
+    def set_audio_level(self, hwnd: int, level: float) -> None:
+        """Update normalized live mic amplitude (`0.0..1.0`) driving the listening halo."""
+        clamped = max(0.0, min(1.0, float(level)))
+        self._audio_level = clamped
+        now = time.monotonic()
+        if now - self._last_audio_render_mono < _AUDIO_LEVEL_MIN_INTERVAL_S:
+            return
+        params = self._last_render_params.get(hwnd)
+        if params is None or params[0] != PresenceState.LISTENING:
+            return
+        self._last_audio_render_mono = now
+        self.render_pill(hwnd, *params)
+
+    def get_window_rect(self, hwnd: int) -> tuple[int, int, int, int] | None:
+        """Return current screen rect `(left, top, right, bottom)` for anchoring bubbles."""
+        get_rc = getattr(self._u32, "GetWindowRect", None)
+        if callable(get_rc):
+            rc = wintypes.RECT()
+            if bool(get_rc(hwnd, ctypes.byref(rc))):
+                rect = (int(rc.left), int(rc.top), int(rc.right), int(rc.bottom))
+                self._last_win_rect[hwnd] = rect
+                return rect
+        return self._last_win_rect.get(hwnd)
+
+    def _sync_anim_timer(self, hwnd: int, *, active: bool) -> None:
+        if active and hwnd not in self._anim_timer_active:
+            set_tm = getattr(self._u32, "SetTimer", None)
+            if callable(set_tm):
+                set_tm(hwnd, _TIMER_ORB_ANIM_ID, _ORB_ANIM_INTERVAL_MS, None)
+                self._anim_timer_active.add(hwnd)
+        elif not active and hwnd in self._anim_timer_active:
+            kill_tm = getattr(self._u32, "KillTimer", None)
+            if callable(kill_tm):
+                with contextlib.suppress(Exception):
+                    kill_tm(hwnd, _TIMER_ORB_ANIM_ID)
+            self._anim_timer_active.discard(hwnd)
+
     def _uses_lwa_bitblt(self) -> bool:
-        return hasattr(self._u32, "SetLayeredWindowAttributes") and hasattr(self._g32, "BitBlt")
+        # Always use true 32-bit premultiplied ARGB UpdateLayeredWindow (zero jagged borders).
+        return False
 
     def _blit_premul_to_dc(self, hdc_dst: Any, w: int, h: int, premul: bytes) -> None:
         bmi = _BITMAPINFO()
@@ -1712,422 +1910,412 @@ class _Win32PillBackend:
         input_visible: bool,
         dpi_scale: float,
     ) -> None:
-        from PIL import Image, ImageDraw
+        from PIL import Image, ImageDraw, ImageFilter
 
         self._last_render_params[hwnd] = (state, label, input_visible, dpi_scale)
-        pal: NativeThemePalette = self._theme_state.palette
-        reduce_tx = self._theme_state.reduce_transparency
-        bg_rgba = pal.effective_bg_rgba(reduce_transparency=reduce_tx)
-        rim_rgba = pal.rim_rgba
-        accent_rgba = pal.accent_rgba
-        ink_rgba = pal.ink_rgba
-        muted_rgba = pal.muted_ink_rgba
-        chip_fill_rgba = (
-            (pal.scrim_rgba[0], pal.scrim_rgba[1], pal.scrim_rgba[2], 230)
-            if reduce_tx
-            else pal.scrim_rgba
-        )
-        is_light = pal.appearance == "light"
-        stop_bg = (254, 226, 226, 232) if is_light else (72, 22, 24, 212)
-        stop_rim = pal.danger_rgba
-        priv_glow = pal.good_rgba
+        scale = max(0.75, float(dpi_scale))
+        ss = 2
 
-        w_base = max(120, int(round(self._width * dpi_scale)))
-        h_base = max(24, int(round(self._height * dpi_scale)))
         active_stage = (not input_visible) and state in (
             PresenceState.THINKING,
             PresenceState.LISTENING,
             PresenceState.SPEAKING,
             PresenceState.APPROVAL_NEEDED,
         )
+        hovered = bool(self._hovered.get(hwnd, False))
+        show_pill = bool(active_stage or hovered or input_visible)
+        needs_anim = state in (PresenceState.THINKING, PresenceState.APPROVAL_NEEDED)
+        self._sync_anim_timer(hwnd, active=needs_anim)
+
         cleaned_raw = _BRACKET_TAG_RE.sub("", str(label or "")).strip()
-        txt = (cleaned_raw or state.value.replace("_", " ").title())[:36]
-        has_circle = self._on_circle is not None
-        has_skydive = self._on_skydive is not None
-        has_mode = self._on_mode_cycle is not None
-        has_priv = self._on_private_toggle is not None
-        has_undo = self._on_undo is not None
-        has_focus = self._on_focus_toggle is not None
-        has_ask = bool(has_mode or has_priv or has_skydive or has_circle)
-        mode_lbl = _MODE_CHIP_LABELS.get(self._execution_mode, "Background")
-        pad_est = max(4, int(round((6 if active_stage else 5) * dpi_scale)))
-        mode_chip_w = (
-            (max(64, int(round((len(mode_lbl) * 6.8 + 22) * dpi_scale))) + pad_est)
-            if has_mode
-            else 0
-        )
-        has_stop = active_stage or (
-            self._on_stop is not None
-            and (
-                has_mode
-                or has_priv
-                or self._execution_mode != "background"
-                or self._private_mode
-            )
-        )
-        stop_w_est = (
-            (max(46, int(round(50 * dpi_scale))) + pad_est)
-            if has_stop and not active_stage
-            else 0
-        )
-        extra_controls_w = (
-            stop_w_est
-            + mode_chip_w
-            + ((max(56, int(round(60 * dpi_scale))) + pad_est) if has_priv else 0)
-            + ((max(46, int(round(48 * dpi_scale))) + pad_est) if has_undo else 0)
-            + ((max(48, int(round(50 * dpi_scale))) + pad_est) if has_focus else 0)
-            + ((max(42, int(round(44 * dpi_scale))) + pad_est) if has_ask else 0)
-        )
-        has_any_controls = bool(
-            has_circle or has_skydive or has_mode or has_priv or has_undo or has_focus
-        )
-        if input_visible:
-            w = max(w_base, int(round(320 * dpi_scale)))
-            h = max(h_base, int(round(42 * dpi_scale)))
-        elif active_stage:
-            extra_circle = (max(52, int(round(54 * dpi_scale))) + pad_est) if has_circle else 0
-            extra_sky = (max(48, int(round(52 * dpi_scale))) + pad_est) if has_skydive else 0
-            est_w = (
-                int(round((120 + len(txt) * 7) * dpi_scale))
-                + extra_circle
-                + extra_sky
-                + extra_controls_w
-            )
-            w = max(
-                w_base,
-                min(int(round(660 * dpi_scale)), max(int(round(340 * dpi_scale)), est_w)),
-            )
-            h = max(h_base, int(round(38 * dpi_scale)))
+        default_lbl = {
+            PresenceState.IDLE: "Sushi",
+            PresenceState.LISTENING: "Listening…",
+            PresenceState.THINKING: "Working…",
+            PresenceState.SPEAKING: "Speaking…",
+            PresenceState.APPROVAL_NEEDED: "Waiting for approval",
+            PresenceState.OFFLINE_ERROR: "Offline",
+        }.get(state, "Sushi")
+        if not cleaned_raw or cleaned_raw.lower() in {"ready", "idle"}:
+            status_txt = default_lbl
         else:
-            extra_chips = (
-                ((max(52, int(round(54 * dpi_scale))) + pad_est) if has_circle else 0)
-                + ((max(48, int(round(52 * dpi_scale))) + pad_est) if has_skydive else 0)
-                + extra_controls_w
-            )
-            w = max(w_base, int(round((130 * dpi_scale + extra_chips) if extra_chips else w_base)))
-            h = max(h_base, int(round(36 * dpi_scale))) if has_any_controls else h_base
+            status_txt = cleaned_raw[:48]
 
-        # 2x supersampled RGBA canvas with true Porter-Duff compositing layers
-        ss = 2
+        amp = self._audio_level if state == PresenceState.LISTENING else 0.0
+        pulse = 0.5 + 0.5 * math.sin(self._anim_phase * 1.4)
+        if state == PresenceState.LISTENING:
+            core_a = (251, 113, 133, 255)   # Coral
+            core_b = (34, 211, 238, 255)    # Cyan
+            halo_rgb = (251, 113, 133)
+            rim_rgb = (103, 232, 249)
+        elif state == PresenceState.THINKING:
+            core_a = (56, 189, 248, 255)    # Sky Azure
+            core_b = (129, 140, 248, 255)   # Aurora Indigo
+            halo_rgb = (56, 189, 248)
+            rim_rgb = (165, 243, 252)
+        elif state == PresenceState.APPROVAL_NEEDED:
+            core_a = (251, 191, 36, 255)    # Warm Amber-Gold
+            core_b = (245, 158, 11, 255)
+            halo_rgb = (251, 191, 36)
+            rim_rgb = (254, 240, 138)
+        elif state == PresenceState.SPEAKING:
+            core_a = (45, 212, 191, 255)    # Sea-Teal
+            core_b = (167, 243, 208, 255)   # Mint
+            halo_rgb = (45, 212, 191)
+            rim_rgb = (204, 251, 241)
+        elif state == PresenceState.OFFLINE_ERROR:
+            core_a = (100, 116, 139, 245)   # Muted Slate
+            core_b = (71, 85, 105, 245)
+            halo_rgb = (100, 116, 139)
+            rim_rgb = (148, 163, 184)
+        else:
+            core_a = (45, 212, 191, 240)
+            core_b = (99, 102, 241, 240)
+            halo_rgb = (56, 189, 248)
+            rim_rgb = (165, 243, 252)
+
+        orb_d = int(round(_ORB_DIAMETER_PX * scale))
+        halo_pad = int(round(_ORB_HALO_PAD_PX * scale))
+        gap_y = int(round(_ORB_TO_PILL_GAP_PX * scale))
+        pill_h = int(round((38 if input_visible else _MICRO_PILL_HEIGHT_PX) * scale))
+
+        font_main = _load_pill_font(max(11, int(round(12 * scale))) * ss)
+        tmp_img = Image.new("RGBA", (8, 8), (0, 0, 0, 0))
+        tmp_draw = ImageDraw.Draw(tmp_img)
+
+        self._circle_rects.pop(hwnd, None)
+        self._skydive_rects.pop(hwnd, None)
+        self._mode_rects.pop(hwnd, None)
+        self._private_rects.pop(hwnd, None)
+        self._ask_rects.pop(hwnd, None)
+        self._undo_rects.pop(hwnd, None)
+        self._focus_rects.pop(hwnd, None)
+
+        show_icons = show_pill and (not input_visible)
+        icon_btn_sz = int(round(20 * scale))
+        icon_gap = int(round(4 * scale))
+        n_icons = (1 if (self._on_mic or self._on_orb_click) else 0) + (
+            1 if self._on_open else 0
+        ) + (1 if (active_stage and self._on_stop) else 0)
+        icons_total_w = (
+            (n_icons * icon_btn_sz + max(0, n_icons - 1) * icon_gap + 6)
+            if show_icons
+            else 0
+        )
+
+        if input_visible:
+            pill_w = int(round(320 * scale))
+        elif show_pill:
+            tbx0, _tby0, tbx1, _tby1 = tmp_draw.textbbox((0, 0), status_txt, font=font_main)
+            text_px_w = max(32, (tbx1 - tbx0) // ss)
+            pill_w = max(
+                int(round(120 * scale)),
+                min(int(round(460 * scale)), text_px_w + int(round(26 * scale)) + icons_total_w),
+            )
+        else:
+            pill_w = 0
+
+        orb_zone_w = orb_d + halo_pad * 2
+        w = max(orb_zone_w, (pill_w + 16) if show_pill else orb_zone_w)
+        h = (halo_pad + orb_d + gap_y + pill_h + 10) if show_pill else (orb_d + halo_pad * 2)
+
         sw, sh = w * ss, h * ss
-        img_hi = Image.new("RGBA", (sw, sh), (0, 0, 0, 0))
-        base_draw = ImageDraw.Draw(img_hi)
+        orb_cx = sw // 2
+        orb_cy = (halo_pad + orb_d // 2) * ss
+        orb_r = (orb_d * ss) // 2
 
-        if state == PresenceState.IDLE:
-            dot_rgb = pal.accent_rgba[:3]
-        elif state in (PresenceState.APPROVAL_NEEDED,):
-            dot_rgb = pal.danger_rgba[:3]
-        else:
-            dot_rgb = _STATE_DOT_RGB.get(state, pal.accent_rgba[:3])
-        is_active = bool(input_visible or not self._noactivate or active_stage)
-        border_rgba = accent_rgba if is_active else rim_rgba
-        border_width = 2 if is_active else 1
-        outer_r = min(sh // 2, int(round((h // 2) * ss)))
-
-        base_draw.rounded_rectangle(
-            (0, 0, sw - 1, sh - 1),
-            radius=outer_r,
-            fill=bg_rgba,
-            outline=border_rgba,
-            width=border_width * ss,
+        orb_r_px = orb_d // 2
+        orb_cx_px = w // 2
+        orb_cy_px = halo_pad + orb_r_px
+        self._orb_rects[hwnd] = (
+            orb_cx_px - orb_r_px - 4,
+            orb_cy_px - orb_r_px - 4,
+            orb_cx_px + orb_r_px + 4,
+            orb_cy_px + orb_r_px + 4,
         )
-        # Subtle directional upper glass sheen + 1px specular refraction rim
-        sheen_alpha = 54 if is_light else 24
-        sheen_img = Image.new("RGBA", (sw, sh), (0, 0, 0, 0))
-        sheen_draw = ImageDraw.Draw(sheen_img)
-        if not reduce_tx and sw > 24 and sh > 16:
-            sheen_draw.rounded_rectangle(
-                (3 * ss, 2 * ss, sw - 3 * ss, sh // 2),
-                radius=max(4, outer_r - 3 * ss),
-                fill=(255, 255, 255, sheen_alpha),
-            )
-        inner_pad = (border_width + 1) * ss
-        if sw > inner_pad * 2 + 8 and sh > inner_pad * 2 + 8:
-            sheen_draw.rounded_rectangle(
-                (inner_pad, inner_pad, sw - 1 - inner_pad, sh - 1 - inner_pad),
-                radius=max(2, outer_r - inner_pad),
-                fill=None,
-                outline=rim_rgba,
-                width=1,
-            )
-        img_hi.alpha_composite(sheen_img)
 
-        chips_img = Image.new("RGBA", (sw, sh), (0, 0, 0, 0))
-        chips_draw = ImageDraw.Draw(chips_img)
-        text_img = Image.new("RGBA", (sw, sh), (0, 0, 0, 0))
-        draw = ImageDraw.Draw(text_img)
-
-        dot_r = (5 if h <= 30 else 6) * ss
-        dot_left = (11 if h <= 30 else 13) * ss
-        if active_stage or input_visible:
-            halo_r = dot_r + 3 * ss
-            chips_draw.ellipse(
-                (
-                    dot_left - 3 * ss,
-                    sh // 2 - halo_r,
-                    dot_left - 3 * ss + halo_r * 2,
-                    sh // 2 + halo_r,
+        halo_layer = Image.new("RGBA", (sw, sh), (0, 0, 0, 0))
+        hd = ImageDraw.Draw(halo_layer)
+        halo_expand = (
+            int(
+                round(
+                    (5 + 8 * amp + (4 * pulse if state == PresenceState.APPROVAL_NEEDED else 0))
+                    * scale
+                )
+            )
+            * ss
+        )
+        halo_alpha = int(
+            min(
+                185,
+                round(
+                    68
+                    + 90 * amp
+                    + (45 if active_stage else 0)
+                    + (36 * pulse if state == PresenceState.APPROVAL_NEEDED else 0)
                 ),
-                fill=pal.accent_soft_rgba,
             )
-        draw.ellipse(
-            (dot_left, sh // 2 - dot_r, dot_left + dot_r * 2, sh // 2 + dot_r),
-            fill=(*dot_rgb, 255),
+        )
+        hd.ellipse(
+            (
+                orb_cx - orb_r - halo_expand,
+                orb_cy - orb_r - halo_expand,
+                orb_cx + orb_r + halo_expand,
+                orb_cy + orb_r + halo_expand,
+            ),
+            fill=(*halo_rgb, halo_alpha),
+        )
+        halo_layer = halo_layer.filter(ImageFilter.GaussianBlur(radius=7 * ss))
+
+        orb_layer = Image.new("RGBA", (sw, sh), (0, 0, 0, 0))
+        od = ImageDraw.Draw(orb_layer)
+        od.ellipse(
+            (orb_cx - orb_r, orb_cy - orb_r, orb_cx + orb_r, orb_cy + orb_r),
+            fill=(11, 14, 24, 215),
+        )
+        blobs = Image.new("RGBA", (sw, sh), (0, 0, 0, 0))
+        bd = ImageDraw.Draw(blobs)
+        b_off = orb_r // 3
+        bd.ellipse(
+            (
+                orb_cx - orb_r + b_off // 2,
+                orb_cy - orb_r + b_off // 2,
+                orb_cx + b_off,
+                orb_cy + b_off,
+            ),
+            fill=(*core_a, 225),
+        )
+        bd.ellipse(
+            (
+                orb_cx - b_off,
+                orb_cy - b_off // 2,
+                orb_cx + orb_r - b_off // 3,
+                orb_cy + orb_r - b_off // 3,
+            ),
+            fill=(*core_b, 220),
+        )
+        blobs = blobs.filter(ImageFilter.GaussianBlur(radius=5 * ss))
+        orb_mask = Image.new("L", (sw, sh), 0)
+        ImageDraw.Draw(orb_mask).ellipse(
+            (
+                orb_cx - orb_r + ss,
+                orb_cy - orb_r + ss,
+                orb_cx + orb_r - ss,
+                orb_cy + orb_r - ss,
+            ),
+            fill=255,
+        )
+        orb_layer.paste(Image.alpha_composite(orb_layer, blobs), (0, 0), orb_mask)
+
+        od = ImageDraw.Draw(orb_layer)
+        spec_w = int(orb_r * 0.62)
+        spec_h = int(orb_r * 0.34)
+        od.ellipse(
+            (
+                orb_cx - spec_w,
+                orb_cy - orb_r + 3 * ss,
+                orb_cx + spec_w // 2,
+                orb_cy - orb_r + 3 * ss + spec_h * 2,
+            ),
+            fill=(255, 255, 255, 92),
+        )
+        od.ellipse(
+            (orb_cx - orb_r, orb_cy - orb_r, orb_cx + orb_r, orb_cy + orb_r),
+            outline=(*rim_rgb, 175 if active_stage or hovered else 118),
+            width=max(2, int(round(1.5 * ss))),
         )
 
-        text_x = dot_left + dot_r * 2 + 8 * ss
-        font_main = _load_pill_font(max(11, int(round(12 * dpi_scale))) * ss)
-        font_chip = _load_pill_font(max(10, int(round(11 * dpi_scale))) * ss)
-
-        def _draw_centered(
-            box: tuple[int, int, int, int],
-            lbl_text: str,
-            font_obj: Any,
-            fill_rgba: tuple[int, int, int, int],
-        ) -> None:
-            bx1, by1, bx2, by2 = box
-            tbx0, tby0, tbx1, tby1 = draw.textbbox((0, 0), lbl_text, font=font_obj)
-            cx = (bx1 + bx2) // 2 - (tbx1 - tbx0) // 2 - tbx0
-            cy = (by1 + by2) // 2 - (tby1 - tby0) // 2 - tby0
-            draw.text((cx, cy), lbl_text, fill=fill_rgba, font=font_obj)
-
-        def _draw_chip(
-            rect: tuple[int, int, int, int],
-            lbl_text: str,
-            fill_rgba: tuple[int, int, int, int],
-            outline_rgba: tuple[int, int, int, int],
-            text_rgba: tuple[int, int, int, int],
-        ) -> None:
-            x1, y1, x2, y2 = rect
-            r_px = max(4 * ss, ((y2 - y1) * ss) // 2)
-            box_hi = (x1 * ss, y1 * ss, x2 * ss, y2 * ss)
-            chips_draw.rounded_rectangle(
-                box_hi, radius=r_px, fill=fill_rgba, outline=outline_rgba, width=ss
+        if state == PresenceState.THINKING:
+            arc_pad = 4 * ss
+            start_deg = math.degrees(self._anim_phase) % 360.0
+            od.arc(
+                (
+                    orb_cx - orb_r - arc_pad,
+                    orb_cy - orb_r - arc_pad,
+                    orb_cx + orb_r + arc_pad,
+                    orb_cy + orb_r + arc_pad,
+                ),
+                start=start_deg,
+                end=start_deg + 105.0,
+                fill=(186, 230, 253, 240),
+                width=max(2, int(round(2.4 * ss))),
             )
-            _draw_centered(box_hi, lbl_text, font_chip, text_rgba)
 
-        if input_visible:
-            self._stop_rects.pop(hwnd, None)
-            self._circle_rects.pop(hwnd, None)
-            self._skydive_rects.pop(hwnd, None)
-            self._mode_rects.pop(hwnd, None)
-            self._private_rects.pop(hwnd, None)
-            self._ask_rects.pop(hwnd, None)
-            self._undo_rects.pop(hwnd, None)
-            self._focus_rects.pop(hwnd, None)
-        else:
-            pad = max(4, int(round((6 if active_stage else 5) * dpi_scale)))
-            right_edge = w
+        canvas = Image.alpha_composite(halo_layer, orb_layer)
 
-            if has_stop:
-                stop_w = max(46, int(round(50 * dpi_scale)))
-                sx1, sy1, sx2, sy2 = w - stop_w - pad, pad, w - pad, h - pad
-                self._stop_rects[hwnd] = (sx1, sy1, sx2, sy2)
-                right_edge = sx1
-            else:
-                self._stop_rects.pop(hwnd, None)
+        self._mic_rects.pop(hwnd, None)
+        self._open_rects.pop(hwnd, None)
+        self._stop_rects.pop(hwnd, None)
+        pill_top_px = halo_pad + orb_d + gap_y
+        pill_left_px = (w - pill_w) // 2
 
-            if has_priv:
-                pw = max(56, int(round(60 * dpi_scale)))
-                px1, py1, px2, py2 = right_edge - pw - pad, pad, right_edge - pad, h - pad
-                self._private_rects[hwnd] = (px1, py1, px2, py2)
-                right_edge = px1
-            else:
-                self._private_rects.pop(hwnd, None)
+        if show_pill:
+            px1 = pill_left_px * ss
+            py1 = pill_top_px * ss
+            px2 = (pill_left_px + pill_w) * ss
+            py2 = (pill_top_px + pill_h) * ss
+            p_radius = (pill_h * ss) // 2
 
-            if has_mode:
-                mode_lbl = _MODE_CHIP_LABELS.get(self._execution_mode, "Background")
-                mw = max(64, int(round((len(mode_lbl) * 6.8 + 22) * dpi_scale)))
-                mx1, my1, mx2, my2 = right_edge - mw - pad, pad, right_edge - pad, h - pad
-                self._mode_rects[hwnd] = (mx1, my1, mx2, my2)
-                right_edge = mx1
-            else:
-                self._mode_rects.pop(hwnd, None)
+            p_shadow = Image.new("RGBA", (sw, sh), (0, 0, 0, 0))
+            ImageDraw.Draw(p_shadow).rounded_rectangle(
+                (px1, py1 + 2 * ss, px2, py2 + 2 * ss),
+                radius=p_radius,
+                fill=(0, 0, 0, 110),
+            )
+            p_shadow = p_shadow.filter(ImageFilter.GaussianBlur(radius=4 * ss))
+            canvas = Image.alpha_composite(canvas, p_shadow)
 
-            if has_circle:
-                cw = max(52, int(round(54 * dpi_scale)))
-                cx1, cy1, cx2, cy2 = right_edge - cw - pad, pad, right_edge - pad, h - pad
-                self._circle_rects[hwnd] = (cx1, cy1, cx2, cy2)
-                right_edge = cx1
-            else:
-                self._circle_rects.pop(hwnd, None)
+            pill_layer = Image.new("RGBA", (sw, sh), (0, 0, 0, 0))
+            pd = ImageDraw.Draw(pill_layer)
+            pd.rounded_rectangle(
+                (px1, py1, px2, py2),
+                radius=p_radius,
+                fill=(11, 13, 20, 224),
+                outline=(255, 255, 255, 48),
+                width=ss,
+            )
 
-            if has_skydive:
-                sw_chip = max(48, int(round(52 * dpi_scale)))
-                kx1, ky1, kx2, ky2 = right_edge - sw_chip - pad, pad, right_edge - pad, h - pad
-                self._skydive_rects[hwnd] = (kx1, ky1, kx2, ky2)
-                right_edge = kx1
-            else:
-                self._skydive_rects.pop(hwnd, None)
+            if not input_visible:
+                right_px = pill_left_px + pill_w - int(round(6 * scale))
+                mid_py_px = pill_top_px + pill_h // 2
 
-            if has_ask:
-                aw = max(42, int(round(44 * dpi_scale)))
-                ax1, ay1, ax2, ay2 = right_edge - aw - pad, pad, right_edge - pad, h - pad
-                self._ask_rects[hwnd] = (ax1, ay1, ax2, ay2)
-                right_edge = ax1
-            else:
-                self._ask_rects.pop(hwnd, None)
+                if active_stage and self._on_stop:
+                    bx2 = right_px
+                    bx1 = bx2 - icon_btn_sz
+                    by1 = mid_py_px - icon_btn_sz // 2
+                    by2 = by1 + icon_btn_sz
+                    self._stop_rects[hwnd] = (bx1, by1, bx2, by2)
+                    pd.ellipse(
+                        (bx1 * ss, by1 * ss, bx2 * ss, by2 * ss),
+                        fill=(127, 29, 29, 220),
+                        outline=(248, 113, 113, 220),
+                        width=ss,
+                    )
+                    sq = int(round(3.5 * scale)) * ss
+                    scx, scy = ((bx1 + bx2) * ss) // 2, ((by1 + by2) * ss) // 2
+                    pd.rounded_rectangle(
+                        (scx - sq, scy - sq, scx + sq, scy + sq),
+                        radius=ss,
+                        fill=(254, 202, 202, 255),
+                    )
+                    right_px = bx1 - icon_gap
 
-            if has_undo:
-                uw = max(46, int(round(48 * dpi_scale)))
-                ux1, uy1, ux2, uy2 = right_edge - uw - pad, pad, right_edge - pad, h - pad
-                self._undo_rects[hwnd] = (ux1, uy1, ux2, uy2)
-                right_edge = ux1
-            else:
-                self._undo_rects.pop(hwnd, None)
+                if self._on_open:
+                    bx2 = right_px
+                    bx1 = bx2 - icon_btn_sz
+                    by1 = mid_py_px - icon_btn_sz // 2
+                    by2 = by1 + icon_btn_sz
+                    self._open_rects[hwnd] = (bx1, by1, bx2, by2)
+                    pd.ellipse(
+                        (bx1 * ss, by1 * ss, bx2 * ss, by2 * ss),
+                        fill=(255, 255, 255, 20),
+                        outline=(255, 255, 255, 42),
+                        width=ss,
+                    )
+                    ocx, ocy = ((bx1 + bx2) * ss) // 2, ((by1 + by2) * ss) // 2
+                    r_g = 3 * ss
+                    pd.rectangle(
+                        (ocx - r_g, ocy - r_g, ocx + r_g, ocy + r_g),
+                        outline=(226, 232, 240, 235),
+                        width=ss,
+                    )
+                    right_px = bx1 - icon_gap
 
-            if has_focus:
-                fw = max(48, int(round(50 * dpi_scale)))
-                fx1, fy1, fx2, fy2 = right_edge - fw - pad, pad, right_edge - pad, h - pad
-                self._focus_rects[hwnd] = (fx1, fy1, fx2, fy2)
-                right_edge = fx1
-            else:
-                self._focus_rects.pop(hwnd, None)
-
-            max_chars = max(5, (right_edge - (text_x // ss) - 6) // 6)
-            disp_main = txt[:max_chars]
-            mb0, mby0, mb1, mby1 = draw.textbbox((0, 0), disp_main, font=font_main)
-            main_y = sh // 2 - (mby1 - mby0) // 2 - mby0
-            draw.text((text_x, main_y), disp_main, fill=ink_rgba, font=font_main)
-
-            if has_focus:
-                _draw_chip(
-                    self._focus_rects[hwnd],
-                    "Quiet" if self._focus_quiet else "Focus",
-                    pal.accent_soft_rgba if self._focus_quiet else chip_fill_rgba,
-                    accent_rgba if self._focus_quiet else rim_rgba,
-                    accent_rgba if self._focus_quiet else muted_rgba,
-                )
-
-            if has_undo:
-                _draw_chip(
-                    self._undo_rects[hwnd], "Undo", chip_fill_rgba, rim_rgba, ink_rgba
-                )
-
-            if has_ask:
-                _draw_chip(self._ask_rects[hwnd], "Type", chip_fill_rgba, rim_rgba, muted_rgba)
-
-            if has_skydive:
-                _draw_chip(
-                    self._skydive_rects[hwnd], "Voice", chip_fill_rgba, accent_rgba, accent_rgba
-                )
-
-            if has_circle:
-                _draw_chip(self._circle_rects[hwnd], "Circle", chip_fill_rgba, rim_rgba, ink_rgba)
-
-            if has_mode:
-                mode_lbl = _MODE_CHIP_LABELS.get(self._execution_mode, "Background")
-                mode_active = self._execution_mode != "background"
-                _draw_chip(
-                    self._mode_rects[hwnd],
-                    mode_lbl,
-                    pal.accent_soft_rgba if mode_active else chip_fill_rgba,
-                    accent_rgba if mode_active else rim_rgba,
-                    ink_rgba if mode_active else muted_rgba,
-                )
-
-            if has_priv:
-                _draw_chip(
-                    self._private_rects[hwnd],
-                    "Private",
-                    pal.accent_soft_rgba if self._private_mode else chip_fill_rgba,
-                    priv_glow if self._private_mode else rim_rgba,
-                    priv_glow if self._private_mode else muted_rgba,
-                )
-
-            if has_stop:
-                _draw_chip(self._stop_rects[hwnd], "Stop", stop_bg, stop_rim, stop_rim)
-
-            focused_chip = self._focused_chip_id.get(hwnd)
-            if focused_chip:
-                focus_rect_map: dict[str, dict[int, tuple[int, int, int, int]]] = {
-                    "focus": self._focus_rects,
-                    "undo": self._undo_rects,
-                    "type": self._ask_rects,
-                    "voice": self._skydive_rects,
-                    "circle": self._circle_rects,
-                    "mode": self._mode_rects,
-                    "private": self._private_rects,
-                    "stop": self._stop_rects,
-                }
-                f_rect = focus_rect_map.get(focused_chip, {}).get(hwnd)
-                if f_rect is not None:
-                    fx1, fy1, fx2, fy2 = f_rect
-                    fr_px = max(5 * ss, ((fy2 - fy1) * ss) // 2 + 2 * ss)
-                    chips_draw.rounded_rectangle(
-                        (
-                            max(0, fx1 * ss - 2 * ss),
-                            max(0, fy1 * ss - 2 * ss),
-                            min(sw - 1, fx2 * ss + 2 * ss),
-                            min(sh - 1, fy2 * ss + 2 * ss),
+                if self._on_mic or self._on_orb_click:
+                    bx2 = right_px
+                    bx1 = bx2 - icon_btn_sz
+                    by1 = mid_py_px - icon_btn_sz // 2
+                    by2 = by1 + icon_btn_sz
+                    self._mic_rects[hwnd] = (bx1, by1, bx2, by2)
+                    mic_fill = (
+                        (251, 113, 133, 95)
+                        if state == PresenceState.LISTENING
+                        else (255, 255, 255, 20)
+                    )
+                    pd.ellipse(
+                        (bx1 * ss, by1 * ss, bx2 * ss, by2 * ss),
+                        fill=mic_fill,
+                        outline=(
+                            (*rim_rgb, 140)
+                            if state == PresenceState.LISTENING
+                            else (255, 255, 255, 42)
                         ),
-                        radius=fr_px,
-                        fill=None,
-                        outline=ink_rgba,
-                        width=2 * ss,
+                        width=ss,
+                    )
+                    mcx, mcy = ((bx1 + bx2) * ss) // 2, ((by1 + by2) * ss) // 2
+                    pd.rounded_rectangle(
+                        (mcx - 2 * ss, mcy - 4 * ss, mcx + 2 * ss, mcy + 1 * ss),
+                        radius=2 * ss,
+                        fill=(248, 250, 252, 245),
+                    )
+                    pd.arc(
+                        (mcx - 4 * ss, mcy - 2 * ss, mcx + 4 * ss, mcy + 4 * ss),
+                        start=0,
+                        end=180,
+                        fill=(248, 250, 252, 230),
+                        width=ss,
                     )
 
-        img_hi.alpha_composite(chips_img)
-        img_hi.alpha_composite(text_img)
-        img = img_hi.resize((w, h), Image.Resampling.LANCZOS)
+                tbx0, tby0, _tbx1, tby1 = pd.textbbox((0, 0), status_txt, font=font_main)
+                tx = (pill_left_px + int(round(12 * scale))) * ss - tbx0
+                ty = (py1 + py2) // 2 - (tby1 - tby0) // 2 - tby0
+                pd.text((tx, ty), status_txt, fill=(248, 250, 252, 255), font=font_main)
+
+            canvas = Image.alpha_composite(canvas, pill_layer)
+
+        img = canvas.resize((w, h), Image.Resampling.LANCZOS)
         if state in (PresenceState.IDLE, PresenceState.OFFLINE_ERROR):
             self._idle_redraw_hz = 0
 
-        # Pre-multiply RGB by alpha and swizzle to BGRA
         premul = _premultiply_bgra(img)
         self._last_surface[hwnd] = (w, h, premul)
 
-        if self._uses_lwa_bitblt():
-            self._u32.SetWindowPos(
-                hwnd,
-                None,
-                0,
-                0,
-                w,
-                h,
-                SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOZORDER,
-            )
-            self._apply_round_rect_region(hwnd, w, h, h // 2)
-            hdc_win = self._u32.GetDC(hwnd)
-            try:
-                if hdc_win:
-                    self._blit_premul_to_dc(hdc_win, w, h, premul)
-            finally:
-                if hdc_win:
-                    self._u32.ReleaseDC(hwnd, hdc_win)
-        else:
-            bmi = _BITMAPINFO()
-            bmi.bmiHeader.biSize = ctypes.sizeof(_BITMAPINFOHEADER)
-            bmi.bmiHeader.biWidth = w
-            bmi.bmiHeader.biHeight = -h
-            bmi.bmiHeader.biPlanes = 1
-            bmi.bmiHeader.biBitCount = 32
+        scr_w = int(self._u32.GetSystemMetrics(0) or 1920)
+        get_rc = getattr(self._u32, "GetWindowRect", None)
+        cur_y = 14
+        orb_center_x = self._last_orb_center_x.get(hwnd, scr_w // 2)
+        if callable(get_rc):
+            rc = wintypes.RECT()
+            if bool(get_rc(hwnd, ctypes.byref(rc))):
+                orb_center_x = (int(rc.left) + int(rc.right)) // 2
+                cur_y = int(rc.top)
+        dst_x = max(4, min(scr_w - w - 4, orb_center_x - w // 2))
+        self._last_orb_center_x[hwnd] = dst_x + w // 2
+        self._last_win_rect[hwnd] = (dst_x, cur_y, dst_x + w, cur_y + h)
 
-            hdc_screen = self._u32.GetDC(None)
-            hdc_mem = self._g32.CreateCompatibleDC(hdc_screen)
-            bits = ctypes.c_void_p()
-            hbmp = self._g32.CreateDIBSection(
-                hdc_mem, ctypes.byref(bmi), 0, ctypes.byref(bits), None, 0
-            )
-            old_obj = None
-            try:
-                if hbmp and bits.value:
-                    ctypes.memmove(bits.value, premul, len(premul))
-                    old_obj = self._g32.SelectObject(hdc_mem, hbmp)
-                    sz = wintypes.SIZE(w, h)
-                    src_pt = wintypes.POINT(0, 0)
-                    blend = _BLENDFUNCTION(AC_SRC_OVER, 0, 255, AC_SRC_ALPHA)
-                    self._u32.UpdateLayeredWindow(
-                        hwnd, hdc_screen, None, ctypes.byref(sz), hdc_mem, ctypes.byref(src_pt),
-                        0, ctypes.byref(blend), ULW_ALPHA,
-                    )
-            finally:
-                if old_obj:
-                    self._g32.SelectObject(hdc_mem, old_obj)
-                if hbmp:
-                    self._g32.DeleteObject(hbmp)
-                self._g32.DeleteDC(hdc_mem)
-                self._u32.ReleaseDC(None, hdc_screen)
+        bmi = _BITMAPINFO()
+        bmi.bmiHeader.biSize = ctypes.sizeof(_BITMAPINFOHEADER)
+        bmi.bmiHeader.biWidth = w
+        bmi.bmiHeader.biHeight = -h
+        bmi.bmiHeader.biPlanes = 1
+        bmi.bmiHeader.biBitCount = 32
+
+        hdc_screen = self._u32.GetDC(None)
+        hdc_mem = self._g32.CreateCompatibleDC(hdc_screen)
+        bits = ctypes.c_void_p()
+        hbmp = self._g32.CreateDIBSection(
+            hdc_mem, ctypes.byref(bmi), 0, ctypes.byref(bits), None, 0
+        )
+        old_obj = None
+        try:
+            if hbmp and bits.value:
+                ctypes.memmove(bits.value, premul, len(premul))
+                old_obj = self._g32.SelectObject(hdc_mem, hbmp)
+                dst_pt = wintypes.POINT(dst_x, cur_y)
+                sz = wintypes.SIZE(w, h)
+                src_pt = wintypes.POINT(0, 0)
+                blend = _BLENDFUNCTION(AC_SRC_OVER, 0, 255, AC_SRC_ALPHA)
+                self._u32.UpdateLayeredWindow(
+                    hwnd, hdc_screen, ctypes.byref(dst_pt), ctypes.byref(sz),
+                    hdc_mem, ctypes.byref(src_pt), 0, ctypes.byref(blend), ULW_ALPHA,
+                )
+        finally:
+            if old_obj:
+                self._g32.SelectObject(hdc_mem, old_obj)
+            if hbmp:
+                self._g32.DeleteObject(hbmp)
+            self._g32.DeleteDC(hdc_mem)
+            self._u32.ReleaseDC(None, hdc_screen)
 
         if self._wda_affinity.get(hwnd, 0) == 0 and hwnd not in self._wda_retried:
             self._wda_retried.add(hwnd)
@@ -2141,10 +2329,10 @@ class _Win32PillBackend:
                 self._u32.SetWindowPos(
                     edit_hwnd,
                     None,
-                    38,
-                    8,
-                    max(60, w - 52),
-                    max(20, h - 16),
+                    pill_left_px + 14,
+                    pill_top_px + 7,
+                    max(60, pill_w - 28),
+                    max(20, pill_h - 14),
                     SWP_NOZORDER | SWP_NOACTIVATE,
                 )
             self._u32.ShowWindow(edit_hwnd, SW_SHOW if input_visible else SW_HIDE)
@@ -2291,6 +2479,9 @@ class _Win32PillBackend:
         self._ask_rects.pop(hwnd, None)
         self._undo_rects.pop(hwnd, None)
         self._focus_rects.pop(hwnd, None)
+        self._orb_rects.pop(hwnd, None)
+        self._mic_rects.pop(hwnd, None)
+        self._open_rects.pop(hwnd, None)
         self._drag_origin.pop(hwnd, None)
         self._wda_affinity.pop(hwnd, None)
         self._wda_retried.discard(hwnd)
@@ -2346,8 +2537,8 @@ class PresencePill:
         skydive_hotkey: str = "ctrl+alt+v",
         undo_hotkey: str = "ctrl+shift+z",
         focus_hotkey: str = "ctrl+alt+shift+p",
-        width: int = 180,
-        height: int = 28,
+        width: int = 160,
+        height: int = 38,
         on_submit: Callable[[str], None] | None = None,
         on_barge_in: Callable[[], None] | None = None,
         on_stop: Callable[[], None] | None = None,
@@ -2357,6 +2548,10 @@ class PresencePill:
         on_private_toggle: Callable[[bool], None] | None = None,
         on_undo: Callable[[], Any] | None = None,
         on_focus_toggle: Callable[[bool], None] | None = None,
+        on_mic: Callable[[], None] | None = None,
+        on_open: Callable[[], None] | None = None,
+        on_orb_click: Callable[[], None] | None = None,
+        compact_skydive: bool = False,
         undo_journal: UndoJournal | None = None,
         focus_guard: FocusGuardProtocol | None = None,
         position_path: Path | None = None,
@@ -2390,6 +2585,10 @@ class PresencePill:
         self._on_private_toggle_cb = on_private_toggle
         self._on_undo_cb = on_undo
         self._on_focus_toggle_cb = on_focus_toggle
+        self._on_mic_cb = on_mic
+        self._on_open_cb = on_open
+        self._on_orb_click_cb = on_orb_click
+        self._compact_skydive = bool(compact_skydive)
         self._undo_journal = undo_journal
         self._focus_guard = focus_guard
 
@@ -2442,6 +2641,18 @@ class PresencePill:
                     set_focus_fn = getattr(self._backend, "set_on_focus_toggle", None)
                     if callable(set_focus_fn):
                         set_focus_fn(self._handle_focus_toggle_dispatch)
+                    set_mic_fn = getattr(self._backend, "set_on_mic", None)
+                    if callable(set_mic_fn) and self._on_mic_cb is not None:
+                        set_mic_fn(self._on_mic_cb)
+                    set_open_fn = getattr(self._backend, "set_on_open", None)
+                    if callable(set_open_fn) and self._on_open_cb is not None:
+                        set_open_fn(self._on_open_cb)
+                    set_orb_fn = getattr(self._backend, "set_on_orb_click", None)
+                    if callable(set_orb_fn) and (self._on_orb_click_cb or self._on_mic_cb):
+                        set_orb_fn(self._on_orb_click_cb or self._on_mic_cb)
+                    set_sky_compact = getattr(self._backend, "set_compact_skydive", None)
+                    if callable(set_sky_compact):
+                        set_sky_compact(self._compact_skydive)
                     set_focus_hk_fn = getattr(self._backend, "set_focus_hotkey", None)
                     if callable(set_focus_hk_fn):
                         set_focus_hk_fn(self._focus_hotkey)
@@ -2867,6 +3078,23 @@ class PresencePill:
         if hwnd:
             display = f"{clean_badge} {lbl}".strip() if (clean_badge and not input_vis) else lbl
             self._backend.render_pill(hwnd, state, display, input_vis, 1.0)
+
+    def set_audio_level(self, level: float) -> None:
+        """Update live mic amplitude (`0.0..1.0`) driving the Floating Orb listening glow."""
+        with self._lock:
+            hwnd = self._hwnd
+        fn = getattr(self._backend, "set_audio_level", None)
+        if hwnd and callable(fn):
+            fn(hwnd, level)
+
+    def get_window_rect(self) -> tuple[int, int, int, int] | None:
+        """Return current orb screen rect `(left, top, right, bottom)` for bubble anchoring."""
+        with self._lock:
+            hwnd = self._hwnd
+        fn = getattr(self._backend, "get_window_rect", None)
+        if hwnd and callable(fn):
+            return fn(hwnd)
+        return None
 
     def show_toast(
         self,

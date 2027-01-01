@@ -704,19 +704,28 @@ class AudioBus:
                     self._wake_outstanding = max(0, self._wake_outstanding - 1)
                     self._wake_cond.notify_all()
 
+    def open_mic_queue(self, consumer: str, *, maxsize: int = 128) -> asyncio.Queue[bytes]:
+        """Synchronously register a bounded asyncio queue for live 16 kHz mic blocks."""
+        loop = asyncio.get_running_loop()
+        sub_q: asyncio.Queue[bytes] = asyncio.Queue(maxsize=max(1, int(maxsize)))
+        with self._sub_lock:
+            self._subscribers[consumer] = (loop, sub_q)
+        return sub_q
+
+    def close_mic_queue(self, consumer: str) -> None:
+        """Unregister a previously opened microphone subscriber queue."""
+        with self._sub_lock:
+            self._subscribers.pop(consumer, None)
+
     async def subscribe_mic(self, consumer: str) -> AsyncIterator[bytes]:
         """Yield live 16 kHz mono int16 PCM blocks for `consumer`."""
-        loop = asyncio.get_running_loop()
-        queue: asyncio.Queue[bytes] = asyncio.Queue(maxsize=128)
-        with self._sub_lock:
-            self._subscribers[consumer] = (loop, queue)
+        sub_q = self.open_mic_queue(consumer)
         try:
             while True:
-                chunk = await queue.get()
+                chunk = await sub_q.get()
                 yield chunk
         finally:
-            with self._sub_lock:
-                self._subscribers.pop(consumer, None)
+            self.close_mic_queue(consumer)
 
     async def play_pcm(
         self,

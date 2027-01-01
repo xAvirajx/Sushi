@@ -4,8 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import json
 import logging
-from collections.abc import Awaitable, Callable, Mapping
+import re
+import uuid
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -41,6 +45,42 @@ logger = logging.getLogger(__name__)
 
 EventCallback = Callable[[dict[str, Any]], Awaitable[None] | None]
 ScreenshotFn = Callable[[Path, str], Awaitable[Path]]
+
+
+DEFAULT_WORKFLOW_PHASES: tuple[str, ...] = (
+    "research",
+    "refine",
+    "build",
+    "github",
+    "render",
+)
+_WORKFLOW_ID_RE = re.compile(r"^[A-Za-z0-9_-]{3,64}$")
+
+
+def _slug_phase(phase: str) -> str:
+    return re.sub(r"[^a-z0-9_-]+", "_", phase.strip().lower()).strip("_") or "phase"
+
+
+def save_workflow_checkpoint(workflow_dir: Path, payload: Mapping[str, Any]) -> Path:
+    """Atomically write workflow checkpoint JSON inside `workflow_dir`."""
+    workflow_dir.mkdir(parents=True, exist_ok=True)
+    target = workflow_dir / "checkpoint.json"
+    tmp = workflow_dir / ".checkpoint.json.tmp"
+    tmp.write_text(json.dumps(dict(payload), ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp.replace(target)
+    return target
+
+
+def load_workflow_checkpoint(workflow_dir: Path) -> dict[str, Any] | None:
+    """Load persisted workflow checkpoint JSON if present."""
+    target = workflow_dir / "checkpoint.json"
+    if not target.is_file():
+        return None
+    try:
+        parsed = json.loads(target.read_text(encoding="utf-8"))
+        return dict(parsed) if isinstance(parsed, dict) else None
+    except (OSError, ValueError):
+        return None
 
 
 def _build_grill_questions(goal: str, research_summary: str) -> list[GrillQuestion]:
@@ -573,3 +613,196 @@ class OrchestraEngine:
                     summary=err_msg[:1000],
                 )
                 raise
+
+    async def run_workflow(
+        self,
+        *,
+        goal: str,
+        phases: Sequence[str] | None = None,
+        workspace_root: Path | None = None,
+        workflow_id: str | None = None,
+        session_id: str = "default",
+        phase_runner: Callable[[str, dict[str, Any]], Awaitable[dict[str, Any]]] | None = None,
+        extra_phase_runners: Mapping[
+            str, Callable[[dict[str, Any]], Awaitable[dict[str, Any]]]
+        ]
+        | None = None,
+    ) -> dict[str, Any]:
+        """Run a disk-checkpointed multi-phase workflow with isolated per-phase context."""
+        cleaned_goal = goal.strip()
+        if not cleaned_goal:
+            raise ValueError("Workflow goal cannot be empty.")
+        raw_phases = list(phases) if phases else list(DEFAULT_WORKFLOW_PHASES)
+        norm_phases = [_slug_phase(p) for p in raw_phases if str(p).strip()]
+        if not norm_phases:
+            norm_phases = list(DEFAULT_WORKFLOW_PHASES)
+
+        wf_id = (
+            workflow_id.strip()
+            if workflow_id and _WORKFLOW_ID_RE.fullmatch(workflow_id.strip())
+            else f"wf_{uuid.uuid4().hex[:12]}"
+        )
+        base_ws = (
+            Path(workspace_root)
+            if workspace_root is not None
+            else Path(self._config.data_dir) / "workspace"
+        )
+        ws_root, _ = validate_workspace_paths(base_ws, ())
+        workflows_root = ws_root / "workflows"
+        wf_dir = workflows_root / wf_id
+        wf_dir.mkdir(parents=True, exist_ok=True)
+
+        existing = load_workflow_checkpoint(wf_dir)
+        prior_results: dict[str, dict[str, Any]] = (
+            dict(existing.get("results", {}))
+            if isinstance(existing, dict) and isinstance(existing.get("results"), dict)
+            else {}
+        )
+        checkpoint: dict[str, Any] = {
+            "workflow_id": wf_id,
+            "goal": cleaned_goal,
+            "session_id": session_id,
+            "workspace_root": str(ws_root),
+            "phases": norm_phases,
+            "completed_phases": list(existing.get("completed_phases", []))
+            if isinstance(existing, dict)
+            else [],
+            "results": prior_results,
+            "status": "running",
+            "updated_at": datetime.now(UTC).isoformat(),
+        }
+        ckpt_path = save_workflow_checkpoint(wf_dir, checkpoint)
+
+        phase_reports: list[dict[str, Any]] = []
+        overall_ok = True
+        for idx, phase in enumerate(norm_phases, start=1):
+            if phase in checkpoint["completed_phases"] and phase in prior_results:
+                phase_reports.append(
+                    {"phase": phase, "skipped": True, **prior_results[phase]}
+                )
+                continue
+
+            await self._emit(
+                {
+                    "type": "orchestra_stage_changed",
+                    "run_id": wf_id,
+                    "session_id": session_id,
+                    "stage": phase,
+                    "attempt": idx,
+                }
+            )
+            fresh_ctx: dict[str, Any] = {
+                "workflow_id": wf_id,
+                "goal": cleaned_goal,
+                "phase": phase,
+                "phase_index": idx,
+                "workspace_root": str(ws_root),
+                "prior_summaries": {
+                    k: str(v.get("summary") or v.get("output") or "")[:1200]
+                    for k, v in prior_results.items()
+                    if isinstance(v, dict)
+                },
+            }
+            try:
+                if phase_runner is not None:
+                    result = await phase_runner(phase, fresh_ctx)
+                elif extra_phase_runners and phase in extra_phase_runners:
+                    result = await extra_phase_runners[phase](fresh_ctx)
+                elif phase == "research":
+                    art = await self._research.run_research(
+                        cleaned_goal,
+                        workspace_root=ws_root,
+                        timeout_s=float(self._config.agy_timeout_s),
+                        allow_cdp_fallback=False,
+                    )
+                    result = {
+                        "ok": True,
+                        "backend": art.backend,
+                        "summary": redact_secrets(art.summary[:4000], config=self._config),
+                    }
+                elif phase == "refine":
+                    from sushi.core.router import ChatMessage, TaskProfile
+
+                    prior_r = str(fresh_ctx["prior_summaries"].get("research") or "")
+                    resp = await self._router.complete(
+                        [
+                            ChatMessage(
+                                role="system",
+                                content=(
+                                    "Produce a crisp technical execution spec (JSON or bullets) "
+                                    "from the goal and research."
+                                ),
+                            ),
+                            ChatMessage(
+                                role="user",
+                                content=f"Goal: {cleaned_goal}\nResearch:\n{prior_r}",
+                            ),
+                        ],
+                        profile=TaskProfile.FAST,
+                    )
+                    result = {
+                        "ok": True,
+                        "provider": resp.provider,
+                        "summary": redact_secrets(resp.text[:4000], config=self._config),
+                    }
+                elif phase == "build":
+                    build_res = await self._bridge.delegate(
+                        DelegationRequest(
+                            prompt=(
+                                f"Goal: {cleaned_goal}\n"
+                                f"Spec: {fresh_ctx['prior_summaries'].get('refine', '')}"
+                            ),
+                            workspace_root=ws_root,
+                            mode=DelegationMode.ACCEPT_EDITS,
+                            session_id=session_id,
+                            goal=cleaned_goal,
+                            verify=False,
+                        )
+                    )
+                    result = {
+                        "ok": bool(build_res.ok),
+                        "exit_code": build_res.exit_code,
+                        "error_code": build_res.error_code,
+                        "summary": redact_secrets(build_res.summary[:2000], config=self._config),
+                    }
+                else:
+                    result = {
+                        "ok": False,
+                        "error_code": "PHASE_RUNNER_NOT_CONFIGURED",
+                        "summary": f"No automated runner bound for phase '{phase}'.",
+                    }
+            except Exception as exc:
+                result = {
+                    "ok": False,
+                    "error_code": str(getattr(exc, "error_code", type(exc).__name__)),
+                    "summary": redact_secrets(str(exc)[:1000], config=self._config),
+                }
+
+            artifact_path = wf_dir / f"{idx:02d}_{phase}.json"
+            artifact_path.write_text(
+                json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8"
+            )
+            prior_results[phase] = result
+            if result.get("ok"):
+                if phase not in checkpoint["completed_phases"]:
+                    checkpoint["completed_phases"].append(phase)
+            else:
+                overall_ok = False
+            checkpoint["results"] = prior_results
+            checkpoint["status"] = "completed" if overall_ok else "halted"
+            checkpoint["updated_at"] = datetime.now(UTC).isoformat()
+            ckpt_path = save_workflow_checkpoint(wf_dir, checkpoint)
+            phase_reports.append({"phase": phase, "artifact": str(artifact_path), **result})
+            if not result.get("ok"):
+                break
+
+        checkpoint["status"] = "completed" if overall_ok else "halted"
+        checkpoint["updated_at"] = datetime.now(UTC).isoformat()
+        ckpt_path = save_workflow_checkpoint(wf_dir, checkpoint)
+        return {
+            "ok": overall_ok,
+            "workflow_id": wf_id,
+            "status": checkpoint["status"],
+            "checkpoint_path": str(ckpt_path),
+            "phases": phase_reports,
+        }

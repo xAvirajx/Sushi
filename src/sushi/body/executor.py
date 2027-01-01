@@ -33,6 +33,7 @@ from sushi.body.os_primitives import (
     click_mouse_win32,
     double_click_mouse_win32,
     move_mouse_win32,
+    paste_text_win32,
     scroll_mouse_win32,
     send_win32_hotkey,
     send_win32_text,
@@ -258,6 +259,7 @@ class ActionExecutor:
         undo_journal: UndoJournal | None = None,
         app_trust: AppTrustManager | None = None,
         virtual_pointer_enabled: bool = False,
+        cursor_overlay: Any | None = None,
     ) -> None:
         self._gate = safety_gate
         self._observer = observer
@@ -275,6 +277,7 @@ class ActionExecutor:
         self._hotkey_fn = hotkey_fn or send_win32_hotkey
         self._overlay = overlay
         self._guide_hud = guide_hud
+        self._cursor_overlay = cursor_overlay
         self._on_dry_run_event = on_dry_run_event
         self._on_guide_step = on_guide_step
         self._on_confirmation_prompt = on_confirmation_prompt
@@ -424,6 +427,9 @@ class ActionExecutor:
     def _on_native_takeover_threadsafe(self, reason: str, delta_px: float) -> None:
         if self._guide_hud is not None:
             self._guide_hud.clear()
+        if self._cursor_overlay is not None:
+            with contextlib.suppress(Exception):
+                self._cursor_overlay.hide()
         self._queue.flush(mark_aborted=True)
         mapped_reason = (
             "escape_key"
@@ -491,6 +497,9 @@ class ActionExecutor:
         """Atomically trip abort, flush Python/Rust queues, and release all 11 modifiers."""
         if self._guide_hud is not None:
             self._guide_hud.clear()
+        if self._cursor_overlay is not None:
+            with contextlib.suppress(Exception):
+                self._cursor_overlay.hide()
         dropped = self._queue.flush(mark_aborted=True)
         if self._guard is not None:
             if hasattr(self._guard, "trigger_abort"):
@@ -1452,6 +1461,16 @@ class ActionExecutor:
                             f"Cannot execute DRIVE '{act}': target coordinates unavailable."
                         )
                     cx, cy = target.click_point
+                    if self._cursor_overlay is not None:
+                        with contextlib.suppress(Exception):
+                            if target.bbox_screen is not None:
+                                bx1, by1, bx2, by2 = target.bbox_screen
+                                self._cursor_overlay.highlight_rect(
+                                    bx1, by1, max(1, bx2 - bx1), max(1, by2 - by1),
+                                    label=target.control_name[:28],
+                                )
+                            self._cursor_overlay.move_to(cx, cy)
+                            self._cursor_overlay.pulse_click(cx, cy)
                     if on_expected is not None:
                         on_expected(cx, cy)
                     click_btn = "right" if act == "right_click" else action.button
@@ -1466,6 +1485,10 @@ class ActionExecutor:
                     if target.click_point is None:
                         raise ValueError("Cannot execute DRIVE double_click without coordinates.")
                     cx, cy = target.click_point
+                    if self._cursor_overlay is not None:
+                        with contextlib.suppress(Exception):
+                            self._cursor_overlay.move_to(cx, cy)
+                            self._cursor_overlay.pulse_click(cx, cy)
                     if on_expected is not None:
                         on_expected(cx, cy)
                     return self._mouse_double_click_fn(
@@ -1479,6 +1502,9 @@ class ActionExecutor:
                     if target.click_point is None:
                         raise ValueError("Cannot execute DRIVE move_mouse without coordinates.")
                     cx, cy = target.click_point
+                    if self._cursor_overlay is not None:
+                        with contextlib.suppress(Exception):
+                            self._cursor_overlay.move_to(cx, cy)
                     if on_expected is not None:
                         on_expected(cx, cy)
                     return self._mouse_move_fn(
@@ -1490,6 +1516,16 @@ class ActionExecutor:
                 if act in {"type", "type_text", "set_value"}:
                     if target.click_point is not None:
                         cx, cy = target.click_point
+                        if self._cursor_overlay is not None:
+                            with contextlib.suppress(Exception):
+                                if target.bbox_screen is not None:
+                                    bx1, by1, bx2, by2 = target.bbox_screen
+                                    self._cursor_overlay.highlight_rect(
+                                        bx1, by1, max(1, bx2 - bx1), max(1, by2 - by1),
+                                        label=target.control_name[:28],
+                                    )
+                                self._cursor_overlay.move_to(cx, cy)
+                                self._cursor_overlay.pulse_click(cx, cy)
                         if on_expected is not None:
                             on_expected(cx, cy)
                         self._mouse_click_fn(
@@ -1502,6 +1538,25 @@ class ActionExecutor:
                     if self._is_aborted():
                         raise UserControlInterruptError("Takeover detected prior to typing.")
                     return self._type_text_fn(action.value, speed=os_speed)
+                if act == "paste_text":
+                    px, py = target.click_point if target.click_point is not None else (None, None)
+                    if px is not None and py is not None:
+                        if self._cursor_overlay is not None:
+                            with contextlib.suppress(Exception):
+                                self._cursor_overlay.move_to(px, py)
+                                self._cursor_overlay.pulse_click(px, py)
+                        if on_expected is not None:
+                            on_expected(px, py)
+                    return paste_text_win32(
+                        action.value,
+                        x=px,
+                        y=py,
+                        window_title=target.window_title or action.window_title,
+                        press_enter=bool(action.press_enter),
+                        speed=os_speed,
+                        click_fn=self._mouse_click_fn,
+                        hotkey_fn=self._hotkey_fn,
+                    )
                 if act in {"hotkey", "press_key"}:
                     return self._hotkey_fn(action.keys)
                 if act == "scroll":

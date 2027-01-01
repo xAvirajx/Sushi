@@ -703,3 +703,165 @@ vm.runInNewContext(code, sandbox);
     )
     assert proc.returncode == 0, f"Node PWA test failed:\n{proc.stdout}\n{proc.stderr}"
     assert json.loads(proc.stdout.strip())["ok"] is True
+
+
+def test_red_modal_has_no_defpushbutton_on_deny() -> None:
+    """FIX 1.4: Cancel (Esc) button must not carry BS_DEFPUSHBUTTON so Enter never auto-denies."""
+    repo_root = Path(__file__).resolve().parent.parent
+    src = (repo_root / "src" / "sushi" / "presence" / "red_modal.py").read_text(encoding="utf-8")
+    idx = src.find('"Cancel (Esc)"')
+    assert idx != -1
+    snippet = src[idx : idx + 200]
+    assert "BS_DEFPUSHBUTTON" not in snippet
+    assert "BS_PUSHBUTTON" in snippet
+
+
+async def test_native_modal_unavailable_keeps_pwa_approval_card_live(tmp_path: Path) -> None:
+    """FIX 1.4: If native Win32 modal returns 'unavailable', PWA wait_task stays active."""
+    from sushi.body.safety import ExecutionRequest, SafetyGate
+    from sushi.presence.red_modal import NativeRedModal
+
+    class _UnavailableBackend:
+        def show_red_modal(self, **_kw: object) -> str:
+            return "unavailable"
+
+    cfg_dir = tmp_path / "config"
+    data_dir = tmp_path / "data"
+    cfg_dir.mkdir(exist_ok=True)
+    (cfg_dir / "SOUL.md").write_text("You are Sushi.", encoding="utf-8")
+    (cfg_dir / "USER.md.template").write_text("Name: Tester", encoding="utf-8")
+    mem = MemoryStore(data_dir=data_dir, config_dir=cfg_dir)
+    cards: list[dict[str, object]] = []
+    gate = SafetyGate(
+        mem,
+        default_ttl_seconds=120.0,
+        on_approval_request=lambda card: cards.append(dict(card)),
+        red_modal=NativeRedModal(backend=_UnavailableBackend()),  # type: ignore[arg-type]
+    )
+    executed = False
+    try:
+
+        async def _approve_via_pwa() -> None:
+            while not cards:
+                await asyncio.sleep(0.01)
+            await asyncio.sleep(0.05)
+            req_id = str(cards[0]["request_id"])
+            mem.resolve_approval(req_id, decision="approve")
+
+        def _exec() -> str:
+            nonlocal executed
+            executed = True
+            return "pwa-approved-ok"
+
+        approver = asyncio.create_task(_approve_via_pwa())
+        res = await gate.gate_and_execute(
+            ExecutionRequest("delete_file", 0, {"path": "notes/pwa.txt"}),
+            _exec,
+            ttl_seconds=5.0,
+        )
+        await approver
+        assert res.ok is True
+        assert executed is True
+    finally:
+        gate.close()
+        mem.close()
+
+
+def test_typed_approve_handles_desktop_red_remote_block_and_passthrough(tmp_path: Path) -> None:
+    """FIX 1.4: Typed 'approve' resolves desktop Red, blocks mobile, and falls through if empty."""
+    from collections.abc import AsyncIterator, Sequence
+
+    from sushi.core.router import ChatMessage, StreamChunk, TaskProfile
+
+    class _FallbackRouter:
+        def __init__(self) -> None:
+            self.seen: list[str] = []
+
+        async def stream(
+            self,
+            messages: Sequence[ChatMessage],
+            *,
+            profile: TaskProfile = TaskProfile.FAST,
+            **_kwargs: object,
+        ) -> AsyncIterator[StreamChunk]:
+            self.seen.append(messages[-1].content)
+            yield StreamChunk(
+                delta="Continuing pending plan from chat context.",
+                provider="gemini",
+                model="gemini-3.8-flash",
+            )
+
+        async def aclose(self) -> None:
+            return None
+
+    cfg_dir = tmp_path / "config"
+    data_dir = tmp_path / "data"
+    cfg_dir.mkdir(exist_ok=True)
+    (cfg_dir / "SOUL.md").write_text("You are Sushi.", encoding="utf-8")
+    (cfg_dir / "USER.md.template").write_text("Name: Tester", encoding="utf-8")
+    cfg = SushiConfig(
+        app_secret="pwa-slice4-secret",
+        gemini_api_key="gk",
+        data_dir=data_dir,
+        config_dir=cfg_dir,
+    )
+    mem = MemoryStore(data_dir=data_dir, config_dir=cfg_dir)
+    router = _FallbackRouter()
+    app = create_app(cfg, memory=mem, router=router)  # type: ignore[arg-type]
+    try:
+        with TestClient(app) as client:
+            login_res = client.post("/api/auth/login", json={"secret": "pwa-slice4-secret"})
+            assert login_res.status_code == 200
+
+            # 1. Nothing pending -> 'approve' must fall through instead of Amber error
+            with client.websocket_connect("/ws", headers={"Origin": "http://testserver"}) as ws:
+                ws.send_json({"type": "user_message", "session_id": "ap1", "text": "approve"})
+                events: list[dict[str, object]] = []
+                for _ in range(20):
+                    ev = ws.receive_json()
+                    events.append(ev)
+                    if ev["type"] == "assistant_done":
+                        break
+            done = next(e for e in events if e["type"] == "assistant_done")
+            assert "No Amber countdown action" not in str(done["full_text"])
+            assert "Continuing pending plan" in str(done["full_text"])
+
+            # 2. Pending Red -> mobile WS typed 'approve' is blocked & returns exact request_id
+            rec = mem.create_pending_approval(
+                session_id="ap2",
+                tier="red",
+                action="delete_file",
+                summary="Delete temp.txt",
+                details={"args": {"path": "temp.txt"}},
+                ttl_seconds=120,
+            )
+            with client.websocket_connect(
+                "/ws?client=mobile", headers={"Origin": "http://testserver"}
+            ) as mws:
+                _replayed = mws.receive_json()
+                mws.send_json({"type": "user_message", "session_id": "ap2", "text": "approve"})
+                m_events: list[dict[str, object]] = []
+                for _ in range(20):
+                    ev = mws.receive_json()
+                    m_events.append(ev)
+                    if ev["type"] == "assistant_done":
+                        break
+            m_done = next(e for e in m_events if e["type"] == "assistant_done")
+            assert rec.request_id in str(m_done["full_text"])
+            assert len(mem.list_pending_approvals()) == 1
+
+            # 3. Pending Red -> local desktop PWA typed 'approve' resolves it cleanly
+            with client.websocket_connect("/ws", headers={"Origin": "http://testserver"}) as ws:
+                _replayed = ws.receive_json()
+                ws.send_json({"type": "user_message", "session_id": "ap2", "text": "approve"})
+                d_events: list[dict[str, object]] = []
+                for _ in range(20):
+                    ev = ws.receive_json()
+                    d_events.append(ev)
+                    if ev["type"] == "assistant_done":
+                        break
+            d_done = next(e for e in d_events if e["type"] == "assistant_done")
+            assert rec.request_id in str(d_done["full_text"])
+            assert mem.list_pending_approvals() == []
+    finally:
+        mem.close()

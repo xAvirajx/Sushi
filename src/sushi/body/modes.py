@@ -108,6 +108,7 @@ class DesktopAction:
     vision_coords: tuple[int, int] | None = None
     label: str = ""
     speed: str | None = None
+    press_enter: bool = False
     session_id: str = "default"
     message_id: int | None = None
     wparam: int = 0

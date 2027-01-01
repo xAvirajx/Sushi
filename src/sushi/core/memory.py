@@ -1264,8 +1264,123 @@ class MemoryStore:
             VALUES (?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET updated_at = excluded.updated_at
             """,
-            (session_id, session_id, now_iso, now_iso),
+            (session_id, "New Chat" if session_id != "default" else "Main Chat", now_iso, now_iso),
         )
+
+    def create_session(
+        self,
+        *,
+        session_id: str | None = None,
+        title: str = "New Chat",
+    ) -> dict[str, Any]:
+        """Create (or return existing) persisted chat session row."""
+        sid = (session_id or f"chat-{uuid.uuid4().hex[:10]}").strip()[:64]
+        clean_title = " ".join(str(title or "New Chat").split()).strip()[:64] or "New Chat"
+        now_iso = _format_iso(self._now())
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO sessions(id, title, created_at, updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET updated_at = excluded.updated_at
+                """,
+                (sid, clean_title, now_iso, now_iso),
+            )
+            self._commit_unlocked()
+            row = self._conn.execute(
+                "SELECT id, title, created_at, updated_at FROM sessions WHERE id = ?",
+                (sid,),
+            ).fetchone()
+        return {
+            "id": str(row["id"]) if row else sid,
+            "title": str(row["title"]) if row else clean_title,
+            "created_at": str(row["created_at"]) if row else now_iso,
+            "updated_at": str(row["updated_at"]) if row else now_iso,
+            "message_count": 0,
+            "last_message_preview": "",
+        }
+
+    def list_sessions(self, *, limit: int = 30) -> list[dict[str, Any]]:
+        """List recent persisted chat sessions ordered by newest activity."""
+        cap = max(1, min(100, int(limit)))
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT
+                    s.id,
+                    s.title,
+                    s.created_at,
+                    s.updated_at,
+                    (SELECT COUNT(*) FROM messages m
+                     WHERE m.session_id = s.id AND m.role IN ('user', 'assistant')) AS msg_count,
+                    (SELECT m2.content FROM messages m2
+                     WHERE m2.session_id = s.id AND m2.role IN ('user', 'assistant')
+                     ORDER BY m2.id DESC LIMIT 1) AS last_msg
+                FROM sessions s
+                ORDER BY s.updated_at DESC
+                LIMIT ?
+                """,
+                (cap,),
+            ).fetchall()
+        out: list[dict[str, Any]] = []
+        for row in rows:
+            preview = " ".join(str(row["last_msg"] or "").split()).strip()[:80]
+            out.append(
+                {
+                    "id": str(row["id"]),
+                    "title": str(row["title"] or row["id"]),
+                    "created_at": str(row["created_at"]),
+                    "updated_at": str(row["updated_at"]),
+                    "message_count": int(row["msg_count"] or 0),
+                    "last_message_preview": preview,
+                }
+            )
+        return out
+
+    def get_session_messages(
+        self,
+        session_id: str,
+        *,
+        limit: int = 100,
+        include_tools: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Return chronological persisted conversation turns for a session."""
+        sid = session_id.strip() or "default"
+        cap = max(1, min(500, int(limit)))
+        role_clause = "" if include_tools else "AND role IN ('user', 'assistant')"
+        with self._lock:
+            rows = self._conn.execute(
+                f"""
+                SELECT id, session_id, role, content, created_at
+                FROM messages
+                WHERE session_id = ? {role_clause}
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (sid, cap),
+            ).fetchall()
+        return [
+            {
+                "id": int(row["id"]),
+                "session_id": str(row["session_id"]),
+                "role": str(row["role"]),
+                "content": str(row["content"]),
+                "created_at": str(row["created_at"]),
+            }
+            for row in reversed(rows)
+        ]
+
+    def delete_session(self, session_id: str) -> bool:
+        """Delete a chat session, its messages, and evict its Tier-1 RAM cache."""
+        sid = session_id.strip()
+        if not sid:
+            return False
+        with self._lock:
+            self._conn.execute("DELETE FROM messages WHERE session_id = ?", (sid,))
+            cur = self._conn.execute("DELETE FROM sessions WHERE id = ?", (sid,))
+            self._tier1.pop(sid, None)
+            self._commit_unlocked()
+            return cur.rowcount > 0
 
     def add_message(self, session_id: str, role: str, content: str) -> StoredMessage:
         """Persist a turn to Tier-2 SQLite+FTS5 and update the Tier-1 RAM sliding window."""
@@ -1273,6 +1388,17 @@ class MemoryStore:
         safe_content = redact_secrets(content, extra_secrets=self._secrets)
         with self._lock:
             self._ensure_session_unlocked(session_id, now_iso)
+            if role == "user":
+                title_cand = " ".join(safe_content.split()).strip()[:48]
+                if title_cand:
+                    self._conn.execute(
+                        """
+                        UPDATE sessions
+                        SET title = ?
+                        WHERE id = ? AND (title = id OR title IN ('New Chat', 'Main Chat'))
+                        """,
+                        (title_cand, session_id),
+                    )
             cursor = self._conn.execute(
                 """
                 INSERT INTO messages(session_id, role, content, created_at)
@@ -1647,6 +1773,7 @@ class MemoryStore:
         query: str,
         max_chars: int = MAX_CONTEXT_CHARS,
         recall_limit: int = 5,
+        max_history_turns: int | None = None,
         dynamic_state: Mapping[str, Any] | str | None = None,
         tool_declarations: Sequence[str] | None = None,
     ) -> list[ChatMessage]:
@@ -1695,6 +1822,8 @@ class MemoryStore:
         used_chars += len(dynamic_text)
 
         tier1_turns = compact_retry_traces(self.get_tier1_window(session_id))
+        if max_history_turns is not None and max_history_turns > 0:
+            tier1_turns = tier1_turns[-int(max_history_turns) :]
         selected_turns: list[ChatMessage] = []
         for turn in reversed(tier1_turns):
             role_low = turn.role.strip().lower()
@@ -4629,6 +4758,30 @@ class MemoryStore:
                 (clean_key, encoded, now_iso),
             )
             self._commit_unlocked()
+
+    def get_response_speed(self, default: str = "balanced") -> str:
+        """Return saved response speed preference (`balanced` or `fastest`)."""
+        raw = str(self.get_setting("response_speed", default) or default).strip().lower()
+        return raw if raw in {"balanced", "fastest"} else "balanced"
+
+    def set_response_speed(self, speed: str) -> str:
+        """Persist response speed preference (`balanced` or `fastest`)."""
+        norm = str(speed or "").strip().lower()
+        if norm not in {"balanced", "fastest"}:
+            raise ValueError("Response speed must be 'balanced' or 'fastest'.")
+        self.set_setting("response_speed", norm)
+        return norm
+
+    def get_custom_instructions(self, default: str = "") -> str:
+        """Return user's custom instructions stored in SQLite `app_settings`."""
+        raw = self.get_setting("custom_instructions", default)
+        return str(raw or "")[:1500]
+
+    def set_custom_instructions(self, text: str) -> str:
+        """Persist user's custom instructions (capped at 1500 chars)."""
+        cleaned = redact_secrets(str(text or "").strip(), extra_secrets=self._secrets)[:1500]
+        self.set_setting("custom_instructions", cleaned)
+        return cleaned
 
     def get_setup_state(self) -> dict[str, Any]:
         """Return resumable Phase 1 onboarding state (never stores secrets)."""

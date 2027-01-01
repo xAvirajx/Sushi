@@ -68,24 +68,58 @@ class WatchdogSnapshot:
     action_taken: str = ""
 
 
+_DETACHED_BROWSER_NAMES: frozenset[str] = frozenset(
+    {"chrome.exe", "chrome", "msedge.exe", "msedge", "brave.exe", "brave"}
+)
+
+
+def _is_detached_browser_proc(proc: psutil.Process) -> bool:
+    """Return True for interactive non-headless browser roots detached from Sushi."""
+    try:
+        name = str(proc.name() or "").strip().casefold()
+        if name not in _DETACHED_BROWSER_NAMES:
+            return False
+        cmdline = [str(arg).casefold() for arg in (proc.cmdline() or ())]
+    except (psutil.NoSuchProcess, psutil.AccessDenied) as exc:
+        logger.debug("watchdog.browser_probe_skipped err=%s", exc)
+        return False
+    return not any(arg.startswith("--headless") for arg in cmdline)
+
+
 def process_tree_rss_mb(pid: int) -> float:
-    """Return total RSS in MiB across `pid` and all recursive children."""
+    """Return total RSS in MiB across `pid` and its own children (excluding detached Chrome)."""
     if pid <= 0:
         return 0.0
     try:
         root = psutil.Process(pid)
-        procs = [root, *root.children(recursive=True)]
     except (psutil.NoSuchProcess, psutil.AccessDenied) as exc:
         logger.debug("watchdog.process_lookup_ended pid=%s err=%s", pid, exc)
         return 0.0
 
+    queue: collections.deque[tuple[psutil.Process, bool]] = collections.deque([(root, True)])
+    seen_pids: set[int] = set()
     total_bytes = 0
-    for proc in procs:
+    while queue:
+        proc, is_root = queue.popleft()
+        raw_pid = getattr(proc, "pid", None)
+        if isinstance(raw_pid, int) and not isinstance(raw_pid, bool):
+            if raw_pid in seen_pids:
+                continue
+            seen_pids.add(raw_pid)
+        if not is_root and _is_detached_browser_proc(proc):
+            continue
         try:
             total_bytes += int(proc.memory_info().rss)
         except (psutil.NoSuchProcess, psutil.AccessDenied) as exc:
             logger.debug("watchdog.child_rss_skipped err=%s", exc)
             continue
+        try:
+            children = proc.children(recursive=False)
+        except (psutil.NoSuchProcess, psutil.AccessDenied) as exc:
+            logger.debug("watchdog.children_lookup_skipped err=%s", exc)
+            continue
+        for child in children:
+            queue.append((child, False))
     return total_bytes / (1024.0 * 1024.0)
 
 

@@ -89,11 +89,30 @@ _APP_TITLE_HINTS: dict[str, tuple[str, ...]] = {
     "edge": ("microsoft edge", "edge"),
     "msedge": ("microsoft edge", "edge"),
     "chrome": ("google chrome", "chrome"),
+    "firefox": ("mozilla firefox", "firefox"),
+    "brave": ("brave",),
     "code": ("visual studio code",),
     "vscode": ("visual studio code",),
+    "cursor": ("cursor",),
+    "antigravity": ("antigravity",),
+    "agy": ("antigravity",),
     "terminal": ("terminal", "powershell", "command prompt"),
     "wt": ("terminal", "powershell", "command prompt"),
     "spotify": ("spotify",),
+    "whatsapp": ("whatsapp",),
+    "whatsapp desktop": ("whatsapp",),
+    "wispr": ("wispr flow", "wispr"),
+    "wispr flow": ("wispr flow", "wispr"),
+    "open wispr": ("wispr flow", "wispr"),
+    "discord": ("discord",),
+    "slack": ("slack",),
+    "telegram": ("telegram",),
+    "obsidian": ("obsidian",),
+    "notion": ("notion",),
+    "vlc": ("vlc",),
+    "excel": ("excel",),
+    "word": ("word",),
+    "powerpoint": ("powerpoint",),
     "taskmgr": ("task manager",),
     "task manager": ("task manager",),
 }
@@ -213,7 +232,7 @@ def _configure_win32_apis() -> tuple[Any, Any]:
         _WIN32_BOUND = True
     return user32, kernel32
 
-# Static allowlist for fast, safe app launch without WMI or Start-Menu scans
+# Static allowlist for fast, safe app launch across PATH, Registry App Paths, install dirs & UWP
 APP_ALLOWLIST: dict[str, str] = {
     "notepad": "notepad.exe",
     "calc": "calc.exe",
@@ -225,13 +244,126 @@ APP_ALLOWLIST: dict[str, str] = {
     "edge": "msedge.exe",
     "msedge": "msedge.exe",
     "chrome": "chrome.exe",
+    "firefox": "firefox.exe",
+    "brave": "brave.exe",
     "code": "code.exe",
     "vscode": "code.exe",
+    "cursor": "cursor.exe",
+    "antigravity": "antigravity.exe",
+    "agy": "agy.exe",
     "terminal": "wt.exe",
     "wt": "wt.exe",
     "spotify": "spotify.exe",
+    "whatsapp": "whatsapp.exe",
+    "whatsapp desktop": "whatsapp.exe",
+    "wispr": "wispr flow.exe",
+    "wispr flow": "wispr flow.exe",
+    "open wispr": "wispr flow.exe",
+    "discord": "discord.exe",
+    "slack": "slack.exe",
+    "telegram": "telegram.exe",
+    "obsidian": "obsidian.exe",
+    "notion": "notion.exe",
+    "vlc": "vlc.exe",
+    "excel": "excel.exe",
+    "word": "winword.exe",
+    "powerpoint": "powerpnt.exe",
     "taskmgr": "taskmgr.exe",
     "task manager": "taskmgr.exe",
+}
+
+_AUMID_RE = re.compile(r"^[A-Za-z0-9._!\-]+$")
+_APPS_FOLDER_PREFIX = "shell:AppsFolder\\"
+_START_APPS_CACHE_TTL_S = 300.0
+_START_APPS_CACHE_LOCK = threading.Lock()
+_START_APPS_CACHE: tuple[float, list[tuple[str, str]]] = (0.0, [])
+
+# Relative candidate paths checked beneath %ProgramFiles%, %ProgramFiles(x86)%,
+# %LOCALAPPDATA%\Programs, and %LOCALAPPDATA% (when not found on PATH / App Paths).
+_KNOWN_SAFE_INSTALL_RELPATHS: dict[str, tuple[tuple[str, str], ...]] = {
+    "chrome.exe": (
+        ("ProgramFiles", r"Google\Chrome\Application\chrome.exe"),
+        ("ProgramFiles(x86)", r"Google\Chrome\Application\chrome.exe"),
+        ("LOCALAPPDATA", r"Google\Chrome\Application\chrome.exe"),
+    ),
+    "msedge.exe": (
+        ("ProgramFiles(x86)", r"Microsoft\Edge\Application\msedge.exe"),
+        ("ProgramFiles", r"Microsoft\Edge\Application\msedge.exe"),
+    ),
+    "firefox.exe": (
+        ("ProgramFiles", r"Mozilla Firefox\firefox.exe"),
+        ("ProgramFiles(x86)", r"Mozilla Firefox\firefox.exe"),
+    ),
+    "brave.exe": (
+        ("ProgramFiles", r"BraveSoftware\Brave-Browser\Application\brave.exe"),
+        ("ProgramFiles(x86)", r"BraveSoftware\Brave-Browser\Application\brave.exe"),
+        ("LOCALAPPDATA", r"BraveSoftware\Brave-Browser\Application\brave.exe"),
+    ),
+    "code.exe": (
+        ("LOCALAPPDATA", r"Programs\Microsoft VS Code\Code.exe"),
+        ("ProgramFiles", r"Microsoft VS Code\Code.exe"),
+    ),
+    "cursor.exe": (
+        ("LOCALAPPDATA", r"Programs\cursor\Cursor.exe"),
+        ("ProgramFiles", r"Cursor\Cursor.exe"),
+    ),
+    "antigravity.exe": (
+        ("LOCALAPPDATA", r"Programs\Antigravity\Antigravity.exe"),
+        ("LOCALAPPDATA", r"Antigravity\Antigravity.exe"),
+        ("ProgramFiles", r"Antigravity\Antigravity.exe"),
+    ),
+    "agy.exe": (
+        ("LOCALAPPDATA", r"agy\bin\agy.exe"),
+        ("LOCALAPPDATA", r"Programs\agy\agy.exe"),
+    ),
+    "spotify.exe": (
+        ("APPDATA", r"Spotify\Spotify.exe"),
+        ("LOCALAPPDATA", r"Microsoft\WindowsApps\Spotify.exe"),
+    ),
+    "wispr flow.exe": (
+        ("LOCALAPPDATA", r"WisprFlow\Wispr Flow.exe"),
+        ("LOCALAPPDATA", r"Programs\Wispr Flow\Wispr Flow.exe"),
+        ("LOCALAPPDATA", r"Programs\WisprFlow\Wispr Flow.exe"),
+        ("ProgramFiles", r"Wispr Flow\Wispr Flow.exe"),
+    ),
+    "discord.exe": (
+        ("LOCALAPPDATA", r"Discord\Update.exe"),
+        ("LOCALAPPDATA", r"Programs\Discord\Discord.exe"),
+    ),
+    "slack.exe": (
+        ("LOCALAPPDATA", r"slack\slack.exe"),
+        ("ProgramFiles", r"Slack\slack.exe"),
+    ),
+    "telegram.exe": (
+        ("APPDATA", r"Telegram Desktop\Telegram.exe"),
+        ("LOCALAPPDATA", r"Programs\Telegram Desktop\Telegram.exe"),
+        ("ProgramFiles", r"Telegram Desktop\Telegram.exe"),
+    ),
+    "obsidian.exe": (
+        ("LOCALAPPDATA", r"Programs\Obsidian\Obsidian.exe"),
+        ("LOCALAPPDATA", r"Obsidian\Obsidian.exe"),
+        ("ProgramFiles", r"Obsidian\Obsidian.exe"),
+    ),
+    "notion.exe": (
+        ("LOCALAPPDATA", r"Programs\Notion\Notion.exe"),
+        ("ProgramFiles", r"Notion\Notion.exe"),
+    ),
+    "vlc.exe": (
+        ("ProgramFiles", r"VideoLAN\VLC\vlc.exe"),
+        ("ProgramFiles(x86)", r"VideoLAN\VLC\vlc.exe"),
+    ),
+    "excel.exe": (
+        ("ProgramFiles", r"Microsoft Office\root\Office16\EXCEL.EXE"),
+        ("ProgramFiles(x86)", r"Microsoft Office\root\Office16\EXCEL.EXE"),
+    ),
+    "winword.exe": (
+        ("ProgramFiles", r"Microsoft Office\root\Office16\WINWORD.EXE"),
+        ("ProgramFiles(x86)", r"Microsoft Office\root\Office16\WINWORD.EXE"),
+    ),
+    "powerpnt.exe": (
+        ("ProgramFiles", r"Microsoft Office\root\Office16\POWERPNT.EXE"),
+        ("ProgramFiles(x86)", r"Microsoft Office\root\Office16\POWERPNT.EXE"),
+    ),
 }
 
 
@@ -403,13 +535,170 @@ def run_shell_command(
     return f"Command exited with code {proc.returncode}:\n{output}"
 
 
+def _is_not_in_cwd(candidate: Path, cwd: Path | None) -> bool:
+    if cwd is None:
+        return True
+    try:
+        return candidate.resolve().parent != cwd
+    except OSError:
+        return False
+
+
+def _lookup_registry_app_path(exe_name: str, *, cwd: Path | None) -> str | None:
+    """Query HKCU/HKLM `App Paths\\<exe_name>` on Windows (zero subprocess)."""
+    if not _IS_WIN:
+        return None
+    try:
+        import winreg
+    except ImportError:
+        return None
+    subkey = rf"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\{exe_name}"
+    for hive in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+        try:
+            with winreg.OpenKey(hive, subkey) as key:
+                raw_val, _reg_type = winreg.QueryValueEx(key, "")
+        except OSError:
+            continue
+        if not isinstance(raw_val, str):
+            continue
+        cleaned = raw_val.strip().strip('"')
+        if not cleaned:
+            continue
+        cand = Path(os.path.expandvars(cleaned))
+        if cand.is_absolute() and cand.is_file() and _is_not_in_cwd(cand, cwd):
+            return str(cand)
+    return None
+
+
+def _lookup_known_install_dir(
+    exe_name: str,
+    *,
+    env: Mapping[str, str],
+    cwd: Path | None,
+) -> str | None:
+    """Probe explicit safe Windows install roots for known executables."""
+    norm = exe_name.strip().lower()
+    if norm == "discord.exe":
+        local_app = env.get("LOCALAPPDATA", "")
+        if local_app:
+            discord_root = Path(local_app) / "Discord"
+            if discord_root.is_dir():
+                matches = sorted(
+                    discord_root.glob("app-*/Discord.exe"),
+                    reverse=True,
+                )
+                for match in matches:
+                    if match.is_file() and _is_not_in_cwd(match, cwd):
+                        return str(match)
+    if norm == "wispr flow.exe":
+        local_app = env.get("LOCALAPPDATA", "")
+        if local_app:
+            for root_name in ("WisprFlow", "Wispr Flow"):
+                root = Path(local_app) / root_name
+                if root.is_dir():
+                    matches = sorted(
+                        root.glob("app-*/Wispr Flow.exe"),
+                        reverse=True,
+                    )
+                    for match in matches:
+                        if match.is_file() and _is_not_in_cwd(match, cwd):
+                            return str(match)
+    for env_key, rel_path in _KNOWN_SAFE_INSTALL_RELPATHS.get(norm, ()):
+        base = env.get(env_key, "")
+        if not base:
+            continue
+        cand = Path(base) / rel_path
+        if cand.is_absolute() and cand.is_file() and _is_not_in_cwd(cand, cwd):
+            return str(cand)
+    return None
+
+
+def _load_start_apps_cached(*, force_refresh: bool = False) -> list[tuple[str, str]]:
+    """Fetch `(Name, AppID)` pairs from `Get-StartApps` with a 5-minute in-memory TTL cache."""
+    global _START_APPS_CACHE
+    if not _IS_WIN:
+        return []
+    now = time.monotonic()
+    with _START_APPS_CACHE_LOCK:
+        cached_at, cached_items = _START_APPS_CACHE
+        if not force_refresh and cached_items and (now - cached_at) < _START_APPS_CACHE_TTL_S:
+            return list(cached_items)
+    ps_exe = resolve_safe_executable("powershell.exe")
+    if not ps_exe:
+        return []
+    try:
+        proc = subprocess.run(
+            [ps_exe, "-NoProfile", "-Command", "Get-StartApps | ConvertTo-Json -Compress"],
+            shell=False,
+            env=scrub_child_env(),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=10.0,
+            check=False,
+            creationflags=_CREATE_NO_WINDOW,
+        )
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        logger.warning("os_primitives.get_start_apps_failed err=%s", exc)
+        return []
+    if proc.returncode != 0 or not (proc.stdout or "").strip():
+        return []
+    try:
+        import json as _json
+
+        parsed = _json.loads(proc.stdout)
+    except ValueError as exc:
+        logger.warning("os_primitives.get_start_apps_invalid_json err=%s", exc)
+        return []
+    rows = [parsed] if isinstance(parsed, dict) else (parsed if isinstance(parsed, list) else [])
+    items: list[tuple[str, str]] = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        name = str(row.get("Name") or "").strip()
+        app_id = str(row.get("AppID") or "").strip()
+        if name and app_id and _AUMID_RE.fullmatch(app_id):
+            items.append((name, app_id))
+    with _START_APPS_CACHE_LOCK:
+        _START_APPS_CACHE = (time.monotonic(), items)
+    return list(items)
+
+
+def _match_start_app_aumid(app_alias: str, entries: list[tuple[str, str]]) -> str | None:
+    """Match an app alias against Start Apps `(Name, AppID)` entries safely."""
+    raw = app_alias.strip().casefold()
+    if raw.startswith("open "):
+        raw = raw[5:].strip()
+    norm = re.sub(r"[^a-z0-9]+", "", raw)
+    if not norm:
+        return None
+    # 1. Exact normalized match
+    for name, app_id in entries:
+        n_norm = re.sub(r"[^a-z0-9]+", "", name.casefold())
+        if n_norm == norm and _AUMID_RE.fullmatch(app_id):
+            return app_id
+    # 2. Word-boundary / prefix / substring match (preferring shortest matching name)
+    hits: list[tuple[int, str]] = []
+    for name, app_id in entries:
+        n_low = name.casefold()
+        n_norm = re.sub(r"[^a-z0-9]+", "", n_low)
+        if not _AUMID_RE.fullmatch(app_id):
+            continue
+        if norm in n_norm or (raw and raw in n_low):
+            hits.append((len(n_norm), app_id))
+    if hits:
+        hits.sort(key=lambda item: item[0])
+        return hits[0][1]
+    return None
+
+
 def resolve_safe_executable(
     exe_name: str,
     *,
     which_fn: Callable[[str], str | None] | None = None,
     environ: Mapping[str, str] | None = None,
 ) -> str | None:
-    """Resolve an executable on PATH while preventing Windows CWD binary hijacking."""
+    """Resolve an executable via safe PATH, Windows Registry App Paths, and known install dirs."""
     if which_fn is not None:
         return which_fn(exe_name)
 
@@ -419,6 +708,7 @@ def resolve_safe_executable(
         cwd = None
 
     env = os.environ if environ is None else environ
+    # Step 1: Safe PATH scan (prevents Windows CWD binary hijacking)
     raw_path = env.get("PATH", "")
     for entry in raw_path.split(os.pathsep):
         cleaned = entry.strip()
@@ -434,13 +724,60 @@ def resolve_safe_executable(
         if cwd is not None and resolved_dir == cwd:
             continue
         hit = shutil.which(str(resolved_dir / exe_name))
-        if hit:
-            try:
-                if cwd is not None and Path(hit).resolve().parent == cwd:
-                    continue
-            except OSError:
-                continue
+        if hit and _is_not_in_cwd(Path(hit), cwd):
             return hit
+
+    # Steps 2 & 3 only probe host registry/install dirs when not using an isolated fake environ
+    if environ is None:
+        # Step 2: Windows Registry App Paths (HKCU + HKLM)
+        reg_hit = _lookup_registry_app_path(exe_name, cwd=cwd)
+        if reg_hit:
+            return reg_hit
+        # Step 3: Known safe install directories
+        dir_hit = _lookup_known_install_dir(exe_name, env=env, cwd=cwd)
+        if dir_hit:
+            return dir_hit
+    return None
+
+
+def resolve_windows_app(
+    app_alias: str,
+    *,
+    which_fn: Callable[[str], str | None] | None = None,
+    environ: Mapping[str, str] | None = None,
+    start_apps_fn: Callable[[], list[tuple[str, str]]] | None = None,
+) -> str | None:
+    """Resolve a Windows app via safe PATH, Registry App Paths, install dirs, or UWP AUMID."""
+    key = app_alias.strip().lower()
+    if not key:
+        return None
+    exe_name = APP_ALLOWLIST.get(key)
+    if exe_name is None:
+        # Accept explicit .exe name only if it matches an allowlisted target
+        norm_key = re.sub(r"[^a-z0-9]+", "", key)
+        for alias, target_exe in APP_ALLOWLIST.items():
+            if re.sub(r"[^a-z0-9]+", "", alias) == norm_key:
+                exe_name = target_exe
+                key = alias
+                break
+    lookup_exe = exe_name or (key if key.endswith(".exe") else f"{key}.exe")
+
+    if which_fn is not None and start_apps_fn is None:
+        return which_fn(lookup_exe)
+
+    # Steps 1-3: Safe PATH -> Registry App Paths -> Known safe install dirs
+    exe_hit = resolve_safe_executable(lookup_exe, which_fn=which_fn, environ=environ)
+    if exe_hit:
+        return exe_hit
+
+    # Step 4: UWP / MSIX Store Apps via shell:AppsFolder\<AUMID>
+    if environ is not None and start_apps_fn is None:
+        return None
+    entries = start_apps_fn() if start_apps_fn is not None else _load_start_apps_cached()
+    if entries:
+        aumid = _match_start_app_aumid(key, entries)
+        if aumid:
+            return f"{_APPS_FOLDER_PREFIX}{aumid}"
     return None
 
 
@@ -461,16 +798,27 @@ def launch_allowlisted_app(
             f"Application '{app_alias}' is not in allowlist.",
         )
 
-    resolved = resolve_safe_executable(exe_name, which_fn=which_fn)
+    resolved = resolve_windows_app(key, which_fn=which_fn)
     if not resolved:
         raise OSPrimitiveError(
             "EXECUTABLE_NOT_FOUND",
-            f"Executable '{exe_name}' not found on safe system PATH.",
+            f"Executable '{exe_name}' not found via PATH, App Paths, install dirs, or Start Apps.",
         )
     spawner = popen_fn or subprocess.Popen
+    if resolved.startswith(_APPS_FOLDER_PREFIX):
+        aumid = resolved[len(_APPS_FOLDER_PREFIX) :]
+        if not _AUMID_RE.fullmatch(aumid):
+            raise OSPrimitiveError(
+                "INVALID_AUMID",
+                f"Rejected invalid AppUserModelID for '{app_alias}'.",
+            )
+        explorer_exe = resolve_safe_executable("explorer.exe") or "explorer.exe"
+        argv = [explorer_exe, f"{_APPS_FOLDER_PREFIX}{aumid}"]
+    else:
+        argv = [resolved]
     try:
         proc = spawner(
-            [resolved],
+            argv,
             shell=False,
             env=scrub_child_env(),
             stdin=subprocess.DEVNULL,
@@ -737,6 +1085,11 @@ def find_matching_window(
             windows = []
     else:
         windows = list_windows()
+
+    # 0. Exact case-insensitive title match (prevents IDE/editor titles shadowing real apps)
+    for hwnd, title in windows:
+        if title.strip().casefold() == needle_raw:
+            return (hwnd, title)
 
     # 1. Exact case-insensitive substring match on window title
     for hwnd, title in windows:
@@ -1068,6 +1421,63 @@ def write_clipboard(
     except Exception as exc:
         logger.warning("os_primitives.clipboard_write_failed err=%s", exc)
         raise OSPrimitiveError("CLIPBOARD_WRITE_ERROR", f"Clipboard write failed: {exc}") from exc
+
+
+def paste_text_win32(
+    text: str,
+    *,
+    x: int | None = None,
+    y: int | None = None,
+    window_title: str = "",
+    press_enter: bool = False,
+    speed: str | None = None,
+    read_clip_fn: Callable[[], str] | None = None,
+    write_clip_fn: Callable[[str], None] | None = None,
+    focus_fn: Callable[[str], str] | None = None,
+    click_fn: Callable[..., Any] | None = None,
+    hotkey_fn: Callable[[str], str] | None = None,
+    sleep_fn: Callable[[float], None] | None = None,
+) -> str:
+    """Fast Skydive-style clipboard paste: save clipboard -> write -> click -> Ctrl+V -> restore."""
+    if text is None:
+        raise OSPrimitiveError("INVALID_TEXT", "Text to paste cannot be None.")
+    sleeper = sleep_fn or time.sleep
+    reader = read_clip_fn or read_clipboard
+    writer = write_clip_fn or write_clipboard
+    hotkeys = hotkey_fn or send_win32_hotkey
+    focuser = focus_fn or focus_window_by_title
+    clicker = click_fn or click_mouse_win32
+
+    prior_clipboard: str | None = None
+    try:
+        prior_clipboard = reader()
+    except OSPrimitiveError:
+        prior_clipboard = None
+    except Exception as exc:
+        logger.debug("os_primitives.paste_backup_clipboard_failed err=%s", exc)
+        prior_clipboard = None
+
+    writer(text)
+    try:
+        if window_title.strip():
+            focuser(window_title.strip())
+            sleeper(0.05)
+        if x is not None and y is not None:
+            clicker(int(x), int(y), button="left", speed=speed)
+            sleeper(0.04)
+        hotkeys("ctrl+v")
+        if press_enter:
+            sleeper(0.05)
+            hotkeys("enter")
+    finally:
+        sleeper(0.05)
+        if prior_clipboard is not None:
+            try:
+                writer(prior_clipboard)
+            except Exception as exc:
+                logger.warning("os_primitives.paste_restore_clipboard_failed err=%s", exc)
+    suffix = " + Enter" if press_enter else ""
+    return f"Pasted {len(text)} character(s) via clipboard{suffix}."
 
 
 def get_system_environment_tag() -> str:

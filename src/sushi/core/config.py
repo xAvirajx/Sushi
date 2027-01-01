@@ -353,6 +353,9 @@ class SushiConfig:
     memory_write_approval: bool = True
     max_verification_attempts: int = 3
     approval_ttl_s: float = 120.0
+    max_tool_iterations: int = 30
+    max_tool_calls_per_turn: int = 60
+    max_consecutive_tool_failures: int = 4
 
     # Phase 2 Local Windows Body & Voice Wake
     wake_enabled: bool = False
@@ -392,6 +395,7 @@ class SushiConfig:
     mcp_servers_path: str = ""
     google_oauth_client_id: str = ""
     canva_mcp_url: str = ""
+    render_api_key: str = ""
     cron_enabled: bool = True
     morning_brief_cron: str = "30 8 * * *"
     trigger_poll_interval_s: int = 180
@@ -451,6 +455,8 @@ class SushiConfig:
     live_duplex: bool = False
     live_screen_fps: float = 1.0
     action_speed: str = "normal"
+    response_speed: str = "balanced"
+    custom_instructions: str = ""
 
     # Phase 9 Cross-App Orchestra, Roster, Inbox & Opt-In Add-Ons (ADR-012)
     orchestra_max_attempts: int = 3
@@ -583,6 +589,12 @@ class SushiConfig:
             raise ConfigError(f"SUSHI_MCP_PORT={self.mcp_port} must be between 1 and 65535.")
         if self.relay_drain_interval_s < 1:
             raise ConfigError("SUSHI_RELAY_DRAIN_INTERVAL_S must be >= 1.")
+        if self.max_tool_iterations < 1:
+            raise ConfigError("SUSHI_MAX_TOOL_ITERATIONS must be >= 1.")
+        if self.max_tool_calls_per_turn < 1:
+            raise ConfigError("SUSHI_MAX_TOOL_CALLS_PER_TURN must be >= 1.")
+        if self.max_consecutive_tool_failures < 1:
+            raise ConfigError("SUSHI_MAX_CONSECUTIVE_TOOL_FAILURES must be >= 1.")
         if self.mode == SushiMode.HYBRID:
             if not self.relay_secret:
                 raise ConfigError(
@@ -856,6 +868,13 @@ class SushiConfig:
                 f"Invalid SUSHI_ACTION_SPEED='{self.action_speed}'. "
                 "Expected one of: deliberate, normal, instant."
             )
+        if self.response_speed.strip().lower() not in {"balanced", "fastest"}:
+            raise ConfigError(
+                f"Invalid SUSHI_RESPONSE_SPEED='{self.response_speed}'. "
+                "Expected one of: balanced, fastest."
+            )
+        if len(self.custom_instructions) > 1500:
+            raise ConfigError("SUSHI_CUSTOM_INSTRUCTIONS cannot exceed 1500 characters.")
         validate_model_allowed(self.live_model)
         if not math.isfinite(self.live_screen_fps) or not (0.0 < self.live_screen_fps <= 5.0):
             raise ConfigError("SUSHI_LIVE_SCREEN_FPS must be in (0.0, 5.0].")
@@ -1163,6 +1182,18 @@ def load_config(
             get("SUSHI_APPROVAL_TTL_S", "120.0"),
             field_name="SUSHI_APPROVAL_TTL_S",
         ),
+        max_tool_iterations=_parse_int(
+            get("SUSHI_MAX_TOOL_ITERATIONS", "30"),
+            field_name="SUSHI_MAX_TOOL_ITERATIONS",
+        ),
+        max_tool_calls_per_turn=_parse_int(
+            get("SUSHI_MAX_TOOL_CALLS_PER_TURN", "60"),
+            field_name="SUSHI_MAX_TOOL_CALLS_PER_TURN",
+        ),
+        max_consecutive_tool_failures=_parse_int(
+            get("SUSHI_MAX_CONSECUTIVE_TOOL_FAILURES", "4"),
+            field_name="SUSHI_MAX_CONSECUTIVE_TOOL_FAILURES",
+        ),
         wake_enabled=_parse_bool(
             get("SUSHI_WAKE_ENABLED", "true"),
             field_name="SUSHI_WAKE_ENABLED",
@@ -1245,6 +1276,7 @@ def load_config(
         mcp_servers_path=get("SUSHI_MCP_SERVERS_PATH", ""),
         google_oauth_client_id=get("GOOGLE_OAUTH_CLIENT_ID", ""),
         canva_mcp_url=get("CANVA_MCP_URL", "").rstrip("/"),
+        render_api_key=get_secret("RENDER_API_KEY", "render", ""),
         cron_enabled=_parse_bool(
             get("SUSHI_CRON_ENABLED", "true"),
             field_name="SUSHI_CRON_ENABLED",
@@ -1353,6 +1385,8 @@ def load_config(
             field_name="SUSHI_LIVE_SCREEN_FPS",
         ),
         action_speed=get("SUSHI_ACTION_SPEED", "normal").strip().lower(),
+        response_speed=get("SUSHI_RESPONSE_SPEED", "balanced").strip().lower(),
+        custom_instructions=get("SUSHI_CUSTOM_INSTRUCTIONS", "")[:1500],
         orchestra_max_attempts=_parse_int(
             get("SUSHI_ORCHESTRA_MAX_ATTEMPTS", "3"),
             field_name="SUSHI_ORCHESTRA_MAX_ATTEMPTS",

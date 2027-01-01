@@ -541,3 +541,147 @@ async def test_def14_background_mode_vision_coords_returns_background_unsupporte
     finally:
         gate.close()
         mem.close()
+
+
+def test_natural_mode_switch_replay_and_persistence(tmp_path: Path) -> None:
+    """FIX 1.2: Natural mode switch phrases work, replay pending elevation tasks, and persist."""
+    from collections.abc import AsyncIterator, Sequence
+
+    from fastapi.testclient import TestClient
+
+    from sushi.body.fast_path import OSHandlers
+    from sushi.core.config import SushiConfig
+    from sushi.core.router import ChatMessage, StreamChunk, TaskProfile
+    from sushi.server.app import create_app
+
+    class _ModeRouter:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def stream(
+            self,
+            _messages: Sequence[ChatMessage],
+            *,
+            profile: TaskProfile = TaskProfile.FAST,
+            **_kwargs: object,
+        ) -> AsyncIterator[StreamChunk]:
+            self.calls += 1
+            if self.calls == 1:
+                yield StreamChunk(
+                    delta='{"tool":"focus_window","args":{"title":"Chrome"}}',
+                    provider="gemini",
+                    model="gemini-3.8-flash",
+                )
+            elif self.calls == 2:
+                yield StreamChunk(
+                    delta="Please switch to drive mode so I can focus Chrome.",
+                    provider="gemini",
+                    model="gemini-3.8-flash",
+                )
+            elif self.calls == 3:
+                yield StreamChunk(
+                    delta='{"tool":"focus_window","args":{"title":"Chrome"}}',
+                    provider="gemini",
+                    model="gemini-3.8-flash",
+                )
+            else:
+                yield StreamChunk(
+                    delta="Focused Chrome in drive mode.",
+                    provider="gemini",
+                    model="gemini-3.8-flash",
+                )
+
+        async def aclose(self) -> None:
+            return None
+
+    cfg_dir = tmp_path / "config"
+    data_dir = tmp_path / "data"
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+    (cfg_dir / "SOUL.md").write_text("# SOUL\nYou are Sushi.", encoding="utf-8")
+    (cfg_dir / "USER.md.template").write_text("# USER\nOwner", encoding="utf-8")
+    cfg = SushiConfig(
+        app_secret="mode-secret-123",
+        gemini_api_key="gk",
+        data_dir=data_dir,
+        config_dir=cfg_dir,
+    )
+    mem = _make_memory(tmp_path)
+    focused: list[str] = []
+    handlers = OSHandlers(
+        workspace_dir=data_dir / "workspace",
+        focus_window_fn=lambda t: focused.append(t) or f"Focused {t}",
+    )
+    router = _ModeRouter()
+    app = create_app(cfg, memory=mem, router=router, os_handlers=handlers)  # type: ignore[arg-type]
+    with TestClient(app) as client:
+        assert client.post("/api/auth/login", json={"secret": "mode-secret-123"}).status_code == 200
+        # 1. focus_window in background mode triggers BackgroundUnsupported & queues elevation task
+        with client.websocket_connect("/ws", headers={"Origin": "http://testserver"}) as ws:
+            ws.send_json(
+                {
+                    "type": "user_message",
+                    "session_id": "ms1",
+                    "text": "please bring the Chrome window forward for me",
+                }
+            )
+            for _ in range(30):
+                ev = ws.receive_json()
+                if ev["type"] == "assistant_done":
+                    break
+        assert focused == []
+
+        # 2. Natural affirmation + generic continuation switches to drive AND replays pending task!
+        with client.websocket_connect("/ws", headers={"Origin": "http://testserver"}) as ws:
+            ws.send_json(
+                {
+                    "type": "user_message",
+                    "session_id": "ms1",
+                    "text": "Yes, switch to drive mode and perform.",
+                }
+            )
+            events: list[dict[str, object]] = []
+            for _ in range(40):
+                ev = ws.receive_json()
+                events.append(ev)
+                if ev["type"] == "assistant_done":
+                    break
+        assert focused == ["Chrome"]
+        assert client.get("/api/presence/status").json()["execution_mode"] == "drive"
+
+        # 3. Bare "switch back to background mode" flips mode cleanly without LLM call
+        calls_before = router.calls
+        with client.websocket_connect("/ws", headers={"Origin": "http://testserver"}) as ws:
+            ws.send_json(
+                {
+                    "type": "user_message",
+                    "session_id": "ms1",
+                    "text": "switch back to background mode",
+                }
+            )
+            for _ in range(15):
+                ev = ws.receive_json()
+                if ev["type"] == "assistant_done":
+                    break
+        assert router.calls == calls_before
+        assert client.get("/api/presence/status").json()["execution_mode"] == "background"
+
+        # 4. Persistence across restart: switch to drive, build fresh app2
+        with client.websocket_connect("/ws", headers={"Origin": "http://testserver"}) as ws:
+            ws.send_json(
+                {
+                    "type": "user_message",
+                    "session_id": "ms1",
+                    "text": "switch to drive mode",
+                }
+            )
+            for _ in range(15):
+                ev = ws.receive_json()
+                if ev["type"] == "assistant_done":
+                    break
+    app2 = create_app(cfg)
+    with TestClient(app2) as client2:
+        assert (
+            client2.post("/api/auth/login", json={"secret": "mode-secret-123"}).status_code == 200
+        )
+        assert client2.get("/api/presence/status").json()["execution_mode"] == "drive"
+    mem.close()

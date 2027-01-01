@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="en" data-theme="dark" data-accent="teal" data-register="desk" data-reduce-transparency="false">
+<html lang="en" data-theme="dark" data-accent="teal" data-register="desk" data-reduce-transparency="false" data-developer-mode="false">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
@@ -164,6 +164,13 @@
       <span class="banner-copy">Paused because you moved your mouse or typed.</span>
       <button id="resume-control-btn" type="button" class="btn-primary btn-compact">Resume Sushi</button>
     </div>
+    <div id="rate-limit-banner" class="banner rate-limit-banner glass-surface hidden" role="status">
+      <span id="rate-limit-banner-text" class="banner-copy"></span>
+      <div class="btn-group">
+        <button id="rate-limit-open-settings-btn" type="button" class="glass-pill-btn subtle-btn btn-compact">Add backup key</button>
+        <button id="rate-limit-dismiss-btn" type="button" class="icon-close-btn" aria-label="Dismiss rate limit notice">×</button>
+      </div>
+    </div>
     <div id="priority-alerts-strip" class="priority-alerts-strip hidden" aria-live="polite"></div>
 
     <!-- Calm Bar-First Stage (expands only for replies, approvals, escalations, or Controls) -->
@@ -198,6 +205,20 @@
             <p id="welcome-hero-hint">Speak naturally, type a quick command, or try saying “switch theme to rust”.</p>
           </section>
 
+          <!-- Conversation Session Bar (+ New Chat & Recent Chats) -->
+          <div id="session-bar" class="session-bar glass-surface" aria-label="Chat sessions">
+            <div class="session-bar-left">
+              <label for="session-select" class="visually-hidden">Recent chats</label>
+              <select id="session-select" class="glass-select session-select" aria-label="Recent chats">
+                <option value="default">Main Chat</option>
+              </select>
+            </div>
+            <div class="session-bar-right">
+              <button id="new-chat-btn" type="button" class="glass-pill-btn subtle-btn btn-compact" title="Start a fresh chat (saves tokens)">+ New Chat</button>
+              <button id="delete-chat-btn" type="button" class="glass-pill-btn subtle-btn btn-compact" title="Delete current chat">Delete</button>
+            </div>
+          </div>
+
           <!-- Conversation Feed -->
           <div id="chat-feed" class="chat-feed" aria-live="polite"></div>
 
@@ -223,9 +244,9 @@
               </button>
               <div id="exec-mode-switch" class="segmented-glass" role="group" aria-label="How Sushi acts">
                 <button id="exec-mode-bg-btn" type="button" class="seg-btn is-active" data-exec-mode="background" aria-pressed="true" title="Work quietly without moving your mouse">Quiet</button>
-                <button id="exec-mode-guide-btn" type="button" class="seg-btn" data-exec-mode="guide" aria-pressed="false" title="Show on-screen arrows and hints">Guide</button>
-                <button id="exec-mode-drive-btn" type="button" class="seg-btn" data-exec-mode="drive" aria-pressed="false" title="Let Sushi move your mouse and type">Take over</button>
-                <button id="exec-mode-dryrun-btn" type="button" class="seg-btn" data-exec-mode="dry_run" aria-pressed="false" title="Preview what Sushi plans before clicking">Preview</button>
+                <button id="exec-mode-guide-btn" type="button" class="seg-btn" data-exec-mode="guide" aria-pressed="false" title="Show on-screen arrows and hints">Guide Me</button>
+                <button id="exec-mode-drive-btn" type="button" class="seg-btn" data-exec-mode="drive" aria-pressed="false" title="Let Sushi move your mouse and type">Active Control</button>
+                <button id="exec-mode-dryrun-btn" type="button" class="seg-btn" data-exec-mode="dry_run" aria-pressed="false" title="Preview what Sushi plans before clicking">Preview Only</button>
               </div>
             </div>
             <div class="expanded-bar-group">
@@ -466,6 +487,10 @@
                   <span class="swatch-dot tone-sage" aria-hidden="true"></span>
                   <span>Sage</span>
                 </button>
+                <button id="accent-cyber-btn" type="button" class="swatch-chip" data-accent-choice="cyber" aria-pressed="false" title="Neon Cyber Glass">
+                  <span class="swatch-dot tone-cyber" aria-hidden="true"></span>
+                  <span>Cyber</span>
+                </button>
               </div>
               <div class="popover-divider" aria-hidden="true"></div>
               <div class="popover-row">
@@ -535,12 +560,99 @@
         </div>
         <div class="pref-row">
           <div>
+            <label for="developer-mode-toggle" class="pref-label">Developer Mode</label>
+            <span class="pref-hint">Show model names, step counts, and raw tool logs</span>
+          </div>
+          <input id="developer-mode-toggle" type="checkbox">
+        </div>
+        <div class="pref-row">
+          <div>
             <span class="pref-label">App updates</span>
             <span id="update-status-readout" class="pref-hint">Installs when you quit</span>
           </div>
           <button id="check-updates-btn" type="button" class="glass-pill-btn subtle-btn">Check updates</button>
         </div>
       </div>
+
+      <!-- Settings: Use on Your Phone (Tailscale Private Link + QR + Tutorial) -->
+      <section id="phone-access-settings" class="drawer-prefs-card glass-subcard phone-access-settings" aria-label="Use on Your Phone">
+        <div class="row-between">
+          <div>
+            <h4>Phone Access</h4>
+            <p class="pref-hint">Private mobile app on your own devices — never exposed to the public internet</p>
+          </div>
+          <span id="phone-access-badge" class="glass-badge">Setup Needed</span>
+        </div>
+        <div class="phone-link-row">
+          <label for="phone-link-input" class="visually-hidden">Your Personal Phone Link</label>
+          <input id="phone-link-input" type="text" class="phone-link-input" readonly value="Checking link…">
+          <button id="phone-link-copy-btn" type="button" class="glass-pill-btn subtle-btn btn-compact">Copy</button>
+        </div>
+        <div class="phone-qr-wrap">
+          <img id="phone-qr-img" class="phone-qr-img hidden" alt="QR code to pair your phone with Sushi">
+          <div class="phone-qr-meta">
+            <span class="pref-hint">6-digit pairing code</span>
+            <span id="phone-pair-code" class="phone-pair-code">------</span>
+            <div class="btn-group">
+              <button id="phone-enable-serve-btn" type="button" class="btn-primary btn-compact">Enable Phone Link</button>
+              <button id="phone-qr-refresh-btn" type="button" class="glass-pill-btn subtle-btn btn-compact">Refresh QR</button>
+            </div>
+          </div>
+        </div>
+        <p id="phone-access-status" class="readout-line hidden" role="status"></p>
+        <ol class="phone-steps-list">
+          <li>Install Tailscale on this Windows laptop and sign in (<strong>tailscale.com/download</strong>).</li>
+          <li>Install the Tailscale app on your Android or iPhone and sign in with the <strong>same account</strong>.</li>
+          <li>Click <strong>Enable Phone Link</strong> (or run <code>tailscale serve --bg 8090</code> once) — keeps Sushi 100% private to your own devices, never exposed to the public internet.</li>
+          <li>Scan the QR code or open your personal link on your phone and tap <strong>Add to Home Screen</strong> for the full Sushi mobile app.</li>
+        </ol>
+      </section>
+
+      <!-- Settings: Tips & Speed (Token Optimization + Skydive-Style Controls) -->
+      <section id="tips-speed-settings" class="drawer-prefs-card glass-subcard tips-speed-settings" aria-label="Tips and Speed">
+        <div class="row-between">
+          <div>
+            <h4>Tips &amp; Speed</h4>
+            <p class="pref-hint">Tune responsiveness, custom instructions, and free-tier token usage</p>
+          </div>
+        </div>
+        <div class="pref-row">
+          <label for="response-speed-select">Response speed</label>
+          <select id="response-speed-select" class="glass-select">
+            <option value="balanced" selected>Balanced (Saves Tokens)</option>
+            <option value="fastest">Fastest (Uses More Tokens)</option>
+          </select>
+        </div>
+        <div class="pref-row">
+          <label for="tips-cursor-speed-select">Cursor speed</label>
+          <select id="tips-cursor-speed-select" class="glass-select">
+            <option value="deliberate">Smooth</option>
+            <option value="normal" selected>Balanced</option>
+            <option value="instant">Fast</option>
+          </select>
+        </div>
+        <div class="stacked-form">
+          <label for="custom-instructions-input">Custom instructions</label>
+          <textarea
+            id="custom-instructions-input"
+            class="tips-speed-textarea"
+            maxlength="1500"
+            placeholder="Tell Sushi how you like it to work — e.g. always keep summaries under 3 bullet points"
+          ></textarea>
+          <div class="btn-group">
+            <button id="tips-speed-save-btn" type="button" class="btn-primary btn-compact">Save preferences</button>
+          </div>
+          <p id="tips-speed-status" class="readout-line hidden" role="status"></p>
+        </div>
+        <ol class="tips-list">
+          <li><strong>Add 2 Free Keys:</strong> Pair a free Gemini key with a free Groq or OpenRouter backup key so Sushi never stalls on rate limits.</li>
+          <li><strong>Start a New Chat for New Topics:</strong> Long chat histories resend old context on every turn — click <strong>New Chat</strong> when switching tasks to cut token use by up to 60%.</li>
+          <li><strong>Be Specific in One Prompt:</strong> “Search City Sushi Short, summarize it, close tab, send to UP KATTAA on WhatsApp” uses fewer turns than 5 separate back-and-forth messages.</li>
+          <li><strong>Use Built-In Fast Actions:</strong> Asking Sushi to open desktop apps (WhatsApp, Chrome, Spotify) or summarize YouTube directly uses 1 fast tool call instead of expensive screen-reading loops.</li>
+          <li><strong>Keep “Quiet” Mode for Simple Tasks, “Active Control” for Visual Apps:</strong> Avoids unnecessary screenshots when text/browser tools can do the job faster.</li>
+          <li><strong>Upgrade Anytime (Your Choice):</strong> Sushi is 100% free forever — if you paste a paid Gemini, OpenAI, or Claude key, Sushi automatically runs faster with zero daily caps.</li>
+        </ol>
+      </section>
 
       <!-- Settings: Your AI (Phase 4) -->
       <section id="your-ai-settings" class="drawer-prefs-card glass-subcard your-ai-settings" aria-label="Your AI">
@@ -550,6 +662,9 @@
             <p class="pref-hint">Pick, test, and lock where Sushi sends prompts</p>
           </div>
           <span id="ai-active-badge" class="glass-badge">Free Router · Default</span>
+        </div>
+        <div class="btn-group">
+          <button id="open-byok-setup-btn" type="button" class="glass-pill-btn subtle-btn">Manage Free API Keys (BYOK)</button>
         </div>
 
         <div id="ai-mode-group" class="ai-mode-grid" role="group" aria-label="AI backend mode">
@@ -1073,6 +1188,44 @@
           <button id="peek-close-btn" type="button" class="icon-close-btn" aria-label="Close detail view">×</button>
         </div>
         <pre id="peek-body" class="peek-body"></pre>
+      </div>
+    </div>
+
+    <!-- 100% Free BYOK Key Setup Modal -->
+    <div id="byok-setup-modal" class="peek-backdrop hidden" tabindex="-1" role="dialog" aria-modal="true" aria-labelledby="byok-setup-title">
+      <div class="byok-setup-card glass-surface">
+        <div class="row-between">
+          <div>
+            <h2 id="byok-setup-title">API Key Setup</h2>
+            <p class="pref-hint">100% Free &amp; Local — runs directly on your own API keys, stored encrypted in Windows Credential Manager.</p>
+          </div>
+          <button id="byok-close-btn" type="button" class="icon-close-btn" aria-label="Close API key setup">×</button>
+        </div>
+        <p id="byok-chain-status" class="readout-line" role="status">Checking configured keys…</p>
+
+        <section class="byok-step glass-subcard" aria-label="Step 1: Recommended Free Key">
+          <div class="row-between">
+            <h3>Step 1 · Recommended Free Key</h3>
+            <span id="byok-gemini-badge" class="glass-badge">Not set</span>
+          </div>
+          <p class="pref-hint">
+            Get a free Google Gemini key from
+            <a id="byok-gemini-portal-link" class="byok-portal-link" target="_blank" rel="noopener noreferrer">Google AI Studio</a>
+            and paste it below.
+          </p>
+          <form id="byok-gemini-form" class="byok-inline-form">
+            <input id="byok-gemini-key-input" type="password" autocomplete="off" placeholder="Paste Gemini API key">
+            <button id="byok-gemini-save-btn" type="submit" class="btn-primary btn-compact">Test &amp; Save</button>
+            <button id="byok-gemini-save-skip-btn" type="button" class="glass-pill-btn subtle-btn btn-compact byok-save-skip-btn">Save without testing</button>
+          </form>
+          <p id="byok-gemini-status" class="readout-line hidden" role="status"></p>
+        </section>
+
+        <section class="byok-step glass-subcard" aria-label="Step 2: Optional Backup or Paid Keys">
+          <h3>Step 2 · Optional Backup or Paid Keys</h3>
+          <p class="pref-hint">Add a free backup key (Groq, OpenRouter, NVIDIA NIM) so Sushi seamlessly switches over if one hits its rate limit, or optional paid keys (OpenAI, Anthropic).</p>
+          <div id="byok-backup-list" class="byok-backup-list"></div>
+        </section>
       </div>
     </div>
   </div>

@@ -21,10 +21,12 @@ def create_mobile_router(*, static_dir: Path, config: SushiConfig) -> APIRouter:
     """Create the decoupled `/m` mobile PWA router."""
     router = APIRouter(tags=["mobile"])
 
-    @router.get("/m")
-    async def mobile_index(request: Request) -> Response:
+    def _serve_mobile_html(request: Request) -> Response:
         response = FileResponse(static_dir / "mobile.html", media_type="text/html")
         if has_tailscale_identity_header(request):
+            if not config.tailscale_allowed_users:
+                # Allow phone browsers to authenticate via 6-digit pairing code / QR cookie.
+                return response
             ts_user = is_trusted_tailscale_serve_user(
                 request, config.tailscale_allowed_users
             )
@@ -43,11 +45,19 @@ def create_mobile_router(*, static_dir: Path, config: SushiConfig) -> APIRouter:
                     value=token,
                     max_age=TAILSCALE_SESSION_TTL_SECONDS,
                     httponly=True,
-                    samesite="strict",
+                    samesite="lax",
                     secure=True,
                     path="/",
                 )
         return response
+
+    @router.get("/m")
+    async def mobile_index(request: Request) -> Response:
+        return _serve_mobile_html(request)
+
+    @router.get("/m/pair")
+    async def mobile_pair(request: Request) -> Response:
+        return _serve_mobile_html(request)
 
     @router.get("/m/manifest.json")
     async def mobile_manifest() -> FileResponse:

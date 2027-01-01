@@ -962,3 +962,409 @@ def test_def11_memory_save_executes_without_approval_and_prompts_clarified(
         assert "Cobalt-77" in last_prompt
     finally:
         mem.close()
+
+
+def test_parse_tool_calls_extracts_fenced_and_balanced_json_with_prose() -> None:
+    """FIX 1.1: parse_tool_calls handles leading/trailing prose & strip_tool_json cleans UI."""
+    from sushi.body.desktop_tools import parse_tool_calls, strip_tool_json_from_prose
+
+    mixed_fenced = (
+        "**Executing in Drive mode…**\n\n"
+        "```json\n"
+        '{"tools": [{"tool": "launch_app", "args": {"app": "chrome"}}]}\n'
+        "```\n"
+        "Let me know if you need anything else."
+    )
+    assert parse_tool_calls(mixed_fenced) == [("launch_app", {"app": "chrome"})]
+    cleaned = strip_tool_json_from_prose(mixed_fenced)
+    assert "```json" not in cleaned
+    assert '"tools"' not in cleaned
+    assert "Executing in Drive mode" in cleaned
+
+    mixed_bare = 'Sure! {"tool":"set_ui_theme","args":{"accent":"cyber"}} Done.'
+    assert parse_tool_calls(mixed_bare) == [("set_ui_theme", {"accent": "cyber"})]
+    assert '"tool"' not in strip_tool_json_from_prose(mixed_bare)
+
+    # Non-tool JSON remains untouched
+    normal_json = 'Example config:\n```json\n{"name": "Alice", "role": "dev"}\n```'
+    assert parse_tool_calls(normal_json) is None
+    assert "Alice" in strip_tool_json_from_prose(normal_json)
+
+
+def test_streaming_live_never_dumps_raw_tool_json_with_leading_prose(tmp_path: Path) -> None:
+    """FIX 1.1: Leading prose before fenced JSON still executes tools and never dumps raw JSON."""
+    mixed_reply = (
+        "**Executing in Drive mode…**\n\n"
+        "```json\n"
+        '{"tools": [{"tool": "launch_app", "args": {"app": "chrome"}}]}\n'
+        "```"
+    )
+    client, mem, _router, launched, _focused, _sess = _setup_app(
+        tmp_path,
+        llm_responses=[mixed_reply, "Opened Chrome."],
+    )
+    try:
+        _auth_login(client)
+        with client.websocket_connect("/ws", headers={"Origin": "http://testserver"}) as ws:
+            ws.send_json(
+                {
+                    "type": "user_message",
+                    "session_id": "slice1-prose",
+                    "text": "hey buddy please take care of chrome for me",
+                }
+            )
+            events: list[dict[str, Any]] = []
+            for _ in range(40):
+                ev = ws.receive_json()
+                events.append(ev)
+                if ev["type"] in {"assistant_done", "error"}:
+                    break
+        assert launched == ["chrome"]
+        all_text = " ".join(
+            str(e.get("delta") or e.get("full_text") or "") for e in events
+        )
+        assert "```json" not in all_text
+        assert '"tools"' not in all_text
+    finally:
+        mem.close()
+
+
+def test_native_tool_calls_execute_without_text_parsing_and_internal_ui_tools(
+    tmp_path: Path,
+) -> None:
+    """FIX 1.1/1.2/1.6: Native StreamChunk.tool_calls invoke set_execution_mode & set_ui_theme."""
+    from sushi.core.router import ToolCall
+
+    class _NativeToolRouter:
+        def __init__(self) -> None:
+            self.step = 0
+
+        async def stream(
+            self,
+            messages: Sequence[ChatMessage],
+            *,
+            profile: TaskProfile = TaskProfile.FAST,
+            tools: Any = None,
+            **_kwargs: Any,
+        ) -> AsyncIterator[StreamChunk]:
+            assert tools is not None and len(tools) >= 20
+            self.step += 1
+            if self.step == 1:
+                yield StreamChunk(
+                    delta="",
+                    provider="gemini",
+                    model="gemini-3.8-flash",
+                    tool_calls=(
+                        ToolCall(name="set_execution_mode", args={"mode": "drive"}, id="tc1"),
+                        ToolCall(name="set_ui_theme", args={"accent": "cyber"}, id="tc2"),
+                    ),
+                )
+            else:
+                yield StreamChunk(
+                    delta="Switched to drive mode and cyber theme.",
+                    provider="gemini",
+                    model="gemini-3.8-flash",
+                )
+
+        async def aclose(self) -> None:
+            return None
+
+    cfg_dir = tmp_path / "config"
+    data_dir = tmp_path / "data"
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+    (cfg_dir / "SOUL.md").write_text("# SOUL\nYou are Sushi.", encoding="utf-8")
+    (cfg_dir / "USER.md.template").write_text("# USER\nOwner", encoding="utf-8")
+    cfg = SushiConfig(
+        app_secret="super-secret-pin-123",
+        gemini_api_key="test-gemini",
+        data_dir=data_dir,
+        config_dir=cfg_dir,
+    )
+    mem = MemoryStore(data_dir=data_dir, config_dir=cfg_dir, root_dir=tmp_path)
+    app = create_app(cfg, memory=mem, router=_NativeToolRouter())  # type: ignore[arg-type]
+    client = TestClient(app)
+    try:
+        _auth_login(client)
+        with client.websocket_connect("/ws", headers={"Origin": "http://testserver"}) as ws:
+            ws.send_json(
+                {
+                    "type": "user_message",
+                    "session_id": "native-tc",
+                    "text": "prepare drive mode and neon style",
+                }
+            )
+            events: list[dict[str, Any]] = []
+            for _ in range(40):
+                ev = ws.receive_json()
+                events.append(ev)
+                if ev["type"] in {"assistant_done", "error"}:
+                    break
+        assert any(e["type"] == "assistant_done" for e in events), events
+        assert app.state.ui_theme.accent == "cyber"
+        assert (data_dir / "ui_theme.json").is_file()
+        assert json.loads((data_dir / "ui_theme.json").read_text(encoding="utf-8"))["accent"] == (
+            "cyber"
+        )
+        assert mem.get_setting("execution_mode") == "drive"
+    finally:
+        mem.close()
+
+
+def test_configurable_budgets_separate_observe_and_circuit_breaker(tmp_path: Path) -> None:
+    """FIX 1.5: Observe calls don't consume mutation budget; consecutive failures trip breaker."""
+    from sushi.body.desktop_tools import OBSERVE_ONLY_TOOLS
+
+    assert "wait" in OBSERVE_ONLY_TOOLS
+    assert "get_desktop_state" in OBSERVE_ONLY_TOOLS
+    assert "browser_dom_snapshot" in OBSERVE_ONLY_TOOLS
+    assert "desktop_observe" in OBSERVE_ONLY_TOOLS
+
+    cfg_dir = tmp_path / "config"
+    data_dir = tmp_path / "data"
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+    (cfg_dir / "SOUL.md").write_text("# SOUL\nYou are Sushi.", encoding="utf-8")
+    (cfg_dir / "USER.md.template").write_text("# USER\nOwner", encoding="utf-8")
+
+    # 3 wait calls + 2 mutating calls with max_tool_calls_per_turn=2 must ALL succeed!
+    cfg = SushiConfig(
+        app_secret="super-secret-pin-123",
+        gemini_api_key="test-gemini",
+        data_dir=data_dir,
+        config_dir=cfg_dir,
+        max_tool_iterations=10,
+        max_tool_calls_per_turn=2,
+        max_consecutive_tool_failures=3,
+    )
+    mem = MemoryStore(data_dir=data_dir, config_dir=cfg_dir, root_dir=tmp_path)
+    launched: list[str] = []
+    handlers = OSHandlers(
+        workspace_dir=data_dir / "workspace",
+        launch_app_fn=lambda a: launched.append(a) or f"Launched {a}",
+    )
+    plan_ok = json.dumps(
+        {
+            "tools": [
+                {"tool": "wait", "args": {"seconds": 0.05}},
+                {"tool": "launch_app", "args": {"app": "notepad"}},
+                {"tool": "wait", "args": {"seconds": 0.05}},
+                {"tool": "wait", "args": {"seconds": 0.05}},
+                {"tool": "launch_app", "args": {"app": "calc"}},
+            ]
+        }
+    )
+    router = _ScriptedLLMRouter([plan_ok, "Launched notepad and calc."])
+    app = create_app(cfg, memory=mem, router=router, os_handlers=handlers)  # type: ignore[arg-type]
+    client = TestClient(app)
+    try:
+        _auth_login(client)
+        with client.websocket_connect("/ws", headers={"Origin": "http://testserver"}) as ws:
+            ws.send_json(
+                {
+                    "type": "user_message",
+                    "session_id": "budget-ok",
+                    "text": "open notepad and calc",
+                }
+            )
+            events: list[dict[str, Any]] = []
+            for _ in range(50):
+                ev = ws.receive_json()
+                events.append(ev)
+                if ev["type"] in {"assistant_done", "error"}:
+                    break
+        assert launched == ["notepad", "calc"]
+        assert any(e["type"] == "assistant_done" for e in events)
+
+        # Consecutive failure circuit breaker stops after 3 failures (with ample mutation budget)
+        cfg_cb = SushiConfig(
+            app_secret="super-secret-pin-123",
+            gemini_api_key="test-gemini",
+            data_dir=tmp_path / "data_cb",
+            config_dir=cfg_dir,
+            max_tool_iterations=10,
+            max_tool_calls_per_turn=10,
+            max_consecutive_tool_failures=3,
+        )
+        mem_cb = MemoryStore(data_dir=tmp_path / "data_cb", config_dir=cfg_dir, root_dir=tmp_path)
+        plan_fail = json.dumps(
+            {
+                "tools": [
+                    {"tool": "bogus_1", "args": {}},
+                    {"tool": "bogus_2", "args": {}},
+                    {"tool": "bogus_3", "args": {}},
+                    {"tool": "bogus_4", "args": {}},
+                    {"tool": "bogus_5", "args": {}},
+                ]
+            }
+        )
+        router_cb = _ScriptedLLMRouter([plan_fail])
+        app_cb = create_app(cfg_cb, memory=mem_cb, router=router_cb, os_handlers=handlers)  # type: ignore[arg-type]
+        client_cb = TestClient(app_cb)
+        try:
+            _auth_login(client_cb)
+            with client_cb.websocket_connect("/ws", headers={"Origin": "http://testserver"}) as ws:
+                ws.send_json(
+                    {
+                        "type": "user_message",
+                        "session_id": "budget-cb",
+                        "text": "execute the bogus workflow steps now",
+                    }
+                )
+                fail_events: list[dict[str, Any]] = []
+                for _ in range(40):
+                    ev = ws.receive_json()
+                    fail_events.append(ev)
+                    if ev["type"] in {"assistant_done", "error"}:
+                        break
+            done_fail = next(e for e in fail_events if e["type"] == "assistant_done")
+            low_fail = done_fail["full_text"].lower()
+            assert "stopped after 3 consecutive tool failures" in low_fail
+            assert "bogus_1" in low_fail and "bogus_3" in low_fail
+            assert "bogus_4" not in low_fail
+        finally:
+            mem_cb.close()
+    finally:
+        mem.close()
+
+
+def test_deterministic_cdp_tools_skip_auto_screenshot_and_clear_stale_vision(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Slice 3.5: Deterministic/CDP tools must not auto-attach screenshots or lock vision."""
+    from sushi.body.browser_harness import BrowserHarness
+    from sushi.body.safety import ExecutionResult
+
+    cfg_dir = tmp_path / "config"
+    data_dir = tmp_path / "data"
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+    (cfg_dir / "SOUL.md").write_text("# SOUL\nYou are Sushi.", encoding="utf-8")
+    (cfg_dir / "USER.md.template").write_text("# USER\nOwner", encoding="utf-8")
+
+    cfg = SushiConfig(
+        app_secret="super-secret-pin-123",
+        gemini_api_key="test-gemini",
+        data_dir=data_dir,
+        config_dir=cfg_dir,
+    )
+    mem = MemoryStore(data_dir=data_dir, config_dir=cfg_dir, root_dir=tmp_path)
+    gate = SafetyGate(mem)
+    screenshot_calls: list[str] = []
+    require_vision_flags: list[bool] = []
+    has_image_flags: list[bool] = []
+
+    class _RecordingRouter:
+        def __init__(self, responses: list[str]) -> None:
+            self._responses = list(responses)
+
+        async def stream(
+            self,
+            messages: Sequence[ChatMessage],
+            *,
+            profile: TaskProfile = TaskProfile.FAST,
+            require_vision: bool = False,
+            **_kwargs: Any,
+        ) -> AsyncIterator[StreamChunk]:
+            require_vision_flags.append(bool(require_vision))
+            has_image_flags.append(any(m.has_image or bool(m.images) for m in messages))
+            text = self._responses.pop(0) if self._responses else "Summary complete."
+            yield StreamChunk(delta=text, provider="groq", model="openai/gpt-oss-120b")
+
+        async def aclose(self) -> None:
+            return None
+
+    harness = BrowserHarness(config=cfg, safety_gate=gate, amber_countdown_s=0.0)
+    harness._ws = object()  # type: ignore[assignment]
+
+    open_url_calls: list[str] = []
+
+    async def _fake_open_url(url: str, **_kw: Any) -> ExecutionResult:
+        open_url_calls.append(url)
+        return ExecutionResult(
+            ok=True,
+            tier_level=1,
+            safety_tier=SafetyTier.GREEN,
+            output={"url": url, "title": "City Sushi - YouTube"},
+        )
+
+    async def _fake_dom_snapshot(**_kw: Any) -> ExecutionResult:
+        return ExecutionResult(
+            ok=True,
+            tier_level=1,
+            safety_tier=SafetyTier.GREEN,
+            output={"url": "https://www.youtube.com/watch?v=UrCcJEqX5r8", "elements": []},
+        )
+
+    async def _fake_screenshot(**_kw: Any) -> ExecutionResult:
+        screenshot_calls.append("browser_screenshot")
+        return ExecutionResult(
+            ok=True,
+            tier_level=1,
+            safety_tier=SafetyTier.GREEN,
+            output={"data": "iVBORw0KGgo="},
+        )
+
+    monkeypatch.setattr(harness, "open_url", _fake_open_url)
+    monkeypatch.setattr(harness, "dom_snapshot", _fake_dom_snapshot)
+    monkeypatch.setattr(harness, "browser_screenshot", _fake_screenshot)
+
+    import sushi.learning.youtube_transcript as yt_mod
+
+    async def _fake_yt_search(
+        _q: str, *, shorts_only: bool = False, max_results: int = 5
+    ) -> list[dict[str, Any]]:
+        return [{"id": "UrCcJEqX5r8", "title": "City Sushi", "channel": "Clips"}]
+
+    async def _fake_yt_tx(_url_or_id: str, **_kw: Any) -> dict[str, Any]:
+        return {"id": "UrCcJEqX5r8", "transcript": "real transcript text", "source": "stub"}
+
+    monkeypatch.setattr(yt_mod, "youtube_search", _fake_yt_search)
+    monkeypatch.setattr(yt_mod, "youtube_get_transcript", _fake_yt_tx)
+
+    router = _RecordingRouter(
+        [
+            json.dumps({"tool": "youtube_search", "args": {"query": "city sushi"}}),
+            json.dumps(
+                {
+                    "tool": "browser_open_url",
+                    "args": {"url": "https://www.youtube.com/watch?v=UrCcJEqX5r8"},
+                }
+            ),
+            json.dumps({"tool": "browser_dom_snapshot", "args": {}}),
+            json.dumps({"tool": "youtube_get_transcript", "args": {"url_or_id": "UrCcJEqX5r8"}}),
+            "The Short is about City Sushi.",
+        ]
+    )
+    app = create_app(
+        cfg,
+        memory=mem,
+        router=router,  # type: ignore[arg-type]
+        safety_gate=gate,
+        browser_harness=harness,
+    )
+    client = TestClient(app)
+    try:
+        _auth_login(client)
+        with client.websocket_connect("/ws", headers={"Origin": "http://testserver"}) as ws:
+            ws.send_json(
+                {
+                    "type": "user_message",
+                    "session_id": "det-no-shot",
+                    "text": "Go to YouTube, search city sushi, open a Short, and summarize it",
+                }
+            )
+            events: list[dict[str, Any]] = []
+            for _ in range(80):
+                ev = ws.receive_json()
+                events.append(ev)
+                if ev["type"] in {"assistant_done", "error"}:
+                    break
+        assert open_url_calls == ["https://www.youtube.com/watch?v=UrCcJEqX5r8"]
+        assert any(
+            e.get("type") == "thinking_delta" and "browser_open_url: ok" in str(e.get("text") or "")
+            for e in events
+        )
+        assert screenshot_calls == []
+        assert any(e["type"] == "assistant_done" for e in events)
+        assert not any(require_vision_flags)
+        assert not any(has_image_flags)
+    finally:
+        mem.close()

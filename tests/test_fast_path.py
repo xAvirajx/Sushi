@@ -727,7 +727,7 @@ async def test_fast_path_undo_grammar_and_journal_integration(tmp_path: Path) ->
             assert miss.matched is False, f"Expected miss for: {non_fast}"
 
         # OSHandlers.undo_fn override + unconfigured fallback
-        from sushi.body.fast_path import OSHandlers
+        from sushi.body.fast_path import FastPathRouter, OSHandlers
 
         router_cb = FastPathRouter(
             safety_gate=gate,
@@ -743,6 +743,34 @@ async def test_fast_path_undo_grammar_and_journal_integration(tmp_path: Path) ->
         assert res_none.matched is True
         assert res_none.data["ok"] is False
         assert res_none.data["error_code"] == "UNDO_UNAVAILABLE"
+    finally:
+        mem.close()
+
+
+async def test_allow_amber_forwards_source_and_supports_passthrough(tmp_path: Path) -> None:
+    """FIX 1.4: FastPathRouter passes source to allow_amber_fn and skips match on passthrough."""
+    from sushi.body.fast_path import FastPathRouter, OSHandlers
+
+    seen_sources: list[str] = []
+
+    def _amber_cb(source: str = "") -> dict[str, object]:
+        seen_sources.append(source)
+        if source == "passthrough":
+            return {"confirmed": False, "passthrough": True}
+        return {"confirmed": True, "message": f"ok:{source}"}
+
+    mem = MemoryStore(data_dir=tmp_path)
+    try:
+        router = FastPathRouter(
+            safety_gate=SafetyGate(memory=mem),
+            handlers=OSHandlers(allow_amber_fn=_amber_cb),
+        )
+        r_pass = await router.handle("approve", source="passthrough")
+        assert r_pass.matched is False
+        r_desk = await router.handle("approve", source="pwa_desktop")
+        assert r_desk.matched is True
+        assert r_desk.reply == "ok:pwa_desktop"
+        assert seen_sources == ["passthrough", "pwa_desktop"]
     finally:
         mem.close()
 

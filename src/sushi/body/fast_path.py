@@ -357,7 +357,9 @@ class OSHandlers:
     hide_label_fn: Callable[[], Awaitable[str] | str] | None = None
     click_number_fn: Callable[[int], Awaitable[str] | str] | None = None
     resolve_number_label_fn: Callable[[int], str] | None = None
-    allow_amber_fn: Callable[[], Awaitable[dict[str, Any]] | dict[str, Any]] | None = None
+    allow_amber_fn: (
+        Callable[..., Awaitable[dict[str, Any]] | dict[str, Any]] | None
+    ) = None
     screenshot_fn: Callable[[], Awaitable[Any] | Any] | None = None
     record_fn: Callable[[int], Awaitable[Any] | Any] | None = None
     press_key_fn: Callable[[str], str] = send_win32_hotkey
@@ -622,7 +624,13 @@ class FastPathRouter:
             raise FastPathError(str(exc)) from exc
         return res.safety_tier, res.output
 
-    async def handle(self, raw_text: str, *, session_id: str = "default") -> FastPathResult:
+    async def handle(
+        self,
+        raw_text: str,
+        *,
+        session_id: str = "default",
+        source: str = "",
+    ) -> FastPathResult:
         """Evaluate `raw_text` against pre-compiled patterns before invoking any LLM."""
         start_ns = time.perf_counter_ns()
         normalized = normalize_fast_path_text(raw_text)
@@ -1048,7 +1056,15 @@ class FastPathRouter:
                 )
 
         if _ALLOW_AMBER_RE.fullmatch(normalized) and self._handlers.allow_amber_fn is not None:
-            allow_out = self._handlers.allow_amber_fn()
+            amber_fn = self._handlers.allow_amber_fn
+            try:
+                sig_params = inspect.signature(amber_fn).parameters
+                accepts_source = "source" in sig_params or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_params.values()
+                )
+            except (TypeError, ValueError):
+                accepts_source = False
+            allow_out = amber_fn(source=source) if accepts_source else amber_fn()
             allow_data = (
                 await allow_out if inspect.isawaitable(allow_out) else allow_out
             )
@@ -1057,6 +1073,14 @@ class FastPathRouter:
                 if isinstance(allow_data, dict)
                 else {"confirmed": bool(allow_data)}
             )
+            if payload_dict.get("passthrough"):
+                return self._result(
+                    matched=False,
+                    intent="",
+                    tier=SafetyTier.GREEN,
+                    reply="",
+                    start_ns=start_ns,
+                )
             reply_msg = str(
                 payload_dict.get("message")
                 or (

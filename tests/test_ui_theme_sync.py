@@ -173,3 +173,44 @@ def test_api_ui_theme_get_post_persists_broadcasts_and_syncs_native_surfaces(
         assert res_persisted.json()["accent"] == "rust"
         assert res_persisted.json()["appearance"] == "light"
         assert res_persisted.json()["reduce_transparency"] is True
+
+
+def test_cyber_theme_aliases_and_fast_path_persistence(tmp_path: Path) -> None:
+    """FIX 1.6: 'cyber' theme, aliases ('cyberpunk', 'neon'), and chat persistence work."""
+    import json
+
+    assert "cyber" in VALID_ACCENTS
+    assert parse_natural_theme_command("switch theme to cyber") == ("cyber", None, None)
+    assert parse_natural_theme_command("switch theme to cyberpunk") == ("cyber", None, None)
+    assert parse_natural_theme_command("set accent to neon") == ("cyber", None, None)
+
+    secret = "cyber-theme-secret-123"
+    data_dir = tmp_path / "data"
+    cfg = SushiConfig(
+        app_secret=secret,
+        data_dir=data_dir,
+        config_dir=tmp_path / "cfg",
+        tray_enabled=False,
+        wake_enabled=False,
+    )
+    app = create_app(cfg)
+    with TestClient(app) as client:
+        assert client.post("/api/auth/login", json={"secret": secret}).status_code == 200
+        with client.websocket_connect("/ws", headers={"Origin": "http://testserver"}) as ws:
+            ws.send_json(
+                {
+                    "type": "user_message",
+                    "session_id": "cyber-s1",
+                    "text": "switch theme to cyber",
+                }
+            )
+            events: list[dict[str, Any]] = []
+            for _ in range(20):
+                ev = ws.receive_json()
+                events.append(ev)
+                if ev["type"] == "assistant_done":
+                    break
+        persisted = json.loads((data_dir / "ui_theme.json").read_text(encoding="utf-8"))
+        assert persisted["accent"] == "cyber"
+        assert app.state.ui_theme.accent == "cyber"
+        assert app.state.guide_hud.theme_state["accent"] == "cyber"

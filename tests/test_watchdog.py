@@ -313,3 +313,66 @@ def test_watchdog_cli_main_and_keyboard_interrupt(
 
     monkeypatch.setattr(wd_mod, "WatchdogSupervisor", _InterruptSup)
     assert wd_mod.run_watchdog_cli(_make_config(tmp_path), poll_interval_s=1.0) == 0
+
+
+def test_process_tree_rss_mb_excludes_detached_chrome_but_keeps_headless(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Watchdog counts Sushi + workers + --headless=new, but ignores detached interactive Chrome."""
+    from sushi.body.watchdog import process_tree_rss_mb
+
+    def _mk_proc(
+        pid: int, name: str, cmdline: list[str], rss_mb: int, children: list[Any] = ()  # type: ignore[assignment]
+    ) -> MagicMock:
+        p = MagicMock()
+        p.pid = pid
+        p.name.return_value = name
+        p.cmdline.return_value = cmdline
+        p.memory_info.return_value = MagicMock(rss=rss_mb * 1024 * 1024)
+        p.children.return_value = list(children)
+        return p
+
+    chrome_renderer = _mk_proc(
+        3001, "chrome.exe", ["chrome.exe", "--type=renderer"], 450
+    )
+    chrome_gpu = _mk_proc(
+        3002, "chrome.exe", ["chrome.exe", "--type=gpu-process"], 200
+    )
+    detached_chrome = _mk_proc(
+        3000,
+        "chrome.exe",
+        [
+            "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
+            "--remote-debugging-port=9222",
+        ],
+        180,
+        children=[chrome_renderer, chrome_gpu],
+    )
+    headless_edge = _mk_proc(
+        4000,
+        "msedge.exe",
+        ["msedge.exe", "--headless=new", "--remote-debugging-port=9222"],
+        140,
+    )
+    speech_worker = _mk_proc(
+        5000, "python.exe", ["python.exe", "-m", "sushi.voice.worker"], 60
+    )
+    sushi_root = _mk_proc(
+        1000,
+        "python.exe",
+        ["python.exe", "-m", "sushi", "start"],
+        170,
+        children=[detached_chrome, headless_edge, speech_worker],
+    )
+
+    monkeypatch.setattr(psutil, "Process", lambda _pid: sushi_root)
+    assert process_tree_rss_mb(1000) == pytest.approx(370.0)
+
+
+def test_default_config_ram_caps_are_1024_and_1536() -> None:
+    """Default SushiConfig uses 1024 MiB soft target and 1536 MiB hard cap (no stale 500 MB)."""
+    cfg = SushiConfig()
+    assert cfg.target_ram_mb == 1024
+    assert cfg.max_ram_mb == 1536
+    assert cfg.watchdog_soft_mb == 1024
+    assert cfg.watchdog_hard_mb == 1536

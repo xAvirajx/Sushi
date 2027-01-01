@@ -818,7 +818,8 @@ def test_slice2_win32_quarantine_hwnd_wda_hooks_and_finally_unhook(
         mouse_hhk, mouse_cb = state["hooks_installed"][modal_mod.WH_MOUSE_LL]
         assert kbd_hhk in state["unhooked"]
         assert mouse_hhk in state["unhooked"]
-        assert any("TIER-3 QUARANTINE" in t for t in state["painted_texts"])
+        assert any("Delete file?" in t for t in state["painted_texts"])
+        assert any("important.db" in t for t in state["painted_texts"])
 
         # Directly verify hook callbacks reject injected flags (return 1 without CallNextHookEx)
         kbd_struct = modal_mod.KBDLLHOOKSTRUCT(

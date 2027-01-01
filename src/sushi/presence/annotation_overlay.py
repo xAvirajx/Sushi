@@ -72,6 +72,9 @@ NAMED_OVERLAY_COLORS: dict[str, tuple[int, int, int, int]] = {
     "green": (64, 180, 102, 255),
     "blue": (66, 133, 244, 255),
     "yellow": (234, 177, 67, 255),
+    "cyber": (0, 240, 255, 255),
+    "cyberpunk": (0, 240, 255, 255),
+    "neon": (255, 43, 214, 255),
 }
 
 DEFAULT_ACCENT_RGBA: tuple[int, int, int, int] = (234, 177, 67, 255)  # #EAB143

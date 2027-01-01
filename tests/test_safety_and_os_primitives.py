@@ -1223,4 +1223,115 @@ async def test_immutable_governance_files_blocked_across_path_jail_and_safety_ga
         mem.close()
 
 
+def test_universal_windows_app_launcher_and_safety_tiers(tmp_path: Path) -> None:
+    """FIX 1.3 & 1.4: Everyday apps allowlisted as YELLOW; UWP AUMID validated; send/merge RED."""
+    from sushi.body.os_primitives import (
+        APP_ALLOWLIST,
+        launch_allowlisted_app,
+        resolve_windows_app,
+    )
+    from sushi.body.safety import ExecutionRequest, SafetyGate, SafetyTier
+
+    for alias in (
+        "chrome",
+        "whatsapp",
+        "whatsapp desktop",
+        "wispr",
+        "wispr flow",
+        "open wispr",
+        "discord",
+        "slack",
+        "telegram",
+        "antigravity",
+        "agy",
+        "cursor",
+        "firefox",
+        "brave",
+        "obsidian",
+        "notion",
+        "vlc",
+        "excel",
+        "word",
+        "powerpoint",
+    ):
+        assert alias in APP_ALLOWLIST, f"Missing allowlisted app: {alias}"
+
+    # UWP / MSIX resolution + strict AUMID validation
+    resolved_uwp = resolve_windows_app(
+        "whatsapp",
+        which_fn=lambda _e: None,
+        start_apps_fn=lambda: [
+            ("WhatsApp", "5319275A.WhatsAppDesktop_cv1g1gvanyjgm!App"),
+            ("Evil", "bad;rm -rf /"),
+        ],
+    )
+    assert resolved_uwp == r"shell:AppsFolder\5319275A.WhatsAppDesktop_cv1g1gvanyjgm!App"
+
+    # Malicious AUMID rejected cleanly
+    assert (
+        resolve_windows_app(
+            "whatsapp",
+            which_fn=lambda _e: None,
+            start_apps_fn=lambda: [("WhatsApp", "bad;cmd.exe /c whoami")],
+        )
+        is None
+    )
+
+    spawned_argvs: list[tuple[list[str], bool]] = []
+
+    def _fake_popen(argv: list[str], **kw: object) -> object:
+        spawned_argvs.append((list(argv), bool(kw.get("shell"))))
+        return type("_P", (), {"pid": 1234})()
+
+    # Launch returning shell:AppsFolder\... uses explorer.exe with shell=False
+    import sushi.body.os_primitives as osp
+
+    orig_resolve = osp.resolve_windows_app
+    osp.resolve_windows_app = (  # type: ignore[assignment]
+        lambda _a, **_kw: r"shell:AppsFolder\5319275A.WhatsAppDesktop_cv1g1gvanyjgm!App"
+    )
+    try:
+        out = launch_allowlisted_app("whatsapp", popen_fn=_fake_popen, focus_fn=lambda **_k: None)
+    finally:
+        osp.resolve_windows_app = orig_resolve  # type: ignore[assignment]
+    assert "whatsapp" in out.lower()
+    assert len(spawned_argvs) == 1
+    assert spawned_argvs[0][1] is False
+    assert spawned_argvs[0][0][0].lower().endswith("explorer.exe")
+    assert spawned_argvs[0][0][1] == r"shell:AppsFolder\5319275A.WhatsAppDesktop_cv1g1gvanyjgm!App"
+
+    mem = _make_memory(tmp_path)
+    gate = SafetyGate(mem)
+    try:
+        for app_name in ("chrome", "whatsapp", "wispr", "antigravity"):
+            assert (
+                gate.classify(ExecutionRequest("launch_app", 0, {"app": app_name}))
+                == SafetyTier.YELLOW
+            )
+        assert gate.classify(ExecutionRequest("set_ui_theme", 0, {"accent": "cyber"})) == (
+            SafetyTier.GREEN
+        )
+        assert gate.classify(ExecutionRequest("set_execution_mode", 0, {"mode": "drive"})) == (
+            SafetyTier.GREEN
+        )
+        assert (
+            gate.classify(ExecutionRequest("browser_open_url", 0, {"url": "https://example.com"}))
+            == SafetyTier.YELLOW
+        )
+        assert (
+            gate.classify(ExecutionRequest("browser_open_url", 0, {"url": "file:///C:/Windows"}))
+            == SafetyTier.RED
+        )
+        assert gate.classify(ExecutionRequest("whatsapp_send", 0, {"to": "alice"})) == (
+            SafetyTier.RED
+        )
+        assert gate.classify(ExecutionRequest("merge_pr", 0, {"pr": 12})) == SafetyTier.RED
+        assert gate.classify(ExecutionRequest("launch_app", 0, {"app": "unknown_tool_xyz"})) == (
+            SafetyTier.RED
+        )
+    finally:
+        gate.close()
+        mem.close()
+
+
 

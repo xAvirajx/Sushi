@@ -292,6 +292,53 @@ def has_tailscale_identity_header(conn: HTTPConnection) -> bool:
     return bool(conn.headers.get("tailscale-user-login", "").strip())
 
 
+def is_tailscale_request(conn: HTTPConnection) -> bool:
+    """Return True for private Tailscale tailnet or `tailscale serve` traffic (never CF Relay)."""
+    if conn.headers.get("cf-connecting-ip", "").strip():
+        return False
+    client_host = (conn.client.host if conn.client else "").strip().lower()
+    if not client_host:
+        return False
+    try:
+        addr = ipaddress.ip_address(client_host.strip("[]"))
+        if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+            addr = addr.ipv4_mapped
+        if (
+            isinstance(addr, ipaddress.IPv4Address)
+            and addr in ipaddress.IPv4Network("100.64.0.0/10")
+        ) or (
+            isinstance(addr, ipaddress.IPv6Address)
+            and addr in ipaddress.IPv6Network("fd7a:115c:a1e0::/48")
+        ):
+            return True
+    except ValueError:
+        pass
+    if client_host not in _STRICT_LOOPBACK_PEERS:
+        return False
+    if has_tailscale_identity_header(conn):
+        return True
+    host_hdr = conn.headers.get("host", "").strip().lower()
+    if not host_hdr or "@" in host_hdr:
+        return False
+    try:
+        hostname = (urlparse(f"http://{host_hdr}").hostname or "").lower()
+    except ValueError:
+        return False
+    return bool(_TS_NET_HOST_RE.fullmatch(hostname))
+
+
+_MOBILE_UA_RE = re.compile(
+    r"\b(?:android|iphone|ipad|ipod|mobile|iemobile|opera mini)\b",
+    re.IGNORECASE,
+)
+
+
+def is_mobile_user_agent(conn: HTTPConnection) -> bool:
+    """Return True when the User-Agent indicates a phone or tablet browser."""
+    ua = conn.headers.get("user-agent", "")
+    return bool(ua and _MOBILE_UA_RE.search(ua))
+
+
 def is_trusted_tailscale_serve_user(
     conn: HTTPConnection,
     allowed_users: Iterable[str] | None,

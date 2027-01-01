@@ -1,6 +1,6 @@
 /* ==========================================================================
    Project Sushi — Skydive × Liquid Glass Design System (Zero-Build CSS3)
-   5 Switchable Tints (Teal, Rust, Obsidian, Cobalt, Sage) × Dark/Light Frost
+   6 Switchable Tints (Teal, Rust, Obsidian, Cobalt, Sage, Cyber) × Dark/Light Frost
    STRICT_LOCAL_CSP compliant: zero external URLs, zero inline runtime style
    ========================================================================== */
 
@@ -177,6 +177,36 @@
   --bubble-assistant: rgba(14, 31, 24, 0.66);
 }
 
+[data-accent="cyber"] {
+  --bg-canvas: #060712;
+  --ambient-a: rgba(0, 240, 255, 0.24);
+  --ambient-b: rgba(255, 43, 214, 0.18);
+  --ambient-c: rgba(124, 58, 237, 0.14);
+
+  --glass-bg: rgba(10, 12, 28, 0.60);
+  --glass-elevated: rgba(14, 16, 36, 0.78);
+  --glass-subcard: rgba(18, 20, 44, 0.66);
+  --glass-scrim: rgba(8, 10, 24, 0.88);
+  --glass-solid: #0c0e22;
+
+  --glass-specular: rgba(165, 243, 252, 0.30);
+  --glass-border: rgba(0, 240, 255, 0.26);
+  --glass-border-strong: rgba(255, 43, 214, 0.50);
+
+  --accent: #00f0ff;
+  --accent-bright: #ff2bd6;
+  --accent-soft: rgba(0, 240, 255, 0.16);
+  --accent-bloom: rgba(255, 43, 214, 0.28);
+  --accent-ink: #070a18;
+
+  --ink: #ecfeff;
+  --ink-secondary: #cffafe;
+  --ink-muted: #a5f3fc;
+
+  --bubble-user: rgba(255, 43, 214, 0.18);
+  --bubble-assistant: rgba(12, 14, 34, 0.68);
+}
+
 /* ── Light Frost Surface Tone Overrides (High-Contrast Pearl Glass) ──────── */
 [data-theme="light"] {
   color-scheme: light;
@@ -303,6 +333,27 @@
   --ink-secondary: #1b4836;
   --ink-muted: #3c6e59;
   --bubble-user: rgba(5, 150, 105, 0.12);
+}
+
+[data-theme="light"][data-accent="cyber"] {
+  --bg-canvas: #eef4ff;
+  --ambient-a: rgba(6, 182, 212, 0.18);
+  --ambient-b: rgba(192, 38, 211, 0.14);
+  --glass-bg: rgba(244, 248, 255, 0.76);
+  --glass-elevated: rgba(248, 251, 255, 0.90);
+  --glass-subcard: rgba(236, 242, 254, 0.80);
+  --glass-scrim: rgba(244, 248, 255, 0.95);
+  --glass-solid: #f6f9ff;
+  --glass-border: rgba(192, 38, 211, 0.22);
+  --glass-border-strong: rgba(8, 145, 178, 0.44);
+  --accent: #c026d3;
+  --accent-bright: #0891b2;
+  --accent-soft: rgba(192, 38, 211, 0.14);
+  --accent-bloom: rgba(6, 182, 212, 0.24);
+  --ink: #110f2c;
+  --ink-secondary: #2e1d52;
+  --ink-muted: #4c3575;
+  --bubble-user: rgba(192, 38, 211, 0.12);
 }
 
 /* ── Reduce Transparency / Performance Fallback ──────────────────────────── */
@@ -874,6 +925,7 @@ select:focus {
 .swatch-dot.tone-obsidian { background: #cbd5e1; }
 .swatch-dot.tone-cobalt { background: #3b82f6; }
 .swatch-dot.tone-sage { background: #10b981; }
+.swatch-dot.tone-cyber { background: linear-gradient(135deg, #00f0ff 0%, #ff2bd6 100%); }
 
 .theme-popover {
   position: absolute;
@@ -1445,6 +1497,49 @@ select:focus {
   color: var(--warn);
 }
 
+/* Consumer-first default: hide developer telemetry until Developer Mode is ON */
+[data-developer-mode="false"] .op-route-tag,
+[data-developer-mode="false"] .thinking-stage-pill,
+[data-developer-mode="false"] .thinking-tier-badge,
+[data-developer-mode="false"] .telemetry-meter-pill,
+[data-developer-mode="false"] .approval-badge.is-dev-only {
+  display: none;
+}
+
+.approval-title-heading {
+  margin: 0;
+  font-size: 1.02rem;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.approval-fields {
+  display: grid;
+  gap: 6px;
+  padding: 12px 14px;
+  border-radius: 14px;
+  background: var(--glass-subcard);
+  border: 1px solid var(--glass-border);
+}
+
+.approval-field-row {
+  display: grid;
+  grid-template-columns: minmax(68px, 92px) minmax(0, 1fr);
+  gap: 10px;
+  align-items: start;
+  font-size: 0.9rem;
+}
+
+.approval-field-label {
+  color: var(--ink-muted);
+  font-weight: 600;
+}
+
+.approval-field-value {
+  color: var(--ink);
+  word-break: break-word;
+}
+
 .approval-countdown,
 .escalation-countdown {
   font-size: 0.8rem;
@@ -1459,10 +1554,22 @@ select:focus {
 
 .approval-details {
   border-radius: 12px;
-  border: 1px solid var(--glass-border);
+  border: 1px solid transparent;
+  background: transparent;
+  padding: 2px 0;
+  font-size: 0.8rem;
+  color: var(--ink-muted);
+}
+
+.approval-details summary {
+  cursor: pointer;
+  user-select: none;
+}
+
+.approval-details[open] {
+  border-color: var(--glass-border);
   background: var(--glass-subcard);
   padding: 8px 12px;
-  font-size: 0.82rem;
 }
 
 .approval-details-pre {
@@ -2867,4 +2974,173 @@ select:focus {
   align-items: center;
   gap: 8px;
   justify-content: flex-end;
+}
+
+/* ── BYOK Free Setup Modal & Rate-Limit Banner ───────────────────────────── */
+.rate-limit-banner {
+  border-color: var(--warn);
+  background: var(--warn-soft);
+  color: var(--ink);
+}
+
+.byok-setup-card {
+  width: min(94vw, 620px);
+  max-height: 88vh;
+  overflow-y: auto;
+  padding: 20px 22px;
+  border-radius: 22px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.byok-step {
+  padding: 14px 16px;
+  border-radius: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.byok-backup-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.byok-provider-row {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 8px;
+  border-top: 1px solid var(--glass-border);
+}
+
+.byok-inline-form {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.byok-inline-form input {
+  flex: 1 1 200px;
+}
+
+.byok-portal-link {
+  color: var(--accent-text, var(--ink));
+  text-decoration: underline;
+}
+
+/* ── Slice 6: Session Switcher, Phone Access & Tips/Speed ────────────────── */
+.session-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  margin-bottom: 8px;
+  border-radius: 999px;
+  flex-wrap: wrap;
+}
+
+.session-bar-left,
+.session-bar-right {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.session-select {
+  max-width: 220px;
+  min-width: 140px;
+}
+
+.phone-link-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.phone-link-input {
+  flex: 1 1 200px;
+  font-family: inherit;
+  font-size: 0.85rem;
+}
+
+.phone-qr-wrap {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 10px;
+  border-radius: 14px;
+  border: 1px solid var(--glass-border);
+  background: var(--surface-subtle, rgba(255, 255, 255, 0.03));
+  flex-wrap: wrap;
+}
+
+.phone-qr-img {
+  width: 128px;
+  height: 128px;
+  border-radius: 10px;
+  background: #ffffff;
+  padding: 6px;
+  flex-shrink: 0;
+}
+
+.phone-qr-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  flex: 1 1 160px;
+}
+
+.phone-pair-code {
+  font-size: 1.25rem;
+  font-weight: 700;
+  letter-spacing: 0.14em;
+  color: var(--ink);
+}
+
+.phone-steps-list {
+  margin: 4px 0 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  color: var(--ink-muted, var(--ink));
+  font-size: 0.86rem;
+  line-height: 1.45;
+}
+
+.tips-speed-textarea {
+  width: 100%;
+  min-height: 68px;
+  resize: vertical;
+  font: inherit;
+  font-size: 0.88rem;
+  padding: 8px 10px;
+  border-radius: 12px;
+  border: 1px solid var(--glass-border);
+  background: var(--surface-subtle, rgba(255, 255, 255, 0.04));
+  color: var(--ink);
+}
+
+.tips-list {
+  margin: 4px 0 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  font-size: 0.86rem;
+  line-height: 1.45;
+}
+
+.tips-list li strong {
+  color: var(--ink);
+}
+
+.byok-save-skip-btn {
+  opacity: 0.86;
 }
